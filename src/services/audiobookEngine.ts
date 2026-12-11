@@ -320,7 +320,62 @@ function isSpeakableChunk(chunk: string): boolean {
   return /[\p{L}\p{N}]/u.test(chunk);
 }
 
-export type ProsodyContour = 'statement' | 'question' | 'exclamation' | 'clause' | 'emphasis';
+export type ProsodyContour =
+  | 'statement'
+  | 'question'
+  | 'exclamation'
+  | 'clause'
+  | 'emphasis'
+  | 'heading'
+  | 'list'
+  | 'explanation';
+
+export type AutoToneCue = 'heading' | 'question' | 'list' | 'explanation' | 'statement';
+
+export function detectAutoToneCue(rawText: string): AutoToneCue {
+  const t = (rawText || '').trim();
+  if (!t) return 'statement';
+
+  // Question: ends with ? or Arabic question mark, or clear interrogative prompt
+  if (/[?\u061F]["'”’)\]]*$/.test(t)) {
+    return 'question';
+  }
+
+  // List item: numbered, lettered, bulleted, or ordinal starter
+  if (
+    /^(?:[•▪▸‣●\-*]|\(?\d{1,3}[.)]|\(?[a-zA-Z][.)]|\(?[ivxlcdm]+[.)]|(?:First|Second|Third|Finally|Lastly|पहला|दूसरा|तीसरा|प्रथम|द्वितीय|اول|دوم|سوم)\s*[:\-–—.,])/i.test(
+      t
+    )
+  ) {
+    return 'list';
+  }
+
+  // Heading / Title: markdown heading, chapter/section label, or short title-like phrase without period ending
+  const strippedHeading = t.replace(/^#{1,6}\s+/, '').trim();
+  const isChapterLabel =
+    /^(?:chapter|part|section|unit|lesson|prologue|epilogue|preface|introduction|summary|conclusion|appendix|book|volume|अध्याय|पाठ|भाग|खंड|भूमिका|प्रस्तावना|सारांश|باب|فصل|حصہ|تمہید)\b/i.test(
+      strippedHeading
+    );
+  const hasTerminalSentenceStop = /[।॥.?!\u061F]["'”’)\]]*$/.test(strippedHeading);
+  if (
+    /^#{1,6}\s+/.test(t) ||
+    (isChapterLabel && strippedHeading.length <= 95) ||
+    (!hasTerminalSentenceStop && strippedHeading.length <= 72 && strippedHeading.split(/\s+/).length <= 10)
+  ) {
+    return 'heading';
+  }
+
+  // Explanation / Definition / Example / Causal clarification
+  if (
+    /[:;]\s+\S|—|—|"[^"]{3,}"|'[^']{3,}'|\b(?:because|therefore|hence|for example|for instance|that is|which means|in other words|namely|note that|remember)\b|अर्थात|यानी|क्योंकि|जैसे|उदाहरण|इसलिए|मतलब|یعنی|کیونکہ|مثلاً|مطلب/i.test(
+      t
+    )
+  ) {
+    return 'explanation';
+  }
+
+  return 'statement';
+}
 
 export interface ProsodySegment {
   text: string;
@@ -334,13 +389,16 @@ export interface ProsodySegment {
 export interface ProsodyOptions {
   finePunctuation?: boolean;
   expressive?: boolean;
+  autoTone?: boolean;
   minClauseLen?: number;
 }
 
 function classifyClauseProsody(
   rawText: string,
   clauseIdx: number,
-  expressive: boolean
+  expressive: boolean,
+  autoTone = true,
+  sentenceCue?: AutoToneCue
 ): Omit<ProsodySegment, 'text'> {
   const t = rawText.trim();
   const endsQuestion = /[?\u061F]["'”’)\]]*$/.test(t);
@@ -349,6 +407,13 @@ function classifyClauseProsody(
   const endsMajorBreak = /[;:\u061B]["'”’)\]]*$/.test(t);
   const endsComma = /[,\u060C]["'”’)\]]*$/.test(t);
   const hasEmphasis = /"[^"]+"|'[^']+'/.test(t);
+  const localCue = autoTone ? detectAutoToneCue(t) : 'statement';
+  const effectiveCue: AutoToneCue =
+    autoTone && sentenceCue && sentenceCue !== 'statement'
+      ? endsQuestion
+        ? 'question'
+        : sentenceCue
+      : localCue;
 
   // 5-step organic conversational rise-and-fall so sequential clauses never sound repetitive
   const waveCycle = [0.24, -0.08, 0.36, 0.08, -0.14][clauseIdx % 5];
@@ -360,11 +425,11 @@ function classifyClauseProsody(
   let speechPitchDelta = expressive ? speechWave : 0;
   let rateFactor = 1.0;
 
-  if (endsQuestion) {
+  if (endsQuestion || (autoTone && effectiveCue === 'question')) {
     contour = 'question';
     pauseAfterMs = expressive ? 680 : 440;
-    pitchOffsetSemitones = expressive ? 0.82 : 0.48;
-    speechPitchDelta = expressive ? 0.105 : 0.065;
+    pitchOffsetSemitones = expressive ? 0.86 : 0.5;
+    speechPitchDelta = expressive ? 0.11 : 0.065;
     rateFactor = expressive ? 0.95 : 0.99;
   } else if (endsExclamation) {
     contour = 'exclamation';
@@ -372,20 +437,44 @@ function classifyClauseProsody(
     pitchOffsetSemitones = expressive ? 0.64 : 0.38;
     speechPitchDelta = expressive ? 0.082 : 0.052;
     rateFactor = expressive ? 0.97 : 1.0;
+  } else if (autoTone && effectiveCue === 'heading' && clauseIdx === 0) {
+    // Poised title / heading announcement with crisp deceleration and longer breath after
+    contour = 'heading';
+    pauseAfterMs = expressive ? 760 : 520;
+    pitchOffsetSemitones = expressive ? 0.36 : 0.2;
+    speechPitchDelta = expressive ? 0.046 : 0.025;
+    rateFactor = expressive ? 0.93 : 0.97;
+  } else if (autoTone && effectiveCue === 'list' && clauseIdx === 0) {
+    // Clean rhythmic cadence for enumerated / bulleted list items
+    contour = 'list';
+    pauseAfterMs = endsPeriod ? (expressive ? 540 : 360) : expressive ? 420 : 280;
+    pitchOffsetSemitones = expressive ? 0.28 + waveCycle * 0.4 : 0.14;
+    speechPitchDelta = expressive ? 0.038 : 0.018;
+    rateFactor = expressive ? 0.97 : 1.0;
   } else if (endsPeriod) {
     // Relaxed human breath at periods with subtle final-clause deceleration
-    contour = 'statement';
+    contour = autoTone && effectiveCue === 'explanation' ? 'explanation' : 'statement';
     pauseAfterMs = expressive ? 620 : 380;
-    pitchOffsetSemitones = expressive ? waveCycle - 0.14 : 0;
-    speechPitchDelta = expressive ? speechWave - 0.018 : 0;
-    rateFactor = expressive ? 0.975 : 1.0;
+    pitchOffsetSemitones =
+      autoTone && effectiveCue === 'explanation'
+        ? (expressive ? waveCycle + 0.14 : 0.08)
+        : expressive
+        ? waveCycle - 0.14
+        : 0;
+    speechPitchDelta =
+      autoTone && effectiveCue === 'explanation'
+        ? (expressive ? speechWave + 0.02 : 0.012)
+        : expressive
+        ? speechWave - 0.018
+        : 0;
+    rateFactor = autoTone && effectiveCue === 'explanation' ? (expressive ? 0.95 : 0.985) : expressive ? 0.975 : 1.0;
   } else if (endsMajorBreak) {
     // Reflective explanatory beat at colons / semicolons / asides
-    contour = 'clause';
+    contour = autoTone && effectiveCue === 'explanation' ? 'explanation' : 'clause';
     pauseAfterMs = expressive ? 360 : 220;
-    pitchOffsetSemitones = expressive ? 0.28 + waveCycle * 0.5 : 0.12;
-    speechPitchDelta = expressive ? 0.038 : 0.016;
-    rateFactor = expressive ? 0.98 : 1.0;
+    pitchOffsetSemitones = expressive ? 0.32 + waveCycle * 0.5 : 0.14;
+    speechPitchDelta = expressive ? 0.042 : 0.018;
+    rateFactor = expressive ? 0.96 : 0.99;
   } else if (endsComma) {
     // Brief natural breath pause at commas with expectant upward cue
     contour = 'clause';
@@ -393,6 +482,12 @@ function classifyClauseProsody(
     pitchOffsetSemitones = expressive ? 0.24 + waveCycle * 0.5 : 0.1;
     speechPitchDelta = expressive ? 0.034 : 0.014;
     rateFactor = expressive ? 0.99 : 1.0;
+  } else if (autoTone && effectiveCue === 'explanation') {
+    contour = 'explanation';
+    pauseAfterMs = expressive ? 540 : 340;
+    pitchOffsetSemitones = expressive ? 0.26 + waveCycle * 0.5 : 0.12;
+    speechPitchDelta = expressive ? 0.036 : 0.016;
+    rateFactor = expressive ? 0.955 : 0.99;
   }
 
   if (hasEmphasis) {
@@ -417,11 +512,13 @@ export function splitProsodySegments(
   ttsLang = 'en',
   opts: ProsodyOptions = {}
 ): ProsodySegment[] {
+  const sentenceCue = opts.autoTone ?? true ? detectAutoToneCue(text) : 'statement';
   const clean = prepareTextForTts(text, ttsLang);
   if (!clean || !isSpeakableChunk(clean)) return [];
 
   const finePunctuation = opts.finePunctuation ?? false;
   const expressive = opts.expressive ?? true;
+  const autoTone = opts.autoTone ?? true;
   const minClauseLen = opts.minClauseLen ?? 12;
 
   const isCombiningMark = (ch: string) =>
@@ -533,7 +630,7 @@ export function splitProsodySegments(
 
   return rawSegments.map((segText, idx) => ({
     text: segText,
-    ...classifyClauseProsody(segText, idx, expressive),
+    ...classifyClauseProsody(segText, idx, expressive, autoTone, sentenceCue),
   }));
 }
 
@@ -557,13 +654,15 @@ export interface NeuralFetchStyleOptions {
   gender?: 'female' | 'male';
   category?: StudioVoiceCategory;
   tone?: StudioTone;
+  autoTone?: boolean;
+  cue?: AutoToneCue;
 }
 
 let detectedNeuralEngine: 'unknown' | TtsAudioEngine = 'unknown';
 
-// Small in-memory audio cache (Blob URL + raw ArrayBuffer) for instant playback + AudioContext fallback
+// In-memory LRU audio cache (Blob URL + raw ArrayBuffer) for instant playback + AudioContext fallback
 const neuralAudioCache = new Map<string, CachedAudioAsset>();
-const MAX_AUDIO_CACHE = 48;
+const MAX_AUDIO_CACHE = 96;
 
 async function fetchNeuralAudioAsset(
   text: string,
@@ -576,10 +675,17 @@ async function fetchNeuralAudioAsset(
   const catKey = styleOpts?.category || 'teacher';
   const toneKey = styleOpts?.tone || 'teacher';
   const genderKey = styleOpts?.gender || 'female';
+  const autoToneKey = styleOpts?.autoTone === false ? '0' : '1';
+  const cueKey = styleOpts?.autoTone === false ? 'statement' : styleOpts?.cue || detectAutoToneCue(text);
 
-  const key = `${effectiveTl}::${personaKey}::${catKey}::${toneKey}::${text}`;
+  const key = `${effectiveTl}::${personaKey}::${catKey}::${toneKey}::${autoToneKey}::${cueKey}::${text}`;
   const cached = neuralAudioCache.get(key);
-  if (cached) return cached;
+  if (cached) {
+    // Refresh LRU order on hit
+    neuralAudioCache.delete(key);
+    neuralAudioCache.set(key, cached);
+    return cached;
+  }
 
   const params = new URLSearchParams({
     tl: effectiveTl,
@@ -588,6 +694,8 @@ async function fetchNeuralAudioAsset(
     gender: genderKey,
     category: catKey,
     tone: toneKey,
+    autoTone: autoToneKey,
+    cue: cueKey,
   });
 
   const res = await fetch(`/api/tts?${params.toString()}`, { signal });
@@ -634,6 +742,7 @@ function applyPreservesPitch(audio: HTMLAudioElement): void {
 let activeSinglePhraseAudio: HTMLAudioElement | null = null;
 let activeSinglePhraseSource: AudioBufferSourceNode | null = null;
 let sharedAudioContext: AudioContext | null = null;
+let unlockPrimerAudio: HTMLAudioElement | null = null;
 let sharedUnlockedAudio: HTMLAudioElement | null = null;
 let phraseGenerationId = 0;
 let sharedAudioUnlocked = false;
@@ -673,32 +782,35 @@ export function unlockAudioPlayback(): void {
     // ignore Web Audio unlock failures
   }
   try {
+    // Use a dedicated primer element isolated from active narrator/phrase playback so async unlock never pauses live TTS
+    if (!unlockPrimerAudio) {
+      unlockPrimerAudio = new Audio(SILENT_WAV_DATA_URI);
+      unlockPrimerAudio.muted = true;
+      unlockPrimerAudio.setAttribute('playsinline', '');
+      unlockPrimerAudio.play().then(() => {
+        if (unlockPrimerAudio) {
+          unlockPrimerAudio.pause();
+          unlockPrimerAudio.muted = false;
+        }
+      }).catch(() => {
+        if (unlockPrimerAudio) unlockPrimerAudio.muted = false;
+      });
+    } else if (unlockPrimerAudio.paused) {
+      unlockPrimerAudio.muted = true;
+      unlockPrimerAudio.currentTime = 0;
+      unlockPrimerAudio.play().then(() => {
+        if (unlockPrimerAudio) {
+          unlockPrimerAudio.pause();
+          unlockPrimerAudio.muted = false;
+        }
+      }).catch(() => {
+        if (unlockPrimerAudio) unlockPrimerAudio.muted = false;
+      });
+    }
     if (!sharedUnlockedAudio) {
-      sharedUnlockedAudio = new Audio(SILENT_WAV_DATA_URI);
-      sharedUnlockedAudio.muted = true;
-      sharedUnlockedAudio.play().then(() => {
-        if (sharedUnlockedAudio) {
-          sharedUnlockedAudio.pause();
-          sharedUnlockedAudio.muted = false;
-        }
-      }).catch(() => {
-        if (sharedUnlockedAudio) sharedUnlockedAudio.muted = false;
-      });
-    } else if (sharedUnlockedAudio.paused) {
-      const prevSrc = sharedUnlockedAudio.src;
-      sharedUnlockedAudio.muted = true;
-      sharedUnlockedAudio.src = SILENT_WAV_DATA_URI;
-      sharedUnlockedAudio.play().then(() => {
-        if (sharedUnlockedAudio) {
-          sharedUnlockedAudio.pause();
-          sharedUnlockedAudio.muted = false;
-          if (prevSrc && prevSrc !== SILENT_WAV_DATA_URI) {
-            sharedUnlockedAudio.src = prevSrc;
-          }
-        }
-      }).catch(() => {
-        if (sharedUnlockedAudio) sharedUnlockedAudio.muted = false;
-      });
+      sharedUnlockedAudio = new Audio();
+      sharedUnlockedAudio.setAttribute('playsinline', '');
+      applyPreservesPitch(sharedUnlockedAudio);
     }
   } catch {
     // ignore HTMLAudioElement unlock failure
@@ -757,14 +869,31 @@ async function playAssetViaWebAudio(
       const t0 = ctx.currentTime;
       const dur = decoded.duration / Math.max(0.5, rate);
       const idxVariant = [0, 14, -10, 8][(prosody?.clauseIndex ?? 0) % 4];
-      const onsetOffset = 16 + Math.round(idxVariant * 0.5);
+      const onsetOffset =
+        contour === 'heading' ? 24 : contour === 'list' ? 20 : 16 + Math.round(idxVariant * 0.5);
       const earlyPeak =
-        (contour === 'emphasis' ? 68 : contour === 'question' ? 42 : 44) + idxVariant;
+        (contour === 'emphasis'
+          ? 68
+          : contour === 'heading'
+          ? 54
+          : contour === 'explanation'
+          ? 48
+          : contour === 'list'
+          ? 40
+          : contour === 'question'
+          ? 42
+          : 44) + idxVariant;
       const midMod =
         contour === 'emphasis'
           ? 38
           : contour === 'question'
           ? 64
+          : contour === 'heading'
+          ? 30
+          : contour === 'explanation'
+          ? 26
+          : contour === 'list'
+          ? 22
           : contour === 'clause'
           ? 24
           : 12;
@@ -773,6 +902,12 @@ async function playAssetViaWebAudio(
           ? 110
           : contour === 'exclamation'
           ? 68
+          : contour === 'heading'
+          ? -12
+          : contour === 'explanation'
+          ? 14
+          : contour === 'list'
+          ? 22
           : contour === 'clause'
           ? 32
           : contour === 'emphasis'
@@ -870,6 +1005,7 @@ export class AudiobookEngine {
 
   private studioCategory: StudioVoiceCategory = 'teacher';
   private studioTone: StudioTone = 'teacher';
+  private autoTone = true;
 
   private callbacks: AudiobookCallbacks;
   private heartbeatTimer: number | null = null;
@@ -961,6 +1097,7 @@ export class AudiobookEngine {
     persona?: VoicePersona;
     studioCategory?: StudioVoiceCategory;
     studioTone?: StudioTone;
+    autoTone?: boolean;
   }): void {
     const prevRate = this.rate;
     const prevPitch = this.pitch;
@@ -971,6 +1108,7 @@ export class AudiobookEngine {
     const prevPersona = this.persona.id;
     const prevCategory = this.studioCategory;
     const prevTone = this.studioTone;
+    const prevAutoTone = this.autoTone;
 
     if (typeof opts.rate === 'number') this.rate = opts.rate;
     if (typeof opts.pitch === 'number') this.pitch = opts.pitch;
@@ -981,6 +1119,7 @@ export class AudiobookEngine {
     if (opts.persona) this.persona = opts.persona;
     if (opts.studioCategory) this.studioCategory = opts.studioCategory;
     if (opts.studioTone) this.studioTone = opts.studioTone;
+    if (typeof opts.autoTone === 'boolean') this.autoTone = opts.autoTone;
 
     const liveRate = Math.max(0.5, Math.min(2.2, this.getEffectiveRate() * this.activeAssetRateScale));
 
@@ -1001,7 +1140,8 @@ export class AudiobookEngine {
         prevPersona === this.persona.id &&
         prevPitch === this.pitch &&
         prevCategory === this.studioCategory &&
-        prevTone === this.studioTone
+        prevTone === this.studioTone &&
+        prevAutoTone === this.autoTone
       ) {
         return;
       }
@@ -1018,7 +1158,8 @@ export class AudiobookEngine {
         prevPersona === this.persona.id &&
         prevPitch === this.pitch &&
         prevCategory === this.studioCategory &&
-        prevTone === this.studioTone
+        prevTone === this.studioTone &&
+        prevAutoTone === this.autoTone
       ) {
         return;
       }
@@ -1033,7 +1174,8 @@ export class AudiobookEngine {
       prevUri !== this.selectedVoiceURI ||
       prevPersona !== this.persona.id ||
       prevCategory !== this.studioCategory ||
-      prevTone !== this.studioTone;
+      prevTone !== this.studioTone ||
+      prevAutoTone !== this.autoTone;
 
     if (changed && this.isPlaying) {
       this.play(this.currentIndex);
@@ -1422,16 +1564,20 @@ export class AudiobookEngine {
     const tl = inferSpeechLangCode(text, langCode);
     const expressive = this.isExpressiveTeacher() || this.studioCategory === 'energetic';
     const useFineClauses = detectedNeuralEngine === 'fallback' && expressive;
+    const sentenceCue = this.autoTone ? detectAutoToneCue(text) : 'statement';
     const styleOpts: NeuralFetchStyleOptions = {
       personaId: this.persona.id,
       gender: this.persona.gender,
       category: this.studioCategory,
       tone: this.studioTone,
+      autoTone: this.autoTone,
+      cue: sentenceCue,
     };
 
     const segments = splitProsodySegments(text, 165, tl, {
       finePunctuation: useFineClauses,
       expressive,
+      autoTone: this.autoTone,
       minClauseLen: 14,
     });
     if (segments.length === 0) {
@@ -1453,10 +1599,15 @@ export class AudiobookEngine {
       const nextFirstSeg = splitProsodySegments(nextSentenceText, 165, nextTl, {
         finePunctuation: useFineClauses,
         expressive,
+        autoTone: this.autoTone,
         minClauseLen: 14,
       })[0];
       if (nextFirstSeg) {
-        fetchNeuralAudioAsset(nextFirstSeg.text, nextTl, undefined, styleOpts).catch(() => {});
+        const nextStyleOpts: NeuralFetchStyleOptions = {
+          ...styleOpts,
+          cue: this.autoTone ? detectAutoToneCue(nextSentenceText) : 'statement',
+        };
+        fetchNeuralAudioAsset(nextFirstSeg.text, nextTl, undefined, nextStyleOpts).catch(() => {});
       }
     }
 
@@ -1546,6 +1697,7 @@ export class AudiobookEngine {
     const segments = splitProsodySegments(text, 165, effectiveLangCode, {
       finePunctuation: true,
       expressive,
+      autoTone: this.autoTone,
       minClauseLen: 8,
     });
     if (segments.length === 0) {
@@ -1789,6 +1941,7 @@ export async function speakPhraseOnce(
     persona?: VoicePersona;
     studioCategory?: StudioVoiceCategory;
     studioTone?: StudioTone;
+    autoTone?: boolean;
     onEnd?: () => void;
   }
 ): Promise<void> {
@@ -1809,6 +1962,7 @@ export async function speakPhraseOnce(
     options?.studioCategory || persona.studioCategory || 'teacher';
   const studioTone: StudioTone =
     options?.studioTone || (studioCategory === 'teacher' ? 'teacher' : 'balanced');
+  const autoTone = options?.autoTone ?? true;
   const expressive = studioCategory === 'teacher' || studioTone === 'teacher' || studioCategory === 'energetic';
 
   const catFactor =
@@ -1825,6 +1979,8 @@ export async function speakPhraseOnce(
     gender: persona.gender,
     category: studioCategory,
     tone: studioTone,
+    autoTone,
+    cue: autoTone ? detectAutoToneCue(trimmed) : 'statement',
   };
 
   if (voiceMode === 'neural') {
@@ -1833,6 +1989,7 @@ export async function speakPhraseOnce(
     const segments = splitProsodySegments(trimmed, 165, tl, {
       finePunctuation: useFineClauses,
       expressive,
+      autoTone,
       minClauseLen: 14,
     });
     if (segments.length === 0) {
@@ -1896,7 +2053,8 @@ export async function speakPhraseOnce(
         if (!playedViaWebAudio) {
           try {
             await new Promise<void>((resolve, reject) => {
-              const audio = sharedUnlockedAudio || new Audio();
+              const audio = new Audio();
+              audio.setAttribute('playsinline', '');
               activeSinglePhraseAudio = audio;
               audio.onended = null;
               audio.onerror = null;
@@ -1973,6 +2131,7 @@ export async function speakPhraseOnce(
   const sysSegments = splitProsodySegments(trimmed, 165, effectiveLangCode, {
     finePunctuation: true,
     expressive,
+    autoTone,
     minClauseLen: 8,
   });
   const voice = pickBestVoice(speechLang, voiceMode, null, persona);

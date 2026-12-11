@@ -27,6 +27,8 @@ type StudioFilterChip =
   | 'Urdu'
   | 'Arabic'
   | 'Teacher'
+  | 'Narrator'
+  | 'Energetic'
   | 'Female'
   | 'Male'
   | 'Expressive'
@@ -40,6 +42,8 @@ const FILTER_CHIPS: StudioFilterChip[] = [
   'Urdu',
   'Arabic',
   'Teacher',
+  'Narrator',
+  'Energetic',
   'Female',
   'Male',
   'Expressive',
@@ -186,6 +190,7 @@ export const NeuralVoiceStudioModal: React.FC<NeuralVoiceStudioModalProps> = ({
       const f = activeFilter.toLowerCase();
       if (f === 'female') return p.gender === 'female';
       if (f === 'male') return p.gender === 'male';
+      if (p.studioCategory && p.studioCategory.toLowerCase() === f) return true;
       const tags = (p.tags || []).map((t) => t.toLowerCase());
       const role = getPersonaRoleTag(p).toLowerCase();
       return tags.includes(f) || role.includes(f);
@@ -227,6 +232,7 @@ export const NeuralVoiceStudioModal: React.FC<NeuralVoiceStudioModalProps> = ({
       persona,
       studioCategory: draftCategory,
       studioTone: draftTone,
+      autoTone: draftAutoTone,
       onEnd: () => {
         setTestingPersonaId((curr) => (curr === persona.id ? null : curr));
       },
@@ -289,6 +295,7 @@ export const NeuralVoiceStudioModal: React.FC<NeuralVoiceStudioModalProps> = ({
           persona: activePersona,
           studioCategory: draftCategory,
           studioTone: draftTone,
+          autoTone: draftAutoTone,
           onEnd: () => setConvSpeaking(false),
         });
       }
@@ -303,15 +310,20 @@ export const NeuralVoiceStudioModal: React.FC<NeuralVoiceStudioModalProps> = ({
       role="dialog"
       aria-modal="true"
       aria-labelledby="neural-voice-studio-title"
-      className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 bg-black/55 backdrop-blur-[2px]"
+      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center p-0 sm:p-4 bg-black/55 backdrop-blur-[2px]"
       onClick={onClose}
     >
       <div
-        className="w-full max-w-xl max-h-[92dvh] flex flex-col overflow-hidden rounded-xl border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#1E1B18] text-[#1C1917] dark:text-[#F5F2EB] shadow-2xl"
+        className="w-full max-w-xl max-h-[92dvh] sm:max-h-[88dvh] flex flex-col overflow-hidden rounded-t-2xl sm:rounded-xl border-t sm:border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#1E1B18] text-[#1C1917] dark:text-[#F5F2EB] shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
+        {/* Mobile Bottom-Sheet Handle */}
+        <div className="sm:hidden flex justify-center pt-2.5 pb-1 shrink-0" aria-hidden="true">
+          <div className="w-10 h-1 rounded-full bg-[#D6CEBE] dark:bg-[#3A342E]" />
+        </div>
+
         {/* Modal Header */}
-        <div className="px-4 py-3 border-b border-[#E5DEC9] dark:border-[#2E2924] flex items-center justify-between gap-3 shrink-0">
+        <div className="px-4 py-2.5 sm:py-3 border-b border-[#E5DEC9] dark:border-[#2E2924] flex items-center justify-between gap-3 shrink-0">
           <div className="min-w-0">
             <h2
               id="neural-voice-studio-title"
@@ -334,12 +346,12 @@ export const NeuralVoiceStudioModal: React.FC<NeuralVoiceStudioModalProps> = ({
         </div>
 
         {/* Top Switcher: Original Voices | Text Converter */}
-        <div className="px-4 pt-3 space-y-2.5 shrink-0">
+        <div className="px-4 pt-2.5 pb-2 border-b border-[#E5DEC9] dark:border-[#2E2924] shrink-0">
           <div className="grid grid-cols-2 gap-1 p-1 rounded-lg bg-[#EFECE6] dark:bg-[#141210] border border-[#E5DEC9] dark:border-[#2E2924]">
             <button
               type="button"
               onClick={() => setTopTab('voices')}
-              className={`h-[36px] px-3 rounded-md text-xs font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors ${
+              className={`h-[34px] px-3 rounded-md text-xs font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors ${
                 topTab === 'voices'
                   ? 'bg-[#FBF9F5] dark:bg-[#27231F] text-[#1C1917] dark:text-[#F5F2EB] shadow-xs'
                   : 'text-[#57534E] dark:text-[#B8B0A4] hover:text-[#1C1917]'
@@ -352,7 +364,7 @@ export const NeuralVoiceStudioModal: React.FC<NeuralVoiceStudioModalProps> = ({
             <button
               type="button"
               onClick={() => setTopTab('converter')}
-              className={`h-[36px] px-3 rounded-md text-xs font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors ${
+              className={`h-[34px] px-3 rounded-md text-xs font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors ${
                 topTab === 'converter'
                   ? 'bg-[#FBF9F5] dark:bg-[#27231F] text-[#1C1917] dark:text-[#F5F2EB] shadow-xs'
                   : 'text-[#57534E] dark:text-[#B8B0A4] hover:text-[#1C1917]'
@@ -362,9 +374,12 @@ export const NeuralVoiceStudioModal: React.FC<NeuralVoiceStudioModalProps> = ({
               Text Converter
             </button>
           </div>
+        </div>
 
-          {topTab === 'voices' && (
-            <>
+        {/* Scrollable Content Body (keeps mobile bottom sheet smoothly scrollable end-to-end) */}
+        {topTab === 'voices' ? (
+          <div className="flex-1 overflow-y-auto overscroll-contain">
+            <div className="px-4 pt-2.5 pb-2 space-y-2.5 border-b border-[#E5DEC9] dark:border-[#2E2924]">
               {/* Style Tabs: Teacher | Narrator | Energetic */}
               <div className="grid grid-cols-3 gap-1 p-1 rounded-lg bg-[#EFECE6] dark:bg-[#141210] border border-[#E5DEC9] dark:border-[#2E2924]">
                 {(
@@ -423,6 +438,7 @@ export const NeuralVoiceStudioModal: React.FC<NeuralVoiceStudioModalProps> = ({
                 <button
                   type="button"
                   onClick={() => setDraftAutoTone((v) => !v)}
+                  title="Adapts natural inflection for headings, questions, lists, and explanations"
                   className={`h-[28px] px-2.5 rounded-md border text-xs font-medium cursor-pointer transition-colors ${
                     draftAutoTone
                       ? 'border-[#9A3412] bg-[#9A3412]/10 text-[#9A3412] dark:text-[#EA580C]'
@@ -433,14 +449,17 @@ export const NeuralVoiceStudioModal: React.FC<NeuralVoiceStudioModalProps> = ({
                 </button>
               </div>
 
-              {/* Conversational Cadence & Pauses Profile */}
+              {/* Conversational Cadence & Auto-Tone Profile */}
               <div className="px-2.5 py-2 rounded-md border border-[#E5DEC9] dark:border-[#2E2924] bg-[#F3EFE6]/70 dark:bg-[#141210] flex flex-wrap items-center justify-between gap-2 text-[11px]">
                 <span className="text-[#57534E] dark:text-[#B8B0A4]">
                   {draftCategory === 'teacher' || draftTone === 'teacher'
-                    ? `Patient Teacher Cadence · ${(draftPaceOverride ?? rate).toFixed(1)}x pace · expressive pitch & breath pauses`
+                    ? `Patient Teacher · ${(draftPaceOverride ?? rate).toFixed(1)}x pace`
                     : draftTone === 'calm' || draftCategory === 'narrator'
-                      ? `Calm Narrator Cadence · ${(draftPaceOverride ?? rate).toFixed(1)}x pace · gentle reflective pauses`
-                      : `Conversational Story Cadence · ${(draftPaceOverride ?? rate).toFixed(1)}x pace · lively emphasis`}
+                      ? `Calm Narrator · ${(draftPaceOverride ?? rate).toFixed(1)}x pace`
+                      : `Dynamic Story · ${(draftPaceOverride ?? rate).toFixed(1)}x pace`}
+                  {draftAutoTone
+                    ? ' · Auto-Tone adapts to headings, questions, lists & explanations'
+                    : ' · Fixed cadence'}
                 </span>
                 {(draftCategory !== 'teacher' ||
                   draftTone !== 'teacher' ||
@@ -459,8 +478,8 @@ export const NeuralVoiceStudioModal: React.FC<NeuralVoiceStudioModalProps> = ({
                 )}
               </div>
 
-              {/* Filter Chips Row */}
-              <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-2 border-b border-[#E5DEC9] dark:border-[#2E2924]">
+              {/* Single-Line Scrollable Filter Tabs */}
+              <div className="flex items-center flex-nowrap gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
                 {FILTER_CHIPS.map((chip) => (
                   <button
                     key={chip}
@@ -476,13 +495,9 @@ export const NeuralVoiceStudioModal: React.FC<NeuralVoiceStudioModalProps> = ({
                   </button>
                 ))}
               </div>
-            </>
-          )}
-        </div>
+            </div>
 
-        {/* Scrollable Content Body */}
-        {topTab === 'voices' ? (
-          <div className="flex-1 overflow-y-auto divide-y divide-[#E5DEC9] dark:divide-[#2E2924]">
+            <div className="divide-y divide-[#E5DEC9] dark:divide-[#2E2924]">
             {filteredPersonas.map((persona) => {
               const isSelected = persona.id === activePersona.id;
               const isTesting = testingPersonaId === persona.id;
@@ -570,10 +585,11 @@ export const NeuralVoiceStudioModal: React.FC<NeuralVoiceStudioModalProps> = ({
                 No voices match the selected filter. Choose “All” to view all voices.
               </div>
             )}
+            </div>
           </div>
         ) : (
           /* Embedded Quick Text Converter using the selected Studio Voice */
-          <div className="flex-1 overflow-y-auto p-4 space-y-3">
+          <div className="flex-1 overflow-y-auto overscroll-contain p-4 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <select
                 aria-label="Target language for quick conversion"
@@ -647,7 +663,7 @@ export const NeuralVoiceStudioModal: React.FC<NeuralVoiceStudioModalProps> = ({
         )}
 
         {/* Sticky Footer Bar: Done + Listen with {Name} */}
-        <div className="px-4 py-3 border-t border-[#E5DEC9] dark:border-[#2E2924] bg-[#FBF9F5] dark:bg-[#1E1B18] flex items-center gap-2.5 shrink-0">
+        <div className="px-4 py-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] border-t border-[#E5DEC9] dark:border-[#2E2924] bg-[#FBF9F5] dark:bg-[#1E1B18] flex items-center gap-2.5 shrink-0">
           <button
             type="button"
             onClick={handleDone}

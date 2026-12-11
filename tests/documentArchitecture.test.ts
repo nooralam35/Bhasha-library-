@@ -24,6 +24,7 @@ import {
 import { deduplicateAndRank } from '../src/services/worldBooks';
 import { buildPdfDocumentParams, resolvePdfJsAssetUrl } from '../src/services/pdfConfig';
 import {
+  detectAutoToneCue,
   splitProsodySegments,
   TEACHER_VOICE_STYLE_INSTRUCTION,
 } from '../src/services/audiobookEngine';
@@ -636,6 +637,38 @@ test('mediaSessionManager computes accurate position/seek metrics and dispatches
     }
     (globalThis as { MediaMetadata?: unknown }).MediaMetadata = originalMediaMetadata;
   }
+});
+
+test('detectAutoToneCue and splitProsodySegments adapt cadence across headings, questions, lists, and explanations', () => {
+  assert.equal(detectAutoToneCue('Chapter 1: Foundations of Geometry'), 'heading');
+  assert.equal(detectAutoToneCue('अध्याय 2: प्रकाश का अपवर्तन'), 'heading');
+  assert.equal(detectAutoToneCue('Why does refraction bend light rays?'), 'question');
+  assert.equal(detectAutoToneCue('1. Measure the angle of incidence carefully.'), 'list');
+  assert.equal(detectAutoToneCue('Because light slows down in glass, its path bends toward the normal.'), 'explanation');
+
+  const headingSegs = splitProsodySegments('Chapter 1: Foundations of Geometry', 165, 'en', {
+    finePunctuation: true,
+    expressive: true,
+    autoTone: true,
+  });
+  assert.equal(headingSegs[0].contour, 'heading');
+  assert.equal(headingSegs[0].pauseAfterMs, 760);
+  assert.ok(headingSegs[0].rateFactor < 0.95);
+
+  const listSegs = splitProsodySegments('1. Measure the angle of incidence carefully.', 165, 'en', {
+    finePunctuation: true,
+    expressive: true,
+    autoTone: true,
+  });
+  assert.equal(listSegs[0].contour, 'list');
+
+  const explainSegs = splitProsodySegments(
+    'Because light slows down in glass, its path bends toward the normal.',
+    165,
+    'en',
+    { finePunctuation: false, expressive: true, autoTone: true }
+  );
+  assert.equal(explainSegs[0].contour, 'explanation');
 });
 
 

@@ -139,7 +139,7 @@ export default function App() {
   );
   const [studioCategory, setStudioCategory] = useState<StudioVoiceCategory>('teacher');
   const [studioTone, setStudioTone] = useState<StudioTone>('teacher');
-  const [autoTone, setAutoTone] = useState<boolean>(false);
+  const [autoTone, setAutoTone] = useState<boolean>(true);
   const [voiceMode, setVoiceMode] = useState<VoiceMode>('neural');
   const [selectedVoiceURI, setSelectedVoiceURI] = useState<string>('');
   const [availableVoices, setAvailableVoices] = useState<BrowserVoiceInfo[]>([]);
@@ -582,18 +582,6 @@ export default function App() {
   }, [activePersonas, personaId]);
 
   useEffect(() => {
-    if (!autoTone || !activeBook) return;
-    const cat = (activeBook.category || '').toLowerCase();
-    if (/poetry|philosophy|religion|spirituality|classic/.test(cat)) {
-      setStudioTone('calm');
-    } else if (/textbook|science|history|exam|medical|law|math|computer/.test(cat)) {
-      setStudioTone('teacher');
-    } else {
-      setStudioTone('balanced');
-    }
-  }, [autoTone, activeBook]);
-
-  useEffect(() => {
     const lang = isTranslatedAudio
       ? resolveSpeechLang(targetLang)
       : resolveSpeechLang(activeBook?.language || 'en');
@@ -611,6 +599,7 @@ export default function App() {
       persona,
       studioCategory,
       studioTone,
+      autoTone,
     });
   }, [
     rate,
@@ -625,6 +614,7 @@ export default function App() {
     activePersonas,
     studioCategory,
     studioTone,
+    autoTone,
   ]);
 
   const applyStudioVoiceSelection = useCallback(
@@ -665,6 +655,7 @@ export default function App() {
         persona: payload.persona,
         studioCategory: payload.category,
         studioTone: payload.tone,
+        autoTone: payload.autoTone,
       });
     },
     [pitch, volume, rate, studioCategory, voiceMode, selectedVoiceURI]
@@ -676,8 +667,10 @@ export default function App() {
       category: StudioVoiceCategory;
       tone: StudioTone;
       autoTone: boolean;
+      paceOverride?: number;
     }) => {
       unlockAudioPlayback();
+      ambientSoundEngine.unlock();
       applyStudioVoiceSelection(payload);
       setVoiceStudioOpen(false);
 
@@ -852,18 +845,47 @@ export default function App() {
     if (activeSentences.length === 0) return;
     const langCode = isTranslatedAudio ? targetLang : activeBook?.language || 'en';
     const title = customAudioTitle || activeChapter?.title || activeBook?.title || 'bhashabook';
+    const persona =
+      activePersonas.find((p) => p.id === personaId) ||
+      activePersonas.find((p) => p.id === 'meera') ||
+      activePersonas[0];
     setDownloadingAudioPct(5);
     try {
-      await downloadChapterAudioMp3(activeSentences, langCode, title, (pct) => {
-        setDownloadingAudioPct(pct);
-      });
-      showNotice(`Downloaded MP3 audio for “${title}”.`);
+      const ext = await downloadChapterAudioMp3(
+        activeSentences,
+        langCode,
+        title,
+        (pct) => {
+          setDownloadingAudioPct(pct);
+        },
+        {
+          personaId: persona?.id || 'meera',
+          gender: persona?.gender || 'female',
+          category: studioCategory,
+          tone: studioTone,
+          autoTone,
+        }
+      );
+      showNotice(`Downloaded ${ext.toUpperCase()} audio for “${title}”.`);
     } catch (err) {
-      showNotice(err instanceof Error ? err.message : 'Unable to export audio MP3.');
+      showNotice(err instanceof Error ? err.message : 'Unable to export audio.');
     } finally {
       setDownloadingAudioPct(null);
     }
-  }, [activeSentences, isTranslatedAudio, targetLang, activeBook, activeChapter, customAudioTitle, showNotice]);
+  }, [
+    activeSentences,
+    isTranslatedAudio,
+    targetLang,
+    activeBook,
+    activeChapter,
+    customAudioTitle,
+    activePersonas,
+    personaId,
+    studioCategory,
+    studioTone,
+    autoTone,
+    showNotice,
+  ]);
 
   const handleImportFiles = useCallback(
     async (files: FileList) => {

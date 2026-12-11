@@ -2307,7 +2307,7 @@ async function createServer() {
       | { ok: false; status: number; error: string }
     >
   >();
-  const MAX_SERVER_TTS_CACHE = 220;
+  const MAX_SERVER_TTS_CACHE = 450;
   const detectServerTtsLang = (text: string, rawTl: string): string => {
     const rawBase = (rawTl === 'auto' ? 'en' : rawTl || 'en').split(/[-_]/)[0].toLowerCase();
     const ttsAlias: Record<string, string> = {
@@ -2476,7 +2476,9 @@ async function createServer() {
     tone: string,
     tl: string,
     customStyle?: string,
-    persona?: string
+    persona?: string,
+    autoToneEnabled = true,
+    cue?: string
   ): string => {
     if (customStyle && customStyle.trim()) {
       return customStyle.trim().slice(0, 360);
@@ -2485,9 +2487,23 @@ async function createServer() {
     const cat = (category || 'teacher').toLowerCase().trim();
     const t = (tone || 'teacher').toLowerCase().trim();
     const langLower = (tl || 'en').toLowerCase();
+    const cueKey = (cue || 'statement').toLowerCase().trim();
 
     const modulationCue =
       'Use organic pitch modulation—rising gently on questions, emphasizing key ideas warmly, softening slightly on asides, and never sounding flat or robotic.';
+
+    let structuralCue = '';
+    if (autoToneEnabled) {
+      if (cueKey === 'heading') {
+        structuralCue = 'Announce this heading/title clearly with poised confidence and a relaxed pause afterward.';
+      } else if (cueKey === 'question') {
+        structuralCue = 'Deliver this question with natural upward inquisitive inflection and a thoughtful pause.';
+      } else if (cueKey === 'list') {
+        structuralCue = 'Read this list item with crisp enumerative clarity and balanced rhythmic pacing.';
+      } else if (cueKey === 'explanation') {
+        structuralCue = 'Explain this point warmly like a patient mentor, emphasizing key terms smoothly.';
+      }
+    }
 
     let baseStyle: string;
     if (PERSONA_EXPLANATORY_STYLE[pKey]) {
@@ -2506,13 +2522,15 @@ async function createServer() {
       baseStyle = `Speak in a bright, engaging, conversational storytelling tone with lively emphasis, brief comma pauses, and a natural breath at each period. ${modulationCue}`;
     }
 
+    const withStructural = structuralCue ? `${baseStyle} ${structuralCue}` : baseStyle;
+
     if (langLower === 'hi') {
-      return `${baseStyle} Pronounce Hindi Devanagari naturally with genuine Indian warmth and clear diction.`;
+      return `${withStructural} Pronounce Hindi Devanagari naturally with genuine Indian warmth and clear diction.`;
     }
     if (langLower === 'ur' || langLower === 'ar') {
-      return `${baseStyle} Articulate words with crisp, respectful classical pronunciation.`;
+      return `${withStructural} Articulate words with crisp, respectful classical pronunciation.`;
     }
-    return baseStyle;
+    return withStructural;
   };
 
   let geminiTtsCooldownUntil = 0;
@@ -2527,9 +2545,11 @@ async function createServer() {
       category?: string;
       tone?: string;
       style?: string;
+      autoTone?: string;
+      cue?: string;
     }
   ): Promise<void> => {
-    const q = rawQ.trim().slice(0, 4000).trim();
+    const q = rawQ.replace(/\s+/g, ' ').trim().slice(0, 4000).trim();
 
     if (!q) {
       res.status(400).json({ error: 'TTS query text is required.' });
@@ -2541,15 +2561,29 @@ async function createServer() {
     const gender = (opts?.gender || 'female').trim().toLowerCase();
     const category = (opts?.category || 'teacher').trim().toLowerCase();
     const tone = (opts?.tone || 'teacher').trim().toLowerCase();
+    const autoToneEnabled = opts?.autoTone !== '0' && opts?.autoTone !== 'false';
+    const cue = (opts?.cue || 'statement').trim().toLowerCase();
     const voiceTarget = resolveGeminiTtsVoice(persona, gender);
-    const resolvedStyle = buildGeminiTtsStyle(category, tone, tl, opts?.style, persona);
+    const resolvedStyle = buildGeminiTtsStyle(
+      category,
+      tone,
+      tl,
+      opts?.style,
+      persona,
+      autoToneEnabled,
+      cue
+    );
 
-    const cacheKey = `${tl}::${persona}::${voiceTarget.primary}::${category}::${tone}::${opts?.style || ''}::${q}`;
+    const cacheKey = `${tl}::${persona}::${voiceTarget.primary}::${category}::${tone}::${autoToneEnabled ? cue : 'flat'}::${opts?.style || ''}::${q}`;
     const cached = ttsAudioCache.get(cacheKey);
     if (cached) {
+      // Refresh LRU entry on cache hit for instant repeated previews & sentences
+      ttsAudioCache.delete(cacheKey);
+      ttsAudioCache.set(cacheKey, cached);
       res.setHeader('Content-Type', cached.mime);
       res.setHeader('X-TTS-Engine', cached.engine);
-      res.setHeader('Cache-Control', 'public, max-age=3600');
+      res.setHeader('X-TTS-Cache', 'HIT');
+      res.setHeader('Cache-Control', 'public, max-age=86400');
       res.send(cached.buf);
       return;
     }
@@ -2558,7 +2592,7 @@ async function createServer() {
     if (!pending) {
       pending = (async () => {
         const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), 24000);
+        const timeout = setTimeout(() => controller.abort(), 28000);
 
         try {
           let finalBuf: Buffer | null = null;
@@ -2650,7 +2684,7 @@ async function createServer() {
               for (const ttsUrl of candidates) {
                 try {
                   const upstream = await fetch(ttsUrl, {
-                    signal: controller.signal,
+                    signal: AbortSignal.any([controller.signal, AbortSignal.timeout(9000)]),
                     headers: {
                       'User-Agent': 'Mozilla/5.0',
                       Referer: 'https://translate.google.com/',
@@ -2722,7 +2756,8 @@ async function createServer() {
     if (result.ok) {
       res.setHeader('Content-Type', result.mime);
       res.setHeader('X-TTS-Engine', result.engine);
-      res.setHeader('Cache-Control', 'public, max-age=3600');
+      res.setHeader('X-TTS-Cache', 'MISS');
+      res.setHeader('Cache-Control', 'public, max-age=86400');
       res.send(result.buf);
     } else {
       res.status(result.status).json({ error: result.error });
@@ -2737,7 +2772,17 @@ async function createServer() {
     const category = typeof req.query.category === 'string' ? req.query.category : undefined;
     const tone = typeof req.query.tone === 'string' ? req.query.tone : undefined;
     const style = typeof req.query.style === 'string' ? req.query.style : undefined;
-    await handleTtsRequest(rawTl, rawQ, res, { persona, gender, category, tone, style });
+    const autoTone = typeof req.query.autoTone === 'string' ? req.query.autoTone : undefined;
+    const cue = typeof req.query.cue === 'string' ? req.query.cue : undefined;
+    await handleTtsRequest(rawTl, rawQ, res, {
+      persona,
+      gender,
+      category,
+      tone,
+      style,
+      autoTone,
+      cue,
+    });
   });
 
   app.post('/api/tts', async (req, res) => {
@@ -2748,7 +2793,24 @@ async function createServer() {
     const category = typeof req.body?.category === 'string' ? req.body.category : undefined;
     const tone = typeof req.body?.tone === 'string' ? req.body.tone : undefined;
     const style = typeof req.body?.style === 'string' ? req.body.style : undefined;
-    await handleTtsRequest(rawTl, rawQ, res, { persona, gender, category, tone, style });
+    const autoTone =
+      typeof req.body?.autoTone === 'string'
+        ? req.body.autoTone
+        : typeof req.body?.autoTone === 'boolean'
+        ? req.body.autoTone
+          ? '1'
+          : '0'
+        : undefined;
+    const cue = typeof req.body?.cue === 'string' ? req.body.cue : undefined;
+    await handleTtsRequest(rawTl, rawQ, res, {
+      persona,
+      gender,
+      category,
+      tone,
+      style,
+      autoTone,
+      cue,
+    });
   });
 
   let cachedGeminiKey = '';
