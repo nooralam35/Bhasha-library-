@@ -4,10 +4,12 @@ import {
   prepareTextForTts,
   splitSpeechChunks,
 } from './audiobookEngine';
-import type { StudioTone, StudioVoiceCategory } from '../types';
+import { DEFAULT_VOICE_PERSONAS, resolveVoiceProfileBinding } from './customizationStore';
+import type { NeuralVoiceModel, StudioTone, StudioVoiceCategory } from '../types';
 
 export interface AudioDownloadVoiceOptions {
   personaId?: string;
+  voice?: NeuralVoiceModel;
   gender?: 'female' | 'male';
   category?: StudioVoiceCategory;
   tone?: StudioTone;
@@ -149,9 +151,16 @@ async function fetchTtsChunkWithRetry(
   voiceOpts?: AudioDownloadVoiceOptions
 ): Promise<DownloadedChunk> {
   const personaId = voiceOpts?.personaId || 'meera';
-  const gender = voiceOpts?.gender || 'female';
-  const category = voiceOpts?.category || 'teacher';
-  const tone = voiceOpts?.tone || 'teacher';
+  const known = DEFAULT_VOICE_PERSONAS.find((p) => p.id === personaId);
+  const binding = resolveVoiceProfileBinding(
+    known || { id: personaId, gender: voiceOpts?.gender || 'female' },
+    voiceOpts?.category,
+    voiceOpts?.tone
+  );
+  const voice = voiceOpts?.voice || binding.neuralVoiceName;
+  const gender = voiceOpts?.gender || known?.gender || 'female';
+  const category = binding.category;
+  const tone = binding.tone;
   const autoTone = voiceOpts?.autoTone === false ? '0' : '1';
   const cue = voiceOpts?.autoTone === false ? 'statement' : detectAutoToneCue(text);
 
@@ -172,6 +181,7 @@ async function fetchTtsChunkWithRetry(
           tl: lang,
           q: text,
           persona: personaId,
+          voice,
           gender,
           category,
           tone,

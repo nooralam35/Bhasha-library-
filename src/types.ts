@@ -10,6 +10,15 @@ export type SleepTimerOption = 'off' | 'chapter' | `${number}`;
 
 export type StudioVoiceCategory = 'teacher' | 'narrator' | 'energetic';
 export type StudioTone = 'calm' | 'balanced' | 'teacher';
+export type NeuralVoiceModel =
+  | 'Kore'
+  | 'Aoede'
+  | 'Zephyr'
+  | 'Vindemiatrix'
+  | 'Puck'
+  | 'Fenrir'
+  | 'Orus'
+  | 'Charon';
 
 export interface VoicePersona {
   id: string;
@@ -18,6 +27,10 @@ export interface VoicePersona {
   nativeBadge?: string;
   roleTag?: string;
   studioCategory?: StudioVoiceCategory;
+  defaultTone?: StudioTone;
+  neuralVoiceName?: NeuralVoiceModel;
+  fallbackVoiceName?: NeuralVoiceModel;
+  modulationStyle?: string;
   tags?: string[];
   description?: string;
   gender: 'female' | 'male';

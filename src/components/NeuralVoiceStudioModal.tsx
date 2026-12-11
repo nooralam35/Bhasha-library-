@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import { findWorldLanguage } from '../data/languages';
 import { speakPhraseOnce, stopPhraseAudio, unlockAudioPlayback } from '../services/audiobookEngine';
+import { resolveVoiceProfileBinding } from '../services/customizationStore';
 import { translateParagraphsAligned } from '../services/translator';
 import type {
   LanguageOption,
@@ -27,6 +28,7 @@ type StudioFilterChip =
   | 'Urdu'
   | 'Arabic'
   | 'Teacher'
+  | 'Balanced'
   | 'Narrator'
   | 'Energetic'
   | 'Female'
@@ -42,6 +44,7 @@ const FILTER_CHIPS: StudioFilterChip[] = [
   'Urdu',
   'Arabic',
   'Teacher',
+  'Balanced',
   'Narrator',
   'Energetic',
   'Female',
@@ -190,7 +193,8 @@ export const NeuralVoiceStudioModal: React.FC<NeuralVoiceStudioModalProps> = ({
       const f = activeFilter.toLowerCase();
       if (f === 'female') return p.gender === 'female';
       if (f === 'male') return p.gender === 'male';
-      if (p.studioCategory && p.studioCategory.toLowerCase() === f) return true;
+      const binding = resolveVoiceProfileBinding(p);
+      if (binding.category === f || binding.tone === f) return true;
       const tags = (p.tags || []).map((t) => t.toLowerCase());
       const role = getPersonaRoleTag(p).toLowerCase();
       return tags.includes(f) || role.includes(f);
@@ -208,6 +212,23 @@ export const NeuralVoiceStudioModal: React.FC<NeuralVoiceStudioModalProps> = ({
   if (!open || !activePersona) return null;
 
   const activeName = getPersonaDisplayName(activePersona);
+  const activeBinding = resolveVoiceProfileBinding(activePersona, draftCategory, draftTone);
+  const effectivePreviewRate =
+    typeof draftPaceOverride === 'number'
+      ? draftPaceOverride
+      : draftCategory === 'teacher' && studioCategory !== 'teacher'
+      ? 0.9
+      : draftCategory !== 'teacher' && studioCategory === 'teacher' && rate === 0.9
+      ? 1.0
+      : rate;
+
+  const handleSelectPersonaCard = (persona: VoicePersona) => {
+    const binding = resolveVoiceProfileBinding(persona);
+    setDraftPersonaId(persona.id);
+    setDraftCategory(binding.category);
+    setDraftTone(binding.tone);
+    setDraftPaceOverride(undefined);
+  };
 
   const handleTestPersona = async (persona: VoicePersona) => {
     if (testingPersonaId === persona.id) {
@@ -221,17 +242,26 @@ export const NeuralVoiceStudioModal: React.FC<NeuralVoiceStudioModalProps> = ({
     stopPhraseAudio();
     setTestingPersonaId(persona.id);
 
-    const { text, lang } = buildTestPhrase(persona, activeSpeechLangCode || targetLang || 'en');
-    const previewPitch = persona.defaultPitch ?? Math.max(0.7, Math.min(1.4, 1 + persona.pitchOffset));
-    const previewVol = persona.defaultVolume ?? 1.0;
+    const isCurrentDraft = persona.id === activePersona.id;
+    const binding = isCurrentDraft
+      ? resolveVoiceProfileBinding(persona, draftCategory, draftTone)
+      : resolveVoiceProfileBinding(persona);
 
-    const effectivePreviewRate = draftPaceOverride ?? rate;
-    await speakPhraseOnce(text, lang, effectivePreviewRate, voiceMode, {
-      pitch: previewPitch,
-      volume: previewVol,
+    const { text, lang } = buildTestPhrase(persona, activeSpeechLangCode || targetLang || 'en');
+    const previewPace = isCurrentDraft
+      ? effectivePreviewRate
+      : binding.category === 'teacher'
+      ? 0.9
+      : rate === 0.9
+      ? binding.defaultPace
+      : rate;
+
+    await speakPhraseOnce(text, lang, previewPace, voiceMode, {
+      pitch: binding.pitch,
+      volume: binding.volume,
       persona,
-      studioCategory: draftCategory,
-      studioTone: draftTone,
+      studioCategory: binding.category,
+      studioTone: binding.tone,
       autoTone: draftAutoTone,
       onEnd: () => {
         setTestingPersonaId((curr) => (curr === persona.id ? null : curr));
@@ -289,9 +319,9 @@ export const NeuralVoiceStudioModal: React.FC<NeuralVoiceStudioModalProps> = ({
         unlockAudioPlayback();
         onPauseMainPlayback();
         setConvSpeaking(true);
-        await speakPhraseOnce(joined, convTargetLang, rate, voiceMode, {
-          pitch: activePersona.defaultPitch ?? 1.0,
-          volume: activePersona.defaultVolume ?? 1.0,
+        await speakPhraseOnce(joined, convTargetLang, effectivePreviewRate, voiceMode, {
+          pitch: activeBinding.pitch,
+          volume: activeBinding.volume,
           persona: activePersona,
           studioCategory: draftCategory,
           studioTone: draftTone,
@@ -453,17 +483,20 @@ export const NeuralVoiceStudioModal: React.FC<NeuralVoiceStudioModalProps> = ({
               <div className="px-2.5 py-2 rounded-md border border-[#E5DEC9] dark:border-[#2E2924] bg-[#F3EFE6]/70 dark:bg-[#141210] flex flex-wrap items-center justify-between gap-2 text-[11px]">
                 <span className="text-[#57534E] dark:text-[#B8B0A4]">
                   {draftCategory === 'teacher' || draftTone === 'teacher'
-                    ? `Patient Teacher · ${(draftPaceOverride ?? rate).toFixed(1)}x pace`
-                    : draftTone === 'calm' || draftCategory === 'narrator'
-                      ? `Calm Narrator · ${(draftPaceOverride ?? rate).toFixed(1)}x pace`
-                      : `Dynamic Story · ${(draftPaceOverride ?? rate).toFixed(1)}x pace`}
+                    ? `Patient Teacher · ${effectivePreviewRate.toFixed(1)}x pace`
+                    : draftTone === 'calm'
+                    ? `Calm Narrator · ${effectivePreviewRate.toFixed(1)}x pace`
+                    : draftCategory === 'energetic'
+                    ? `Energetic Story · ${effectivePreviewRate.toFixed(1)}x pace`
+                    : `Balanced Narrator · ${effectivePreviewRate.toFixed(1)}x pace`}
+                  {` · Model ${activeBinding.neuralVoiceName} · Pitch ${formatPitchLabel(activeBinding.pitch)}x`}
                   {draftAutoTone
                     ? ' · Auto-Tone adapts to headings, questions, lists & explanations'
                     : ' · Fixed cadence'}
                 </span>
                 {(draftCategory !== 'teacher' ||
                   draftTone !== 'teacher' ||
-                  Math.abs((draftPaceOverride ?? rate) - 0.9) > 0.02) && (
+                  Math.abs(effectivePreviewRate - 0.9) > 0.02) && (
                   <button
                     type="button"
                     onClick={() => {
@@ -503,20 +536,25 @@ export const NeuralVoiceStudioModal: React.FC<NeuralVoiceStudioModalProps> = ({
               const isTesting = testingPersonaId === persona.id;
               const displayName = getPersonaDisplayName(persona);
               const roleTag = getPersonaRoleTag(persona);
-              const pitchVal =
-                persona.defaultPitch ?? Math.max(0.7, Math.min(1.4, 1 + persona.pitchOffset));
-              const volPct = Math.round((persona.defaultVolume ?? 1.0) * 100);
+              const cardBinding = resolveVoiceProfileBinding(persona);
+              const volPct = Math.round(cardBinding.volume * 100);
+              const toneLabel =
+                cardBinding.tone === 'teacher'
+                  ? 'Teacher'
+                  : cardBinding.tone === 'calm'
+                  ? 'Calm'
+                  : 'Balanced';
 
               return (
                 <div
                   key={persona.id}
                   role="button"
                   tabIndex={0}
-                  onClick={() => setDraftPersonaId(persona.id)}
+                  onClick={() => handleSelectPersonaCard(persona)}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter' || e.key === ' ') {
                       e.preventDefault();
-                      setDraftPersonaId(persona.id);
+                      handleSelectPersonaCard(persona);
                     }
                   }}
                   className={`px-4 py-3 flex items-center justify-between gap-3 cursor-pointer transition-colors ${
@@ -553,7 +591,7 @@ export const NeuralVoiceStudioModal: React.FC<NeuralVoiceStudioModalProps> = ({
                     )}
 
                     <p className="text-[11px] font-mono tabular-nums text-[#78716C] dark:text-[#9C9488]">
-                      Pitch {formatPitchLabel(pitchVal)}x · Vol {volPct}%
+                      Model {cardBinding.neuralVoiceName} · {toneLabel} · Pitch {formatPitchLabel(cardBinding.pitch)}x · Vol {volPct}%
                     </p>
                   </div>
 

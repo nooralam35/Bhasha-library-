@@ -671,6 +671,104 @@ test('detectAutoToneCue and splitProsodySegments adapt cadence across headings, 
   assert.equal(explainSegs[0].contour, 'explanation');
 });
 
+test('all 23 voice personas bind to valid Neural Voice Studio models with accurate pitch, tone, and backward compatibility', async () => {
+  const {
+    DEFAULT_VOICE_PERSONAS,
+    resolveVoiceProfileBinding,
+    VALID_NEURAL_VOICE_MODELS,
+  } = await import('../src/services/customizationStore');
 
+  assert.equal(DEFAULT_VOICE_PERSONAS.length, 23);
+  const validModels = new Set<string>(VALID_NEURAL_VOICE_MODELS);
+  const seenStyles = new Set<string>();
+  const seenTones = new Set<string>();
 
+  for (const persona of DEFAULT_VOICE_PERSONAS) {
+    assert.ok(persona.neuralVoiceName && validModels.has(persona.neuralVoiceName), `${persona.id} missing valid neuralVoiceName`);
+    assert.ok(persona.studioCategory, `${persona.id} missing studioCategory`);
+    assert.ok(persona.defaultTone, `${persona.id} missing defaultTone`);
+    assert.ok(persona.modulationStyle && persona.modulationStyle.length > 10, `${persona.id} missing modulationStyle`);
 
+    const binding = resolveVoiceProfileBinding(persona);
+    assert.equal(binding.personaId, persona.id);
+    assert.equal(binding.neuralVoiceName, persona.neuralVoiceName);
+    assert.equal(binding.category, persona.studioCategory);
+    assert.equal(binding.tone, persona.defaultTone);
+    assert.equal(binding.pitch, persona.defaultPitch);
+    assert.equal(binding.volume, persona.defaultVolume);
+    assert.equal(binding.rateMultiplier, persona.rateMultiplier);
+
+    seenStyles.add(binding.category);
+    seenTones.add(binding.tone);
+  }
+
+  assert.deepEqual(Array.from(seenStyles).sort(), ['energetic', 'narrator', 'teacher']);
+  assert.deepEqual(Array.from(seenTones).sort(), ['balanced', 'calm', 'teacher']);
+
+  // Verify specific Teacher, Balanced, and Calm Narrator profiles apply distinct model, pitch, tone & pace
+  const antariksh = resolveVoiceProfileBinding(DEFAULT_VOICE_PERSONAS.find((p) => p.id === 'antariksh'));
+  assert.equal(antariksh.neuralVoiceName, 'Orus');
+  assert.equal(antariksh.category, 'teacher');
+  assert.equal(antariksh.tone, 'teacher');
+  assert.equal(antariksh.pitch, 0.94);
+  assert.equal(antariksh.defaultPace, 0.9);
+  assert.equal(antariksh.expressive, true);
+
+  const kore = resolveVoiceProfileBinding(DEFAULT_VOICE_PERSONAS.find((p) => p.id === 'kore'));
+  assert.equal(kore.neuralVoiceName, 'Kore');
+  assert.equal(kore.category, 'narrator');
+  assert.equal(kore.tone, 'balanced');
+  assert.equal(kore.pitch, 1.0);
+  assert.equal(kore.defaultPace, 1.0);
+  assert.equal(kore.expressive, true);
+
+  const charon = resolveVoiceProfileBinding(DEFAULT_VOICE_PERSONAS.find((p) => p.id === 'charon'));
+  assert.equal(charon.neuralVoiceName, 'Charon');
+  assert.equal(charon.category, 'narrator');
+  assert.equal(charon.tone, 'calm');
+  assert.equal(charon.pitch, 0.88);
+  assert.equal(charon.defaultPace, 0.95);
+  assert.equal(charon.expressive, false);
+
+  // Manual tone/style override respects override while preserving persona pitch & synthesis model
+  const charonAsTeacher = resolveVoiceProfileBinding(
+    DEFAULT_VOICE_PERSONAS.find((p) => p.id === 'charon'),
+    'teacher',
+    'teacher'
+  );
+  assert.equal(charonAsTeacher.neuralVoiceName, 'Charon');
+  assert.equal(charonAsTeacher.category, 'teacher');
+  assert.equal(charonAsTeacher.tone, 'teacher');
+  assert.equal(charonAsTeacher.pitch, 0.88);
+  assert.equal(charonAsTeacher.defaultPace, 0.9);
+  assert.equal(charonAsTeacher.expressive, true);
+
+  // Backward compatibility: legacy custom persona from older localStorage without new fields
+  const legacyCustomFemale = resolveVoiceProfileBinding({
+    id: 'custom-legacy-1',
+    label: 'Ananya · Female · Calm',
+    gender: 'female',
+    pitchOffset: 0.04,
+    rateMultiplier: 0.97,
+    isCustom: true,
+  });
+  assert.equal(legacyCustomFemale.neuralVoiceName, 'Zephyr');
+  assert.equal(legacyCustomFemale.category, 'narrator');
+  assert.equal(legacyCustomFemale.tone, 'calm');
+  assert.equal(legacyCustomFemale.pitch, 1.04);
+  assert.equal(legacyCustomFemale.volume, 1.0);
+
+  const legacyCustomMaleTeacher = resolveVoiceProfileBinding({
+    id: 'custom-legacy-2',
+    label: 'Guruji · Male · Teacher',
+    gender: 'male',
+    pitchOffset: -0.05,
+    rateMultiplier: 0.92,
+    isCustom: true,
+  });
+  assert.equal(legacyCustomMaleTeacher.neuralVoiceName, 'Orus');
+  assert.equal(legacyCustomMaleTeacher.category, 'teacher');
+  assert.equal(legacyCustomMaleTeacher.tone, 'teacher');
+  assert.equal(legacyCustomMaleTeacher.pitch, 0.95);
+  assert.equal(legacyCustomMaleTeacher.defaultPace, 0.9);
+});

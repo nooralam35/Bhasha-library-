@@ -21,10 +21,17 @@ import {
   resetAllCustomizations,
   restoreLanguage,
   restorePersona,
+  resolveVoiceProfileBinding,
   updateDockModule,
+  VALID_NEURAL_VOICE_MODELS,
   type BhashaCustomizationState,
 } from '../services/customizationStore';
-import type { DockModuleConfig } from '../types';
+import type {
+  DockModuleConfig,
+  NeuralVoiceModel,
+  StudioTone,
+  StudioVoiceCategory,
+} from '../types';
 
 interface CustomizeManagerModalProps {
   open: boolean;
@@ -60,6 +67,9 @@ export const CustomizeManagerModal: React.FC<CustomizeManagerModalProps> = ({
   const [pName, setPName] = useState('');
   const [pRole, setPRole] = useState('Natural');
   const [pGender, setPGender] = useState<'female' | 'male'>('female');
+  const [pCategory, setPCategory] = useState<StudioVoiceCategory>('narrator');
+  const [pTone, setPTone] = useState<StudioTone>('balanced');
+  const [pNeuralVoice, setPNeuralVoice] = useState<NeuralVoiceModel | 'auto'>('auto');
   const [pPitch, setPPitch] = useState(0);
   const [pRate, setPRate] = useState(1.0);
 
@@ -96,11 +106,30 @@ export const CustomizeManagerModal: React.FC<CustomizeManagerModalProps> = ({
     if (!cleanName) return;
     const genderLabel = pGender === 'female' ? 'Female' : 'Male';
     const roleLabel = pRole.trim() || 'Narrator';
-    addCustomPersona({
+    const resolved = resolveVoiceProfileBinding({
+      id: `draft-${cleanName.toLowerCase()}`,
       label: `${cleanName} · ${genderLabel} · ${roleLabel}`,
+      gender: pGender,
+      studioCategory: pCategory,
+      defaultTone: pTone,
+      neuralVoiceName: pNeuralVoice === 'auto' ? undefined : pNeuralVoice,
+      pitchOffset: pPitch,
+      rateMultiplier: pRate,
+    });
+    addCustomPersona({
+      name: cleanName,
+      roleTag: `${genderLabel} · ${roleLabel}`,
+      label: `${cleanName} · ${genderLabel} · ${roleLabel}`,
+      studioCategory: resolved.category,
+      defaultTone: resolved.tone,
+      neuralVoiceName: resolved.neuralVoiceName,
+      fallbackVoiceName: resolved.fallbackVoiceName,
+      modulationStyle: resolved.modulationStyle,
       gender: pGender,
       pitchOffset: pPitch,
       rateMultiplier: pRate,
+      defaultPitch: resolved.pitch,
+      defaultVolume: 1.0,
     });
     setPName('');
   };
@@ -281,6 +310,47 @@ export const CustomizeManagerModal: React.FC<CustomizeManagerModalProps> = ({
                   </select>
                 </div>
 
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  <select
+                    aria-label="Voice style"
+                    value={pCategory}
+                    onChange={(e) => {
+                      const nextCat = e.target.value as StudioVoiceCategory;
+                      setPCategory(nextCat);
+                      if (nextCat === 'teacher') setPTone('teacher');
+                      else if (nextCat === 'energetic') setPTone('balanced');
+                    }}
+                    className="h-[34px] px-2.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] text-xs"
+                  >
+                    <option value="teacher">Style: Teacher</option>
+                    <option value="narrator">Style: Narrator</option>
+                    <option value="energetic">Style: Energetic</option>
+                  </select>
+                  <select
+                    aria-label="Voice tone"
+                    value={pTone}
+                    onChange={(e) => setPTone(e.target.value as StudioTone)}
+                    className="h-[34px] px-2.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] text-xs"
+                  >
+                    <option value="teacher">Tone: Teacher</option>
+                    <option value="balanced">Tone: Balanced</option>
+                    <option value="calm">Tone: Calm</option>
+                  </select>
+                  <select
+                    aria-label="Neural synthesis model"
+                    value={pNeuralVoice}
+                    onChange={(e) => setPNeuralVoice(e.target.value as NeuralVoiceModel | 'auto')}
+                    className="h-[34px] px-2.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] text-xs"
+                  >
+                    <option value="auto">Synthesis Model: Auto</option>
+                    {VALID_NEURAL_VOICE_MODELS.map((model) => (
+                      <option key={model} value={model}>
+                        Model: {model}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
                 <div className="flex flex-wrap items-center gap-4 text-xs">
                   <label className="flex items-center gap-2">
                     <span className="text-[#57534E] dark:text-[#B8B0A4]">Pitch Offset:</span>
@@ -320,6 +390,7 @@ export const CustomizeManagerModal: React.FC<CustomizeManagerModalProps> = ({
               <div className="space-y-1.5">
                 {[...DEFAULT_VOICE_PERSONAS, ...state.customPersonas].map((p) => {
                   const isHidden = hiddenPersonaSet.has(p.id);
+                  const binding = resolveVoiceProfileBinding(p);
                   return (
                     <div
                       key={p.id}
@@ -330,7 +401,7 @@ export const CustomizeManagerModal: React.FC<CustomizeManagerModalProps> = ({
                           {p.label}
                         </span>
                         <span className="ml-2 font-mono text-[11px] text-[#78716C]">
-                          pitch {p.pitchOffset >= 0 ? `+${p.pitchOffset}` : p.pitchOffset} · {p.rateMultiplier}x
+                          {binding.neuralVoiceName} · {binding.tone} · pitch {binding.pitch.toFixed(2)}x · {binding.rateMultiplier}x
                         </span>
                       </div>
 

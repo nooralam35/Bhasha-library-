@@ -60,7 +60,10 @@ import { TextConverterView } from './TextConverterView';
 import type {
   BookRecord,
   ReaderSubTab,
+  StudioTone,
+  StudioVoiceCategory,
   TranslationMode,
+  VoicePersona,
 } from '../types';
 
 export function buildChapterSentenceModel(paragraphs: string[], lang: string) {
@@ -146,6 +149,13 @@ export interface ReaderViewProps {
   isTranslatedAudio: boolean;
   translatedCache: Record<string, string[]>;
   fullBookProgress: { current: number; total: number } | null;
+  voicePersona?: VoicePersona;
+  studioCategory?: StudioVoiceCategory;
+  studioTone?: StudioTone;
+  autoTone?: boolean;
+  voiceRate?: number;
+  voicePitch?: number;
+  voiceVolume?: number;
   onChangeTargetLang: (code: string) => void;
   onChangeMode: (mode: TranslationMode) => void;
   onToggleKeepTechTerms: () => void;
@@ -200,6 +210,13 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   isTranslatedAudio,
   translatedCache,
   fullBookProgress,
+  voicePersona,
+  studioCategory,
+  studioTone,
+  autoTone = true,
+  voiceRate = 0.9,
+  voicePitch,
+  voiceVolume,
   onChangeTargetLang,
   onChangeMode,
   onToggleKeepTechTerms,
@@ -2295,6 +2312,13 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           keepTechTerms={keepTechTerms}
           simpleOutput={Boolean(simpleOutput)}
           onToggleSimpleOutput={onToggleSimpleOutput}
+          persona={voicePersona}
+          studioCategory={studioCategory}
+          studioTone={studioTone}
+          autoTone={autoTone}
+          rate={voiceRate}
+          pitch={voicePitch}
+          volume={voiceVolume}
           onSaveAsBook={onSaveConvertedAsBook}
         />
       ) : subTab === 'chapters' ? (

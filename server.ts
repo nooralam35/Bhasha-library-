@@ -2416,11 +2416,28 @@ async function createServer() {
     return parts;
   };
 
+  const VALID_SERVER_TTS_VOICES = new Set([
+    'Kore',
+    'Aoede',
+    'Zephyr',
+    'Vindemiatrix',
+    'Puck',
+    'Fenrir',
+    'Orus',
+    'Charon',
+  ]);
+
   const resolveGeminiTtsVoice = (
     persona: string,
-    gender: string
+    gender: string,
+    explicitVoice?: string
   ): { primary: string; fallback: string } => {
     const p = (persona || '').toLowerCase().trim();
+    const cleanedExplicit = (explicitVoice || '').trim();
+    const canonicalExplicit = VALID_SERVER_TTS_VOICES.has(cleanedExplicit)
+      ? cleanedExplicit
+      : undefined;
+
     if (p === 'antariksh') return { primary: 'Orus', fallback: 'Charon' };
     if (p === 'ashlesha') return { primary: 'Vindemiatrix', fallback: 'Kore' };
     if (p === 'ruchir') return { primary: 'Puck', fallback: 'Puck' };
@@ -2442,8 +2459,10 @@ async function createServer() {
     if (p === 'kore' || p === 'meera' || p === 'aria' || p === 'zainab' || p === 'layla') {
       return { primary: 'Kore', fallback: 'Kore' };
     }
-    const core = (gender || '').toLowerCase() === 'male' ? 'Fenrir' : 'Kore';
-    return { primary: core, fallback: core };
+
+    const core = canonicalExplicit || ((gender || '').toLowerCase() === 'male' ? 'Fenrir' : 'Kore');
+    const fallbackCore = (gender || '').toLowerCase() === 'male' ? 'Fenrir' : 'Kore';
+    return { primary: core, fallback: fallbackCore };
   };
 
   const PERSONA_EXPLANATORY_STYLE: Record<string, string> = {
@@ -2469,6 +2488,30 @@ async function createServer() {
       'Speak as Pratyaksh, a direct, honest, approachable human guide explaining clearly in plain natural speech with zero stiffness.',
     dipper:
       'Speak as Dipper, a friendly, genuine conversational companion with relaxed storytelling rhythm and clear, helpful emphasis.',
+    zainab:
+      'Speak as Zainab, an authentic Urdu narrator and translator with graceful Fasih pronunciation, warm intonation, and natural literary poise.',
+    tariq:
+      'Speak as Tariq, a dignified, deep-voiced Urdu scholar with refined literary diction, unhurried cadence, and respectful clarity.',
+    layla:
+      'Speak as Layla, an authentic Arabic narrator with crisp Fusha makharij, poised rhythm, and warm human clarity.',
+    umar:
+      'Speak as Umar, a resonant Arabic scholar and broadcaster with exact Fusha phonetics, calm authority, and steady, soothing pacing.',
+    meera:
+      'Speak as Meera, a warm, patient teacher guiding learners clearly at a relaxed pace with gentle breaths and encouraging modulation.',
+    aarav:
+      'Speak as Aarav, an approachable, patient male teacher explaining thoughtfully with expressive pitch, steady cadence, and clear diction.',
+    zephyr:
+      'Speak as Zephyr, a vibrant, engaging storyteller bringing characters and ideas alive with warm emotional phrasing.',
+    puck:
+      'Speak as Puck, a lively, charismatic mentor reading with crisp energy, vivid emphasis, and smooth conversational rhythm.',
+    kore:
+      'Speak as Kore, a balanced, warm conversational narrator with organic human cadence built for long, effortless listening.',
+    fenrir:
+      'Speak as Fenrir, an articulate, balanced narrator with natural clause pauses, crisp diction, and warm human presence.',
+    aria:
+      'Speak as Aria, a gentle, soothing evening narrator with soft melodic phrasing and calm, reassuring breaths.',
+    charon:
+      'Speak as Charon, a resonant documentary baritone with deliberate rhetorical cadence, deep warmth, and calm composure.',
   };
 
   const buildGeminiTtsStyle = (
@@ -2510,16 +2553,20 @@ async function createServer() {
       const paceHint =
         cat === 'teacher' || t === 'teacher'
           ? `Maintain a gentle 0.9x conversational teaching pace with brief pauses at commas, reflective beats at colons and semicolons, and natural relaxed breaths at each period. ${modulationCue}`
-          : t === 'calm' || cat === 'narrator'
-          ? `Keep a calm, unhurried, conversational reading rhythm with brief comma pauses and natural breaths at each period. ${modulationCue}`
-          : `Keep an engaging, lively, conversational teaching rhythm with natural comma pauses and breaths. ${modulationCue}`;
+          : t === 'calm'
+          ? `Keep a serene, calm, unhurried audiobook reading rhythm with gentle comma pauses and soft natural breaths at each period. ${modulationCue}`
+          : cat === 'energetic'
+          ? `Keep an engaging, lively, expressive storytelling rhythm with vibrant emphasis, crisp comma pauses, and natural breaths. ${modulationCue}`
+          : `Keep a balanced, warm, natural conversational reading rhythm with steady pacing, clear comma pauses, and natural breaths at each period. ${modulationCue}`;
       baseStyle = `${PERSONA_EXPLANATORY_STYLE[pKey]} ${paceHint}`;
     } else if (cat === 'teacher' || t === 'teacher') {
       baseStyle = `Speak in a warm, natural, conversational tone, like a patient teacher explaining thoughtfully to a learner. Maintain a gentle 0.9x pace, pause briefly at commas and semicolons, and take a relaxed breath at each period. ${modulationCue}`;
-    } else if (t === 'calm' || cat === 'narrator') {
-      baseStyle = `Speak in a calm, warm, conversational audiobook narrator tone with measured phrasing, brief comma pauses, and a relaxed breath at each period. ${modulationCue}`;
-    } else {
+    } else if (t === 'calm') {
+      baseStyle = `Speak in a calm, soothing, conversational audiobook narrator tone with serene unhurried phrasing, brief comma pauses, and a relaxed breath at each period. ${modulationCue}`;
+    } else if (cat === 'energetic') {
       baseStyle = `Speak in a bright, engaging, conversational storytelling tone with lively emphasis, brief comma pauses, and a natural breath at each period. ${modulationCue}`;
+    } else {
+      baseStyle = `Speak in a balanced, warm, natural conversational narrator tone with steady measured pacing, clear articulation, brief comma pauses, and a relaxed breath at each period. ${modulationCue}`;
     }
 
     const withStructural = structuralCue ? `${baseStyle} ${structuralCue}` : baseStyle;
@@ -2541,6 +2588,7 @@ async function createServer() {
     res: express.Response,
     opts?: {
       persona?: string;
+      voice?: string;
       gender?: string;
       category?: string;
       tone?: string;
@@ -2563,7 +2611,7 @@ async function createServer() {
     const tone = (opts?.tone || 'teacher').trim().toLowerCase();
     const autoToneEnabled = opts?.autoTone !== '0' && opts?.autoTone !== 'false';
     const cue = (opts?.cue || 'statement').trim().toLowerCase();
-    const voiceTarget = resolveGeminiTtsVoice(persona, gender);
+    const voiceTarget = resolveGeminiTtsVoice(persona, gender, opts?.voice);
     const resolvedStyle = buildGeminiTtsStyle(
       category,
       tone,
@@ -2582,6 +2630,9 @@ async function createServer() {
       ttsAudioCache.set(cacheKey, cached);
       res.setHeader('Content-Type', cached.mime);
       res.setHeader('X-TTS-Engine', cached.engine);
+      res.setHeader('X-TTS-Voice', voiceTarget.primary);
+      res.setHeader('X-TTS-Category', category);
+      res.setHeader('X-TTS-Tone', tone);
       res.setHeader('X-TTS-Cache', 'HIT');
       res.setHeader('Cache-Control', 'public, max-age=86400');
       res.send(cached.buf);
@@ -2756,6 +2807,9 @@ async function createServer() {
     if (result.ok) {
       res.setHeader('Content-Type', result.mime);
       res.setHeader('X-TTS-Engine', result.engine);
+      res.setHeader('X-TTS-Voice', voiceTarget.primary);
+      res.setHeader('X-TTS-Category', category);
+      res.setHeader('X-TTS-Tone', tone);
       res.setHeader('X-TTS-Cache', 'MISS');
       res.setHeader('Cache-Control', 'public, max-age=86400');
       res.send(result.buf);
@@ -2768,6 +2822,7 @@ async function createServer() {
     const rawTl = typeof req.query.tl === 'string' ? req.query.tl : 'en';
     const rawQ = typeof req.query.q === 'string' ? req.query.q : '';
     const persona = typeof req.query.persona === 'string' ? req.query.persona : undefined;
+    const voice = typeof req.query.voice === 'string' ? req.query.voice : undefined;
     const gender = typeof req.query.gender === 'string' ? req.query.gender : undefined;
     const category = typeof req.query.category === 'string' ? req.query.category : undefined;
     const tone = typeof req.query.tone === 'string' ? req.query.tone : undefined;
@@ -2776,6 +2831,7 @@ async function createServer() {
     const cue = typeof req.query.cue === 'string' ? req.query.cue : undefined;
     await handleTtsRequest(rawTl, rawQ, res, {
       persona,
+      voice,
       gender,
       category,
       tone,
@@ -2789,6 +2845,7 @@ async function createServer() {
     const rawTl = typeof req.body?.tl === 'string' ? req.body.tl : 'en';
     const rawQ = typeof req.body?.q === 'string' ? req.body.q : '';
     const persona = typeof req.body?.persona === 'string' ? req.body.persona : undefined;
+    const voice = typeof req.body?.voice === 'string' ? req.body.voice : undefined;
     const gender = typeof req.body?.gender === 'string' ? req.body.gender : undefined;
     const category = typeof req.body?.category === 'string' ? req.body.category : undefined;
     const tone = typeof req.body?.tone === 'string' ? req.body.tone : undefined;
@@ -2804,6 +2861,7 @@ async function createServer() {
     const cue = typeof req.body?.cue === 'string' ? req.body.cue : undefined;
     await handleTtsRequest(rawTl, rawQ, res, {
       persona,
+      voice,
       gender,
       category,
       tone,

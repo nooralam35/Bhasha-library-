@@ -17,11 +17,16 @@ import {
 import { findWorldLanguage, isIndianLanguageCode } from '../data/languages';
 import { downloadChapterAudioMp3 } from '../services/audioDownloader';
 import { speakPhraseOnce, stopPhraseAudio, unlockAudioPlayback } from '../services/audiobookEngine';
-import { useAppCustomization } from '../services/customizationStore';
+import { resolveVoiceProfileBinding, useAppCustomization } from '../services/customizationStore';
 import { exportSectionsToPdfBlob } from '../services/pdfExporter';
 import { detectArabicOrUrduLang, hasArabicOrUrduScript } from '../services/transliterator';
 import { translateParagraphsAligned } from '../services/translator';
-import type { TranslationMode } from '../types';
+import type {
+  StudioTone,
+  StudioVoiceCategory,
+  TranslationMode,
+  VoicePersona,
+} from '../types';
 
 type TextScalePreset = 'normal' | 'large' | 'xlarge';
 
@@ -33,6 +38,13 @@ interface TextConverterViewProps {
   keepTechTerms: boolean;
   simpleOutput?: boolean;
   onToggleSimpleOutput?: () => void;
+  persona?: VoicePersona;
+  studioCategory?: StudioVoiceCategory;
+  studioTone?: StudioTone;
+  autoTone?: boolean;
+  rate?: number;
+  pitch?: number;
+  volume?: number;
   onSaveAsBook: (
     title: string,
     sourceText: string,
@@ -50,6 +62,13 @@ export const TextConverterView: React.FC<TextConverterViewProps> = ({
   keepTechTerms,
   simpleOutput: externalSimple,
   onToggleSimpleOutput,
+  persona,
+  studioCategory,
+  studioTone,
+  autoTone = true,
+  rate = 0.9,
+  pitch,
+  volume,
   onSaveAsBook,
 }) => {
   const [sourceLang, setSourceLang] = useState<string>('auto');
@@ -246,8 +265,15 @@ export const TextConverterView: React.FC<TextConverterViewProps> = ({
     unlockAudioPlayback();
     setSpeaking(true);
     setError(null);
+    const binding = resolveVoiceProfileBinding(persona, studioCategory, studioTone);
     try {
-      await speakPhraseOnce(clean, lang, 0.9, 'neural', {
+      await speakPhraseOnce(clean, lang, rate, 'neural', {
+        pitch: pitch ?? binding.pitch,
+        volume: volume ?? binding.volume,
+        persona,
+        studioCategory: binding.category,
+        studioTone: binding.tone,
+        autoTone,
         onEnd: () => setSpeaking(false),
       });
     } catch {
@@ -260,11 +286,21 @@ export const TextConverterView: React.FC<TextConverterViewProps> = ({
     if (!content) return;
     setDownloadingMp3(true);
     setError(null);
+    const binding = resolveVoiceProfileBinding(persona, studioCategory, studioTone);
     try {
       await downloadChapterAudioMp3(
         content.split(/(?<=[.!?।\n])\s+/).filter(Boolean),
         outputText.trim() ? targetLang : sourceLang === 'auto' ? 'en' : sourceLang,
-        'converted-text'
+        'converted-text',
+        undefined,
+        {
+          personaId: binding.personaId,
+          voice: binding.neuralVoiceName,
+          gender: persona?.gender || 'female',
+          category: binding.category,
+          tone: binding.tone,
+          autoTone,
+        }
       );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to export MP3 audio.');

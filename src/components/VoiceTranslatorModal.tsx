@@ -36,9 +36,12 @@ import {
   warmUpMicrophoneIfGranted,
   type MicPermissionState,
 } from '../services/microphonePipeline';
+import { resolveVoiceProfileBinding } from '../services/customizationStore';
 import { translateParagraphsAligned } from '../services/translator';
 import type {
   LanguageOption,
+  StudioTone,
+  StudioVoiceCategory,
   TranslationMode,
   VoiceMode,
   VoicePersona,
@@ -79,6 +82,9 @@ interface VoiceTranslatorModalProps {
   pitch?: number;
   volume?: number;
   persona?: VoicePersona;
+  studioCategory?: StudioVoiceCategory;
+  studioTone?: StudioTone;
+  autoTone?: boolean;
   translationMode: TranslationMode;
   keepTechTerms: boolean;
   simpleOutput?: boolean;
@@ -152,9 +158,12 @@ export const VoiceTranslatorModal: React.FC<VoiceTranslatorModalProps> = ({
   defaultTargetLang,
   voiceMode,
   rate,
-  pitch = 1.0,
-  volume = 1.0,
+  pitch,
+  volume,
   persona,
+  studioCategory,
+  studioTone,
+  autoTone = true,
   translationMode,
   keepTechTerms,
   simpleOutput = false,
@@ -307,6 +316,11 @@ export const VoiceTranslatorModal: React.FC<VoiceTranslatorModalProps> = ({
   const targetMeta = useMemo(() => findWorldLanguage(targetLang), [targetLang]);
   const sourceMeta = useMemo(() => findWorldLanguage(sourceLang), [sourceLang]);
 
+  const voiceBinding = useMemo(
+    () => resolveVoiceProfileBinding(persona, studioCategory, studioTone),
+    [persona, studioCategory, studioTone]
+  );
+
   const speakTextInLang = async (textToSpeak: string, langCode: string) => {
     const clean = textToSpeak.trim();
     if (!clean) return;
@@ -314,9 +328,12 @@ export const VoiceTranslatorModal: React.FC<VoiceTranslatorModalProps> = ({
     setSpeaking(true);
     try {
       await speakPhraseOnce(clean, langCode, rate, voiceMode, {
-        pitch,
-        volume,
+        pitch: pitch ?? voiceBinding.pitch,
+        volume: volume ?? voiceBinding.volume,
         persona,
+        studioCategory: voiceBinding.category,
+        studioTone: voiceBinding.tone,
+        autoTone,
         onEnd: () => setSpeaking(false),
       });
     } catch {
@@ -769,7 +786,16 @@ export const VoiceTranslatorModal: React.FC<VoiceTranslatorModalProps> = ({
       await downloadChapterAudioMp3(
         content.split(/(?<=[.!?।\n])\s+/).filter(Boolean),
         translatedText.trim() ? targetLang : sourceLang,
-        'voice-translation'
+        'voice-translation',
+        undefined,
+        {
+          personaId: voiceBinding.personaId,
+          voice: voiceBinding.neuralVoiceName,
+          gender: persona?.gender || 'female',
+          category: voiceBinding.category,
+          tone: voiceBinding.tone,
+          autoTone,
+        }
       );
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Unable to download voice MP3.');

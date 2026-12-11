@@ -37,7 +37,10 @@ import {
   syncMediaSessionPlaybackState,
   syncMediaSessionPosition,
 } from './services/mediaSessionManager';
-import { useAppCustomization } from './services/customizationStore';
+import {
+  resolveVoiceProfileBinding,
+  useAppCustomization,
+} from './services/customizationStore';
 import { generateTypographicCoverSvg } from './services/coverCropper';
 import {
   isDirectPrintPlaceholderBook,
@@ -625,22 +628,25 @@ export default function App() {
       autoTone: boolean;
       paceOverride?: number;
     }) => {
-      const nextPitch =
-        typeof payload.persona.defaultPitch === 'number' ? payload.persona.defaultPitch : pitch;
-      const nextVol =
-        typeof payload.persona.defaultVolume === 'number' ? payload.persona.defaultVolume : volume;
+      const binding = resolveVoiceProfileBinding(
+        payload.persona,
+        payload.category,
+        payload.tone
+      );
+      const nextPitch = binding.pitch;
+      const nextVol = binding.volume;
       const nextRate =
         typeof payload.paceOverride === 'number'
           ? payload.paceOverride
-          : payload.category === 'teacher' && studioCategory !== 'teacher'
+          : binding.category === 'teacher' && studioCategory !== 'teacher'
           ? 0.9
-          : payload.category !== 'teacher' && studioCategory === 'teacher' && rate === 0.9
+          : binding.category !== 'teacher' && studioCategory === 'teacher' && rate === 0.9
           ? 1.0
           : rate;
 
       setPersonaId(payload.persona.id);
-      setStudioCategory(payload.category);
-      setStudioTone(payload.tone);
+      setStudioCategory(binding.category);
+      setStudioTone(binding.tone);
       setAutoTone(payload.autoTone);
       setRate(nextRate);
       setPitch(nextPitch);
@@ -653,12 +659,12 @@ export default function App() {
         voiceMode,
         voiceURI: selectedVoiceURI || null,
         persona: payload.persona,
-        studioCategory: payload.category,
-        studioTone: payload.tone,
+        studioCategory: binding.category,
+        studioTone: binding.tone,
         autoTone: payload.autoTone,
       });
     },
-    [pitch, volume, rate, studioCategory, voiceMode, selectedVoiceURI]
+    [rate, studioCategory, voiceMode, selectedVoiceURI]
   );
 
   const handleListenWithStudioPersona = useCallback(
@@ -849,6 +855,7 @@ export default function App() {
       activePersonas.find((p) => p.id === personaId) ||
       activePersonas.find((p) => p.id === 'meera') ||
       activePersonas[0];
+    const binding = resolveVoiceProfileBinding(persona, studioCategory, studioTone);
     setDownloadingAudioPct(5);
     try {
       const ext = await downloadChapterAudioMp3(
@@ -859,10 +866,11 @@ export default function App() {
           setDownloadingAudioPct(pct);
         },
         {
-          personaId: persona?.id || 'meera',
+          personaId: binding.personaId,
+          voice: binding.neuralVoiceName,
           gender: persona?.gender || 'female',
-          category: studioCategory,
-          tone: studioTone,
+          category: binding.category,
+          tone: binding.tone,
           autoTone,
         }
       );
@@ -1771,6 +1779,17 @@ export default function App() {
               isTranslatedAudio={isTranslatedAudio}
               translatedCache={translatedCache}
               fullBookProgress={fullBookProgress}
+              voicePersona={
+                activePersonas.find((p) => p.id === personaId) ||
+                activePersonas.find((p) => p.id === 'meera') ||
+                activePersonas[0]
+              }
+              studioCategory={studioCategory}
+              studioTone={studioTone}
+              autoTone={autoTone}
+              voiceRate={rate}
+              voicePitch={pitch}
+              voiceVolume={volume}
               onChangeTargetLang={setTargetLang}
               onChangeMode={setTranslationMode}
               onToggleKeepTechTerms={() => setKeepTechTerms((k) => !k)}
@@ -1943,13 +1962,15 @@ export default function App() {
           setPersonaId(nextId);
           const chosen = activePersonas.find((p) => p.id === nextId);
           if (chosen) {
-            if (typeof chosen.defaultPitch === 'number') setPitch(chosen.defaultPitch);
-            if (typeof chosen.defaultVolume === 'number') setVolume(chosen.defaultVolume);
-            if (chosen.studioCategory) {
-              setStudioCategory(chosen.studioCategory);
-              if (chosen.studioCategory === 'teacher') setStudioTone('teacher');
-              else if (chosen.studioCategory === 'narrator') setStudioTone('calm');
-              else setStudioTone('balanced');
+            const binding = resolveVoiceProfileBinding(chosen);
+            setPitch(binding.pitch);
+            setVolume(binding.volume);
+            setStudioCategory(binding.category);
+            setStudioTone(binding.tone);
+            if (binding.category === 'teacher' && studioCategory !== 'teacher') {
+              setRate(0.9);
+            } else if (binding.category !== 'teacher' && studioCategory === 'teacher' && rate === 0.9) {
+              setRate(1.0);
             }
           }
         }}
@@ -2079,6 +2100,9 @@ export default function App() {
           activePersonas.find((p) => p.id === 'meera') ||
           activePersonas[0]
         }
+        studioCategory={studioCategory}
+        studioTone={studioTone}
+        autoTone={autoTone}
         translationMode={translationMode}
         keepTechTerms={keepTechTerms}
         simpleOutput={simpleOutput}

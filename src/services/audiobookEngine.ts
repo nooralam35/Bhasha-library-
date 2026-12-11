@@ -1,10 +1,19 @@
 import { findWorldLanguage } from '../data/languages';
-import { DEFAULT_VOICE_PERSONAS } from './customizationStore';
+import {
+  DEFAULT_VOICE_PERSONAS,
+  resolveVoiceProfileBinding,
+} from './customizationStore';
 import {
   resumeBackgroundKeepAliveIfActive,
   setBackgroundAudioKeepAlive,
 } from './mediaSessionManager';
-import type { StudioTone, StudioVoiceCategory, VoiceMode, VoicePersona } from '../types';
+import type {
+  NeuralVoiceModel,
+  StudioTone,
+  StudioVoiceCategory,
+  VoiceMode,
+  VoicePersona,
+} from '../types';
 
 export const VOICE_PERSONAS: VoicePersona[] = DEFAULT_VOICE_PERSONAS;
 
@@ -651,6 +660,7 @@ interface CachedAudioAsset {
 
 export interface NeuralFetchStyleOptions {
   personaId?: string;
+  voice?: NeuralVoiceModel;
   gender?: 'female' | 'male';
   category?: StudioVoiceCategory;
   tone?: StudioTone;
@@ -675,10 +685,11 @@ async function fetchNeuralAudioAsset(
   const catKey = styleOpts?.category || 'teacher';
   const toneKey = styleOpts?.tone || 'teacher';
   const genderKey = styleOpts?.gender || 'female';
+  const voiceKey = styleOpts?.voice || 'Kore';
   const autoToneKey = styleOpts?.autoTone === false ? '0' : '1';
   const cueKey = styleOpts?.autoTone === false ? 'statement' : styleOpts?.cue || detectAutoToneCue(text);
 
-  const key = `${effectiveTl}::${personaKey}::${catKey}::${toneKey}::${autoToneKey}::${cueKey}::${text}`;
+  const key = `${effectiveTl}::${personaKey}::${voiceKey}::${catKey}::${toneKey}::${autoToneKey}::${cueKey}::${text}`;
   const cached = neuralAudioCache.get(key);
   if (cached) {
     // Refresh LRU order on hit
@@ -691,6 +702,7 @@ async function fetchNeuralAudioAsset(
     tl: effectiveTl,
     q: text,
     persona: personaKey,
+    voice: voiceKey,
     gender: genderKey,
     category: catKey,
     tone: toneKey,
@@ -1053,7 +1065,20 @@ export class AudiobookEngine {
     return this.studioCategory === 'teacher' || this.studioTone === 'teacher';
   }
 
+  private isExpressiveModulation(): boolean {
+    return (
+      this.isExpressiveTeacher() ||
+      this.studioCategory === 'energetic' ||
+      this.studioTone === 'balanced'
+    );
+  }
+
+  private getResolvedBinding() {
+    return resolveVoiceProfileBinding(this.persona, this.studioCategory, this.studioTone);
+  }
+
   private getEffectiveRate(): number {
+    const binding = this.getResolvedBinding();
     const catFactor =
       this.studioCategory === 'energetic'
         ? 1.1
@@ -1064,12 +1089,13 @@ export class AudiobookEngine {
       this.studioTone === 'calm' ? 0.96 : this.studioTone === 'balanced' ? 1.04 : 1.0;
     return Math.max(
       0.5,
-      Math.min(2.2, this.rate * this.persona.rateMultiplier * catFactor * toneFactor)
+      Math.min(2.2, this.rate * binding.rateMultiplier * catFactor * toneFactor)
     );
   }
 
   private getBasePitchRatio(): number {
-    const defaultPitch = this.persona.defaultPitch ?? 1.0;
+    const binding = this.getResolvedBinding();
+    const defaultPitch = binding.pitch;
     const personaDelta = Math.abs(this.pitch - defaultPitch) < 0.01 ? 0 : this.persona.pitchOffset;
     return Math.max(0.65, Math.min(1.6, this.pitch + personaDelta));
   }
@@ -1405,7 +1431,7 @@ export class AudiobookEngine {
       return;
     }
 
-    const expressive = this.isExpressiveTeacher() || this.studioCategory === 'energetic';
+    const expressive = this.isExpressiveModulation();
     // Gemini teacher TTS renders 0.9x naturally in the waveform, so normalize playback around 1.0x at 0.9x slider
     const assetRateScale =
       asset.engine === 'gemini' && this.isExpressiveTeacher() ? 1 / 0.9 : 1.0;
@@ -1562,14 +1588,16 @@ export class AudiobookEngine {
     const controller = new AbortController();
     this.neuralAbortController = controller;
     const tl = inferSpeechLangCode(text, langCode);
-    const expressive = this.isExpressiveTeacher() || this.studioCategory === 'energetic';
+    const binding = this.getResolvedBinding();
+    const expressive = this.isExpressiveModulation();
     const useFineClauses = detectedNeuralEngine === 'fallback' && expressive;
     const sentenceCue = this.autoTone ? detectAutoToneCue(text) : 'statement';
     const styleOpts: NeuralFetchStyleOptions = {
-      personaId: this.persona.id,
+      personaId: binding.personaId,
+      voice: binding.neuralVoiceName,
       gender: this.persona.gender,
-      category: this.studioCategory,
-      tone: this.studioTone,
+      category: binding.category,
+      tone: binding.tone,
       autoTone: this.autoTone,
       cue: sentenceCue,
     };
@@ -1693,7 +1721,7 @@ export class AudiobookEngine {
 
     const effectiveLangCode = inferSpeechLangCode(text, langCode);
     const speechLang = resolveSpeechLang(effectiveLangCode);
-    const expressive = this.isExpressiveTeacher() || this.studioCategory === 'energetic';
+    const expressive = this.isExpressiveModulation();
     const segments = splitProsodySegments(text, 165, effectiveLangCode, {
       finePunctuation: true,
       expressive,
@@ -1955,15 +1983,18 @@ export async function speakPhraseOnce(
   unlockAudioPlayback();
   stopPhraseAudio();
   const activePhraseGen = phraseGenerationId;
-  const targetVol = Math.max(0, Math.min(1, options?.volume ?? 1.0));
-  const targetPitch = Math.max(0.65, Math.min(1.6, options?.pitch ?? 1.0));
   const persona = options?.persona || TEACHER_DEFAULT_PERSONA;
-  const studioCategory: StudioVoiceCategory =
-    options?.studioCategory || persona.studioCategory || 'teacher';
-  const studioTone: StudioTone =
-    options?.studioTone || (studioCategory === 'teacher' ? 'teacher' : 'balanced');
+  const binding = resolveVoiceProfileBinding(
+    persona,
+    options?.studioCategory,
+    options?.studioTone
+  );
+  const targetVol = Math.max(0, Math.min(1, options?.volume ?? binding.volume));
+  const targetPitch = Math.max(0.65, Math.min(1.6, options?.pitch ?? binding.pitch));
+  const studioCategory: StudioVoiceCategory = binding.category;
+  const studioTone: StudioTone = binding.tone;
   const autoTone = options?.autoTone ?? true;
-  const expressive = studioCategory === 'teacher' || studioTone === 'teacher' || studioCategory === 'energetic';
+  const expressive = binding.expressive;
 
   const catFactor =
     studioCategory === 'energetic' ? 1.1 : studioCategory === 'narrator' ? 1.04 : 1.0;
@@ -1971,11 +2002,12 @@ export async function speakPhraseOnce(
     studioTone === 'calm' ? 0.96 : studioTone === 'balanced' ? 1.04 : 1.0;
   const effectiveRate = Math.max(
     0.5,
-    Math.min(2.2, rate * (persona?.rateMultiplier || 1.0) * catFactor * toneFactor)
+    Math.min(2.2, rate * binding.rateMultiplier * catFactor * toneFactor)
   );
   const effectiveLangCode = inferSpeechLangCode(trimmed, langCode);
   const styleOpts: NeuralFetchStyleOptions = {
-    personaId: persona.id,
+    personaId: binding.personaId,
+    voice: binding.neuralVoiceName,
     gender: persona.gender,
     category: studioCategory,
     tone: studioTone,
