@@ -29,6 +29,14 @@ import {
   unlockAudioPlayback,
   type BrowserVoiceInfo,
 } from './services/audiobookEngine';
+import {
+  computeSeekTargetIndex,
+  findSentenceIndexAtTime,
+  registerMediaSessionHandlers,
+  syncMediaSessionMetadata,
+  syncMediaSessionPlaybackState,
+  syncMediaSessionPosition,
+} from './services/mediaSessionManager';
 import { useAppCustomization } from './services/customizationStore';
 import { generateTypographicCoverSvg } from './services/coverCropper';
 import {
@@ -268,6 +276,10 @@ export default function App() {
     activeBook,
     activeTab,
     chapterIndex,
+    sentenceIndex,
+    activeSentences,
+    rate,
+    isPlaying,
     isTranslatedAudio,
     sleepOption,
   });
@@ -275,6 +287,10 @@ export default function App() {
     activeBook,
     activeTab,
     chapterIndex,
+    sentenceIndex,
+    activeSentences,
+    rate,
+    isPlaying,
     isTranslatedAudio,
     sleepOption,
   };
@@ -394,6 +410,154 @@ export default function App() {
     }
     ambientSoundEngine.sync(ambientSettings, isPlaying);
   }, [ambientSettings, isPlaying]);
+
+  const [mediaArtworkUrl, setMediaArtworkUrl] = useState<string | undefined>(undefined);
+  useEffect(() => {
+    if (activeBook?.coverBlob) {
+      const objUrl = URL.createObjectURL(activeBook.coverBlob);
+      setMediaArtworkUrl(objUrl);
+      return () => {
+        URL.revokeObjectURL(objUrl);
+      };
+    }
+    setMediaArtworkUrl(activeBook?.coverSvgDataUrl || undefined);
+  }, [activeBook?.id, activeBook?.coverBlob, activeBook?.coverSvgDataUrl]);
+
+  useEffect(() => {
+    if (!activeBook && !customAudioTitle) {
+      syncMediaSessionMetadata(null);
+      return;
+    }
+    const activePersona =
+      activePersonas.find((p) => p.id === personaId) || activePersonas[0];
+    const personaTitle = activePersona ? activePersona.label.split(' · ')[0] : '';
+    const artistParts = [activeBook?.author, personaTitle].filter(Boolean);
+    syncMediaSessionMetadata({
+      title:
+        customAudioTitle ||
+        (activeChapter?.title
+          ? `${activeChapter.title}${isTranslatedAudio ? ' (Translated)' : ''}`
+          : activeBook?.title || 'Bhasha Library'),
+      artist: artistParts.join(' · ') || 'Bhasha Library Narrator',
+      album: activeBook?.title || 'Bhasha Library',
+      artworkUrl: mediaArtworkUrl,
+    });
+  }, [
+    activeBook,
+    activeChapter?.title,
+    customAudioTitle,
+    isTranslatedAudio,
+    activePersonas,
+    personaId,
+    mediaArtworkUrl,
+  ]);
+
+  useEffect(() => {
+    const state = isPlaying
+      ? 'playing'
+      : activeSentences.length > 0
+      ? 'paused'
+      : 'none';
+    syncMediaSessionPlaybackState(state);
+  }, [isPlaying, activeSentences.length]);
+
+  useEffect(() => {
+    syncMediaSessionPosition(activeSentences, sentenceIndex, rate);
+  }, [activeSentences, sentenceIndex, rate]);
+
+  useEffect(() => {
+    return registerMediaSessionHandlers({
+      onPlay: () => {
+        unlockAudioPlayback();
+        ambientSoundEngine.unlock();
+        if (stateRef.current.activeSentences.length > 0) {
+          engineRef.current?.play();
+        }
+      },
+      onPause: () => {
+        cancelContinuationRef.current?.();
+        engineRef.current?.pause();
+      },
+      onStop: () => {
+        cancelContinuationRef.current?.();
+        engineRef.current?.stop();
+      },
+      onPrevTrack: () => {
+        const cur = stateRef.current;
+        unlockAudioPlayback();
+        if (cur.sentenceIndex > 0) {
+          engineRef.current?.prevSentence();
+          return;
+        }
+        if (cur.activeBook && cur.chapterIndex > 0 && !cur.isTranslatedAudio) {
+          const prevChap = cur.chapterIndex - 1;
+          const prevSents = buildChapterSentenceModel(
+            cur.activeBook.chapters[prevChap].paragraphs,
+            cur.activeBook.language
+          ).flatSentences;
+          setChapterIndex(prevChap);
+          setSentenceIndex(0);
+          engineRef.current?.setQueue(prevSents, resolveSpeechLang(cur.activeBook.language), 0);
+          if (cur.isPlaying) {
+            engineRef.current?.play(0);
+          }
+        }
+      },
+      onNextTrack: () => {
+        const cur = stateRef.current;
+        unlockAudioPlayback();
+        if (cur.sentenceIndex < cur.activeSentences.length - 1) {
+          engineRef.current?.nextSentence();
+          return;
+        }
+        if (
+          cur.activeBook &&
+          cur.chapterIndex < cur.activeBook.chapters.length - 1 &&
+          !cur.isTranslatedAudio
+        ) {
+          const nextChap = cur.chapterIndex + 1;
+          const nextSents = buildChapterSentenceModel(
+            cur.activeBook.chapters[nextChap].paragraphs,
+            cur.activeBook.language
+          ).flatSentences;
+          setChapterIndex(nextChap);
+          setSentenceIndex(0);
+          engineRef.current?.setQueue(nextSents, resolveSpeechLang(cur.activeBook.language), 0);
+          if (cur.isPlaying) {
+            engineRef.current?.play(0);
+          }
+        }
+      },
+      onSeekBackward: (offsetSec) => {
+        const cur = stateRef.current;
+        unlockAudioPlayback();
+        const targetIdx = computeSeekTargetIndex(
+          cur.activeSentences,
+          cur.sentenceIndex,
+          offsetSec,
+          'backward'
+        );
+        engineRef.current?.seekSentence(targetIdx);
+      },
+      onSeekForward: (offsetSec) => {
+        const cur = stateRef.current;
+        unlockAudioPlayback();
+        const targetIdx = computeSeekTargetIndex(
+          cur.activeSentences,
+          cur.sentenceIndex,
+          offsetSec,
+          'forward'
+        );
+        engineRef.current?.seekSentence(targetIdx);
+      },
+      onSeekTo: (targetSec) => {
+        const cur = stateRef.current;
+        unlockAudioPlayback();
+        const targetIdx = findSentenceIndexAtTime(cur.activeSentences, targetSec);
+        engineRef.current?.seekSentence(targetIdx);
+      },
+    });
+  }, []);
 
   useEffect(() => {
     if (isTranslatedAudio) return;

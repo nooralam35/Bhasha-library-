@@ -27,6 +27,15 @@ import {
   splitProsodySegments,
   TEACHER_VOICE_STYLE_INSTRUCTION,
 } from '../src/services/audiobookEngine';
+import {
+  computeMediaPositionMetrics,
+  computeSeekTargetIndex,
+  findSentenceIndexAtTime,
+  registerMediaSessionHandlers,
+  syncMediaSessionMetadata,
+  syncMediaSessionPlaybackState,
+  syncMediaSessionPosition,
+} from '../src/services/mediaSessionManager';
 import type { BookRecord, WorldBookResult } from '../src/types';
 
 function encodeLatin1(str: string): Uint8Array {
@@ -525,6 +534,108 @@ test('splitProsodySegments and TEACHER_VOICE_STYLE_INSTRUCTION enforce patient-t
   assert.ok(questionSeg.pitchOffsetSemitones > commaSeg.pitchOffsetSemitones);
   assert.equal(emphasisPeriodSeg.contour, 'emphasis');
   assert.ok(emphasisPeriodSeg.rateFactor < 1.0);
+});
+
+test('mediaSessionManager computes accurate position/seek metrics and dispatches Media Session handlers', () => {
+  const sentences = [
+    'This is the opening sentence of our audiobook chapter.',
+    'Here is a second sentence explaining concepts patiently.',
+    'Finally, we conclude the lesson with a calm closing note.',
+  ];
+
+  const metricsMid = computeMediaPositionMetrics(sentences, 1, 0.9);
+  assert.ok(metricsMid.duration > 3);
+  assert.ok(metricsMid.position > 0 && metricsMid.position < metricsMid.duration);
+  assert.equal(metricsMid.playbackRate, 0.9);
+
+  assert.equal(findSentenceIndexAtTime(sentences, 0), 0);
+  assert.equal(findSentenceIndexAtTime(sentences, metricsMid.duration + 10), 2);
+
+  assert.equal(computeSeekTargetIndex(sentences, 0, 10, 'forward'), 2);
+  assert.equal(computeSeekTargetIndex(sentences, 2, 10, 'backward') < 2, true);
+  assert.equal(computeSeekTargetIndex(sentences, 0, 10, 'backward'), 0);
+
+  const originalNavigatorDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  const originalMediaMetadata = (globalThis as { MediaMetadata?: unknown }).MediaMetadata;
+  const registeredHandlers = new Map<string, (details?: Record<string, unknown>) => void>();
+  let recordedPosition: unknown = null;
+  const mockMediaSession = {
+    metadata: null as unknown,
+    playbackState: 'none' as string,
+    setPositionState(pos?: unknown) {
+      recordedPosition = pos ?? null;
+    },
+    setActionHandler(action: string, handler: ((details?: Record<string, unknown>) => void) | null) {
+      if (handler) registeredHandlers.set(action, handler);
+      else registeredHandlers.delete(action);
+    },
+  };
+
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: { mediaSession: mockMediaSession },
+  });
+  (globalThis as { MediaMetadata?: unknown }).MediaMetadata = class MockMediaMetadata {
+    title: string;
+    artist: string;
+    album: string;
+    artwork: unknown[];
+    constructor(init: { title: string; artist: string; album: string; artwork?: unknown[] }) {
+      this.title = init.title;
+      this.artist = init.artist;
+      this.album = init.album;
+      this.artwork = init.artwork || [];
+    }
+  };
+
+  try {
+    syncMediaSessionMetadata({
+      title: 'Chapter 1: Prelude',
+      artist: 'George Eliot · Meera',
+      album: 'Middlemarch',
+    });
+    assert.ok(mockMediaSession.metadata);
+    assert.equal((mockMediaSession.metadata as { title: string }).title, 'Chapter 1: Prelude');
+    assert.equal((mockMediaSession.metadata as { album: string }).album, 'Middlemarch');
+
+    syncMediaSessionPlaybackState('playing');
+    assert.equal(mockMediaSession.playbackState, 'playing');
+
+    syncMediaSessionPosition(sentences, 1, 0.9);
+    assert.ok(recordedPosition);
+    assert.equal((recordedPosition as { playbackRate: number }).playbackRate, 0.9);
+
+    const events: string[] = [];
+    const cleanup = registerMediaSessionHandlers({
+      onPlay: () => events.push('play'),
+      onPause: () => events.push('pause'),
+      onStop: () => events.push('stop'),
+      onPrevTrack: () => events.push('prev'),
+      onNextTrack: () => events.push('next'),
+      onSeekBackward: (sec) => events.push(`back:${sec}`),
+      onSeekForward: (sec) => events.push(`fwd:${sec}`),
+      onSeekTo: (sec) => events.push(`seek:${sec}`),
+    });
+
+    registeredHandlers.get('play')?.({});
+    registeredHandlers.get('pause')?.({});
+    registeredHandlers.get('previoustrack')?.({});
+    registeredHandlers.get('nexttrack')?.({});
+    registeredHandlers.get('seekbackward')?.({ seekOffset: 15 });
+    registeredHandlers.get('seekforward')?.({ seekOffset: 15 });
+    registeredHandlers.get('seekto')?.({ seekTime: 4.5 });
+    registeredHandlers.get('stop')?.({});
+
+    assert.deepEqual(events, ['play', 'pause', 'prev', 'next', 'back:15', 'fwd:15', 'seek:4.5', 'stop']);
+
+    cleanup();
+    assert.equal(registeredHandlers.size, 0);
+  } finally {
+    if (originalNavigatorDesc) {
+      Object.defineProperty(globalThis, 'navigator', originalNavigatorDesc);
+    }
+    (globalThis as { MediaMetadata?: unknown }).MediaMetadata = originalMediaMetadata;
+  }
 });
 
 

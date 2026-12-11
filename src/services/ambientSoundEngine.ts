@@ -1,4 +1,8 @@
 import type { AmbientSoundSettings } from '../types';
+import {
+  resumeBackgroundKeepAliveIfActive,
+  setBackgroundAudioKeepAlive,
+} from './mediaSessionManager';
 
 export type AmbientChannelId = 'rain' | 'library' | 'fireplace';
 
@@ -232,6 +236,22 @@ class AmbientSoundEngine {
   private settings: AmbientSoundSettings = { ...DEFAULT_AMBIENT_SETTINGS };
   private isNarrationPlaying = false;
   private stopTimeoutId: number | null = null;
+  private visibilityListener: (() => void) | null = null;
+
+  private ensureVisibilityListener(): void {
+    if (typeof document === 'undefined' || this.visibilityListener) return;
+    this.visibilityListener = () => {
+      if (!this.shouldBeAudible()) return;
+      resumeBackgroundKeepAliveIfActive();
+      if (this.ctx) {
+        const st = this.ctx.state as string;
+        if (st === 'suspended' || st === 'interrupted') {
+          this.ctx.resume().catch(() => {});
+        }
+      }
+    };
+    document.addEventListener('visibilitychange', this.visibilityListener);
+  }
 
   private ensureContext(): AudioContext | null {
     if (typeof window === 'undefined') return null;
@@ -257,7 +277,9 @@ class AmbientSoundEngine {
     const ctx = this.ensureContext();
     if (!ctx || !this.masterGain) return false;
 
-    if (ctx.state === 'suspended') {
+    this.ensureVisibilityListener();
+    const ctxState = ctx.state as string;
+    if (ctxState === 'suspended' || ctxState === 'interrupted') {
       ctx.resume().catch(() => {});
     }
 
@@ -387,8 +409,11 @@ class AmbientSoundEngine {
 
   public unlock(): void {
     const ctx = this.ensureContext();
-    if (ctx && ctx.state === 'suspended') {
-      ctx.resume().catch(() => {});
+    if (ctx) {
+      const st = ctx.state as string;
+      if (st === 'suspended' || st === 'interrupted') {
+        ctx.resume().catch(() => {});
+      }
     }
   }
 
@@ -403,6 +428,7 @@ class AmbientSoundEngine {
     this.isNarrationPlaying = Boolean(narrationPlaying);
 
     const active = this.shouldBeAudible();
+    setBackgroundAudioKeepAlive('ambient', active);
 
     if (active) {
       if (!this.startSourcesIfNeeded()) return;
@@ -437,6 +463,11 @@ class AmbientSoundEngine {
   }
 
   public dispose(): void {
+    setBackgroundAudioKeepAlive('ambient', false);
+    if (typeof document !== 'undefined' && this.visibilityListener) {
+      document.removeEventListener('visibilitychange', this.visibilityListener);
+      this.visibilityListener = null;
+    }
     if (this.stopTimeoutId !== null) {
       window.clearTimeout(this.stopTimeoutId);
       this.stopTimeoutId = null;

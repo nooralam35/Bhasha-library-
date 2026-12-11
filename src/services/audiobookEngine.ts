@@ -1,5 +1,9 @@
 import { findWorldLanguage } from '../data/languages';
 import { DEFAULT_VOICE_PERSONAS } from './customizationStore';
+import {
+  resumeBackgroundKeepAliveIfActive,
+  setBackgroundAudioKeepAlive,
+} from './mediaSessionManager';
 import type { StudioTone, StudioVoiceCategory, VoiceMode, VoicePersona } from '../types';
 
 export const VOICE_PERSONAS: VoicePersona[] = DEFAULT_VOICE_PERSONAS;
@@ -646,7 +650,8 @@ function getOrCreateAudioContext(): AudioContext | null {
   if (!sharedAudioContext || sharedAudioContext.state === 'closed') {
     sharedAudioContext = new AudioCtx();
   }
-  if (sharedAudioContext.state === 'suspended') {
+  const ctxState = sharedAudioContext.state as string;
+  if (ctxState === 'suspended' || ctxState === 'interrupted') {
     sharedAudioContext.resume().catch(() => {});
   }
   return sharedAudioContext;
@@ -731,7 +736,8 @@ async function playAssetViaWebAudio(
   if (!ctx) {
     throw new Error('AudioContext unavailable');
   }
-  if (ctx.state === 'suspended') {
+  const ctxState = ctx.state as string;
+  if (ctxState === 'suspended' || ctxState === 'interrupted') {
     await ctx.resume();
   }
   const decoded = await ctx.decodeAudioData(bytes.slice(0));
@@ -878,11 +884,32 @@ export class AudiobookEngine {
   private neuralAbortController: AbortController | null = null;
   private generationId = 0;
   private consecutiveSystemFailures = 0;
+  private visibilityListener: (() => void) | null = null;
 
   constructor(callbacks: AudiobookCallbacks) {
     this.callbacks = callbacks;
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
       window.speechSynthesis.getVoices();
+    }
+  }
+
+  private ensureBackgroundListeners(): void {
+    if (typeof document === 'undefined' || this.visibilityListener) return;
+    this.visibilityListener = () => {
+      if (!this.isPlaying) return;
+      resumeBackgroundKeepAliveIfActive();
+      getOrCreateAudioContext();
+      if (document.visibilityState === 'visible') {
+        this.acquireWakeLock();
+      }
+    };
+    document.addEventListener('visibilitychange', this.visibilityListener);
+  }
+
+  private detachBackgroundListeners(): void {
+    if (typeof document !== 'undefined' && this.visibilityListener) {
+      document.removeEventListener('visibilitychange', this.visibilityListener);
+      this.visibilityListener = null;
     }
   }
 
@@ -913,7 +940,7 @@ export class AudiobookEngine {
 
   public setQueue(sentences: string[], speechLang: string, startIndex = 0): void {
     const wasPlaying = this.isPlaying;
-    this.stopInternal(false);
+    this.stopInternal(false, wasPlaying);
     this.sentences = sentences;
     this.speechLang = speechLang;
     this.currentIndex = Math.max(0, Math.min(startIndex, Math.max(0, sentences.length - 1)));
@@ -1018,6 +1045,8 @@ export class AudiobookEngine {
     if (this.sentences.length === 0) return;
 
     unlockAudioPlayback();
+    setBackgroundAudioKeepAlive('narration', true);
+    this.ensureBackgroundListeners();
     if (!this.reusableAudio) {
       this.reusableAudio = sharedUnlockedAudio || new Audio();
       applyPreservesPitch(this.reusableAudio);
@@ -1095,7 +1124,9 @@ export class AudiobookEngine {
   }
 
   public destroy(): void {
+    this.detachBackgroundListeners();
     this.stopInternal(false);
+    setBackgroundAudioKeepAlive('narration', false);
   }
 
   private cleanupActivePlayback(): void {
@@ -1128,11 +1159,14 @@ export class AudiobookEngine {
     }
   }
 
-  private stopInternal(notifyPlayState: boolean): void {
+  private stopInternal(notifyPlayState: boolean, keepAliveDuringTransition = false): void {
     this.generationId++;
     this.isPlaying = false;
     this.clearTimers();
     this.releaseWakeLock();
+    if (!keepAliveDuringTransition) {
+      setBackgroundAudioKeepAlive('narration', false);
+    }
     this.cleanupActivePlayback();
     this.callbacks.onWordChange(-1);
     if (notifyPlayState) {
@@ -1191,8 +1225,11 @@ export class AudiobookEngine {
       this.clearTimers();
       this.releaseWakeLock();
       this.callbacks.onWordChange(-1);
-      this.callbacks.onPlayStateChange(false);
       this.callbacks.onChapterComplete();
+      if (!this.isPlaying) {
+        setBackgroundAudioKeepAlive('narration', false);
+        this.callbacks.onPlayStateChange(false);
+      }
       return;
     }
 
