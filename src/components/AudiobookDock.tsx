@@ -1,8 +1,12 @@
-import React, { useMemo } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  BookOpen,
+  Check,
   ChevronDown,
   Clock,
+  CloudRain,
   Download,
+  Flame,
   Languages,
   Loader2,
   Mic,
@@ -15,6 +19,7 @@ import {
   Square,
   Volume2,
   VolumeX,
+  X,
 } from 'lucide-react';
 import { findWorldLanguage } from '../data/languages';
 import {
@@ -22,6 +27,7 @@ import {
   type BrowserVoiceInfo,
 } from '../services/audiobookEngine';
 import type {
+  AmbientSoundSettings,
   DockModuleConfig,
   SleepTimerOption,
   VoiceMode,
@@ -121,6 +127,7 @@ interface AudiobookDockProps {
   sleepRemainingSeconds: number | null;
   downloadingAudioPct: number | null;
   dockModules: DockModuleConfig;
+  ambientSettings: AmbientSoundSettings;
   disabled: boolean;
   onTogglePlay: () => void;
   onStop: () => void;
@@ -134,6 +141,7 @@ interface AudiobookDockProps {
   onChangeVoiceMode: (mode: VoiceMode) => void;
   onChangeVoiceURI: (uri: string) => void;
   onChangeSleepOption: (option: SleepTimerOption) => void;
+  onChangeAmbientSettings: (next: AmbientSoundSettings) => void;
   onDownloadAudio: () => void;
   onOpenVoiceTranslator: () => void;
   onOpenVoiceStudio: () => void;
@@ -167,6 +175,7 @@ export const AudiobookDock: React.FC<AudiobookDockProps> = ({
   sleepRemainingSeconds,
   downloadingAudioPct,
   dockModules,
+  ambientSettings,
   disabled,
   onTogglePlay,
   onStop,
@@ -180,11 +189,39 @@ export const AudiobookDock: React.FC<AudiobookDockProps> = ({
   onChangeVoiceMode,
   onChangeVoiceURI,
   onChangeSleepOption,
+  onChangeAmbientSettings,
   onDownloadAudio,
   onOpenVoiceTranslator,
   onOpenVoiceStudio,
   onOpenCustomize,
 }) => {
+  const [ambientOpen, setAmbientOpen] = useState(false);
+  const ambientPopoverRef = useRef<HTMLDivElement | null>(null);
+  const ambientTriggerRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    if (!ambientOpen) return;
+    const handlePointerDown = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (
+        ambientPopoverRef.current?.contains(target) ||
+        ambientTriggerRef.current?.contains(target)
+      ) {
+        return;
+      }
+      setAmbientOpen(false);
+    };
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setAmbientOpen(false);
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    window.addEventListener('keydown', handleKey);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      window.removeEventListener('keydown', handleKey);
+    };
+  }, [ambientOpen]);
+
   const activePersona = personas.find((p) => p.id === personaId) || personas[0];
   const totalSentences = sentences.length;
   const maxVal = Math.max(0, totalSentences - 1);
@@ -214,11 +251,43 @@ export const AudiobookDock: React.FC<AudiobookDockProps> = ({
 
   const showSlidersRow =
     dockModules.showSpeed || dockModules.showPitch || dockModules.showVolume;
+  const showAmbientBtn = dockModules.showAmbientMixer !== false;
   const showUtilityRow =
-    dockModules.showSleepTimer || dockModules.showVoiceTranslator;
+    dockModules.showSleepTimer || dockModules.showVoiceTranslator || showAmbientBtn;
+
+  const hasAmbientLevels =
+    ambientSettings.rain > 0.01 ||
+    ambientSettings.library > 0.01 ||
+    ambientSettings.fireplace > 0.01;
+  const isAmbientAudible =
+    ambientSettings.enabled &&
+    hasAmbientLevels &&
+    (!ambientSettings.onlyDuringNarration || isPlaying);
+
+  const activeAmbientNames = [
+    ambientSettings.rain > 0.01 ? 'Rain' : null,
+    ambientSettings.library > 0.01 ? 'Library' : null,
+    ambientSettings.fireplace > 0.01 ? 'Hearth' : null,
+  ].filter(Boolean) as string[];
+
+  const updateAmbientChannel = (key: 'rain' | 'library' | 'fireplace', nextVal: number) => {
+    const clamped = Math.max(0, Math.min(1, Number(nextVal.toFixed(2))));
+    const updated: AmbientSoundSettings = {
+      ...ambientSettings,
+      [key]: clamped,
+      enabled:
+        clamped > 0.01
+          ? true
+          : ambientSettings.enabled &&
+            ((key !== 'rain' && ambientSettings.rain > 0.01) ||
+              (key !== 'library' && ambientSettings.library > 0.01) ||
+              (key !== 'fireplace' && ambientSettings.fireplace > 0.01)),
+    };
+    onChangeAmbientSettings(updated);
+  };
 
   return (
-    <footer className="shrink-0 w-full bg-[#FBF9F5] dark:bg-[#1B1815] border-t border-[#D6CEBE] dark:border-[#3A342E] px-3 sm:px-5 py-2 space-y-1.5 z-30">
+    <footer className="relative shrink-0 w-full bg-[#FBF9F5] dark:bg-[#1B1815] border-t border-[#D6CEBE] dark:border-[#3A342E] px-3 sm:px-5 py-2 space-y-1.5 z-30">
       {/* Row 1: Elapsed + Title + Segmented Scrubber + Remaining / Total · % */}
       {dockModules.showTimeline && (
         <div className="w-full max-w-[1160px] mx-auto flex items-center gap-2 sm:gap-3 text-[11px] text-[#57534E] dark:text-[#B8B0A4]">
@@ -514,6 +583,37 @@ export const AudiobookDock: React.FC<AudiobookDockProps> = ({
           </button>
         )}
 
+        {showAmbientBtn && (
+          <button
+            ref={ambientTriggerRef}
+            type="button"
+            aria-expanded={ambientOpen}
+            aria-haspopup="dialog"
+            onClick={() => setAmbientOpen((v) => !v)}
+            title="Ambient sound mixer for rain, library murmur, and fireplace crackle"
+            className={`h-[26px] px-2.5 rounded border text-[11px] font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+              ambientOpen || ambientSettings.enabled
+                ? 'border-[#9A3412] bg-[#9A3412]/10 text-[#9A3412] dark:text-[#FDBA74]'
+                : 'border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2622] text-[#1C1917] dark:text-[#F5F2EB]'
+            }`}
+          >
+            <CloudRain className="w-3 h-3 text-[#9A3412] dark:text-[#EA580C]" />
+            <span>
+              {ambientSettings.enabled && activeAmbientNames.length > 0
+                ? `Ambient · ${activeAmbientNames.join(' + ')}`
+                : 'Ambient'}
+            </span>
+            {ambientSettings.enabled && (
+              <span
+                aria-hidden="true"
+                className={`w-1.5 h-1.5 rounded-full ${
+                  isAmbientAudible ? 'bg-[#15803D] dark:bg-[#22C55E]' : 'bg-[#B45309] dark:bg-[#EA580C]'
+                }`}
+              />
+            )}
+          </button>
+        )}
+
         {showUtilityRow && (
           <span aria-hidden="true" className="text-[#D6CEBE] dark:text-[#3A342E]">
             ·
@@ -530,6 +630,204 @@ export const AudiobookDock: React.FC<AudiobookDockProps> = ({
           Add / Remove
         </button>
       </div>
+
+      {/* Ambient Sound Mixer Popover */}
+      {ambientOpen && (
+        <div
+          ref={ambientPopoverRef}
+          role="dialog"
+          aria-label="Ambient sound mixer"
+          className="absolute bottom-full left-1/2 -translate-x-1/2 mb-2.5 w-[320px] sm:w-[364px] max-w-[calc(100vw-24px)] rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#1B1815] shadow-2xl p-3.5 space-y-3 z-50 text-xs"
+        >
+          <div className="flex items-start justify-between gap-2 pb-2 border-b border-[#E5DEC9] dark:border-[#2E2924]">
+            <div className="min-w-0">
+              <div className="font-serif text-sm font-semibold text-[#1C1917] dark:text-[#F5F2EB]">
+                Ambient Sound Mixer
+              </div>
+              <div className="text-[11px] text-[#57534E] dark:text-[#B8B0A4] mt-0.5">
+                {!ambientSettings.enabled
+                  ? 'Off · Turn on to layer background soundscapes'
+                  : !hasAmbientLevels
+                    ? 'Raise any channel below to blend soundscape'
+                    : ambientSettings.onlyDuringNarration && !isPlaying
+                      ? 'Ready · Fades in automatically during narration'
+                      : ambientSettings.onlyDuringNarration
+                        ? 'Playing alongside narration'
+                        : 'Playing continuously'}
+              </div>
+            </div>
+
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() =>
+                  onChangeAmbientSettings({
+                    ...ambientSettings,
+                    enabled: !ambientSettings.enabled,
+                  })
+                }
+                className={`h-[26px] px-2.5 rounded text-[11px] font-semibold cursor-pointer transition-colors ${
+                  ambientSettings.enabled
+                    ? 'bg-[#9A3412] text-[#FBF9F5]'
+                    : 'border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#201D1A] text-[#57534E] dark:text-[#B8B0A4]'
+                }`}
+              >
+                {ambientSettings.enabled ? 'On' : 'Off'}
+              </button>
+              <button
+                type="button"
+                aria-label="Close ambient sound mixer"
+                onClick={() => setAmbientOpen(false)}
+                className="h-[26px] w-[26px] rounded flex items-center justify-center text-[#57534E] dark:text-[#B8B0A4] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2622] cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+
+          <div className="space-y-2.5">
+            {(
+              [
+                {
+                  id: 'rain',
+                  label: 'Rain',
+                  hint: 'Soft rainfall on glass',
+                  defaultVal: 0.4,
+                  icon: <CloudRain className="w-3.5 h-3.5 text-[#9A3412] dark:text-[#EA580C]" />,
+                },
+                {
+                  id: 'library',
+                  label: 'Library Murmur',
+                  hint: 'Quiet reading room & page rustle',
+                  defaultVal: 0.25,
+                  icon: <BookOpen className="w-3.5 h-3.5 text-[#9A3412] dark:text-[#EA580C]" />,
+                },
+                {
+                  id: 'fireplace',
+                  label: 'Fireplace Crackle',
+                  hint: 'Warm hearth embers',
+                  defaultVal: 0.35,
+                  icon: <Flame className="w-3.5 h-3.5 text-[#9A3412] dark:text-[#EA580C]" />,
+                },
+              ] as const
+            ).map((ch) => {
+              const val = ambientSettings[ch.id];
+              const pct = Math.round(val * 100);
+              return (
+                <div key={ch.id} className="space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <button
+                      type="button"
+                      onClick={() => updateAmbientChannel(ch.id, val > 0.01 ? 0 : ch.defaultVal)}
+                      className="flex items-center gap-2 min-w-0 text-left cursor-pointer group"
+                    >
+                      <span className="w-6 h-6 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#201D1A] flex items-center justify-center shrink-0">
+                        {ch.icon}
+                      </span>
+                      <span className="min-w-0">
+                        <span className="block text-xs font-medium text-[#1C1917] dark:text-[#F5F2EB] group-hover:text-[#9A3412] dark:group-hover:text-[#EA580C]">
+                          {ch.label}
+                        </span>
+                        <span className="block text-[10px] text-[#78716C] dark:text-[#A8A095]">
+                          {ch.hint}
+                        </span>
+                      </span>
+                    </button>
+
+                    <div className="flex items-center gap-2 shrink-0">
+                      <AmberSlider
+                        min={0}
+                        max={1}
+                        step={0.05}
+                        value={val}
+                        ariaLabel={`${ch.label} volume`}
+                        widthClass="w-24 sm:w-28"
+                        onChange={(v) => updateAmbientChannel(ch.id, v)}
+                      />
+                      <span className="text-[11px] font-mono tabular-nums text-[#1C1917] dark:text-[#F5F2EB] w-9 text-right">
+                        {pct}%
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          <div className="pt-2 border-t border-[#E5DEC9] dark:border-[#2E2924] space-y-2">
+            <button
+              type="button"
+              role="checkbox"
+              aria-checked={ambientSettings.onlyDuringNarration}
+              onClick={() =>
+                onChangeAmbientSettings({
+                  ...ambientSettings,
+                  onlyDuringNarration: !ambientSettings.onlyDuringNarration,
+                })
+              }
+              className="w-full h-[30px] px-2 rounded hover:bg-[#F3EFE6] dark:hover:bg-[#201D1A] flex items-center justify-between text-left cursor-pointer"
+            >
+              <span className="text-[11px] font-medium text-[#1C1917] dark:text-[#F5F2EB]">
+                Play only during narration
+              </span>
+              <span
+                className={`w-4 h-4 rounded-xs border flex items-center justify-center ${
+                  ambientSettings.onlyDuringNarration
+                    ? 'border-[#9A3412] bg-[#9A3412] text-[#FBF9F5]'
+                    : 'border-[#D6CEBE] dark:border-[#3A342E]'
+                }`}
+              >
+                {ambientSettings.onlyDuringNarration && <Check className="w-3 h-3" />}
+              </span>
+            </button>
+
+            <div className="grid grid-cols-3 gap-1.5">
+              <button
+                type="button"
+                onClick={() =>
+                  onChangeAmbientSettings({
+                    ...ambientSettings,
+                    enabled: true,
+                    rain: 0.45,
+                    library: 0.25,
+                    fireplace: 0,
+                  })
+                }
+                className="h-[28px] px-2 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#201D1A] hover:bg-[#EBE6DF] dark:hover:bg-[#2A2622] text-[11px] font-medium text-[#1C1917] dark:text-[#F5F2EB] cursor-pointer"
+              >
+                Rainy Study
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  onChangeAmbientSettings({
+                    ...ambientSettings,
+                    enabled: true,
+                    rain: 0.15,
+                    library: 0,
+                    fireplace: 0.5,
+                  })
+                }
+                className="h-[28px] px-2 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#201D1A] hover:bg-[#EBE6DF] dark:hover:bg-[#2A2622] text-[11px] font-medium text-[#1C1917] dark:text-[#F5F2EB] cursor-pointer"
+              >
+                Cozy Hearth
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  onChangeAmbientSettings({
+                    ...ambientSettings,
+                    enabled: false,
+                  })
+                }
+                className="h-[28px] px-2 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] hover:bg-[#F3EFE6] dark:hover:bg-[#201D1A] text-[11px] font-medium text-[#57534E] dark:text-[#B8B0A4] cursor-pointer"
+              >
+                Mute All
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </footer>
   );
 };

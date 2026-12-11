@@ -17,6 +17,10 @@ import { VoiceTranslatorModal } from './components/VoiceTranslatorModal';
 import { WordPopover } from './components/WordPopover';
 import { WorldBooksView, type WorldBookActionMode } from './components/WorldBooksView';
 import { findWorldLanguage } from './data/languages';
+import {
+  ambientSoundEngine,
+  DEFAULT_AMBIENT_SETTINGS,
+} from './services/ambientSoundEngine';
 import { downloadChapterAudioMp3 } from './services/audioDownloader';
 import {
   AudiobookEngine,
@@ -73,6 +77,7 @@ import {
   type ScanCopyPayload,
 } from './services/worldBooks';
 import type {
+  AmbientSoundSettings,
   AppTab,
   BookmarkRecord,
   BookRecord,
@@ -117,7 +122,9 @@ export default function App() {
 
   // Full Audio Dock controls
   const [rate, setRate] = useState<number>(0.9);
-  const [pitch, setPitch] = useState<number>(1.0);
+  const [pitch, setPitch] = useState<number>(
+    () => activePersonas.find((p) => p.id === 'meera')?.defaultPitch ?? 1.02
+  );
   const [volume, setVolume] = useState<number>(1.0);
   const [personaId, setPersonaId] = useState<string>(
     () => activePersonas.find((p) => p.id === 'meera')?.id || activePersonas[0]?.id || 'meera'
@@ -134,6 +141,33 @@ export default function App() {
   const [voiceStudioOpen, setVoiceStudioOpen] = useState<boolean>(false);
   const [voiceTranslatorOpen, setVoiceTranslatorOpen] = useState<boolean>(false);
   const [customizeOpen, setCustomizeOpen] = useState<boolean>(false);
+  const [ambientSettings, setAmbientSettings] = useState<AmbientSoundSettings>(() => {
+    if (typeof window === 'undefined') return { ...DEFAULT_AMBIENT_SETTINGS };
+    try {
+      const raw = window.localStorage.getItem('bhashabook_ambient_v1');
+      if (!raw) return { ...DEFAULT_AMBIENT_SETTINGS };
+      const parsed = JSON.parse(raw) as Partial<AmbientSoundSettings>;
+      return {
+        enabled: Boolean(parsed.enabled),
+        onlyDuringNarration:
+          typeof parsed.onlyDuringNarration === 'boolean'
+            ? parsed.onlyDuringNarration
+            : DEFAULT_AMBIENT_SETTINGS.onlyDuringNarration,
+        rain:
+          typeof parsed.rain === 'number' ? parsed.rain : DEFAULT_AMBIENT_SETTINGS.rain,
+        library:
+          typeof parsed.library === 'number'
+            ? parsed.library
+            : DEFAULT_AMBIENT_SETTINGS.library,
+        fireplace:
+          typeof parsed.fireplace === 'number'
+            ? parsed.fireplace
+            : DEFAULT_AMBIENT_SETTINGS.fireplace,
+      };
+    } catch {
+      return { ...DEFAULT_AMBIENT_SETTINGS };
+    }
+  });
 
   const [progressMap, setProgressMap] = useState<Record<string, ReadingProgress>>({});
   const [bookmarks, setBookmarks] = useState<BookmarkRecord[]>([]);
@@ -348,8 +382,18 @@ export default function App() {
       mounted = false;
       fullBookAbortRef.current?.abort();
       engineRef.current?.destroy();
+      ambientSoundEngine.dispose();
     };
   }, [showNotice]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('bhashabook_ambient_v1', JSON.stringify(ambientSettings));
+    } catch {
+      // ignore storage quota errors
+    }
+    ambientSoundEngine.sync(ambientSettings, isPlaying);
+  }, [ambientSettings, isPlaying]);
 
   useEffect(() => {
     if (isTranslatedAudio) return;
@@ -425,13 +469,16 @@ export default function App() {
       category: StudioVoiceCategory;
       tone: StudioTone;
       autoTone: boolean;
+      paceOverride?: number;
     }) => {
       const nextPitch =
         typeof payload.persona.defaultPitch === 'number' ? payload.persona.defaultPitch : pitch;
       const nextVol =
         typeof payload.persona.defaultVolume === 'number' ? payload.persona.defaultVolume : volume;
       const nextRate =
-        payload.category === 'teacher' && studioCategory !== 'teacher'
+        typeof payload.paceOverride === 'number'
+          ? payload.paceOverride
+          : payload.category === 'teacher' && studioCategory !== 'teacher'
           ? 0.9
           : payload.category !== 'teacher' && studioCategory === 'teacher' && rate === 0.9
           ? 1.0
@@ -1679,9 +1726,11 @@ export default function App() {
         sleepRemainingSeconds={sleepRemainingSeconds}
         downloadingAudioPct={downloadingAudioPct}
         dockModules={customState.dockModules}
+        ambientSettings={ambientSettings}
         disabled={activeSentences.length === 0}
         onTogglePlay={() => {
           unlockAudioPlayback();
+          ambientSoundEngine.unlock();
           if (isPlaying) cancelContinuationRef.current?.();
           engineRef.current?.togglePlay();
         }}
@@ -1704,13 +1753,30 @@ export default function App() {
         onChangeRate={setRate}
         onChangePitch={setPitch}
         onChangeVolume={setVolume}
-        onChangePersona={setPersonaId}
+        onChangePersona={(nextId) => {
+          setPersonaId(nextId);
+          const chosen = activePersonas.find((p) => p.id === nextId);
+          if (chosen) {
+            if (typeof chosen.defaultPitch === 'number') setPitch(chosen.defaultPitch);
+            if (typeof chosen.defaultVolume === 'number') setVolume(chosen.defaultVolume);
+            if (chosen.studioCategory) {
+              setStudioCategory(chosen.studioCategory);
+              if (chosen.studioCategory === 'teacher') setStudioTone('teacher');
+              else if (chosen.studioCategory === 'narrator') setStudioTone('calm');
+              else setStudioTone('balanced');
+            }
+          }
+        }}
         onChangeVoiceMode={(m) => {
           setVoiceMode(m);
           setSelectedVoiceURI('');
         }}
         onChangeVoiceURI={setSelectedVoiceURI}
         onChangeSleepOption={handleChangeSleepOption}
+        onChangeAmbientSettings={(next) => {
+          ambientSoundEngine.unlock();
+          setAmbientSettings(next);
+        }}
         onDownloadAudio={handleDownloadAudio}
         onOpenVoiceTranslator={() => {
           unlockAudioPlayback();

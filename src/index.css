@@ -105,6 +105,107 @@ body,
   padding: 0 2px;
 }
 
+.bb-chapter-stage {
+  overflow-x: hidden;
+}
+
+.bb-page-stage {
+  perspective: 1600px;
+  overflow-x: clip;
+}
+
+@keyframes bbChapterSlideNext {
+  0% {
+    opacity: 0.08;
+    transform: translate3d(34px, 0, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes bbChapterSlidePrev {
+  0% {
+    opacity: 0.08;
+    transform: translate3d(-34px, 0, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.bb-chapter-slide-next {
+  will-change: transform, opacity;
+  animation: bbChapterSlideNext 320ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.bb-chapter-slide-prev {
+  will-change: transform, opacity;
+  animation: bbChapterSlidePrev 320ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+@keyframes bbPageTurnNext {
+  0% {
+    opacity: 0.25;
+    transform: perspective(1600px) rotateY(7deg) translate3d(30px, 0, 0) scale(0.988);
+    box-shadow: -14px 10px 28px rgba(28, 25, 23, 0.14);
+  }
+  50% {
+    opacity: 0.94;
+    transform: perspective(1600px) rotateY(1.5deg) translate3d(5px, 0, 0) scale(0.997);
+  }
+  100% {
+    opacity: 1;
+    transform: perspective(1600px) rotateY(0deg) translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes bbPageTurnPrev {
+  0% {
+    opacity: 0.25;
+    transform: perspective(1600px) rotateY(-7deg) translate3d(-30px, 0, 0) scale(0.988);
+    box-shadow: 14px 10px 28px rgba(28, 25, 23, 0.14);
+  }
+  50% {
+    opacity: 0.94;
+    transform: perspective(1600px) rotateY(-1.5deg) translate3d(-5px, 0, 0) scale(0.997);
+  }
+  100% {
+    opacity: 1;
+    transform: perspective(1600px) rotateY(0deg) translate3d(0, 0, 0) scale(1);
+  }
+}
+
+.bb-page-turn-next {
+  transform-origin: left center;
+  will-change: transform, opacity;
+  animation: bbPageTurnNext 360ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.bb-page-turn-prev {
+  transform-origin: right center;
+  will-change: transform, opacity;
+  animation: bbPageTurnPrev 360ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+@keyframes bbTabFade {
+  0% {
+    opacity: 0.08;
+    transform: translate3d(0, 8px, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.bb-tab-fade {
+  will-change: transform, opacity;
+  animation: bbTabFade 220ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

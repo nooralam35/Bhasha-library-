@@ -5,7 +5,7 @@ import type { StudioTone, StudioVoiceCategory, VoiceMode, VoicePersona } from '.
 export const VOICE_PERSONAS: VoicePersona[] = DEFAULT_VOICE_PERSONAS;
 
 export const TEACHER_VOICE_STYLE_INSTRUCTION =
-  'Speak in a warm, engaging tone, like a patient teacher explaining to children. Maintain a pace of 0.9x. Pause briefly at commas, and take a longer, natural breath at each period to make the reading feel human and expressive.';
+  'Speak in a warm, natural, conversational tone, like a patient teacher explaining clearly to a learner—never robotic, rushed, or monotone. Maintain a gentle 0.9x pace with natural pitch modulation, brief breath pauses at commas, reflective beats at colons and semicolons, and a relaxed breath at each period.';
 
 const TEACHER_DEFAULT_PERSONA: VoicePersona =
   DEFAULT_VOICE_PERSONAS.find((p) => p.id === 'meera') || DEFAULT_VOICE_PERSONAS[0];
@@ -187,12 +187,12 @@ export function prepareTextForTts(rawText: string, ttsLang: string): string {
   out = out
     .replace(/॥/g, '।')
     .replace(/([।.?!,;:])([^\s"'”’)\]])/g, '$1 $2')
-    .replace(/\s*[—–]+\s*/g, ', ')
-    .replace(/\(([^)]+)\)/g, ', $1, ')
-    .replace(/\.{2,}/g, ', ')
+    .replace(/\s*[—–]+\s*/g, '; ')
+    .replace(/\(([^)]+)\)/g, '; $1; ')
+    .replace(/\.{2,}/g, '; ')
     .replace(/[“”„‟]/g, '"')
     .replace(/[‘’‚]/g, "'")
-    .replace(/\s+,/g, ',')
+    .replace(/\s+([,;:])/g, '$1')
     .replace(/\s+/g, ' ')
     .trim();
 
@@ -346,54 +346,55 @@ function classifyClauseProsody(
   const endsComma = /[,\u060C]["'”’)\]]*$/.test(t);
   const hasEmphasis = /"[^"]+"|'[^']+'/.test(t);
 
-  // Subtle organic teacher rise-and-fall across sequential clauses
-  const waveCycle = [0.22, -0.1, 0.34, 0.05][clauseIdx % 4];
-  const speechWave = [0.03, -0.015, 0.045, 0.01][clauseIdx % 4];
+  // 5-step organic conversational rise-and-fall so sequential clauses never sound repetitive
+  const waveCycle = [0.24, -0.08, 0.36, 0.08, -0.14][clauseIdx % 5];
+  const speechWave = [0.032, -0.012, 0.048, 0.012, -0.018][clauseIdx % 5];
 
   let contour: ProsodyContour = 'statement';
-  let pauseAfterMs = expressive ? 540 : 340;
+  let pauseAfterMs = expressive ? 600 : 360;
   let pitchOffsetSemitones = expressive ? waveCycle : 0;
   let speechPitchDelta = expressive ? speechWave : 0;
   let rateFactor = 1.0;
 
   if (endsQuestion) {
     contour = 'question';
-    pauseAfterMs = expressive ? 620 : 420;
-    pitchOffsetSemitones = expressive ? 0.72 : 0.45;
-    speechPitchDelta = expressive ? 0.095 : 0.06;
-    rateFactor = expressive ? 0.96 : 0.99;
+    pauseAfterMs = expressive ? 680 : 440;
+    pitchOffsetSemitones = expressive ? 0.82 : 0.48;
+    speechPitchDelta = expressive ? 0.105 : 0.065;
+    rateFactor = expressive ? 0.95 : 0.99;
   } else if (endsExclamation) {
     contour = 'exclamation';
-    pauseAfterMs = expressive ? 580 : 380;
-    pitchOffsetSemitones = expressive ? 0.58 : 0.35;
-    speechPitchDelta = expressive ? 0.075 : 0.05;
+    pauseAfterMs = expressive ? 600 : 400;
+    pitchOffsetSemitones = expressive ? 0.64 : 0.38;
+    speechPitchDelta = expressive ? 0.082 : 0.052;
     rateFactor = expressive ? 0.97 : 1.0;
   } else if (endsPeriod) {
-    // Longer, natural human breath at each period
+    // Relaxed human breath at periods with subtle final-clause deceleration
     contour = 'statement';
-    pauseAfterMs = expressive ? 560 : 360;
-    pitchOffsetSemitones = expressive ? waveCycle - 0.16 : 0;
-    speechPitchDelta = expressive ? speechWave - 0.02 : 0;
-    rateFactor = expressive ? 0.97 : 1.0;
+    pauseAfterMs = expressive ? 620 : 380;
+    pitchOffsetSemitones = expressive ? waveCycle - 0.14 : 0;
+    speechPitchDelta = expressive ? speechWave - 0.018 : 0;
+    rateFactor = expressive ? 0.975 : 1.0;
   } else if (endsMajorBreak) {
+    // Reflective explanatory beat at colons / semicolons / asides
     contour = 'clause';
-    pauseAfterMs = expressive ? 310 : 210;
-    pitchOffsetSemitones = expressive ? 0.25 + waveCycle * 0.5 : 0.1;
-    speechPitchDelta = expressive ? 0.035 : 0.015;
-    rateFactor = expressive ? 0.985 : 1.0;
+    pauseAfterMs = expressive ? 360 : 220;
+    pitchOffsetSemitones = expressive ? 0.28 + waveCycle * 0.5 : 0.12;
+    speechPitchDelta = expressive ? 0.038 : 0.016;
+    rateFactor = expressive ? 0.98 : 1.0;
   } else if (endsComma) {
-    // Brief pause at commas
+    // Brief natural breath pause at commas with expectant upward cue
     contour = 'clause';
-    pauseAfterMs = expressive ? 200 : 140;
-    pitchOffsetSemitones = expressive ? 0.2 + waveCycle * 0.5 : 0.08;
-    speechPitchDelta = expressive ? 0.03 : 0.01;
+    pauseAfterMs = expressive ? 240 : 150;
+    pitchOffsetSemitones = expressive ? 0.24 + waveCycle * 0.5 : 0.1;
+    speechPitchDelta = expressive ? 0.034 : 0.014;
     rateFactor = expressive ? 0.99 : 1.0;
   }
 
   if (hasEmphasis) {
     contour = endsQuestion ? 'question' : endsExclamation ? 'exclamation' : 'emphasis';
-    pitchOffsetSemitones += expressive ? 0.32 : 0.15;
-    speechPitchDelta += expressive ? 0.04 : 0.02;
+    pitchOffsetSemitones += expressive ? 0.34 : 0.16;
+    speechPitchDelta += expressive ? 0.045 : 0.022;
     rateFactor = Math.min(rateFactor, expressive ? 0.95 : 0.98);
   }
 
@@ -713,6 +714,7 @@ interface WebAudioProsodyOptions {
   pitchCents?: number;
   contour?: ProsodyContour;
   dynamicPitchContour?: boolean;
+  clauseIndex?: number;
   onTrackGain?: (gain: GainNode | null) => void;
 }
 
@@ -748,22 +750,37 @@ async function playAssetViaWebAudio(
     if (useContour) {
       const t0 = ctx.currentTime;
       const dur = decoded.duration / Math.max(0.5, rate);
-      const midOffset = contour === 'emphasis' ? 62 : 34;
-      const endOffset =
-        contour === 'question'
-          ? 92
-          : contour === 'exclamation'
-          ? 60
+      const idxVariant = [0, 14, -10, 8][(prosody?.clauseIndex ?? 0) % 4];
+      const onsetOffset = 16 + Math.round(idxVariant * 0.5);
+      const earlyPeak =
+        (contour === 'emphasis' ? 68 : contour === 'question' ? 42 : 44) + idxVariant;
+      const midMod =
+        contour === 'emphasis'
+          ? 38
+          : contour === 'question'
+          ? 64
           : contour === 'clause'
           ? 24
-          : contour === 'emphasis'
+          : 12;
+      const endOffset =
+        contour === 'question'
+          ? 110
+          : contour === 'exclamation'
+          ? 68
+          : contour === 'clause'
           ? 32
-          : -30;
+          : contour === 'emphasis'
+          ? 28
+          : -38;
 
-      source.detune.setValueAtTime(baseCents + 18, t0);
-      source.detune.linearRampToValueAtTime(baseCents + midOffset, t0 + dur * 0.42);
-      source.detune.linearRampToValueAtTime(baseCents + endOffset, t0 + Math.max(0.15, dur * 0.92));
-      avgCents = baseCents + (18 + midOffset + endOffset) / 3;
+      source.detune.setValueAtTime(baseCents + onsetOffset, t0);
+      source.detune.linearRampToValueAtTime(baseCents + earlyPeak, t0 + dur * 0.28);
+      source.detune.linearRampToValueAtTime(baseCents + midMod, t0 + dur * 0.66);
+      source.detune.linearRampToValueAtTime(
+        baseCents + endOffset,
+        t0 + Math.max(0.18, dur * 0.93)
+      );
+      avgCents = baseCents + (onsetOffset + earlyPeak + midMod + endOffset) / 4;
     } else if (baseCents !== 0) {
       source.detune.setValueAtTime(baseCents, ctx.currentTime);
     }
@@ -810,18 +827,18 @@ function getNaturalPauseMs(sentence: string, effectiveRate: number, expressive =
   const trimmed = sentence.trim();
   const basePause = /[?!\u061F]["'”’)\]]*$/.test(trimmed)
     ? expressive
-      ? 620
-      : 420
+      ? 680
+      : 440
     : /[।॥.]["'”’)\]]*$/.test(trimmed)
     ? expressive
-      ? 560
-      : 360
+      ? 620
+      : 380
     : /[;:\u061B]["'”’)\]]*$/.test(trimmed)
     ? expressive
-      ? 310
-      : 210
+      ? 360
+      : 220
     : expressive
-    ? 220
+    ? 240
     : 150;
   return Math.round(basePause / Math.max(0.75, Math.min(1.6, effectiveRate)));
 }
@@ -1202,7 +1219,8 @@ export class AudiobookEngine {
     activeGen: number,
     controller: AbortController,
     onWordFrac: (frac: number) => void,
-    segmentProsody?: ProsodySegment
+    segmentProsody?: ProsodySegment,
+    clauseIndex = 0
   ): Promise<void> {
     if (!this.isPlaying || activeGen !== this.generationId || controller.signal.aborted) {
       return;
@@ -1243,6 +1261,7 @@ export class AudiobookEngine {
             pitchCents,
             contour: segmentProsody?.contour || 'statement',
             dynamicPitchContour: asset.engine === 'fallback' && expressive,
+            clauseIndex,
             onTrackGain: (g) => {
               this.activeGainNode = g;
             },
@@ -1459,7 +1478,8 @@ export class AudiobookEngine {
           const target = wordTokens[Math.min(wordTokens.length - 1, chunkSliceStart + wOffset)];
           if (target) this.callbacks.onWordChange(target.tokenIdx);
         },
-        segment
+        segment,
+        cIdx
       );
 
       // Punctuation pause between clauses within a sentence
@@ -1827,6 +1847,7 @@ export async function speakPhraseOnce(
                 pitchCents,
                 contour: segment.contour,
                 dynamicPitchContour: asset.engine === 'fallback' && expressive,
+                clauseIndex: i,
               }
             );
             playedViaWebAudio = true;

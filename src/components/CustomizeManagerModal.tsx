@@ -46,6 +46,7 @@ const DOCK_CONTROL_LABELS: Array<{ key: keyof DockModuleConfig; label: string; d
   { key: 'showAudioDownload', label: 'Audio MP3 Download', desc: 'Download chapter narration as MP3' },
   { key: 'showSleepTimer', label: 'Sleep Timer', desc: 'Auto-pause after N minutes or chapter' },
   { key: 'showVoiceTranslator', label: 'Voice Translator Button', desc: 'Open all-language speech translator' },
+  { key: 'showAmbientMixer', label: 'Ambient Sound Mixer', desc: 'Layer rain, library murmur & fireplace crackle' },
 ];
 
 export const CustomizeManagerModal: React.FC<CustomizeManagerModalProps> = ({

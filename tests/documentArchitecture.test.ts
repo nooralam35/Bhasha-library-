@@ -23,6 +23,10 @@ import {
 } from '../src/services/searchRelevance';
 import { deduplicateAndRank } from '../src/services/worldBooks';
 import { buildPdfDocumentParams, resolvePdfJsAssetUrl } from '../src/services/pdfConfig';
+import {
+  splitProsodySegments,
+  TEACHER_VOICE_STYLE_INSTRUCTION,
+} from '../src/services/audiobookEngine';
 import type { BookRecord, WorldBookResult } from '../src/types';
 
 function encodeLatin1(str: string): Uint8Array {
@@ -462,6 +466,67 @@ test('resolvePdfJsAssetUrl and buildPdfDocumentParams resolve PDF.js assets clea
   assert.equal(params.iccUrl, '/pdfjs/iccs/');
   assert.equal(params.cMapPacked, true);
 });
+
+test('DEFAULT_VOICE_PERSONAS includes all 11 Natural Voice Studio voices with valid settings', async () => {
+  const { DEFAULT_VOICE_PERSONAS } = await import('../src/services/customizationStore');
+  const expectedIds = [
+    'antariksh',
+    'ashlesha',
+    'ruchir',
+    'tapan',
+    'chitra',
+    'ambar',
+    'swarit',
+    'aabhas',
+    'archis',
+    'pratyaksh',
+    'dipper',
+  ];
+
+  for (const id of expectedIds) {
+    const persona = DEFAULT_VOICE_PERSONAS.find((p) => p.id === id);
+    assert.ok(persona, `Missing voice persona: ${id}`);
+    assert.ok(persona.description && persona.description.length > 10);
+    assert.ok(typeof persona.defaultPitch === 'number' && persona.defaultPitch >= 0.7 && persona.defaultPitch <= 1.3);
+    assert.ok(persona.rateMultiplier >= 0.85 && persona.rateMultiplier <= 1.15);
+  }
+});
+
+test('splitProsodySegments and TEACHER_VOICE_STYLE_INSTRUCTION enforce patient-teacher conversational pauses and expressive modulation', () => {
+  assert.match(TEACHER_VOICE_STYLE_INSTRUCTION, /0\.9x/i);
+  assert.match(TEACHER_VOICE_STYLE_INSTRUCTION, /conversational/i);
+  assert.match(TEACHER_VOICE_STYLE_INSTRUCTION, /commas/i);
+
+  const segments = splitProsodySegments(
+    'Pause here briefly, what makes this idea work? Consider an aside—like a teacher; it explains "clear focus" cleanly.',
+    165,
+    'en',
+    { finePunctuation: true, expressive: true }
+  );
+
+  const commaSeg = segments.find((s) => s.text.endsWith(','));
+  const questionSeg = segments.find((s) => s.text.endsWith('?'));
+  const semicolonSeg = segments.find((s) => s.text.endsWith(';'));
+  const emphasisPeriodSeg = segments.find((s) => s.text.includes('"clear focus"') && s.text.endsWith('.'));
+
+  assert.ok(commaSeg, 'Expected comma clause segment');
+  assert.ok(questionSeg, 'Expected question clause segment');
+  assert.ok(semicolonSeg, 'Expected semicolon/em-dash clause segment');
+  assert.ok(emphasisPeriodSeg, 'Expected quoted-emphasis statement segment');
+
+  assert.equal(commaSeg.pauseAfterMs, 240);
+  assert.equal(semicolonSeg.pauseAfterMs, 360);
+  assert.equal(questionSeg.pauseAfterMs, 680);
+  assert.equal(emphasisPeriodSeg.pauseAfterMs, 620);
+
+  assert.ok(questionSeg.pauseAfterMs > semicolonSeg.pauseAfterMs);
+  assert.ok(semicolonSeg.pauseAfterMs > commaSeg.pauseAfterMs);
+  assert.equal(questionSeg.contour, 'question');
+  assert.ok(questionSeg.pitchOffsetSemitones > commaSeg.pitchOffsetSemitones);
+  assert.equal(emphasisPeriodSeg.contour, 'emphasis');
+  assert.ok(emphasisPeriodSeg.rateFactor < 1.0);
+});
+
 
 
 

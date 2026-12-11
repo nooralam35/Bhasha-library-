@@ -23,6 +23,7 @@ import type {
 
 type StudioFilterChip =
   | 'All'
+  | 'Hindi'
   | 'Urdu'
   | 'Arabic'
   | 'Teacher'
@@ -35,6 +36,7 @@ type StudioFilterChip =
 
 const FILTER_CHIPS: StudioFilterChip[] = [
   'All',
+  'Hindi',
   'Urdu',
   'Arabic',
   'Teacher',
@@ -66,7 +68,7 @@ function buildTestPhrase(persona: VoicePersona, activeLangCode: string): { text:
   const name = getPersonaDisplayName(persona);
   if (persona.preferredLangCode === 'ur') {
     return {
-      text: `السلام علیکم، میں ${name} ہوں۔ آج ہم اس کتاب کا مطالعہ واضح اور فطری آواز میں کریں گے۔`,
+      text: `السلام علیکم، میں ${name} ہوں۔ آج ہم اس کتاب کا مطالعہ واضح، سادہ اور فطری آواز میں کریں گے۔`,
       lang: 'ur',
     };
   }
@@ -76,15 +78,17 @@ function buildTestPhrase(persona: VoicePersona, activeLangCode: string): { text:
       lang: 'ar',
     };
   }
-  if (activeLangCode === 'hi') {
+  const isHindiStudioVoice = Boolean(persona.tags?.includes('Hindi'));
+  if (activeLangCode === 'hi' || (isHindiStudioVoice && (!activeLangCode || activeLangCode === 'en'))) {
+    const verbEnding = persona.gender === 'female' ? 'सुनाऊँगी' : 'सुनाऊँगा';
     return {
-      text: `नमस्ते, मैं ${name} हूँ। आज हम इस पुस्तक को स्वाभाविक और स्पष्ट आवाज़ में सुनेंगे।`,
+      text: `नमस्ते, मैं ${name} हूँ। मैं आपको यह किताब बिल्कुल सरल, शांत और स्वाभाविक अंदाज़ में समझाकर पढ़कर ${verbEnding}।`,
       lang: 'hi',
     };
   }
   const langMeta = findWorldLanguage(activeLangCode || 'en');
   return {
-    text: `Hello, I am ${name}. Let us listen to this book with clear phrasing and natural rhythm.`,
+    text: `Hello, I am ${name}. Let me read and explain this chapter clearly with a calm, natural human rhythm.`,
     lang: langMeta.code || 'en',
   };
 }
@@ -109,12 +113,14 @@ export interface NeuralVoiceStudioModalProps {
     category: StudioVoiceCategory;
     tone: StudioTone;
     autoTone: boolean;
+    paceOverride?: number;
   }) => void;
   onListenWithPersona: (payload: {
     persona: VoicePersona;
     category: StudioVoiceCategory;
     tone: StudioTone;
     autoTone: boolean;
+    paceOverride?: number;
   }) => void;
   onPauseMainPlayback: () => void;
   onOpenFullTextConverter: () => void;
@@ -145,6 +151,7 @@ export const NeuralVoiceStudioModal: React.FC<NeuralVoiceStudioModalProps> = ({
   const [draftCategory, setDraftCategory] = useState<StudioVoiceCategory>(studioCategory);
   const [draftTone, setDraftTone] = useState<StudioTone>(studioTone);
   const [draftAutoTone, setDraftAutoTone] = useState<boolean>(autoTone);
+  const [draftPaceOverride, setDraftPaceOverride] = useState<number | undefined>(undefined);
   const [activeFilter, setActiveFilter] = useState<StudioFilterChip>('All');
   const [testingPersonaId, setTestingPersonaId] = useState<string | null>(null);
 
@@ -163,6 +170,7 @@ export const NeuralVoiceStudioModal: React.FC<NeuralVoiceStudioModalProps> = ({
       setDraftCategory(studioCategory);
       setDraftTone(studioTone);
       setDraftAutoTone(autoTone);
+      setDraftPaceOverride(undefined);
       setConvTargetLang(targetLang || 'hi');
     } else {
       convAbortRef.current?.abort();
@@ -212,7 +220,8 @@ export const NeuralVoiceStudioModal: React.FC<NeuralVoiceStudioModalProps> = ({
     const previewPitch = persona.defaultPitch ?? Math.max(0.7, Math.min(1.4, 1 + persona.pitchOffset));
     const previewVol = persona.defaultVolume ?? 1.0;
 
-    await speakPhraseOnce(text, lang, rate, voiceMode, {
+    const effectivePreviewRate = draftPaceOverride ?? rate;
+    await speakPhraseOnce(text, lang, effectivePreviewRate, voiceMode, {
       pitch: previewPitch,
       volume: previewVol,
       persona,
@@ -232,6 +241,7 @@ export const NeuralVoiceStudioModal: React.FC<NeuralVoiceStudioModalProps> = ({
       category: draftCategory,
       tone: draftTone,
       autoTone: draftAutoTone,
+      paceOverride: draftPaceOverride,
     });
     onClose();
   };
@@ -244,6 +254,7 @@ export const NeuralVoiceStudioModal: React.FC<NeuralVoiceStudioModalProps> = ({
       category: draftCategory,
       tone: draftTone,
       autoTone: draftAutoTone,
+      paceOverride: draftPaceOverride,
     });
   };
 
@@ -420,6 +431,32 @@ export const NeuralVoiceStudioModal: React.FC<NeuralVoiceStudioModalProps> = ({
                 >
                   Auto-Tone: {draftAutoTone ? 'On' : 'Off'}
                 </button>
+              </div>
+
+              {/* Conversational Cadence & Pauses Profile */}
+              <div className="px-2.5 py-2 rounded-md border border-[#E5DEC9] dark:border-[#2E2924] bg-[#F3EFE6]/70 dark:bg-[#141210] flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                <span className="text-[#57534E] dark:text-[#B8B0A4]">
+                  {draftCategory === 'teacher' || draftTone === 'teacher'
+                    ? `Patient Teacher Cadence · ${(draftPaceOverride ?? rate).toFixed(1)}x pace · expressive pitch & breath pauses`
+                    : draftTone === 'calm' || draftCategory === 'narrator'
+                      ? `Calm Narrator Cadence · ${(draftPaceOverride ?? rate).toFixed(1)}x pace · gentle reflective pauses`
+                      : `Conversational Story Cadence · ${(draftPaceOverride ?? rate).toFixed(1)}x pace · lively emphasis`}
+                </span>
+                {(draftCategory !== 'teacher' ||
+                  draftTone !== 'teacher' ||
+                  Math.abs((draftPaceOverride ?? rate) - 0.9) > 0.02) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDraftCategory('teacher');
+                      setDraftTone('teacher');
+                      setDraftPaceOverride(0.9);
+                    }}
+                    className="h-[24px] px-2 rounded border border-[#9A3412]/40 bg-[#9A3412]/10 text-[#9A3412] dark:text-[#FDBA74] font-medium cursor-pointer hover:bg-[#9A3412]/15"
+                  >
+                    Patient Teacher (0.9x)
+                  </button>
+                )}
               </div>
 
               {/* Filter Chips Row */}

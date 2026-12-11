@@ -41,6 +41,15 @@ export interface DockModuleConfig {
   showAudioDownload: boolean;
   showSleepTimer: boolean;
   showVoiceTranslator: boolean;
+  showAmbientMixer: boolean;
+}
+
+export interface AmbientSoundSettings {
+  enabled: boolean;
+  onlyDuringNarration: boolean;
+  rain: number;
+  library: number;
+  fireplace: number;
 }
 
 export interface LanguageOption {

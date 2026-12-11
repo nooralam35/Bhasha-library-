@@ -1,5 +1,6 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowLeft,
   ArrowRight,
   Bookmark,
   BookOpen,
@@ -108,6 +109,25 @@ function resolveEffectiveOcrLang(
     return 'urd+eng';
   }
   return targetOcrLang || 'eng';
+}
+
+function restartDirectionalCssAnimation(
+  el: HTMLElement | null,
+  nextClass: string,
+  prevClass: string,
+  direction: 'next' | 'prev'
+) {
+  if (!el) return;
+  el.classList.remove(nextClass, prevClass);
+  void el.offsetWidth;
+  el.classList.add(direction === 'next' ? nextClass : prevClass);
+}
+
+function restartSingleCssAnimation(el: HTMLElement | null, animClass: string) {
+  if (!el) return;
+  el.classList.remove(animClass);
+  void el.offsetWidth;
+  el.classList.add(animClass);
 }
 
 export interface ReaderViewProps {
@@ -247,6 +267,27 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const moreToolsRef = useRef<HTMLDivElement | null>(null);
   const autoAdvanceAbortRef = useRef<AbortController | null>(null);
   const autoAdvanceActiveRef = useRef<boolean>(false);
+
+  // Page-turn & chapter-slide transition refs (compositor-only CSS animations)
+  const tabStageRef = useRef<HTMLDivElement | null>(null);
+  const origPdfStageRef = useRef<HTMLDivElement | null>(null);
+  const transPdfStageRef = useRef<HTMLDivElement | null>(null);
+  const origPaperRef = useRef<HTMLDivElement | null>(null);
+  const transPaperRef = useRef<HTMLDivElement | null>(null);
+  const origSelectableRef = useRef<HTMLDivElement | null>(null);
+  const transSelectableRef = useRef<HTMLDivElement | null>(null);
+  const touchSwipeStartRef = useRef<{ x: number; y: number; blocked: boolean } | null>(null);
+  const prevNavStateRef = useRef<{
+    bookId: string | undefined;
+    chapterIndex: number;
+    pdfPage: number;
+    subTab: ReaderSubTab;
+  }>({
+    bookId: book?.id,
+    chapterIndex,
+    pdfPage,
+    subTab,
+  });
 
   const cancelContinuation = useCallback(() => {
     autoAdvanceAbortRef.current?.abort();
@@ -1012,6 +1053,169 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       }
     },
     [book, onSyncBookTotalPages]
+  );
+
+  // Trigger smooth directional page-turn and chapter-slide animations synchronously before paint
+  useLayoutEffect(() => {
+    const prev = prevNavStateRef.current;
+    const currentBookId = book?.id;
+
+    if (prev.bookId !== currentBookId) {
+      prevNavStateRef.current = {
+        bookId: currentBookId,
+        chapterIndex,
+        pdfPage,
+        subTab,
+      };
+      return;
+    }
+
+    const chapterChanged = chapterIndex !== prev.chapterIndex;
+    const pageChanged = pdfPage !== prev.pdfPage;
+    const subTabChanged = subTab !== prev.subTab;
+
+    if (subTabChanged) {
+      restartSingleCssAnimation(tabStageRef.current, 'bb-tab-fade');
+    }
+
+    if (chapterChanged) {
+      const chapDir: 'next' | 'prev' = chapterIndex > prev.chapterIndex ? 'next' : 'prev';
+      restartDirectionalCssAnimation(
+        origPaperRef.current,
+        'bb-chapter-slide-next',
+        'bb-chapter-slide-prev',
+        chapDir
+      );
+      restartDirectionalCssAnimation(
+        transPaperRef.current,
+        'bb-chapter-slide-next',
+        'bb-chapter-slide-prev',
+        chapDir
+      );
+      restartDirectionalCssAnimation(
+        origSelectableRef.current,
+        'bb-chapter-slide-next',
+        'bb-chapter-slide-prev',
+        chapDir
+      );
+      restartDirectionalCssAnimation(
+        transSelectableRef.current,
+        'bb-chapter-slide-next',
+        'bb-chapter-slide-prev',
+        chapDir
+      );
+      if (book?.rawPdfBlob) {
+        restartDirectionalCssAnimation(
+          origPdfStageRef.current,
+          'bb-page-turn-next',
+          'bb-page-turn-prev',
+          chapDir
+        );
+        restartDirectionalCssAnimation(
+          transPdfStageRef.current,
+          'bb-page-turn-next',
+          'bb-page-turn-prev',
+          chapDir
+        );
+      }
+    } else if (pageChanged) {
+      const pageDir: 'next' | 'prev' = pdfPage > prev.pdfPage ? 'next' : 'prev';
+      restartDirectionalCssAnimation(
+        origPdfStageRef.current,
+        'bb-page-turn-next',
+        'bb-page-turn-prev',
+        pageDir
+      );
+      restartDirectionalCssAnimation(
+        transPdfStageRef.current,
+        'bb-page-turn-next',
+        'bb-page-turn-prev',
+        pageDir
+      );
+      restartDirectionalCssAnimation(
+        origSelectableRef.current,
+        'bb-page-turn-next',
+        'bb-page-turn-prev',
+        pageDir
+      );
+      restartDirectionalCssAnimation(
+        transSelectableRef.current,
+        'bb-page-turn-next',
+        'bb-page-turn-prev',
+        pageDir
+      );
+    }
+
+    prevNavStateRef.current = {
+      bookId: currentBookId,
+      chapterIndex,
+      pdfPage,
+      subTab,
+    };
+  }, [book?.id, book?.rawPdfBlob, chapterIndex, pdfPage, subTab]);
+
+  const handleStageTouchStart = useCallback(
+    (e: React.TouchEvent<HTMLElement>) => {
+      if (e.touches.length !== 1 || editingOriginal || editingTranslated) {
+        touchSwipeStartRef.current = null;
+        return;
+      }
+      const target = e.target as HTMLElement | null;
+      const interactive = Boolean(
+        target?.closest('input, textarea, select, button, a, [role="slider"]')
+      );
+      // Do not intercept horizontal panning when zoomed wider than viewport
+      const scrollableAncestor = target?.closest('.overflow-x-auto') as HTMLElement | null;
+      const hasHorizontalPan = Boolean(
+        scrollableAncestor && scrollableAncestor.scrollWidth > scrollableAncestor.clientWidth + 6
+      );
+      const t = e.touches[0];
+      touchSwipeStartRef.current = {
+        x: t.clientX,
+        y: t.clientY,
+        blocked: interactive || hasHorizontalPan,
+      };
+    },
+    [editingOriginal, editingTranslated]
+  );
+
+  const handleStageTouchEnd = useCallback(
+    (e: React.TouchEvent<HTMLElement>) => {
+      const start = touchSwipeStartRef.current;
+      touchSwipeStartRef.current = null;
+      if (!start || start.blocked || !book || e.changedTouches.length !== 1) return;
+      if ((window.getSelection()?.toString().trim() || '').length > 0) return;
+
+      const t = e.changedTouches[0];
+      const dx = t.clientX - start.x;
+      const dy = t.clientY - start.y;
+      if (Math.abs(dx) < 64 || Math.abs(dx) < Math.abs(dy) * 1.65) return;
+
+      if (dx < 0) {
+        // Swipe left -> Next page / chapter
+        if (book.rawPdfBlob) {
+          if (pdfPage < pdfTotalPages) navigateToPdfPage(pdfPage + 1);
+        } else if (chapterIndex < totalChapters - 1) {
+          onSelectChapter(chapterIndex + 1);
+        }
+      } else {
+        // Swipe right -> Previous page / chapter
+        if (book.rawPdfBlob) {
+          if (pdfPage > 1) navigateToPdfPage(pdfPage - 1);
+        } else if (chapterIndex > 0) {
+          onSelectChapter(chapterIndex - 1);
+        }
+      }
+    },
+    [
+      book,
+      pdfPage,
+      pdfTotalPages,
+      chapterIndex,
+      totalChapters,
+      navigateToPdfPage,
+      onSelectChapter,
+    ]
   );
 
   useEffect(() => {
@@ -2081,6 +2285,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       )}
 
       {/* Main Content Body per active Sub-Tab */}
+      <div ref={tabStageRef} className="bb-chapter-stage">
       {subTab === 'converter' ? (
         <TextConverterView
           targetLang={targetLang}
@@ -2105,7 +2310,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           {book.chapters.map((ch) => (
             <div
               key={ch.index}
-              className={`p-3 rounded-lg border flex items-center justify-between gap-3 ${
+              className={`p-3 rounded-lg border flex items-center justify-between gap-3 transition-colors ${
                 ch.index === chapterIndex
                   ? 'border-[#9A3412] bg-[#F3EFE6] dark:bg-[#201D1A]'
                   : 'border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412]'
@@ -2116,6 +2321,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 onClick={() => {
                   onSelectChapter(ch.index);
                   onChangeSubTab('original');
+                  document.querySelector('main')?.scrollTo({ top: 0, behavior: 'smooth' });
                 }}
                 className="min-w-0 flex-1 text-left cursor-pointer"
               >
@@ -2146,7 +2352,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         </section>
       ) : subTab === 'original' || isDualPane ? (
         /* Original PDF Document Area + Listen {Target Language} directly underneath */
-        <section className="px-3 sm:px-6 py-4 sm:py-6">
+        <section
+          className="px-3 sm:px-6 py-4 sm:py-6"
+          onTouchStart={handleStageTouchStart}
+          onTouchEnd={handleStageTouchEnd}
+        >
           <div className="max-w-4xl mx-auto space-y-4">
             <div className="rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6]/60 dark:bg-[#1E1B18] overflow-hidden min-w-0 flex flex-col">
               <div className="px-3.5 py-2.5 border-b border-[#D6CEBE] dark:border-[#3A342E] bg-[#F8F5EE] dark:bg-[#23201C] flex flex-wrap items-center justify-between gap-2">
@@ -2240,13 +2450,13 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 </div>
               )}
 
-              <div className="p-3 sm:p-4 space-y-4">
+              <div className="p-3 sm:p-4 space-y-4 bb-page-stage">
                 {book.rawPdfBlob ? (
-                  <div className="flex flex-col items-center gap-5">
+                  <div ref={origPdfStageRef} className="flex flex-col items-center gap-5">
                     {visibleOriginalPdfPages.map((pgNum) => (
-                      <div key={`${book.id}-orig-${pgNum}`} className="w-full flex flex-col items-center gap-1.5">
+                      <div key={`${book.id}-orig-slot`} className="w-full flex flex-col items-center gap-1.5">
                         <PdfPageCanvas
-                          key={`${book.id}-orig-canvas-${pgNum}`}
+                          key={`${book.id}-orig-canvas`}
                           pdfBlob={book.rawPdfBlob!}
                           pageNumber={pgNum}
                           zoomPercent={zoomPercent}
@@ -2265,7 +2475,10 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                     ))}
                   </div>
                 ) : (
-                  <div className="rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FDFBF7] dark:bg-[#191613] shadow-sm px-5 sm:px-7 py-6 space-y-4">
+                  <div
+                    ref={origPaperRef}
+                    className="rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FDFBF7] dark:bg-[#191613] shadow-sm px-5 sm:px-7 py-6 space-y-4"
+                  >
                     <div className="flex items-center justify-between text-[10px] uppercase tracking-widest text-[#78716C] border-b border-[#E5DEC9] dark:border-[#2E2924] pb-2">
                       <span className="truncate max-w-[65%]">{book.title}</span>
                       <span className="truncate">{book.author}</span>
@@ -2371,7 +2584,10 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 )}
 
                 {book.rawPdfBlob && showLeftOriginalText && (
-                  <div className="rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FDFBF7] dark:bg-[#191613] p-4 space-y-2.5">
+                  <div
+                    ref={origSelectableRef}
+                    className="rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FDFBF7] dark:bg-[#191613] p-4 space-y-2.5"
+                  >
                     <div className="flex items-center justify-between gap-2 text-[10px] uppercase tracking-wider font-semibold text-[#78716C]">
                       <span>
                         Selectable Page {currentPageDisplay} Text (Select word to lookup, or Edit to correct OCR)
@@ -2516,7 +2732,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         </section>
       ) : (
         /* Translated {Language} Reader Sub-Tab */
-        <section className="px-3 sm:px-6 py-4 sm:py-6">
+        <section
+          className="px-3 sm:px-6 py-4 sm:py-6"
+          onTouchStart={handleStageTouchStart}
+          onTouchEnd={handleStageTouchEnd}
+        >
           <div className={`${book.rawPdfBlob && preservePdfLayout ? 'max-w-4xl' : 'max-w-3xl'} mx-auto space-y-4`}>
             <div className="rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6]/60 dark:bg-[#1E1B18] overflow-hidden min-w-0 flex flex-col">
               <div className="px-3.5 py-2.5 border-b border-[#D6CEBE] dark:border-[#3A342E] bg-[#F8F5EE] dark:bg-[#23201C] flex flex-wrap items-center justify-between gap-2">
@@ -2665,60 +2885,65 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 </div>
               )}
 
-              <div className="p-3 sm:p-4 space-y-4">
+              <div className="p-3 sm:p-4 space-y-4 bb-page-stage">
                 {book.rawPdfBlob && preservePdfLayout ? (
-                  <PdfPageCanvas
-                    key={`${book.id}-tr-${pdfPage}-${showTranslationOverlay ? targetLang : 'raw'}-${translationMode}-${keepTechTerms ? '1' : '0'}-${simpleOutput ? '1' : '0'}`}
-                    pdfBlob={book.rawPdfBlob}
-                    pageNumber={pdfPage}
-                    zoomPercent={zoomPercent}
-                    sourceLang={book.language}
-                    ocrLang={resolveEffectiveOcrLang(
-                      scriptFilter,
-                      book.language,
-                      translationMode,
-                      targetMeta.ocrLang,
-                      pageHasNoEmbeddedText
-                    )}
-                    translateToLang={showTranslationOverlay ? targetLang : undefined}
-                    translationMode={translationMode}
-                    keepTechTerms={keepTechTerms}
-                    simpleOutput={Boolean(simpleOutput)}
-                    activeSegmentIndex={isTranslatedAudio ? activeSentenceIndex : -1}
-                    activeWordTokenIndex={activeWordTokenIndex}
-                    isPlaying={isPlaying}
-                    onSegmentClick={(flat, startIdx) => {
-                      cancelContinuation();
-                      unlockAudioPlayback();
-                      onListenTranslated(flat, startIdx);
-                    }}
-                    onTotalPages={handleReportPdfTotalPages}
-                    onWordLookup={onWordLookup}
-                    onPageTextExtracted={(pgNum, sourceParas, transParas) => {
-                      if (pgNum !== pdfPage) return;
-                      if (sourceParas.length > 0) {
-                        setDynamicPageParas(sourceParas);
-                        const pageKey = `${book.id}::${pgNum}`;
-                        const existingPre = (book.pageParagraphs?.[pgNum - 1] || []).filter(
-                          (p) => p.trim().length > 0
-                        );
-                        if (existingPre.length === 0 && !appliedOcrPagesRef.current.has(pageKey)) {
-                          appliedOcrPagesRef.current.add(pageKey);
-                          onApplyOcrText(pgNum, sourceParas.join('\n\n'));
-                          setProbedNoEmbeddedText(false);
+                  <div ref={transPdfStageRef} className="w-full">
+                    <PdfPageCanvas
+                      key={`${book.id}-tr-${showTranslationOverlay ? targetLang : 'raw'}-${translationMode}-${keepTechTerms ? '1' : '0'}-${simpleOutput ? '1' : '0'}`}
+                      pdfBlob={book.rawPdfBlob}
+                      pageNumber={pdfPage}
+                      zoomPercent={zoomPercent}
+                      sourceLang={book.language}
+                      ocrLang={resolveEffectiveOcrLang(
+                        scriptFilter,
+                        book.language,
+                        translationMode,
+                        targetMeta.ocrLang,
+                        pageHasNoEmbeddedText
+                      )}
+                      translateToLang={showTranslationOverlay ? targetLang : undefined}
+                      translationMode={translationMode}
+                      keepTechTerms={keepTechTerms}
+                      simpleOutput={Boolean(simpleOutput)}
+                      activeSegmentIndex={isTranslatedAudio ? activeSentenceIndex : -1}
+                      activeWordTokenIndex={activeWordTokenIndex}
+                      isPlaying={isPlaying}
+                      onSegmentClick={(flat, startIdx) => {
+                        cancelContinuation();
+                        unlockAudioPlayback();
+                        onListenTranslated(flat, startIdx);
+                      }}
+                      onTotalPages={handleReportPdfTotalPages}
+                      onWordLookup={onWordLookup}
+                      onPageTextExtracted={(pgNum, sourceParas, transParas) => {
+                        if (pgNum !== pdfPage) return;
+                        if (sourceParas.length > 0) {
+                          setDynamicPageParas(sourceParas);
+                          const pageKey = `${book.id}::${pgNum}`;
+                          const existingPre = (book.pageParagraphs?.[pgNum - 1] || []).filter(
+                            (p) => p.trim().length > 0
+                          );
+                          if (existingPre.length === 0 && !appliedOcrPagesRef.current.has(pageKey)) {
+                            appliedOcrPagesRef.current.add(pageKey);
+                            onApplyOcrText(pgNum, sourceParas.join('\n\n'));
+                            setProbedNoEmbeddedText(false);
+                          }
                         }
-                      }
-                      if (transParas.length > 0) {
-                        setTranslatedParas(transParas);
-                        onCacheChapterTranslation(cacheKey, transParas);
-                        if (translationMode === 'transliterate') {
-                          setShowTranslatedText(true);
+                        if (transParas.length > 0) {
+                          setTranslatedParas(transParas);
+                          onCacheChapterTranslation(cacheKey, transParas);
+                          if (translationMode === 'transliterate') {
+                            setShowTranslatedText(true);
+                          }
                         }
-                      }
-                    }}
-                  />
+                      }}
+                    />
+                  </div>
                 ) : (
-                  <div className="rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FDFBF7] dark:bg-[#191613] shadow-sm px-5 sm:px-7 py-6 space-y-4">
+                  <div
+                    ref={transPaperRef}
+                    className="rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FDFBF7] dark:bg-[#191613] shadow-sm px-5 sm:px-7 py-6 space-y-4"
+                  >
                     <div className="flex items-center justify-between text-[10px] uppercase tracking-widest text-[#78716C] border-b border-[#E5DEC9] dark:border-[#2E2924] pb-2">
                       <span className="truncate max-w-full">
                         {book.title} ({targetMeta.shortLabel})
@@ -2823,7 +3048,10 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 )}
 
                 {book.rawPdfBlob && preservePdfLayout && showTranslatedText && (
-                  <div className="rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FDFBF7] dark:bg-[#191613] p-4 space-y-2.5">
+                  <div
+                    ref={transSelectableRef}
+                    className="rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FDFBF7] dark:bg-[#191613] p-4 space-y-2.5"
+                  >
                     <div className="text-[10px] uppercase tracking-wider font-semibold text-[#78716C]">
                       Selectable Page {currentPageDisplay} {targetMeta.shortLabel} Text (Click sentence to listen or select word to lookup)
                     </div>
@@ -2927,6 +3155,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           </div>
         </section>
       )}
+      </div>
 
       {/* End-of-Page Auto-Saved Continuation Bar & Floating Re-center Speaking Sentence Button */}
       {(subTab === 'original' || subTab === 'translated') && (
@@ -2939,29 +3168,53 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               </span>
             </div>
 
-            {currentPageDisplay < totalPagesDisplay ? (
-              <button
-                type="button"
-                onClick={() => {
-                  if (book.rawPdfBlob) {
-                    navigateToPdfPage(pdfPage + 1);
-                  } else {
-                    onSelectChapter(Math.min(totalChapters - 1, chapterIndex + 1));
-                  }
-                  document
-                    .querySelector('main')
-                    ?.scrollTo({ top: 0, behavior: 'smooth' });
-                }}
-                className="h-[38px] px-4 rounded-md bg-[#B45309] hover:bg-[#9A3412] text-[#FBF9F5] text-xs font-medium flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
-              >
-                Continue to Page {currentPageDisplay + 1}
-                <ArrowRight className="w-3.5 h-3.5" />
-              </button>
-            ) : (
-              <span className="text-xs font-medium text-[#15803D] dark:text-[#22C55E]">
-                Final Page Reached
-              </span>
-            )}
+            <div className="flex flex-wrap items-center gap-2">
+              {currentPageDisplay > 1 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (book.rawPdfBlob) {
+                      navigateToPdfPage(pdfPage - 1);
+                    } else {
+                      onSelectChapter(Math.max(0, chapterIndex - 1));
+                    }
+                    document
+                      .querySelector('main')
+                      ?.scrollTo({ top: 0, behavior: 'smooth' });
+                  }}
+                  className="h-[38px] px-3.5 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2622] text-xs font-medium text-[#1C1917] dark:text-[#F5F2EB] flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
+                >
+                  <ArrowLeft className="w-3.5 h-3.5" />
+                  {book.rawPdfBlob ? `Page ${currentPageDisplay - 1}` : 'Previous Chapter'}
+                </button>
+              )}
+
+              {currentPageDisplay < totalPagesDisplay ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (book.rawPdfBlob) {
+                      navigateToPdfPage(pdfPage + 1);
+                    } else {
+                      onSelectChapter(Math.min(totalChapters - 1, chapterIndex + 1));
+                    }
+                    document
+                      .querySelector('main')
+                      ?.scrollTo({ top: 0, behavior: 'smooth' });
+                  }}
+                  className="h-[38px] px-4 rounded-md bg-[#B45309] hover:bg-[#9A3412] text-[#FBF9F5] text-xs font-medium flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
+                >
+                  {book.rawPdfBlob
+                    ? `Continue to Page ${currentPageDisplay + 1}`
+                    : 'Next Chapter'}
+                  <ArrowRight className="w-3.5 h-3.5" />
+                </button>
+              ) : (
+                <span className="text-xs font-medium text-[#15803D] dark:text-[#22C55E]">
+                  Final Page Reached
+                </span>
+              )}
+            </div>
           </div>
 
           <div className="sticky bottom-3 flex justify-end mt-3 pointer-events-none">

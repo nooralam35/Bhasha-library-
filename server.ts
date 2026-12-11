@@ -2416,51 +2416,106 @@ async function createServer() {
     return parts;
   };
 
-  const resolveGeminiTtsVoice = (persona: string, gender: string): string => {
+  const resolveGeminiTtsVoice = (
+    persona: string,
+    gender: string
+  ): { primary: string; fallback: string } => {
     const p = (persona || '').toLowerCase().trim();
-    if (p === 'puck') return 'Puck';
-    if (p === 'zephyr') return 'Zephyr';
-    if (p === 'charon' || p === 'tariq' || p === 'umar') return 'Charon';
-    if (p === 'fenrir' || p === 'aarav') return 'Fenrir';
-    if (p === 'kore' || p === 'meera' || p === 'aria' || p === 'zainab' || p === 'layla') {
-      return 'Kore';
+    if (p === 'antariksh') return { primary: 'Orus', fallback: 'Charon' };
+    if (p === 'ashlesha') return { primary: 'Vindemiatrix', fallback: 'Kore' };
+    if (p === 'ruchir') return { primary: 'Puck', fallback: 'Puck' };
+    if (p === 'tapan') return { primary: 'Fenrir', fallback: 'Fenrir' };
+    if (p === 'chitra') return { primary: 'Aoede', fallback: 'Zephyr' };
+    if (p === 'ambar') return { primary: 'Zephyr', fallback: 'Kore' };
+    if (p === 'swarit') return { primary: 'Kore', fallback: 'Kore' };
+    if (p === 'aabhas') return { primary: 'Charon', fallback: 'Charon' };
+    if (p === 'archis') return { primary: 'Aoede', fallback: 'Kore' };
+    if (p === 'pratyaksh') return { primary: 'Orus', fallback: 'Fenrir' };
+    if (p === 'dipper') return { primary: 'Fenrir', fallback: 'Puck' };
+
+    if (p === 'puck') return { primary: 'Puck', fallback: 'Puck' };
+    if (p === 'zephyr') return { primary: 'Zephyr', fallback: 'Zephyr' };
+    if (p === 'charon' || p === 'tariq' || p === 'umar') {
+      return { primary: 'Charon', fallback: 'Charon' };
     }
-    return (gender || '').toLowerCase() === 'male' ? 'Fenrir' : 'Kore';
+    if (p === 'fenrir' || p === 'aarav') return { primary: 'Fenrir', fallback: 'Fenrir' };
+    if (p === 'kore' || p === 'meera' || p === 'aria' || p === 'zainab' || p === 'layla') {
+      return { primary: 'Kore', fallback: 'Kore' };
+    }
+    const core = (gender || '').toLowerCase() === 'male' ? 'Fenrir' : 'Kore';
+    return { primary: core, fallback: core };
+  };
+
+  const PERSONA_EXPLANATORY_STYLE: Record<string, string> = {
+    antariksh:
+      'Speak as Antariksh, a deep, calm, genuine Indian teacher who explains every concept patiently in clear everyday language with natural breaths and warm reassurance.',
+    ashlesha:
+      'Speak as Ashlesha, an empathetic, gentle, patient mentor explaining clearly for children and elders with soft clarity, brief comma pauses, and natural warmth.',
+    ruchir:
+      'Speak as Ruchir, a bright, cheerful, genuine human guide who explains ideas with lively enthusiasm, clear emphasis, and natural conversational ease.',
+    tapan:
+      'Speak as Tapan, a warm, steady, confident educator explaining step by step with crisp pronunciation, calm authority, and human phrasing.',
+    chitra:
+      'Speak as Chitra, a vivid, crystal-clear storyteller and teacher with expressive human intonation and natural rhythm.',
+    ambar:
+      'Speak as Ambar, a serene, unhurried, soothing narrator who speaks softly and clearly for peaceful, effortless listening.',
+    swarit:
+      'Speak as Swarit, a melodic, rhythmic explainer with natural Indian cadence, warm modulation, and effortless clarity.',
+    aabhas:
+      'Speak as Aabhas, a thoughtful, deep-voiced narrator who reads calmly and deliberately, making every meaning clear and grounded.',
+    archis:
+      'Speak as Archis, a poised, radiant, clear narrator with crisp articulation and warm, natural conversational flow.',
+    pratyaksh:
+      'Speak as Pratyaksh, a direct, honest, approachable human guide explaining clearly in plain natural speech with zero stiffness.',
+    dipper:
+      'Speak as Dipper, a friendly, genuine conversational companion with relaxed storytelling rhythm and clear, helpful emphasis.',
   };
 
   const buildGeminiTtsStyle = (
     category: string,
     tone: string,
     tl: string,
-    customStyle?: string
+    customStyle?: string,
+    persona?: string
   ): string => {
     if (customStyle && customStyle.trim()) {
-      return customStyle.trim().slice(0, 320);
+      return customStyle.trim().slice(0, 360);
     }
+    const pKey = (persona || '').toLowerCase().trim();
     const cat = (category || 'teacher').toLowerCase().trim();
     const t = (tone || 'teacher').toLowerCase().trim();
     const langLower = (tl || 'en').toLowerCase();
 
+    const modulationCue =
+      'Use organic pitch modulation—rising gently on questions, emphasizing key ideas warmly, softening slightly on asides, and never sounding flat or robotic.';
+
     let baseStyle: string;
-    if (cat === 'teacher' || t === 'teacher') {
-      baseStyle =
-        'Speak in a warm, engaging tone, like a patient teacher explaining to children. Maintain a pace of 0.9x. Pause briefly at commas, and take a longer, natural breath at each period to make the reading feel human and expressive.';
+    if (PERSONA_EXPLANATORY_STYLE[pKey]) {
+      const paceHint =
+        cat === 'teacher' || t === 'teacher'
+          ? `Maintain a gentle 0.9x conversational teaching pace with brief pauses at commas, reflective beats at colons and semicolons, and natural relaxed breaths at each period. ${modulationCue}`
+          : t === 'calm' || cat === 'narrator'
+          ? `Keep a calm, unhurried, conversational reading rhythm with brief comma pauses and natural breaths at each period. ${modulationCue}`
+          : `Keep an engaging, lively, conversational teaching rhythm with natural comma pauses and breaths. ${modulationCue}`;
+      baseStyle = `${PERSONA_EXPLANATORY_STYLE[pKey]} ${paceHint}`;
+    } else if (cat === 'teacher' || t === 'teacher') {
+      baseStyle = `Speak in a warm, natural, conversational tone, like a patient teacher explaining thoughtfully to a learner. Maintain a gentle 0.9x pace, pause briefly at commas and semicolons, and take a relaxed breath at each period. ${modulationCue}`;
     } else if (t === 'calm' || cat === 'narrator') {
-      baseStyle =
-        'Speak in a calm, warm, thoughtful audiobook narrator tone with steady measured phrasing, gentle pitch modulation, brief comma pauses, and a natural breath at each period.';
+      baseStyle = `Speak in a calm, warm, conversational audiobook narrator tone with measured phrasing, brief comma pauses, and a relaxed breath at each period. ${modulationCue}`;
     } else {
-      baseStyle =
-        'Speak in a bright, engaging, expressive storytelling tone with lively emphasis, brief comma pauses, and a natural breath at each period.';
+      baseStyle = `Speak in a bright, engaging, conversational storytelling tone with lively emphasis, brief comma pauses, and a natural breath at each period. ${modulationCue}`;
     }
 
     if (langLower === 'hi') {
-      return `${baseStyle} Pronounce Hindi Devanagari cleanly with natural Indian warmth and clear diction.`;
+      return `${baseStyle} Pronounce Hindi Devanagari naturally with genuine Indian warmth and clear diction.`;
     }
     if (langLower === 'ur' || langLower === 'ar') {
       return `${baseStyle} Articulate words with crisp, respectful classical pronunciation.`;
     }
     return baseStyle;
   };
+
+  let geminiTtsCooldownUntil = 0;
 
   const handleTtsRequest = async (
     rawTl: string,
@@ -2486,10 +2541,10 @@ async function createServer() {
     const gender = (opts?.gender || 'female').trim().toLowerCase();
     const category = (opts?.category || 'teacher').trim().toLowerCase();
     const tone = (opts?.tone || 'teacher').trim().toLowerCase();
-    const voiceName = resolveGeminiTtsVoice(persona, gender);
-    const resolvedStyle = buildGeminiTtsStyle(category, tone, tl, opts?.style);
+    const voiceTarget = resolveGeminiTtsVoice(persona, gender);
+    const resolvedStyle = buildGeminiTtsStyle(category, tone, tl, opts?.style, persona);
 
-    const cacheKey = `${tl}::${voiceName}::${category}::${tone}::${opts?.style || ''}::${q}`;
+    const cacheKey = `${tl}::${persona}::${voiceTarget.primary}::${category}::${tone}::${opts?.style || ''}::${q}`;
     const cached = ttsAudioCache.get(cacheKey);
     if (cached) {
       res.setHeader('Content-Type', cached.mime);
@@ -2511,44 +2566,68 @@ async function createServer() {
           let finalEngine: 'gemini' | 'fallback' = 'fallback';
 
           const ttsAi = getServerTtsGeminiClient();
-          if (ttsAi && q.length <= 1600) {
-            try {
-              const gemTts = await ttsAi.models.generateContent({
-                model: 'gemini-3.8-flash-lite-tts',
-                contents: [
-                  {
-                    role: 'user',
-                    parts: [
-                      {
-                        text: q,
-                        speechMetadata: {
-                          style: resolvedStyle,
-                        },
+          const synthesizeGeminiSpeech = async (voiceName: string) => {
+            if (!ttsAi) return null;
+            const gemTts = await ttsAi.models.generateContent({
+              model: 'gemini-3.8-flash-lite-tts',
+              contents: [
+                {
+                  role: 'user',
+                  parts: [
+                    {
+                      text: q,
+                      speechMetadata: {
+                        style: resolvedStyle,
                       },
-                    ],
-                  },
-                ],
-                config: {
-                  responseModalities: ['AUDIO'],
-                  speechConfig: {
-                    voiceConfig: {
-                      prebuiltVoiceConfig: { voiceName },
                     },
-                  },
-                  abortSignal: AbortSignal.timeout(14000),
+                  ],
                 },
-              });
-              const b64 = gemTts.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
-              if (b64) {
-                const wav = Buffer.from(b64, 'base64');
-                if (wav.length > 64) {
-                  finalBuf = wav;
-                  finalMime = 'audio/wav';
-                  finalEngine = 'gemini';
+              ],
+              config: {
+                responseModalities: ['AUDIO'],
+                speechConfig: {
+                  voiceConfig: {
+                    prebuiltVoiceConfig: { voiceName },
+                  },
+                },
+                abortSignal: AbortSignal.timeout(14000),
+              },
+            });
+            const b64 = gemTts.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+            if (b64) {
+              const wav = Buffer.from(b64, 'base64');
+              if (wav.length > 64) return wav;
+            }
+            return null;
+          };
+
+          if (ttsAi && q.length <= 1600 && Date.now() >= geminiTtsCooldownUntil) {
+            try {
+              const wav = await synthesizeGeminiSpeech(voiceTarget.primary);
+              if (wav) {
+                finalBuf = wav;
+                finalMime = 'audio/wav';
+                finalEngine = 'gemini';
+              }
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : String(err || '');
+              if (/429|RESOURCE_EXHAUSTED|quota/i.test(msg)) {
+                geminiTtsCooldownUntil = Date.now() + 12_000;
+              } else if (
+                voiceTarget.fallback !== voiceTarget.primary &&
+                /400|speaker|voice/i.test(msg)
+              ) {
+                try {
+                  const fallbackWav = await synthesizeGeminiSpeech(voiceTarget.fallback);
+                  if (fallbackWav) {
+                    finalBuf = fallbackWav;
+                    finalMime = 'audio/wav';
+                    finalEngine = 'gemini';
+                  }
+                } catch {
+                  // Gracefully fall back to Google Translate TTS upstream
                 }
               }
-            } catch {
-              // Gracefully fall back to Google Translate TTS upstream
             }
           }
 
