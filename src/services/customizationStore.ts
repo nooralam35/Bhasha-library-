@@ -1,0 +1,415 @@
+import { useEffect, useState } from 'react';
+import { setExtraCustomLanguages, WORLD_LANGUAGES } from '../data/languages';
+import type { DockModuleConfig, LanguageOption, VoicePersona } from '../types';
+
+export const DEFAULT_VOICE_PERSONAS: VoicePersona[] = [
+  {
+    id: 'zainab',
+    name: 'Zainab',
+    nativeBadge: 'اردو',
+    roleTag: 'Female · Urdu Original',
+    label: 'Zainab · Female · Urdu Original',
+    studioCategory: 'narrator',
+    tags: ['Urdu', 'Female', 'Natural'],
+    description:
+      'Authentic native Urdu translator & narrator with graceful Fasih pronunciation, warm intonation, and natural Adab cadence',
+    gender: 'female',
+    pitchOffset: 0.0,
+    rateMultiplier: 0.98,
+    defaultPitch: 1.0,
+    defaultVolume: 1.0,
+    preferredLangCode: 'ur',
+  },
+  {
+    id: 'tariq',
+    name: 'Tariq',
+    nativeBadge: 'اردو',
+    roleTag: 'Male · Urdu Original',
+    label: 'Tariq · Male · Urdu Original',
+    studioCategory: 'narrator',
+    tags: ['Urdu', 'Male', 'Deep'],
+    description:
+      'Dignified native Urdu scholar & translator with deep resonant voice, refined diction, and clear literary pauses',
+    gender: 'male',
+    pitchOffset: -0.05,
+    rateMultiplier: 0.96,
+    defaultPitch: 0.95,
+    defaultVolume: 1.0,
+    preferredLangCode: 'ur',
+  },
+  {
+    id: 'layla',
+    name: 'Layla',
+    nativeBadge: 'العربية',
+    roleTag: 'Female · Arabic Original',
+    label: 'Layla · Female · Arabic Original',
+    studioCategory: 'narrator',
+    tags: ['Arabic', 'Female', 'Natural'],
+    description:
+      'Authentic native Arabic (Fusha) translator with crisp Arabic makharij, poised rhythm, and warm human clarity',
+    gender: 'female',
+    pitchOffset: 0.02,
+    rateMultiplier: 0.98,
+    defaultPitch: 1.02,
+    defaultVolume: 1.0,
+    preferredLangCode: 'ar',
+  },
+  {
+    id: 'umar',
+    name: 'Umar',
+    nativeBadge: 'العربية',
+    roleTag: 'Male · Arabic Original',
+    label: 'Umar · Male · Arabic Original',
+    studioCategory: 'narrator',
+    tags: ['Arabic', 'Male', 'Calm'],
+    description:
+      'Resonant native Arabic (Fusha) scholar & broadcaster with exact Arabic phonetics, deep warmth, and calm authority',
+    gender: 'male',
+    pitchOffset: -0.06,
+    rateMultiplier: 0.96,
+    defaultPitch: 0.94,
+    defaultVolume: 1.0,
+    preferredLangCode: 'ar',
+  },
+  {
+    id: 'meera',
+    name: 'Meera',
+    roleTag: 'Female · Teacher',
+    label: 'Meera · Female · Teacher',
+    studioCategory: 'teacher',
+    tags: ['Teacher', 'Female', 'Natural'],
+    description:
+      'Warm, patient teacher explaining to children at 0.9x pace with brief comma pauses and natural breaths at each period',
+    gender: 'female',
+    pitchOffset: 0.02,
+    rateMultiplier: 1.0,
+    defaultPitch: 1.02,
+    defaultVolume: 1.0,
+  },
+  {
+    id: 'aarav',
+    name: 'Aarav',
+    roleTag: 'Male · Teacher',
+    label: 'Aarav · Male · Teacher',
+    studioCategory: 'teacher',
+    tags: ['Teacher', 'Male', 'Natural'],
+    description:
+      'Warm, patient teacher explaining clearly at 0.9x pace with expressive pitch, brief comma pauses, and natural breaths at periods',
+    gender: 'male',
+    pitchOffset: -0.04,
+    rateMultiplier: 0.98,
+    defaultPitch: 0.96,
+    defaultVolume: 1.0,
+  },
+  {
+    id: 'zephyr',
+    name: 'Zephyr',
+    roleTag: 'Female · Expressive',
+    label: 'Zephyr · Female · Expressive',
+    studioCategory: 'energetic',
+    tags: ['Expressive', 'Female'],
+    description:
+      'Vibrant storyteller with lively intonation, warmth, and emotional phrasing',
+    gender: 'female',
+    pitchOffset: 0.05,
+    rateMultiplier: 1.03,
+    defaultPitch: 1.05,
+    defaultVolume: 0.95,
+  },
+  {
+    id: 'puck',
+    name: 'Puck',
+    roleTag: 'Male · Expressive',
+    label: 'Puck · Male · Expressive',
+    studioCategory: 'energetic',
+    tags: ['Expressive', 'Male'],
+    description:
+      'Energetic, charismatic mentor voice with vivid emphasis and natural flow',
+    gender: 'male',
+    pitchOffset: 0.02,
+    rateMultiplier: 1.04,
+    defaultPitch: 1.02,
+    defaultVolume: 0.95,
+  },
+  {
+    id: 'kore',
+    name: 'Kore',
+    roleTag: 'Female · Natural',
+    label: 'Kore · Female · Natural',
+    studioCategory: 'narrator',
+    tags: ['Natural', 'Female'],
+    description:
+      'Balanced, warm conversational voice with organic cadence for long reading',
+    gender: 'female',
+    pitchOffset: 0.0,
+    rateMultiplier: 1.0,
+    defaultPitch: 1.0,
+    defaultVolume: 0.95,
+  },
+  {
+    id: 'fenrir',
+    name: 'Fenrir',
+    roleTag: 'Male · Natural',
+    label: 'Fenrir · Male · Natural',
+    studioCategory: 'narrator',
+    tags: ['Natural', 'Male'],
+    description:
+      'Articulate, conversational narrator with natural pauses and crisp diction',
+    gender: 'male',
+    pitchOffset: -0.05,
+    rateMultiplier: 0.99,
+    defaultPitch: 0.95,
+    defaultVolume: 0.95,
+  },
+  {
+    id: 'aria',
+    name: 'Aria',
+    roleTag: 'Female · Calm',
+    label: 'Aria · Female · Calm',
+    studioCategory: 'narrator',
+    tags: ['Calm', 'Female'],
+    description:
+      'Gentle, soothing mentor voice with melodic cadence for evening listening',
+    gender: 'female',
+    pitchOffset: 0.02,
+    rateMultiplier: 0.94,
+    defaultPitch: 1.02,
+    defaultVolume: 0.85,
+  },
+  {
+    id: 'charon',
+    name: 'Charon',
+    roleTag: 'Male · Deep',
+    label: 'Charon · Male · Deep',
+    studioCategory: 'narrator',
+    tags: ['Deep', 'Male', 'Calm'],
+    description:
+      'Resonant lecture and documentary baritone with deliberate rhetorical cadence',
+    gender: 'male',
+    pitchOffset: -0.12,
+    rateMultiplier: 0.93,
+    defaultPitch: 0.88,
+    defaultVolume: 1.0,
+  },
+];
+
+export const DEFAULT_DOCK_MODULES: DockModuleConfig = {
+  showTimeline: true,
+  showSpeed: true,
+  showPitch: true,
+  showVolume: true,
+  showPersona: true,
+  showVoiceModeToggle: true,
+  showVoiceSelector: true,
+  showCounter: true,
+  showAudioDownload: true,
+  showSleepTimer: true,
+  showVoiceTranslator: true,
+};
+
+export const DEFAULT_SLEEP_MINUTES: number[] = [5, 15, 30, 45, 60];
+
+export interface BhashaCustomizationState {
+  customPersonas: VoicePersona[];
+  hiddenPersonaIds: string[];
+  customLanguages: LanguageOption[];
+  hiddenLanguageCodes: string[];
+  sleepMinutes: number[];
+  dockModules: DockModuleConfig;
+}
+
+const STORAGE_KEY = 'bhashabook_customization_v1';
+
+function createDefaultState(): BhashaCustomizationState {
+  return {
+    customPersonas: [],
+    hiddenPersonaIds: [],
+    customLanguages: [],
+    hiddenLanguageCodes: [],
+    sleepMinutes: [...DEFAULT_SLEEP_MINUTES],
+    dockModules: { ...DEFAULT_DOCK_MODULES },
+  };
+}
+
+function loadState(): BhashaCustomizationState {
+  if (typeof window === 'undefined') return createDefaultState();
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEY);
+    if (!raw) return createDefaultState();
+    const parsed = JSON.parse(raw) as Partial<BhashaCustomizationState>;
+    return {
+      customPersonas: Array.isArray(parsed.customPersonas) ? parsed.customPersonas : [],
+      hiddenPersonaIds: Array.isArray(parsed.hiddenPersonaIds) ? parsed.hiddenPersonaIds : [],
+      customLanguages: Array.isArray(parsed.customLanguages) ? parsed.customLanguages : [],
+      hiddenLanguageCodes: Array.isArray(parsed.hiddenLanguageCodes) ? parsed.hiddenLanguageCodes : [],
+      sleepMinutes:
+        Array.isArray(parsed.sleepMinutes) && parsed.sleepMinutes.length > 0
+          ? parsed.sleepMinutes
+          : [...DEFAULT_SLEEP_MINUTES],
+      dockModules: {
+        ...DEFAULT_DOCK_MODULES,
+        ...(parsed.dockModules || {}),
+      },
+    };
+  } catch {
+    return createDefaultState();
+  }
+}
+
+let currentState: BhashaCustomizationState = loadState();
+setExtraCustomLanguages(currentState.customLanguages);
+const listeners = new Set<() => void>();
+
+function saveAndEmit(next: BhashaCustomizationState) {
+  currentState = next;
+  setExtraCustomLanguages(next.customLanguages);
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // ignore quota errors
+    }
+  }
+  listeners.forEach((fn) => fn());
+}
+
+export function getCustomizationState(): BhashaCustomizationState {
+  return currentState;
+}
+
+export function getActivePersonas(state: BhashaCustomizationState = currentState): VoicePersona[] {
+  const hidden = new Set(state.hiddenPersonaIds);
+  const activeDefaults = DEFAULT_VOICE_PERSONAS.filter((p) => !hidden.has(p.id));
+  const combined = [...activeDefaults, ...state.customPersonas];
+  return combined.length > 0 ? combined : [DEFAULT_VOICE_PERSONAS[0]];
+}
+
+export function getActiveLanguages(state: BhashaCustomizationState = currentState): LanguageOption[] {
+  const hidden = new Set(state.hiddenLanguageCodes);
+  const seen = new Set<string>();
+  const list: LanguageOption[] = [];
+
+  for (const lang of [...state.customLanguages, ...WORLD_LANGUAGES]) {
+    if (hidden.has(lang.code) || seen.has(lang.code)) continue;
+    seen.add(lang.code);
+    list.push(lang);
+  }
+  return list.length > 0 ? list : WORLD_LANGUAGES.slice(0, 2);
+}
+
+export function addCustomPersona(persona: Omit<VoicePersona, 'id' | 'isCustom'>): VoicePersona {
+  const created: VoicePersona = {
+    ...persona,
+    id: `custom-persona-${Date.now().toString(36)}`,
+    isCustom: true,
+  };
+  saveAndEmit({
+    ...currentState,
+    customPersonas: [...currentState.customPersonas, created],
+  });
+  return created;
+}
+
+export function removePersona(personaId: string): void {
+  const isCustom = currentState.customPersonas.some((p) => p.id === personaId);
+  if (isCustom) {
+    saveAndEmit({
+      ...currentState,
+      customPersonas: currentState.customPersonas.filter((p) => p.id !== personaId),
+    });
+  } else {
+    saveAndEmit({
+      ...currentState,
+      hiddenPersonaIds: Array.from(new Set([...currentState.hiddenPersonaIds, personaId])),
+    });
+  }
+}
+
+export function restorePersona(personaId: string): void {
+  saveAndEmit({
+    ...currentState,
+    hiddenPersonaIds: currentState.hiddenPersonaIds.filter((id) => id !== personaId),
+  });
+}
+
+export function addCustomLanguage(lang: LanguageOption): void {
+  const cleanedCode = lang.code.trim();
+  if (!cleanedCode) return;
+  const filteredCustom = currentState.customLanguages.filter((l) => l.code !== cleanedCode);
+  saveAndEmit({
+    ...currentState,
+    customLanguages: [lang, ...filteredCustom],
+    hiddenLanguageCodes: currentState.hiddenLanguageCodes.filter((c) => c !== cleanedCode),
+  });
+}
+
+export function removeLanguage(code: string): void {
+  const isCustom = currentState.customLanguages.some((l) => l.code === code);
+  if (isCustom) {
+    saveAndEmit({
+      ...currentState,
+      customLanguages: currentState.customLanguages.filter((l) => l.code !== code),
+    });
+  } else {
+    saveAndEmit({
+      ...currentState,
+      hiddenLanguageCodes: Array.from(new Set([...currentState.hiddenLanguageCodes, code])),
+    });
+  }
+}
+
+export function restoreLanguage(code: string): void {
+  saveAndEmit({
+    ...currentState,
+    hiddenLanguageCodes: currentState.hiddenLanguageCodes.filter((c) => c !== code),
+  });
+}
+
+export function addSleepMinutePreset(minutes: number): void {
+  const m = Math.round(minutes);
+  if (Number.isNaN(m) || m < 1 || m > 360) return;
+  const merged = Array.from(new Set([...currentState.sleepMinutes, m])).sort((a, b) => a - b);
+  saveAndEmit({
+    ...currentState,
+    sleepMinutes: merged,
+  });
+}
+
+export function removeSleepMinutePreset(minutes: number): void {
+  saveAndEmit({
+    ...currentState,
+    sleepMinutes: currentState.sleepMinutes.filter((m) => m !== minutes),
+  });
+}
+
+export function updateDockModule(key: keyof DockModuleConfig, enabled: boolean): void {
+  saveAndEmit({
+    ...currentState,
+    dockModules: {
+      ...currentState.dockModules,
+      [key]: enabled,
+    },
+  });
+}
+
+export function resetAllCustomizations(): void {
+  saveAndEmit(createDefaultState());
+}
+
+export function useAppCustomization() {
+  const [state, setState] = useState<BhashaCustomizationState>(currentState);
+
+  useEffect(() => {
+    const sync = () => setState(currentState);
+    listeners.add(sync);
+    return () => {
+      listeners.delete(sync);
+    };
+  }, []);
+
+  return {
+    state,
+    activePersonas: getActivePersonas(state),
+    activeLanguages: getActiveLanguages(state),
+  };
+}

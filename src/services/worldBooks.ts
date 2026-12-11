@@ -1,0 +1,1732 @@
+import { findWorldLanguage } from '../data/languages';
+import { generateTypographicCoverSvg, imageBlobToCroppedWebp } from './coverCropper';
+import {
+  detectTextLanguage,
+  ensureBookHasOriginalPdf,
+  extractChaptersFromPlainText,
+  parseEpubBook,
+  parsePdfBook,
+  parsePdfBookDirectNoOcr,
+  verifyPdfIntegrity,
+  type ParseProgressCallback,
+  type VerifiedPdfResult,
+} from './parsers';
+import {
+  exportLayoutPreservedPdfBlob,
+  exportScanImagesToPdfBlob,
+  exportSectionsToPdfBlob,
+} from './pdfExporter';
+import {
+  aggregateBookTitleSuggestions,
+  rankSuggestionCandidates,
+} from './libraryAdapters/aggregator';
+import { gutendexAdapter } from './libraryAdapters/gutendexAdapter';
+import { openLibraryAdapter } from './libraryAdapters/openLibraryAdapter';
+import type { LibraryQueryContext } from './libraryAdapters/types';
+import {
+  getCategoryMatchKeywords,
+  getCategoryUpstreamTerm,
+  isWeakExternalPdfUrl,
+  scorePdfEditionQuality,
+  scoreWorldBookRelevance,
+} from './searchRelevance';
+import { translateParagraphsAligned, translateTextCascaded } from './translator';
+import {
+  prewarmWorldBookFormats,
+  resolveVerifiedFormatsDetailed,
+  type ResolvedWorldFormats,
+} from './formatResolution';
+import type { BookRecord, TranslationMode, WorldBookResult } from '../types';
+
+export { prewarmWorldBookFormats, resolveVerifiedFormatsDetailed, type ResolvedWorldFormats };
+
+function normalizeTitleForDedup(title: string): string {
+  return title
+    .toLowerCase()
+    .split(/[:(\[]/)[0]
+    .replace(/^(the|a|an)\s+/i, '')
+    .replace(/[^a-z0-9\u0900-\u097f]+/g, ' ')
+    .trim();
+}
+
+function extractAuthorSurname(author: string): string {
+  const cleaned = author
+    .replace(/,.*$/, '')
+    .replace(/[^a-zA-Z\u0900-\u097f\s-]/g, ' ')
+    .trim();
+  const parts = cleaned.split(/\s+/).filter(Boolean);
+  return (parts[parts.length - 1] || 'unknown').toLowerCase();
+}
+
+function buildDedupKey(title: string, author: string): string {
+  return `${normalizeTitleForDedup(title)}::${extractAuthorSurname(author)}`;
+}
+
+function buildClientAdapterContext(
+  query: string,
+  category: string,
+  signal?: AbortSignal
+): LibraryQueryContext {
+  const cat = (category || 'All Books').trim() || 'All Books';
+  return {
+    query: query.trim(),
+    category: cat,
+    categoryTerm: getCategoryUpstreamTerm(cat),
+    categoryKeywords: getCategoryMatchKeywords(cat),
+    signal,
+  };
+}
+
+export interface FederatedSearchResponse {
+  results: WorldBookResult[];
+  activeSources: string[];
+  sourceCounts: {
+    archive: number;
+    openLibrary: number;
+    gutenberg: number;
+    arxiv: number;
+    oapen: number;
+    standardEbooks: number;
+    googleBooks: number;
+    wikisource: number;
+  };
+}
+
+// Fast 3-minute in-memory search cache so category switches & backspaces feel instant
+const searchCache = new Map<string, { timestamp: number; data: FederatedSearchResponse }>();
+const SEARCH_CACHE_TTL_MS = 180_000;
+
+export interface BookTitleSuggestion {
+  id: string;
+  title: string;
+  author: string;
+  category?: string;
+  coverUrl?: string;
+  publishedYear?: number;
+  source: string;
+  matchType: 'exact' | 'prefix' | 'phrase' | 'partial';
+  iaIdentifier?: string;
+}
+
+const suggestCache = new Map<string, { timestamp: number; suggestions: BookTitleSuggestion[] }>();
+const SUGGEST_CACHE_TTL_MS = 120_000;
+
+export async function fetchBookTitleSuggestions(
+  query: string,
+  category = 'All Books',
+  signal?: AbortSignal
+): Promise<BookTitleSuggestion[]> {
+  const trimmed = query.trim();
+  if (trimmed.length < 2) return [];
+
+  const cacheKey = `${trimmed.toLowerCase()}::${category.toLowerCase()}`;
+  const cached = suggestCache.get(cacheKey);
+  if (cached && Date.now() - cached.timestamp < SUGGEST_CACHE_TTL_MS) {
+    return cached.suggestions;
+  }
+
+  try {
+    const res = await fetch(
+      `/api/world-suggest?q=${encodeURIComponent(trimmed)}&category=${encodeURIComponent(category)}`,
+      { signal }
+    );
+    if (res.ok) {
+      const data = (await res.json()) as { suggestions?: BookTitleSuggestion[] };
+      if (Array.isArray(data.suggestions)) {
+        if (data.suggestions.length > 0) {
+          suggestCache.set(cacheKey, { timestamp: Date.now(), suggestions: data.suggestions });
+        }
+        return data.suggestions;
+      }
+    }
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') throw err;
+  }
+
+  // Fallback client-side suggestion lookup using modular Open Library & Gutendex adapters
+  const ctx = buildClientAdapterContext(trimmed, category, signal);
+  const suggestions = await aggregateBookTitleSuggestions(trimmed, category, signal, [
+    openLibraryAdapter,
+    gutendexAdapter,
+  ]);
+  const rankedFallback =
+    suggestions.length > 0
+      ? suggestions
+      : rankSuggestionCandidates([], ctx.query, ctx.category);
+
+  if (rankedFallback.length > 0) {
+    suggestCache.set(cacheKey, { timestamp: Date.now(), suggestions: rankedFallback });
+  }
+  return rankedFallback;
+}
+
+export function deduplicateAndRank(
+  items: WorldBookResult[],
+  query = '',
+  category = 'All Books'
+): WorldBookResult[] {
+  const mergedMap = new Map<string, WorldBookResult>();
+
+  const sourceRank = (src?: string) =>
+    src === 'pdf-header' || src === 'pdfjs' || src === 'pdf-bytes'
+      ? 3
+      : src === 'ia-imagecount' || src === 'ia-metadata'
+      ? 2
+      : 1;
+
+  for (const item of items) {
+    const key = buildDedupKey(item.title, item.author);
+    const existing = mergedMap.get(key);
+    if (!existing) {
+      mergedMap.set(key, {
+        ...item,
+        sources: [...item.sources],
+        formats: { ...item.formats },
+        subjects: [...item.subjects],
+      });
+    } else {
+      for (const src of item.sources) {
+        if (!existing.sources.includes(src)) existing.sources.push(src);
+      }
+
+      const existingHasPdfOrIa = Boolean(existing.formats.pdf || existing.iaIdentifier);
+      const itemHasPdfOrIa = Boolean(item.formats.pdf || item.iaIdentifier);
+      const existingPdfQuality = scorePdfEditionQuality(existing, query);
+      const itemPdfQuality = scorePdfEditionQuality(item, query);
+      const shouldReplacePdfEdition =
+        itemHasPdfOrIa && (!existingHasPdfOrIa || itemPdfQuality > existingPdfQuality);
+
+      existing.formats = {
+        epub: existing.formats.epub || item.formats.epub,
+        txt: existing.formats.txt || item.formats.txt,
+        pdf: shouldReplacePdfEdition
+          ? item.formats.pdf || existing.formats.pdf
+          : existing.formats.pdf || item.formats.pdf,
+      };
+
+      if (shouldReplacePdfEdition) {
+        existing.iaIdentifier = item.iaIdentifier || existing.iaIdentifier;
+        existing.isPartialVolume = item.isPartialVolume;
+        existing.volumeInfo = item.volumeInfo;
+        if (item.coverUrl) existing.coverUrl = item.coverUrl;
+        if (item.previewUrl && item.previewUrl.includes('archive.org/')) {
+          existing.previewUrl = item.previewUrl;
+        }
+      } else if (!existing.iaIdentifier && item.iaIdentifier) {
+        existing.iaIdentifier = item.iaIdentifier;
+      }
+
+      if (!existing.coverUrl && item.coverUrl) existing.coverUrl = item.coverUrl;
+
+      if (item.pageCount && item.pageCount > 0) {
+        const shouldUpgradePageCount =
+          shouldReplacePdfEdition ||
+          !existing.pageCount ||
+          (!existingHasPdfOrIa && itemHasPdfOrIa) ||
+          sourceRank(item.pageCountSource) > sourceRank(existing.pageCountSource);
+        if (shouldUpgradePageCount) {
+          existing.pageCount = item.pageCount;
+          existing.pageCountSource = item.pageCountSource;
+        }
+      }
+      if (!existing.publishedYear && item.publishedYear) existing.publishedYear = item.publishedYear;
+      if (!existing.rating && item.rating) existing.rating = item.rating;
+      if (!existing.previewUrl && item.previewUrl) existing.previewUrl = item.previewUrl;
+      if (!existing.description && item.description) existing.description = item.description;
+      if (!existing.authorDetails && item.authorDetails) existing.authorDetails = item.authorDetails;
+      if (!existing.publisher && item.publisher) existing.publisher = item.publisher;
+      existing.downloadCount = Math.max(existing.downloadCount, item.downloadCount);
+      for (const s of item.subjects) {
+        if (existing.subjects.length < 6 && !existing.subjects.includes(s)) {
+          existing.subjects.push(s);
+        }
+      }
+    }
+  }
+
+  return Array.from(mergedMap.values()).sort((a, b) => {
+    const diff =
+      scoreWorldBookRelevance(b, query, category) - scoreWorldBookRelevance(a, query, category);
+    if (diff !== 0) return diff;
+    return b.downloadCount - a.downloadCount;
+  });
+}
+
+export async function searchWorldBooks(
+  query: string,
+  category: string,
+  signal?: AbortSignal
+): Promise<FederatedSearchResponse> {
+  const cacheKey = `${query.trim().toLowerCase()}::${category}`;
+  const cached = searchCache.get(cacheKey);
+  if (cached && Date.now() - cached.timestamp < SEARCH_CACHE_TTL_MS) {
+    return cached.data;
+  }
+
+  try {
+    const res = await fetch(
+      `/api/world-search?q=${encodeURIComponent(query)}&category=${encodeURIComponent(category)}`,
+      { signal }
+    );
+    if (res.ok) {
+      const data = (await res.json()) as {
+        results: WorldBookResult[];
+        sourceStatus: Record<string, 'ok' | 'error'>;
+        sourceCounts?: Record<string, number>;
+      };
+      const sourceLabels: Record<string, string> = {
+        gutendex: 'Gutendex',
+        openLibrary: 'Open Library',
+        internetArchive: 'Internet Archive',
+        oapen: 'OAPEN / DOAB',
+        arxiv: 'arXiv Open',
+        standardEbooks: 'Standard Ebooks',
+        googleBooks: 'Google Books',
+        wikisource: 'Wikisource',
+      };
+      const activeSources = Object.entries(data.sourceStatus || {})
+        .filter(([, status]) => status === 'ok')
+        .map(([k]) => sourceLabels[k] || k);
+
+      if (data.results && data.results.length > 0) {
+        const deduped = deduplicateAndRank(data.results, query, category);
+        const counts = data.sourceCounts || {};
+        const payload: FederatedSearchResponse = {
+          results: deduped,
+          activeSources,
+          sourceCounts: {
+            archive: counts.internetArchive || 0,
+            openLibrary: counts.openLibrary || 0,
+            gutenberg: counts.gutendex || 0,
+            arxiv: counts.arxiv || 0,
+            oapen: counts.oapen || 0,
+            standardEbooks: counts.standardEbooks || 0,
+            googleBooks: counts.googleBooks || 0,
+            wikisource: counts.wikisource || 0,
+          },
+        };
+        searchCache.set(cacheKey, { timestamp: Date.now(), data: payload });
+        return payload;
+      }
+    }
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') throw err;
+  }
+
+  // Fallback: modular client-side concurrent search via CORS-friendly Open Library & Gutendex adapters
+  const ctx = buildClientAdapterContext(query, category, signal);
+  const [gutenRes, olRes] = await Promise.allSettled([
+    gutendexAdapter.search(ctx),
+    openLibraryAdapter.search(ctx),
+  ]);
+
+  const combined: WorldBookResult[] = [];
+  const activeSources: string[] = [];
+  if (gutenRes.status === 'fulfilled') {
+    combined.push(...gutenRes.value);
+    activeSources.push('Gutendex');
+  }
+  if (olRes.status === 'fulfilled') {
+    combined.push(...olRes.value);
+    activeSources.push('Open Library');
+  }
+
+  const payload: FederatedSearchResponse = {
+    results: deduplicateAndRank(combined, query, category),
+    activeSources,
+    sourceCounts: {
+      archive: 0,
+      openLibrary: olRes.status === 'fulfilled' ? olRes.value.length : 0,
+      gutenberg: gutenRes.status === 'fulfilled' ? gutenRes.value.length : 0,
+      arxiv: 0,
+      oapen: 0,
+      standardEbooks: 0,
+      googleBooks: 0,
+      wikisource: 0,
+    },
+  };
+  searchCache.set(cacheKey, { timestamp: Date.now(), data: payload });
+  return payload;
+}
+
+function shouldPreferProxy(url: string, expectPdf: boolean): boolean {
+  if (expectPdf) return true;
+  try {
+    const host = new URL(url).hostname.toLowerCase();
+    return (
+      host.includes('archive.org') ||
+      host.includes('gutenberg.org') ||
+      host.includes('arxiv.org') ||
+      host.includes('oapen.org') ||
+      host.includes('doabooks.org') ||
+      host.includes('standardebooks.org') ||
+      host.includes('wikisource.org')
+    );
+  } catch {
+    return false;
+  }
+}
+
+async function fetchWithCorsFallback(
+  url: string,
+  signal?: AbortSignal,
+  expectPdf = false
+): Promise<Response> {
+  const proxyParams = new URLSearchParams({ url });
+  if (expectPdf) proxyParams.set('expect', 'pdf');
+  const proxyUrl = `/api/proxy-book?${proxyParams.toString()}`;
+
+  // Proxy first for PDFs and major book archives so we hit disk cache & avoid wasted CORS timeouts
+  if (shouldPreferProxy(url, expectPdf)) {
+    try {
+      const proxied = await fetch(proxyUrl, { signal });
+      if (proxied.ok) return proxied;
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') throw err;
+    }
+  }
+
+  try {
+    const direct = await fetch(url, { signal });
+    const len = direct.headers.get('content-length');
+    const ctype = (direct.headers.get('content-type') || '').toLowerCase();
+    const emptyOrHtml = len === '0' || (expectPdf && ctype.includes('text/html'));
+    if (direct.ok && direct.status !== 204 && !emptyOrHtml) {
+      return direct;
+    }
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') throw err;
+  }
+
+  const proxied = await fetch(proxyUrl, { signal });
+  if (!proxied.ok) {
+    throw new Error(`Unable to download (${proxied.status})`);
+  }
+  return proxied;
+}
+
+async function readResponseWithProgress(
+  response: Response,
+  label: string,
+  onProgress?: ParseProgressCallback,
+  signal?: AbortSignal
+): Promise<ArrayBuffer> {
+  const totalBytes = Number(response.headers.get('content-length') || 0);
+  if (response.headers.get('content-length') === '0') {
+    throw new Error('Upstream returned an empty (0-byte) file.');
+  }
+  if (!response.body) {
+    const buf = await response.arrayBuffer();
+    if (buf.byteLength === 0) {
+      throw new Error('Downloaded file was empty (0 bytes).');
+    }
+    return buf;
+  }
+
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let received = 0;
+
+  while (true) {
+    if (signal?.aborted) {
+      await reader.cancel().catch(() => {});
+      throw new DOMException('Aborted', 'AbortError');
+    }
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (value) {
+      chunks.push(value);
+      received += value.byteLength;
+      const mbDone = (received / (1024 * 1024)).toFixed(1);
+      if (totalBytes > 0) {
+        const mbTotal = (totalBytes / (1024 * 1024)).toFixed(1);
+        const pct = Math.min(55, 8 + Math.round((received / totalBytes) * 47));
+        onProgress?.(`${label} (${mbDone} / ${mbTotal} MB)…`, pct);
+      } else {
+        onProgress?.(`${label} (${mbDone} MB)…`, 28);
+      }
+    }
+  }
+
+  if (received === 0) {
+    throw new Error('Downloaded file was empty (0 bytes).');
+  }
+  if (totalBytes > 0 && received < totalBytes) {
+    throw new Error(
+      `Incomplete download (${received.toLocaleString()} of ${totalBytes.toLocaleString()} bytes received).`
+    );
+  }
+
+  const merged = new Uint8Array(received);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return merged.buffer;
+}
+
+/**
+ * Downloads the original PDF and validates its non-empty byte size and %PDF- signature
+ * before passing the raw ArrayBuffer directly to parsePdfBookDirectNoOcr (single PDF.js parse pass).
+ */
+async function downloadOriginalPdfBuffer(
+  url: string,
+  label: string,
+  onProgress?: ParseProgressCallback,
+  signal?: AbortSignal
+): Promise<ArrayBuffer> {
+  let lastError: unknown = null;
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+    try {
+      const response =
+        attempt === 0
+          ? await fetchWithCorsFallback(url, signal, true)
+          : await fetch(
+              `/api/proxy-book?url=${encodeURIComponent(url)}&expect=pdf`,
+              { signal }
+            ).then((r) => {
+              if (!r.ok) throw new Error(`Proxy download failed (${r.status})`);
+              return r;
+            });
+
+      const buffer = await readResponseWithProgress(response, label, onProgress, signal);
+      if (buffer.byteLength < 64) {
+        throw new Error(`Downloaded PDF is incomplete (${buffer.byteLength} bytes).`);
+      }
+      const head = new TextDecoder('ascii').decode(buffer.slice(0, 1024));
+      if (!head.includes('%PDF-')) {
+        throw new Error('Downloaded file does not contain a valid PDF header (%PDF-).');
+      }
+      return buffer;
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') throw err;
+      lastError = err;
+    }
+  }
+
+  throw lastError instanceof Error
+    ? lastError
+    : new Error('Unable to download original PDF file.');
+}
+
+/**
+ * Downloads the full original PDF and verifies its byte size, header,
+ * and PDF.js structural integrity BEFORE returning any Blob for rendering or saving.
+ * Automatically retries via the streaming server proxy if direct transfer fails or truncates.
+ */
+async function downloadAndVerifyOriginalPdf(
+  url: string,
+  label: string,
+  onProgress?: ParseProgressCallback,
+  signal?: AbortSignal
+): Promise<VerifiedPdfResult> {
+  const buffer = await downloadOriginalPdfBuffer(url, label, onProgress, signal);
+  return verifyPdfIntegrity(buffer, onProgress);
+}
+
+export interface ScanCopyPayload {
+  bookId: string;
+  mode: 'pdf' | 'scan-images';
+  isNativeOriginalPdf?: boolean;
+  totalPages?: number;
+  title: string;
+  author: string;
+  language: string;
+  sourceLabel: string;
+  pdfBlob?: Blob;
+  scanImageUrls?: string[];
+  parsedBook?: BookRecord;
+  previewUrl?: string;
+  resolvedFormats: ResolvedWorldFormats;
+}
+
+export interface QuickViewPreviewData {
+  summary: string;
+  authorName: string;
+  authorDetails: string;
+  authorLifespan?: string;
+  publisher?: string;
+  publishedYear?: number;
+  pageCount?: number;
+  language?: string;
+  subjects: string[];
+  initialPageImages: string[];
+  initialPageExcerpts: Array<{ pageNumber: number; label: string; text: string }>;
+}
+
+const scanCopyCache = new Map<string, ScanCopyPayload>();
+const quickPreviewClientCache = new Map<string, QuickViewPreviewData>();
+
+export function getCachedScanCopy(bookId: string): ScanCopyPayload | null {
+  return scanCopyCache.get(bookId) || null;
+}
+
+export async function fetchQuickViewPreview(
+  item: WorldBookResult,
+  signal?: AbortSignal
+): Promise<QuickViewPreviewData> {
+  const cached = quickPreviewClientCache.get(item.id);
+  if (cached) return cached;
+
+  try {
+    const params = new URLSearchParams();
+    params.set('id', item.id);
+    params.set('title', item.title);
+    params.set('author', item.author);
+    if (item.iaIdentifier) params.set('ia', item.iaIdentifier);
+    if (item.previewUrl) params.set('previewUrl', item.previewUrl);
+    if (item.formats.txt) params.set('txt', item.formats.txt);
+    if (item.language) params.set('language', item.language);
+    if (item.publishedYear) params.set('year', String(item.publishedYear));
+    if (item.pageCount) params.set('pages', String(item.pageCount));
+    if (item.subjects.length) params.set('subjects', item.subjects.slice(0, 6).join('||'));
+    if (item.description) params.set('description', item.description.slice(0, 1200));
+    if (item.authorDetails) params.set('authorDetails', item.authorDetails.slice(0, 400));
+    if (item.publisher) params.set('publisher', item.publisher);
+
+    const res = await fetch(`/api/quick-preview?${params.toString()}`, { signal });
+    if (res.ok) {
+      const data = (await res.json()) as QuickViewPreviewData;
+      quickPreviewClientCache.set(item.id, data);
+      return data;
+    }
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') throw err;
+  }
+
+  const fallback: QuickViewPreviewData = {
+    summary:
+      item.description ||
+      `“${item.title}” by ${item.author}${
+        item.publishedYear ? ` (${item.publishedYear})` : ''
+      } from ${item.sources.join(', ') || 'World Archive'}.${
+        item.subjects.length ? ` Subjects: ${item.subjects.slice(0, 4).join(', ')}.` : ''
+      }`,
+    authorName: item.author,
+    authorDetails:
+      item.authorDetails ||
+      (item.subjects.length
+        ? `Attributed author with archival works in ${item.subjects.slice(0, 3).join(', ')}.`
+        : `Attributed author of “${item.title}”.`),
+    publisher: item.publisher,
+    publishedYear: item.publishedYear,
+    pageCount: item.pageCount,
+    language: item.language,
+    subjects: item.subjects.slice(0, 6),
+    initialPageImages: [],
+    initialPageExcerpts: [],
+  };
+  return fallback;
+}
+
+function isValidPdfBuffer(buffer: ArrayBuffer): boolean {
+  if (buffer.byteLength < 64) return false;
+  const header = new TextDecoder('ascii').decode(buffer.slice(0, 16));
+  return header.includes('%PDF-');
+}
+
+async function resolveVerifiedFormats(
+  item: WorldBookResult,
+  signal?: AbortSignal,
+  fastMode = false
+): Promise<WorldBookResult['formats']> {
+  const detailed = await resolveVerifiedFormatsDetailed(item, signal, fastMode);
+  return { epub: detailed.epub, txt: detailed.txt, pdf: detailed.pdf } as WorldBookResult['formats'];
+}
+
+function buildFallbackCatalogSections(item: WorldBookResult, extraParagraphs: string[] = []) {
+  return [
+    {
+      heading: item.title,
+      paragraphs: [
+        `Author: ${item.author}`,
+        `Source Archive: ${item.sources.join(', ') || 'World Open Library'}`,
+        item.publishedYear ? `Published Year: ${item.publishedYear}` : '',
+        item.pageCount ? `Estimated Pages: ${item.pageCount}` : '',
+        item.subjects.length ? `Subjects: ${item.subjects.join(' · ')}` : '',
+        item.previewUrl ? `Catalog Record URL: ${item.previewUrl}` : '',
+        ...extraParagraphs,
+      ].filter(Boolean),
+    },
+  ];
+}
+
+/**
+ * Fetches ALL scan page URLs in bounded parallel batches (preserving exact page order and full aspect ratio)
+ * and compiles them into a single multi-page PDF Blob without artificial page caps or cropping.
+ */
+export async function compileScanImageUrlsToPdfBlob(
+  item: Pick<WorldBookResult, 'title' | 'author' | 'sources' | 'publishedYear' | 'pageCount' | 'subjects' | 'previewUrl'>,
+  scanImageUrls: string[],
+  onProgress?: ParseProgressCallback,
+  signal?: AbortSignal
+): Promise<Blob> {
+  const total = scanImageUrls.length;
+  const blobs: Blob[] = [];
+  const BATCH_SIZE = 6;
+  let consecutiveTrailingMisses = 0;
+
+  for (let start = 0; start < total; start += BATCH_SIZE) {
+    if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+    const batch = scanImageUrls.slice(start, start + BATCH_SIZE);
+    const results = await Promise.all(
+      batch.map(async (rawUrl) => {
+        const fetchUrl = rawUrl.startsWith('/api/')
+          ? rawUrl
+          : `/api/proxy-book?url=${encodeURIComponent(rawUrl)}`;
+        try {
+          const res = await fetch(fetchUrl, { signal });
+          if (!res.ok) return null;
+          const b = await res.blob();
+          return b.size > 400 ? b : null;
+        } catch (err) {
+          if (err instanceof DOMException && err.name === 'AbortError') throw err;
+          return null;
+        }
+      })
+    );
+
+    let batchHits = 0;
+    for (const b of results) {
+      if (b) {
+        blobs.push(b);
+        batchHits++;
+        consecutiveTrailingMisses = 0;
+      } else if (blobs.length > 0) {
+        consecutiveTrailingMisses++;
+      }
+    }
+
+    const done = Math.min(total, start + batch.length);
+    onProgress?.(
+      `Collecting complete scan page ${done} of ${total}…`,
+      15 + Math.round((done / Math.max(1, total)) * 65)
+    );
+
+    if (blobs.length > 0 && batchHits === 0 && consecutiveTrailingMisses >= BATCH_SIZE) {
+      break;
+    }
+  }
+
+  onProgress?.(`Compiling ${blobs.length || total} complete scan pages into Original PDF…`, 86);
+  return exportScanImagesToPdfBlob(
+    item.title,
+    item.author,
+    blobs,
+    buildFallbackCatalogSections(item as WorldBookResult)
+  );
+}
+
+/**
+ * 1-Click Fast Scan Copy Loader for ANY World Books search result:
+ * Streams authentic PDF immediately (no OCR), falls back to Archive scan page images,
+ * EPUB/TXT rendered pages, or clean archival print PDF so EVERY result opens cleanly in 1 click.
+ */
+export async function loadScanCopyForWorldBook(
+  item: WorldBookResult,
+  activeCategory: string,
+  onProgress?: ParseProgressCallback,
+  signal?: AbortSignal
+): Promise<ScanCopyPayload> {
+  const cached = scanCopyCache.get(item.id);
+  if (cached && (cached.mode !== 'pdf' || (cached.pdfBlob && cached.pdfBlob.size >= 64))) {
+    onProgress?.('Verified scan copy ready', 100);
+    return cached;
+  }
+
+  onProgress?.(`Finding scan copy for ${item.title}…`, 10);
+  const resolved = await resolveVerifiedFormatsDetailed(item, signal);
+  if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+
+  const sourceLabel = item.sources[0] || 'World Archive';
+
+  // 1. Native PDF Scan Copy (fully download & verify PDF integrity before rendering/saving)
+  if (resolved.pdf) {
+    try {
+      onProgress?.('Downloading & verifying original PDF…', 20);
+      const verified = await downloadAndVerifyOriginalPdf(
+        resolved.pdf,
+        'Downloading Original PDF',
+        onProgress,
+        signal
+      );
+      const payload: ScanCopyPayload = {
+        bookId: item.id,
+        mode: 'pdf',
+        isNativeOriginalPdf: true,
+        totalPages: verified.numPages,
+        title: item.title,
+        author: item.author,
+        language: item.language || 'en',
+        sourceLabel,
+        pdfBlob: verified.pdfBlob,
+        previewUrl: item.previewUrl,
+        resolvedFormats: resolved,
+      };
+      scanCopyCache.set(item.id, payload);
+      onProgress?.(`Verified original PDF (${verified.numPages} pages)`, 100);
+      return payload;
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') throw err;
+    }
+  }
+
+  // 2. Archive Scanned Page Images (all complete scan pages when standalone PDF isn't listed)
+  if (resolved.scanPageUrls && resolved.scanPageUrls.length > 0) {
+    try {
+      onProgress?.('Loading complete scanned book pages…', 45);
+      const firstUrl = resolved.scanPageUrls[0];
+      const probe = await fetch(`/api/proxy-book?url=${encodeURIComponent(firstUrl)}`, { signal });
+      if (probe.ok && (probe.headers.get('content-type') || '').startsWith('image/')) {
+        const proxiedUrls = resolved.scanPageUrls.map(
+          (u) => `/api/proxy-book?url=${encodeURIComponent(u)}`
+        );
+        const payload: ScanCopyPayload = {
+          bookId: item.id,
+          mode: 'scan-images',
+          totalPages: proxiedUrls.length,
+          title: item.title,
+          author: item.author,
+          language: item.language || 'en',
+          sourceLabel,
+          scanImageUrls: proxiedUrls,
+          previewUrl: item.previewUrl,
+          resolvedFormats: resolved,
+        };
+        scanCopyCache.set(item.id, payload);
+        onProgress?.(`Complete scan pages loaded (${proxiedUrls.length} pages)`, 100);
+        return payload;
+      }
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') throw err;
+    }
+  }
+
+  // 3. Full EPUB / TXT book -> parse & build formatted print PDF (bypassing scan lookup to prevent recursion)
+  if (resolved.epub || resolved.txt) {
+    try {
+      onProgress?.('Preparing formatted scan pages…', 40);
+      const richItem: WorldBookResult = {
+        ...item,
+        iaIdentifier: undefined,
+        formats: {
+          pdf: undefined,
+          epub: resolved.epub,
+          txt: resolved.txt,
+        },
+      };
+      const book = await importWorldBook(richItem, activeCategory, onProgress, {
+        skipArchiveLookup: true,
+      });
+      if (book.rawPdfBlob && book.rawPdfBlob.size >= 64) {
+        const payload: ScanCopyPayload = {
+          bookId: item.id,
+          mode: 'pdf',
+          totalPages: book.totalPages || book.chapters.length,
+          title: book.title,
+          author: book.author,
+          language: book.language || item.language || 'en',
+          sourceLabel,
+          pdfBlob: book.rawPdfBlob,
+          parsedBook: book,
+          previewUrl: item.previewUrl,
+          resolvedFormats: resolved,
+        };
+        scanCopyCache.set(item.id, payload);
+        onProgress?.('Scan copy ready', 100);
+        return payload;
+      }
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') throw err;
+    }
+  }
+
+  // 4. Web preview / catalog entry fallback -> fetch readable edition or generate clean print copy PDF
+  const extraParagraphs: string[] = [];
+  if (item.previewUrl) {
+    try {
+      onProgress?.('Fetching open catalog page…', 60);
+      const webRes = await fetch(`/api/proxy-book?url=${encodeURIComponent(item.previewUrl)}`, {
+        signal,
+      });
+      if (webRes.ok) {
+        const html = await webRes.text();
+        const doc = new DOMParser().parseFromString(html, 'text/html');
+        doc.querySelectorAll('script, style, nav, header, footer, aside').forEach((el) => el.remove());
+        const paras = Array.from(doc.querySelectorAll('p'))
+          .map((p) => (p.textContent || '').replace(/\s+/g, ' ').trim())
+          .filter((t) => t.length > 35)
+          .slice(0, 200);
+        extraParagraphs.push(...paras);
+      }
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') throw err;
+    }
+  }
+
+  const imageBlobs: Blob[] = [];
+  const coverToTry = resolved.coverUrl || item.coverUrl;
+  if (coverToTry && !coverToTry.startsWith('data:')) {
+    try {
+      const cRes = await fetchWithCorsFallback(coverToTry, signal);
+      const cBlob = await cRes.blob();
+      if (cBlob.size > 500 && cBlob.type.startsWith('image/')) {
+        imageBlobs.push(cBlob);
+      }
+    } catch {
+      // ignore cover fetch error
+    }
+  }
+
+  onProgress?.('Generating complete scan PDF copy…', 85);
+  const recordPdf =
+    extraParagraphs.length > 0 || imageBlobs.length === 0
+      ? exportSectionsToPdfBlob(
+          item.title,
+          `${item.author} · ${sourceLabel}`,
+          buildFallbackCatalogSections(item, extraParagraphs)
+        )
+      : await exportScanImagesToPdfBlob(
+          item.title,
+          item.author,
+          imageBlobs,
+          buildFallbackCatalogSections(item, extraParagraphs)
+        );
+
+  const payload: ScanCopyPayload = {
+    bookId: item.id,
+    mode: 'pdf',
+    title: item.title,
+    author: item.author,
+    language: item.language || 'en',
+    sourceLabel,
+    pdfBlob: recordPdf,
+    previewUrl: item.previewUrl,
+    resolvedFormats: resolved,
+  };
+  scanCopyCache.set(item.id, payload);
+  onProgress?.('Scan copy ready', 100);
+  return payload;
+}
+
+export async function importWorldBook(
+  item: WorldBookResult,
+  activeCategory: string,
+  onProgress?: ParseProgressCallback,
+  options?: { skipArchiveLookup?: boolean }
+): Promise<BookRecord> {
+  const defaultCategory =
+    activeCategory !== 'All Books'
+      ? activeCategory
+      : item.subjects[0] || 'World Books';
+
+  // Reuse already-loaded Quick View Original PDF / Scan Copy instantaneously if available
+  const cachedScan = !options?.skipArchiveLookup ? scanCopyCache.get(item.id) : undefined;
+  if (cachedScan) {
+    if (cachedScan.parsedBook && cachedScan.parsedBook.rawPdfBlob && cachedScan.parsedBook.rawPdfBlob.size >= 64) {
+      onProgress?.('Opening verified Original PDF…', 100);
+      return cachedScan.parsedBook;
+    }
+    if (cachedScan.pdfBlob && cachedScan.pdfBlob.size >= 64) {
+      const buf = await cachedScan.pdfBlob.arrayBuffer();
+      const book = await parsePdfBookDirectNoOcr(
+        buf,
+        `${item.title}.pdf`,
+        {
+          title: item.title,
+          author: item.author,
+          category: defaultCategory,
+          language: item.language || 'en',
+          sourceUrl: cachedScan.resolvedFormats?.pdf || item.previewUrl || item.id,
+        },
+        onProgress
+      );
+      return book;
+    }
+    if (cachedScan.scanImageUrls && cachedScan.scanImageUrls.length > 0) {
+      const compiled = await compileScanImageUrlsToPdfBlob(item, cachedScan.scanImageUrls, onProgress);
+      const buf = await compiled.arrayBuffer();
+      return parsePdfBookDirectNoOcr(
+        buf,
+        `${item.title}.pdf`,
+        {
+          title: item.title,
+          author: item.author,
+          category: defaultCategory,
+          language: item.language || 'en',
+          sourceUrl: item.previewUrl || item.id,
+        },
+        onProgress
+      );
+    }
+  }
+
+  onProgress?.(`Resolving complete Original PDF for ${item.title}…`, 6);
+  const detailed = options?.skipArchiveLookup
+    ? ({ ...item.formats, coverUrl: item.coverUrl } as ResolvedWorldFormats)
+    : await resolveVerifiedFormatsDetailed(item, undefined, false);
+
+  const buildCandidates = (f: ResolvedWorldFormats) => {
+    const list: Array<{ type: 'epub' | 'txt' | 'pdf'; url: string }> = [];
+    if (f.pdf) list.push({ type: 'pdf', url: f.pdf });
+    if (f.epub) list.push({ type: 'epub', url: f.epub });
+    if (f.txt) list.push({ type: 'txt', url: f.txt });
+    return list;
+  };
+
+  const tryCandidateList = async (list: Array<{ type: 'epub' | 'txt' | 'pdf'; url: string }>) => {
+    let lastError: unknown = null;
+    for (const candidate of list) {
+      try {
+        const meta = {
+          title: item.title,
+          author: item.author,
+          category: defaultCategory,
+          language: item.language || 'en',
+          sourceUrl: candidate.url,
+        };
+
+        let book: BookRecord;
+        if (candidate.type === 'pdf') {
+          const pdfBuffer = await downloadOriginalPdfBuffer(
+            candidate.url,
+            'Downloading Original PDF',
+            onProgress
+          );
+          book = await parsePdfBookDirectNoOcr(
+            pdfBuffer,
+            `${item.title}.pdf`,
+            meta,
+            onProgress
+          );
+        } else {
+          const response = await fetchWithCorsFallback(candidate.url);
+          const buffer = await readResponseWithProgress(
+            response,
+            `Downloading ${candidate.type.toUpperCase()}`,
+            onProgress
+          );
+          if (candidate.type === 'epub') {
+            book = await parseEpubBook(buffer, `${item.title}.epub`, meta, onProgress);
+          } else {
+            onProgress?.('Formatting PDF pages from text…', 65);
+            const text = new TextDecoder('utf-8').decode(buffer);
+            const chapters = extractChaptersFromPlainText(text);
+            book = ensureBookHasOriginalPdf({
+              id: `book-${crypto.randomUUID()}`,
+              title: meta.title,
+              author: meta.author,
+              language: detectTextLanguage(text) || meta.language,
+              category: meta.category,
+              format: 'txt',
+              coverSvgDataUrl: generateTypographicCoverSvg(
+                meta.title,
+                meta.author,
+                meta.category
+              ),
+              chapters,
+              totalWords: chapters.reduce((s, c) => s + c.wordCount, 0),
+              sourceUrl: candidate.url,
+              createdAt: Date.now(),
+            });
+          }
+        }
+
+        if (!book.coverBlob && item.coverUrl) {
+          try {
+            const coverRes = await fetchWithCorsFallback(item.coverUrl);
+            const rawBlob = await coverRes.blob();
+            book.coverBlob = await imageBlobToCroppedWebp(rawBlob);
+          } catch {
+            // Keep deterministic/page-1 cover
+          }
+        }
+
+        onProgress?.('Complete', 100);
+        return { book, error: null as unknown };
+      } catch (err) {
+        lastError = err;
+      }
+    }
+    return { book: null as BookRecord | null, error: lastError };
+  };
+
+  // Try verified Original PDF first (skip weak Google Books rate-limited links if stronger formats exist)
+  const allCandidates = buildCandidates(detailed);
+  const pdfOnlyCandidates = allCandidates.filter(
+    (c) =>
+      c.type === 'pdf' &&
+      (!isWeakExternalPdfUrl(c.url) ||
+        (!detailed.epub && !detailed.txt && !(detailed.scanPageUrls && detailed.scanPageUrls.length > 0)))
+  );
+  let lastAttemptError: unknown = null;
+  if (pdfOnlyCandidates.length > 0) {
+    const pdfAttempt = await tryCandidateList(pdfOnlyCandidates);
+    if (pdfAttempt.book) {
+      return pdfAttempt.book;
+    }
+    lastAttemptError = pdfAttempt.error;
+  }
+
+  // If no standalone .pdf file was downloadable, compile ALL Archive scan pages into a complete Original PDF (matching Quick View)
+  if (!options?.skipArchiveLookup && detailed.scanPageUrls && detailed.scanPageUrls.length > 0) {
+    try {
+      const firstProbe = await fetch(`/api/proxy-book?url=${encodeURIComponent(detailed.scanPageUrls[0])}`);
+      if (firstProbe.ok && (firstProbe.headers.get('content-type') || '').startsWith('image/')) {
+        const compiledBlob = await compileScanImageUrlsToPdfBlob(item, detailed.scanPageUrls, onProgress);
+        const buf = await compiledBlob.arrayBuffer();
+        const scanBook = await parsePdfBookDirectNoOcr(
+          buf,
+          `${item.title}.pdf`,
+          {
+            title: item.title,
+            author: item.author,
+            category: defaultCategory,
+            language: item.language || 'en',
+            sourceUrl: item.previewUrl || item.id,
+          },
+          onProgress
+        );
+        return scanBook;
+      }
+    } catch (err) {
+      lastAttemptError = err;
+    }
+  }
+
+  // Fallback to EPUB/TXT formatted into complete multi-page Original PDF
+  const textCandidates = allCandidates.filter((c) => c.type !== 'pdf');
+  if (textCandidates.length > 0) {
+    const textAttempt = await tryCandidateList(textCandidates);
+    if (textAttempt.book) {
+      return textAttempt.book;
+    }
+    if (textAttempt.error) lastAttemptError = textAttempt.error;
+  }
+
+  const isCatalogLandingPage = (url: string) =>
+    /(?:openlibrary\.org\/works\/|gutenberg\.org\/ebooks\/|archive\.org\/details\/|books\.google\.)/i.test(
+      url
+    );
+
+  if (!options?.skipArchiveLookup && item.previewUrl && !isCatalogLandingPage(item.previewUrl)) {
+    return importBookFromDirectUrl(item.previewUrl, onProgress);
+  }
+
+  throw lastAttemptError instanceof Error
+    ? lastAttemptError
+    : new Error('This catalog entry has no open full-text PDF, scan copy, EPUB, or TXT file.');
+}
+
+/**
+ * Direct Original Print Importer (Without OCR):
+ * Resolves verified PDF directly (from Internet Archive, Open Library, OAPEN, arXiv, Google Books)
+ * and loads EVERY page intact via parsePdfBookDirectNoOcr without OCR or page truncation.
+ */
+export async function importWorldBookDirectPrint(
+  item: WorldBookResult,
+  activeCategory: string,
+  onProgress?: ParseProgressCallback
+): Promise<BookRecord> {
+  onProgress?.(`Opening complete original PDF for ${item.title}…`, 5);
+  const meta = {
+    title: item.title,
+    author: item.author,
+    category:
+      activeCategory !== 'All Books'
+        ? activeCategory
+        : item.subjects[0] || 'Original Print',
+    language: item.language || 'en',
+  };
+
+  const scan = await loadScanCopyForWorldBook(item, activeCategory, onProgress);
+
+  if (scan.parsedBook) {
+    return { ...scan.parsedBook, directPrintNoOcr: true };
+  }
+
+  if (scan.pdfBlob) {
+    const buffer = await scan.pdfBlob.arrayBuffer();
+    const book = await parsePdfBookDirectNoOcr(
+      buffer,
+      `${item.title}.pdf`,
+      { ...meta, sourceUrl: scan.resolvedFormats.pdf || item.previewUrl || item.id },
+      onProgress
+    );
+    if (!book.coverBlob && item.coverUrl) {
+      try {
+        const coverRes = await fetchWithCorsFallback(item.coverUrl);
+        const rawBlob = await coverRes.blob();
+        book.coverBlob = await imageBlobToCroppedWebp(rawBlob);
+      } catch {
+        // Keep page-1 cropped cover or SVG fallback
+      }
+    }
+    return book;
+  }
+
+  if (scan.scanImageUrls && scan.scanImageUrls.length > 0) {
+    const compiled = await compileScanImageUrlsToPdfBlob(item, scan.scanImageUrls, onProgress);
+    const buffer = await compiled.arrayBuffer();
+    return parsePdfBookDirectNoOcr(
+      buffer,
+      `${item.title}.pdf`,
+      { ...meta, sourceUrl: item.previewUrl || item.id },
+      onProgress
+    );
+  }
+
+  const imported = await importWorldBook(item, activeCategory, onProgress);
+  return { ...imported, directPrintNoOcr: true };
+}
+
+export async function importDirectPrintFromUrl(
+  rawUrl: string,
+  onProgress?: ParseProgressCallback
+): Promise<BookRecord> {
+  const url = rawUrl.trim();
+  if (!/^https?:\/\//i.test(url)) {
+    throw new Error('Please enter a valid http:// or https:// PDF URL.');
+  }
+
+  let targetUrl = url;
+  if (!/\.pdf(\?|$)/i.test(url)) {
+    onProgress?.('Checking website for original PDF…', 6);
+    try {
+      const discRes = await fetch(`/api/discover-pdf?url=${encodeURIComponent(url)}`);
+      if (discRes.ok) {
+        const disc = (await discRes.json()) as { pdf?: string };
+        if (disc.pdf) targetUrl = disc.pdf;
+      }
+    } catch {
+      // Proceed with direct url
+    }
+  }
+
+  onProgress?.('Downloading & verifying original PDF (no OCR)…', 12);
+  const verified = await downloadAndVerifyOriginalPdf(
+    targetUrl,
+    'Downloading Original PDF',
+    onProgress
+  );
+
+  const urlPath = new URL(targetUrl).pathname;
+  const rawName = decodeURIComponent(urlPath.split('/').pop() || 'Original Print Book');
+
+  return parsePdfBookDirectNoOcr(
+    verified.buffer,
+    rawName.endsWith('.pdf') ? rawName : `${rawName}.pdf`,
+    { sourceUrl: targetUrl, category: 'Original Print' },
+    onProgress
+  );
+}
+
+function triggerBlobDownload(blob: Blob, filename: string) {
+  const blobUrl = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = blobUrl;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(blobUrl);
+}
+
+/**
+ * 1-Click Full PDF Download:
+ * - Downloads native PDF directly when available (all pages intact, up to 150MB).
+ * - Otherwise compiles ALL scan pages or EPUB/TXT chapters so 1-click PDF saves the complete book.
+ */
+export async function downloadFullPdfForWorldBook(
+  item: WorldBookResult,
+  onProgress?: ParseProgressCallback,
+  signal?: AbortSignal
+): Promise<string> {
+  onProgress?.(`Resolving full PDF for ${item.title}…`, 5);
+  const safeName =
+    item.title
+      .replace(/[^a-z0-9\u0900-\u097f]+/gi, '-')
+      .replace(/^-+|-+$/g, '')
+      .toLowerCase()
+      .slice(0, 60) || 'book';
+
+  const scanPayload = await loadScanCopyForWorldBook(item, 'World Books', onProgress, signal);
+
+  if (scanPayload.pdfBlob && scanPayload.pdfBlob.size >= 64) {
+    const verified = await verifyPdfIntegrity(scanPayload.pdfBlob, onProgress);
+    triggerBlobDownload(verified.pdfBlob, `${safeName}.pdf`);
+    onProgress?.('PDF Saved', 100);
+    return 'PDF';
+  }
+
+  if (scanPayload.scanImageUrls && scanPayload.scanImageUrls.length > 0) {
+    const compiledPdf = await compileScanImageUrlsToPdfBlob(
+      item,
+      scanPayload.scanImageUrls,
+      onProgress,
+      signal
+    );
+    triggerBlobDownload(compiledPdf, `${safeName}.pdf`);
+    onProgress?.('PDF Saved', 100);
+    return 'PDF';
+  }
+
+  const parsed = await importWorldBook(item, 'World Books', onProgress);
+  onProgress?.(`Rendering full PDF (${parsed.chapters.length} chapters)…`, 78);
+  const pdfBlob = exportSectionsToPdfBlob(
+    parsed.title,
+    `${parsed.author} · ${parsed.chapters.length} chapters`,
+    parsed.chapters.map((ch) => ({
+      heading: ch.title,
+      paragraphs: ch.paragraphs,
+    })),
+    (pct) => {
+      onProgress?.(`Building PDF pages…`, 75 + Math.round(pct * 0.25));
+    }
+  );
+  triggerBlobDownload(pdfBlob, `${safeName}.pdf`);
+  onProgress?.('PDF Saved', 100);
+  return 'PDF';
+}
+
+/**
+ * 1-Click Original File Download (.pdf, .epub, or .txt) straight to user's Downloads folder (up to 150MB).
+ * Always falls back cleanly to compiling a PDF if an entry only has scan images or metadata.
+ */
+export async function downloadOriginalWorldBookFile(
+  item: WorldBookResult,
+  onProgress?: ParseProgressCallback,
+  signal?: AbortSignal
+): Promise<string> {
+  onProgress?.(`Resolving original file for ${item.title}…`, 5);
+  const formats = await resolveVerifiedFormats(item, signal);
+  const chosen = formats.pdf
+    ? { ext: 'pdf', url: formats.pdf }
+    : formats.epub
+    ? { ext: 'epub', url: formats.epub }
+    : formats.txt
+    ? { ext: 'txt', url: formats.txt }
+    : null;
+
+  const safeName =
+    item.title
+      .replace(/[^a-z0-9\u0900-\u097f]+/gi, '-')
+      .replace(/^-+|-+$/g, '')
+      .toLowerCase()
+      .slice(0, 60) || 'book';
+
+  if (chosen) {
+    try {
+      if (chosen.ext === 'pdf') {
+        const verified = await downloadAndVerifyOriginalPdf(
+          chosen.url,
+          'Saving Verified PDF',
+          onProgress,
+          signal
+        );
+        triggerBlobDownload(verified.pdfBlob, `${safeName}.pdf`);
+        onProgress?.('File Saved', 100);
+        return 'PDF';
+      }
+
+      const response = await fetchWithCorsFallback(chosen.url, signal);
+      const buffer = await readResponseWithProgress(
+        response,
+        `Saving ${chosen.ext.toUpperCase()}`,
+        onProgress,
+        signal
+      );
+
+      if (buffer.byteLength > 0) {
+        const mime =
+          chosen.ext === 'epub' ? 'application/epub+zip' : 'text/plain;charset=utf-8';
+        triggerBlobDownload(new Blob([buffer], { type: mime }), `${safeName}.${chosen.ext}`);
+        onProgress?.('File Saved', 100);
+        return chosen.ext.toUpperCase();
+      }
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') throw err;
+    }
+  }
+
+  return downloadFullPdfForWorldBook(item, onProgress, signal);
+}
+
+/**
+ * Fetches ANY direct book URL (.pdf, .epub, .txt, or HTML webpage) from any website in 1 click.
+ */
+export async function importBookFromDirectUrl(
+  rawUrl: string,
+  onProgress?: ParseProgressCallback
+): Promise<BookRecord> {
+  const url = rawUrl.trim();
+  if (!/^https?:\/\//i.test(url)) {
+    throw new Error('Please enter a valid http:// or https:// book URL.');
+  }
+
+  onProgress?.('Connecting to website…', 8);
+  let targetUrl = url;
+  if (!/\.(pdf|epub|txt)(\?|$)/i.test(url)) {
+    try {
+      const discRes = await fetch(`/api/discover-pdf?url=${encodeURIComponent(url)}`);
+      if (discRes.ok) {
+        const disc = (await discRes.json()) as { pdf?: string };
+        if (disc.pdf) targetUrl = disc.pdf;
+      }
+    } catch {
+      // Continue with direct url
+    }
+  }
+
+  const isExpectedPdf = /\.pdf(\?|$)/i.test(targetUrl);
+  const response = await fetchWithCorsFallback(targetUrl, undefined, isExpectedPdf);
+  const contentType = (response.headers.get('content-type') || '').toLowerCase();
+  const buffer = await readResponseWithProgress(response, 'Downloading full book', onProgress);
+
+  const urlPath = new URL(targetUrl).pathname;
+  const rawName = decodeURIComponent(urlPath.split('/').pop() || 'Web Book');
+
+  if (contentType.includes('pdf') || isExpectedPdf || isValidPdfBuffer(buffer)) {
+    const verified = await verifyPdfIntegrity(buffer, onProgress);
+    return parsePdfBookDirectNoOcr(
+      verified.buffer,
+      rawName.endsWith('.pdf') ? rawName : `${rawName}.pdf`,
+      { sourceUrl: targetUrl },
+      onProgress
+    );
+  }
+  if (contentType.includes('epub') || /\.epub(\?|$)/i.test(url)) {
+    return parseEpubBook(
+      buffer,
+      rawName.endsWith('.epub') ? rawName : `${rawName}.epub`,
+      { sourceUrl: url },
+      onProgress
+    );
+  }
+
+  const decodedText = new TextDecoder('utf-8').decode(buffer);
+  let title = rawName.replace(/\.[a-z0-9]+$/i, '').replace(/[_-]+/g, ' ') || 'Web Book';
+  let plainText = decodedText;
+
+  if (contentType.includes('html') || /<html[\s>]/i.test(decodedText.slice(0, 500))) {
+    onProgress?.('Extracting readable book text from webpage…', 65);
+    const doc = new DOMParser().parseFromString(decodedText, 'text/html');
+    const docTitle = doc.querySelector('title')?.textContent?.trim();
+    if (docTitle) title = docTitle;
+    doc.querySelectorAll('script, style, nav, header, footer, aside, form').forEach((el) => el.remove());
+    const blocks: string[] = [];
+    doc.querySelectorAll('h1, h2, h3, p, blockquote, li, pre').forEach((el) => {
+      if (el.tagName === 'PRE') {
+        const preText = (el.textContent || '').trim();
+        if (preText.length > 2) blocks.push(preText);
+        return;
+      }
+      const t = (el.textContent || '').replace(/\s+/g, ' ').trim();
+      if (t.length > 2) {
+        blocks.push(el.tagName === 'LI' ? `• ${t}` : t);
+      }
+    });
+    plainText = blocks.join('\n\n') || (doc.body?.textContent || '').trim();
+  }
+
+  const chapters = extractChaptersFromPlainText(plainText);
+  const lang = detectTextLanguage(plainText);
+  onProgress?.('Complete', 100);
+
+  return ensureBookHasOriginalPdf({
+    id: `book-${crypto.randomUUID()}`,
+    title,
+    author: new URL(url).hostname.replace(/^www\./, ''),
+    language: lang,
+    category: 'Web Import',
+    format: 'web',
+    coverSvgDataUrl: generateTypographicCoverSvg(title, new URL(url).hostname, 'Web Book'),
+    chapters,
+    totalWords: chapters.reduce((s, c) => s + c.wordCount, 0),
+    sourceUrl: url,
+    createdAt: Date.now(),
+  });
+}
+
+export type TranslatedSaveFormat = 'pdf' | 'txt' | 'html';
+
+function escapeHtmlText(str: string): string {
+  return str
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+export interface SaveTranslatedBookOptions {
+  item: WorldBookResult;
+  category: string;
+  existingBook?: BookRecord;
+  targetLang: string;
+  outputFormat: TranslatedSaveFormat;
+  translationMode: TranslationMode;
+  keepTechTerms: boolean;
+  simpleOutput?: boolean;
+  preserveVisualLayout?: boolean;
+  onProgress?: ParseProgressCallback;
+  signal?: AbortSignal;
+}
+
+export interface SaveTranslatedBookResult {
+  ext: string;
+  parsedBook?: BookRecord;
+  translatedChapters?: string[][];
+}
+
+/**
+ * Translates an entire book rapidly in parallel chapter + batch workers into the
+ * chosen target language and downloads it as PDF, TXT, or Bilingual HTML.
+ */
+export async function downloadTranslatedWorldBookFile(
+  opts: SaveTranslatedBookOptions
+): Promise<SaveTranslatedBookResult> {
+  const {
+    item,
+    category,
+    existingBook,
+    targetLang,
+    outputFormat,
+    translationMode,
+    keepTechTerms,
+    simpleOutput = false,
+    preserveVisualLayout = true,
+    onProgress,
+    signal,
+  } = opts;
+
+  if (targetLang === 'original') {
+    const ext = await downloadOriginalWorldBookFile(item, onProgress, signal);
+    return { ext };
+  }
+
+  let parsedBook = existingBook;
+  if (!parsedBook) {
+    try {
+      parsedBook = await importWorldBook(item, category, (stage, pct) => {
+        onProgress?.(stage, Math.min(22, Math.round(pct * 0.22)));
+      });
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') throw err;
+      const scan = await loadScanCopyForWorldBook(item, category, onProgress, signal);
+      if (scan.parsedBook) {
+        parsedBook = scan.parsedBook;
+      } else {
+        const fallbackSec = buildFallbackCatalogSections(item);
+        parsedBook = {
+          id: `book-${crypto.randomUUID()}`,
+          title: item.title,
+          author: item.author,
+          language: item.language || 'en',
+          category: category || 'World Books',
+          format: 'pdf',
+          rawPdfBlob: scan.pdfBlob,
+          coverSvgDataUrl: generateTypographicCoverSvg(item.title, item.author, category),
+          chapters: fallbackSec.map((s, idx) => ({
+            index: idx,
+            title: s.heading,
+            paragraphs: s.paragraphs,
+            wordCount: s.paragraphs.join(' ').split(/\s+/).filter(Boolean).length,
+          })),
+          totalWords: fallbackSec[0]?.paragraphs.join(' ').split(/\s+/).filter(Boolean).length || 12,
+          sourceUrl: item.previewUrl || item.id,
+          createdAt: Date.now(),
+        };
+      }
+    }
+  }
+
+  if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+
+  const langMeta = findWorldLanguage(targetLang);
+  const langLabel = langMeta?.name || targetLang.toUpperCase();
+  const isRtl = Boolean(langMeta?.rtl);
+  const sourceLang = parsedBook.language || 'auto';
+
+  const safeName =
+    parsedBook.title
+      .replace(/[^a-z0-9\u0900-\u097f]+/gi, '-')
+      .replace(/^-+|-+$/g, '')
+      .toLowerCase()
+      .slice(0, 55) || 'book';
+
+  if (outputFormat === 'pdf' && parsedBook.rawPdfBlob && parsedBook.rawPdfBlob.size >= 64 && preserveVisualLayout) {
+    onProgress?.(`Translating PDF with original layout to ${langLabel}…`, 24);
+    const pdfBlob = await exportLayoutPreservedPdfBlob(
+      parsedBook.rawPdfBlob,
+      sourceLang,
+      targetLang,
+      translationMode,
+      keepTechTerms,
+      (pct, stage) => {
+        onProgress?.(
+          stage || `Preserving visual layout (${langLabel})…`,
+          24 + Math.round(pct * 0.75)
+        );
+      },
+      signal,
+      undefined,
+      simpleOutput
+    );
+    triggerBlobDownload(pdfBlob, `${safeName}-${targetLang}-layout.pdf`);
+    onProgress?.('Complete', 100);
+    return { ext: 'PDF', parsedBook };
+  }
+
+  const totalChapters = Math.max(1, parsedBook.chapters.length);
+  onProgress?.(`Translating title & ${totalChapters} chapters to ${langLabel}…`, 24);
+
+  const translatedTitle = await translateTextCascaded(
+    parsedBook.title,
+    sourceLang,
+    targetLang,
+    signal,
+    { mode: 'free', keepTechTerms, simple: simpleOutput }
+  ).catch(() => parsedBook.title);
+
+  const translatedHeadings: string[] = new Array(parsedBook.chapters.length).fill('');
+  const translatedChapters: string[][] = new Array(parsedBook.chapters.length).fill([]);
+
+  let completedChapters = 0;
+  let nextChapter = 0;
+  const chapterConcurrency = Math.min(3, parsedBook.chapters.length);
+
+  const chapterWorker = async () => {
+    while (true) {
+      if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+      const idx = nextChapter++;
+      if (idx >= parsedBook.chapters.length) break;
+      const ch = parsedBook.chapters[idx];
+
+      const [headingOut, parasOut] = await Promise.all([
+        translateTextCascaded(ch.title, sourceLang, targetLang, signal, {
+          mode: 'free',
+          keepTechTerms,
+          simple: simpleOutput,
+        }).catch(() => ch.title),
+        translateParagraphsAligned(
+          ch.paragraphs,
+          sourceLang,
+          targetLang,
+          () => {},
+          signal,
+          { mode: translationMode, keepTechTerms, simple: simpleOutput }
+        ),
+      ]);
+
+      translatedHeadings[idx] = headingOut;
+      translatedChapters[idx] = parasOut;
+      completedChapters += 1;
+      const pct = 24 + Math.round((completedChapters / totalChapters) * 61);
+      onProgress?.(
+        `Translated ${completedChapters} / ${totalChapters} chapters to ${langLabel}…`,
+        pct
+      );
+    }
+  };
+
+  await Promise.all(Array.from({ length: chapterConcurrency }, () => chapterWorker()));
+  if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+
+  if (outputFormat === 'txt') {
+    onProgress?.(`Preparing ${langLabel} text file…`, 92);
+    const body = parsedBook.chapters
+      .map(
+        (_ch, i) =>
+          `=== ${translatedHeadings[i] || `Chapter ${i + 1}`} ===\n\n${translatedChapters[i].join('\n\n')}`
+      )
+      .join('\n\n----------------------------------------\n\n');
+    const header = `${translatedTitle}\nOriginal: ${parsedBook.title}\nAuthor: ${parsedBook.author}\nLanguage: ${langLabel}\n\n========================================\n\n`;
+    triggerBlobDownload(
+      new Blob([header + body], { type: 'text/plain;charset=utf-8' }),
+      `${safeName}-${targetLang}.txt`
+    );
+    onProgress?.('Complete', 100);
+    return { ext: 'TXT', parsedBook, translatedChapters };
+  }
+
+  if (outputFormat === 'html') {
+    onProgress?.(`Preparing bilingual ${langLabel} reader HTML…`, 92);
+    const sectionsHtml = parsedBook.chapters
+      .map((ch, i) => {
+        const rows = ch.paragraphs
+          .map(
+            (orig, pIdx) => `
+          <div class="pair">
+            <p class="orig">${escapeHtmlText(orig)}</p>
+            <p class="trans" dir="${isRtl ? 'rtl' : 'ltr'}">${escapeHtmlText(
+              translatedChapters[i][pIdx] || ''
+            )}</p>
+          </div>`
+          )
+          .join('\n');
+        return `<section><h2>${escapeHtmlText(
+          translatedHeadings[i] || ch.title
+        )} <span>(${escapeHtmlText(ch.title)})</span></h2>${rows}</section>`;
+      })
+      .join('\n');
+
+    const htmlDoc = `<!doctype html>
+<html lang="${escapeHtmlText(targetLang)}">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>${escapeHtmlText(translatedTitle)} — BhashaBook</title>
+<style>
+  body { font-family: Georgia, serif; background:#FBF9F5; color:#1C1917; max-width:980px; margin:0 auto; padding:32px 20px; line-height:1.7; }
+  header { border-bottom:1px solid #D6CEBE; padding-bottom:18px; margin-bottom:28px; }
+  h1 { margin:0 0 6px; font-size:28px; }
+  .meta { color:#57534E; font-family:system-ui,sans-serif; font-size:13px; }
+  h2 { color:#9A3412; font-size:20px; margin:34px 0 14px; border-bottom:1px solid #EBE6DF; padding-bottom:6px; }
+  h2 span { font-size:14px; color:#78716C; font-weight:normal; }
+  .pair { display:grid; grid-template-columns:1fr 1fr; gap:18px; padding:10px 0; border-bottom:1px solid #F3EFE6; }
+  .orig { margin:0; color:#44403C; font-size:15px; white-space:pre-wrap; }
+  .trans { margin:0; color:#1C1917; font-size:16px; white-space:pre-wrap; }
+  @media (max-width:720px) { .pair { grid-template-columns:1fr; gap:8px; } }
+</style>
+</head>
+<body>
+  <header>
+    <h1>${escapeHtmlText(translatedTitle)}</h1>
+    <div class="meta">${escapeHtmlText(parsedBook.title)} · ${escapeHtmlText(
+      parsedBook.author
+    )} · Translated to ${escapeHtmlText(langLabel)} via BhashaBook</div>
+  </header>
+  ${sectionsHtml}
+</body>
+</html>`;
+
+    triggerBlobDownload(
+      new Blob([htmlDoc], { type: 'text/html;charset=utf-8' }),
+      `${safeName}-${targetLang}-bilingual.html`
+    );
+    onProgress?.('Complete', 100);
+    return { ext: 'HTML', parsedBook, translatedChapters };
+  }
+
+  onProgress?.(`Building ${langLabel} PDF (${totalChapters} chapters)…`, 88);
+  const pdfBlob = exportSectionsToPdfBlob(
+    translatedTitle,
+    `${parsedBook.author} · ${langLabel} Edition`,
+    parsedBook.chapters.map((_ch, i) => ({
+      heading: translatedHeadings[i] || `Chapter ${i + 1}`,
+      paragraphs: translatedChapters[i],
+      rtl: isRtl,
+    })),
+    (pct) => {
+      onProgress?.(`Rendering ${langLabel} PDF pages…`, 86 + Math.round(pct * 0.14));
+    }
+  );
+  triggerBlobDownload(pdfBlob, `${safeName}-${targetLang}.pdf`);
+  onProgress?.('Complete', 100);
+  return { ext: 'PDF', parsedBook, translatedChapters };
+}
+

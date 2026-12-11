@@ -1,0 +1,293 @@
+export type AppTab = 'world' | 'reader' | 'library' | 'export' | 'quran';
+
+export type ReaderSubTab = 'original' | 'translated' | 'chapters' | 'converter';
+
+export type TranslationMode = 'free' | 'tutor' | 'literal' | 'transliterate';
+
+export type VoiceMode = 'neural' | 'system';
+
+export type SleepTimerOption = 'off' | 'chapter' | `${number}`;
+
+export type StudioVoiceCategory = 'teacher' | 'narrator' | 'energetic';
+export type StudioTone = 'calm' | 'balanced' | 'teacher';
+
+export interface VoicePersona {
+  id: string;
+  name?: string;
+  label: string;
+  nativeBadge?: string;
+  roleTag?: string;
+  studioCategory?: StudioVoiceCategory;
+  tags?: string[];
+  description?: string;
+  gender: 'female' | 'male';
+  pitchOffset: number;
+  rateMultiplier: number;
+  defaultPitch?: number;
+  defaultVolume?: number;
+  preferredLangCode?: string;
+  isCustom?: boolean;
+}
+
+export interface DockModuleConfig {
+  showTimeline: boolean;
+  showSpeed: boolean;
+  showPitch: boolean;
+  showVolume: boolean;
+  showPersona: boolean;
+  showVoiceModeToggle: boolean;
+  showVoiceSelector: boolean;
+  showCounter: boolean;
+  showAudioDownload: boolean;
+  showSleepTimer: boolean;
+  showVoiceTranslator: boolean;
+}
+
+export interface LanguageOption {
+  code: string;
+  name: string;
+  label: string;
+  shortLabel: string;
+  speechLang: string;
+  rtl?: boolean;
+  ocrLang?: string;
+  isIndian?: boolean;
+}
+
+export const WORLD_BOOK_CATEGORIES: string[] = [
+  'All Books',
+  'Tech & Programming',
+  'Business & Finance',
+  'Science',
+  'World History',
+  'Classic Fiction',
+  'Self-Help',
+  'Adventure & Thrillers',
+  'Arts, Cinema & Photography',
+  'Kids Books',
+  'Graphic Novels & Manga',
+  'Mystery, Crime & Suspense',
+  'Exam Preparation',
+  'Sci-Fi & Fantasy',
+  'World Maps & Atlases',
+  'Medical Textbooks',
+  'Spirituality & Religion',
+  'School Textbooks',
+  'Travel Guides',
+  'Philosophy',
+  'Biography & Memoirs',
+  'Psychology',
+  'Poetry',
+  'Drama & Theatre',
+  'Indian Literature',
+  'World Mythology',
+  'Physics & Astronomy',
+  'Mathematics',
+  'Computer Science & AI',
+  'Law & Constitution',
+  'Political Science',
+  'Sociology',
+  'Music & Performing Arts',
+  'Horror & Gothic',
+  'Romance',
+  'Short Stories',
+  'Essays & Rhetoric',
+  'Nature & Ecology',
+  'Agriculture & Botany',
+  'Reference & Dictionaries',
+];
+
+export interface GenreGroup {
+  id: string;
+  label: string;
+  categories: string[];
+}
+
+export const WORLD_BOOK_GENRE_GROUPS: GenreGroup[] = [
+  { id: 'all', label: 'All Genres', categories: WORLD_BOOK_CATEGORIES },
+  {
+    id: 'fiction',
+    label: 'Fiction & Stories',
+    categories: [
+      'Classic Fiction',
+      'Adventure & Thrillers',
+      'Mystery, Crime & Suspense',
+      'Sci-Fi & Fantasy',
+      'Kids Books',
+      'Graphic Novels & Manga',
+      'Poetry',
+      'Drama & Theatre',
+      'Horror & Gothic',
+      'Romance',
+      'Short Stories',
+      'Indian Literature',
+      'World Mythology',
+    ],
+  },
+  {
+    id: 'textbooks',
+    label: 'Textbooks & Exams',
+    categories: [
+      'Exam Preparation',
+      'School Textbooks',
+      'Medical Textbooks',
+      'Law & Constitution',
+      'Reference & Dictionaries',
+      'Mathematics',
+    ],
+  },
+  {
+    id: 'science',
+    label: 'Science & Tech',
+    categories: [
+      'Tech & Programming',
+      'Science',
+      'Computer Science & AI',
+      'Physics & Astronomy',
+      'Mathematics',
+      'Nature & Ecology',
+      'Agriculture & Botany',
+    ],
+  },
+  {
+    id: 'history',
+    label: 'History, Arts & Travel',
+    categories: [
+      'World History',
+      'Arts, Cinema & Photography',
+      'World Maps & Atlases',
+      'Travel Guides',
+      'Spirituality & Religion',
+      'Philosophy',
+      'Biography & Memoirs',
+      'Music & Performing Arts',
+      'Political Science',
+      'Sociology',
+      'Essays & Rhetoric',
+    ],
+  },
+  {
+    id: 'business',
+    label: 'Business & Self-Help',
+    categories: ['Business & Finance', 'Self-Help', 'Psychology'],
+  },
+];
+
+export interface BookChapter {
+  index: number;
+  title: string;
+  paragraphs: string[];
+  wordCount: number;
+  startPage?: number;
+  endPage?: number;
+}
+
+export type DocumentMetadataStatus = 'complete' | 'estimated' | 'missing';
+
+export interface BookRecord {
+  id: string;
+  title: string;
+  author: string;
+  language: string;
+  category: string;
+  format: 'pdf' | 'epub' | 'txt' | 'web';
+  coverBlob?: Blob;
+  coverSvgDataUrl?: string;
+  rawPdfBlob?: Blob;
+  directPrintNoOcr?: boolean;
+  totalPages?: number;
+  metadataStatus?: DocumentMetadataStatus;
+  pageCountSource?: string;
+  pageParagraphs?: string[][];
+  chapters: BookChapter[];
+  totalWords: number;
+  sourceUrl?: string;
+  createdAt: number;
+}
+
+export interface ReadingProgress {
+  bookId: string;
+  chapterIndex: number;
+  sentenceIndex: number;
+  pageNumber?: number;
+  percentage: number;
+  updatedAt: number;
+}
+
+export interface BookmarkRecord {
+  id: string;
+  bookId: string;
+  bookTitle: string;
+  chapterIndex: number;
+  chapterTitle: string;
+  sentenceIndex: number;
+  pageNumber?: number;
+  excerpt: string;
+  createdAt: number;
+}
+
+export interface VocabularyRecord {
+  id: string;
+  bookId: string;
+  bookTitle: string;
+  word: string;
+  translation: string;
+  sourceLang: string;
+  targetLang: string;
+  contextSentence: string;
+  mastered: boolean;
+  createdAt: number;
+}
+
+export interface WorldBookFormats {
+  epub?: string;
+  txt?: string;
+  pdf?: string;
+}
+
+export type WorldBookSource =
+  | 'Gutendex'
+  | 'Open Library'
+  | 'Internet Archive'
+  | 'OAPEN / DOAB'
+  | 'arXiv Open'
+  | 'Standard Ebooks'
+  | 'Google Books'
+  | 'Wikisource'
+  | 'Direct Web';
+
+export interface WorldBookResult {
+  id: string;
+  title: string;
+  author: string;
+  subjects: string[];
+  sources: WorldBookSource[];
+  formats: WorldBookFormats;
+  coverUrl?: string;
+  language: string;
+  downloadCount: number;
+  iaIdentifier?: string;
+  pageCount?: number;
+  metadataStatus?: DocumentMetadataStatus;
+  pageCountSource?: string;
+  publishedYear?: number;
+  rating?: number;
+  previewUrl?: string;
+  description?: string;
+  authorDetails?: string;
+  publisher?: string;
+  volumeInfo?: string;
+  isPartialVolume?: boolean;
+}
+
+export interface WordLookupState {
+  word: string;
+  contextSentence: string;
+  sourceLang: string;
+  targetLang: string;
+  translation: string;
+  loading: boolean;
+  error?: string;
+  x: number;
+  y: number;
+}

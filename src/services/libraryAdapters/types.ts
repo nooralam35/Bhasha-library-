@@ -1,0 +1,58 @@
+import type { WorldBookResult, WorldBookSource } from '../../types.ts';
+
+export type ExternalLibraryId =
+  | 'gutendex'
+  | 'openLibrary'
+  | 'internetArchive'
+  | 'oapen'
+  | 'arxiv'
+  | 'standardEbooks'
+  | 'googleBooks'
+  | 'wikisource';
+
+export interface LibraryQueryContext {
+  query: string;
+  category: string;
+  categoryTerm: string;
+  categoryKeywords: string[];
+  signal?: AbortSignal;
+}
+
+export interface UnifiedBookSuggestionCandidate {
+  id: string;
+  title: string;
+  author: string;
+  category?: string;
+  subjects: string[];
+  coverUrl?: string;
+  publishedYear?: number;
+  source: WorldBookSource;
+  iaIdentifier?: string;
+  popularity: number;
+}
+
+export interface UnifiedBookSuggestionItem {
+  id: string;
+  title: string;
+  author: string;
+  category?: string;
+  coverUrl?: string;
+  publishedYear?: number;
+  source: string;
+  matchType: 'exact' | 'prefix' | 'phrase' | 'partial';
+  iaIdentifier?: string;
+}
+
+export interface DigitalLibraryAdapter {
+  readonly id: ExternalLibraryId;
+  readonly sourceName: WorldBookSource;
+  readonly supportsEmptyBrowse: boolean;
+  search: (ctx: LibraryQueryContext) => Promise<WorldBookResult[]>;
+  suggest?: (ctx: LibraryQueryContext) => Promise<UnifiedBookSuggestionCandidate[]>;
+}
+
+export interface AggregatedSearchPayload {
+  results: WorldBookResult[];
+  sourceStatus: Record<ExternalLibraryId, 'ok' | 'error'>;
+  sourceCounts: Record<ExternalLibraryId, number>;
+}

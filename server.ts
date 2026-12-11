@@ -1,0 +1,3087 @@
+import 'dotenv/config';
+import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import crypto from 'crypto';
+import dns from 'dns/promises';
+import express from 'express';
+import fs from 'fs';
+import net from 'net';
+import os from 'os';
+import path from 'path';
+import { Readable } from 'stream';
+import { fileURLToPath } from 'url';
+import {
+  aggregateBookTitleSuggestions,
+  aggregateWorldBookSearch,
+} from './src/services/libraryAdapters/aggregator.ts';
+import { searchGutendex } from './src/services/libraryAdapters/gutendexAdapter.ts';
+import {
+  fetchJsonWithTimeout,
+} from './src/services/libraryAdapters/httpClient.ts';
+import { transliterateUrduToDevanagari } from './src/services/transliterator.ts';
+import {
+  detectPartialVolumeMarker,
+  isWeakExternalPdfUrl,
+} from './src/services/searchRelevance.ts';
+import {
+  extractRemoteDocumentMetadata,
+  type RemoteMetadataResult,
+} from './server/pdfMetadata.ts';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+function isPrivateIpAddress(ip: string): boolean {
+  if (net.isIPv4(ip)) {
+    const parts = ip.split('.').map(Number);
+    if (parts.length !== 4) return true;
+    const [a, b] = parts;
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    if (a >= 224) return true;
+    return false;
+  }
+  if (net.isIPv6(ip)) {
+    const lower = ip.toLowerCase();
+    if (lower === '::1' || lower === '::') return true;
+    if (lower.startsWith('::ffff:')) {
+      return isPrivateIpAddress(lower.slice(7));
+    }
+    if (lower.startsWith('fc') || lower.startsWith('fd') || lower.startsWith('fe80')) {
+      return true;
+    }
+    return false;
+  }
+  return true;
+}
+
+async function assertSafePublicUrl(rawUrl: string): Promise<URL> {
+  const parsed = new URL(rawUrl);
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    throw new Error('Only HTTP and HTTPS URLs are permitted.');
+  }
+
+  const hostname = parsed.hostname.toLowerCase();
+  if (
+    hostname === 'localhost' ||
+    hostname.endsWith('.local') ||
+    hostname.endsWith('.internal') ||
+    hostname.endsWith('.localhost')
+  ) {
+    throw new Error('Private or local hostnames are not permitted.');
+  }
+
+  if (net.isIP(hostname)) {
+    if (isPrivateIpAddress(hostname)) {
+      throw new Error('Private IP addresses are not permitted.');
+    }
+    return parsed;
+  }
+
+  const resolved = await dns.lookup(hostname, { all: true });
+  if (!resolved.length || resolved.some((entry) => isPrivateIpAddress(entry.address))) {
+    throw new Error('Target host resolves to a restricted network.');
+  }
+
+  return parsed;
+}
+
+interface CacheEntry<T> {
+  timestamp: number;
+  data: T;
+}
+
+const WORLD_SEARCH_CACHE_TTL_MS = 10 * 60 * 1000;
+const worldSearchCache = new Map<string, CacheEntry<unknown>>();
+const worldSuggestCache = new Map<string, CacheEntry<unknown>>();
+const resolveFormatCache = new Map<string, CacheEntry<unknown>>();
+interface IaInspectResult {
+  title?: string;
+  epub?: string;
+  txt?: string;
+  pdf?: string;
+  coverUrl?: string;
+  scanPageUrls?: string[];
+  isPartialVolume?: boolean;
+  volumeInfo?: string;
+  pageCount?: number;
+}
+
+const iaItemCache = new Map<string, CacheEntry<IaInspectResult>>();
+const discoverPdfCache = new Map<string, CacheEntry<unknown>>();
+const quickPreviewCache = new Map<string, CacheEntry<unknown>>();
+const metadataExtractCache = new Map<string, CacheEntry<RemoteMetadataResult>>();
+const ocrLayoutCache = new Map<string, CacheEntry<{ blocks: unknown[] }>>();
+const coverMissCache = new Map<string, number>();
+
+const inFlightWorldSearch = new Map<string, Promise<unknown>>();
+const inFlightIaInspect = new Map<string, Promise<IaInspectResult>>();
+const inFlightResolveFormats = new Map<string, Promise<unknown>>();
+const inFlightQuickPreview = new Map<string, Promise<unknown>>();
+const inFlightMetadataRequests = new Map<string, Promise<RemoteMetadataResult>>();
+const inFlightOcrRequests = new Map<string, Promise<{ blocks: unknown[] }>>();
+
+const PROXY_CACHE_DIR = path.join(os.tmpdir(), 'bhashabook-proxy-cache');
+const PROXY_CACHE_TTL_MS = 30 * 60 * 1000;
+const PROXY_CACHE_MAX_FILE_BYTES = 50 * 1024 * 1024;
+const PROXY_CACHE_MAX_TOTAL_BYTES = 300 * 1024 * 1024;
+
+interface ProxyDiskCacheEntry {
+  key: string;
+  filePath: string;
+  size: number;
+  contentType: string;
+  timestamp: number;
+}
+
+const proxyDiskCache = new Map<string, ProxyDiskCacheEntry>();
+let proxyDiskCacheTotalBytes = 0;
+
+try {
+  fs.mkdirSync(PROXY_CACHE_DIR, { recursive: true });
+} catch {
+  // Ignore cache dir creation issues; proxy works without disk cache
+}
+
+function hashProxyKey(url: string): string {
+  return crypto.createHash('sha256').update(url).digest('hex');
+}
+
+function evictProxyCacheIfNeeded(incomingSize: number): void {
+  const now = Date.now();
+  for (const [k, entry] of proxyDiskCache.entries()) {
+    if (now - entry.timestamp > PROXY_CACHE_TTL_MS) {
+      proxyDiskCache.delete(k);
+      proxyDiskCacheTotalBytes = Math.max(0, proxyDiskCacheTotalBytes - entry.size);
+      fs.promises.unlink(entry.filePath).catch(() => {});
+    }
+  }
+  while (
+    proxyDiskCache.size > 0 &&
+    proxyDiskCacheTotalBytes + incomingSize > PROXY_CACHE_MAX_TOTAL_BYTES
+  ) {
+    const oldestKey = proxyDiskCache.keys().next().value;
+    if (!oldestKey) break;
+    const oldest = proxyDiskCache.get(oldestKey);
+    proxyDiskCache.delete(oldestKey);
+    if (oldest) {
+      proxyDiskCacheTotalBytes = Math.max(0, proxyDiskCacheTotalBytes - oldest.size);
+      fs.promises.unlink(oldest.filePath).catch(() => {});
+    }
+  }
+}
+
+function getCached<T>(map: Map<string, CacheEntry<unknown>>, key: string): T | null {
+  const entry = map.get(key);
+  if (!entry) return null;
+  if (Date.now() - entry.timestamp > WORLD_SEARCH_CACHE_TTL_MS) {
+    map.delete(key);
+    return null;
+  }
+  return entry.data as T;
+}
+
+function setCached<T>(map: Map<string, CacheEntry<unknown>>, key: string, data: T): void {
+  if (map.size > 120) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey) map.delete(oldestKey);
+  }
+  map.set(key, { timestamp: Date.now(), data });
+}
+
+function resolveListenConfig() {
+  const args = process.argv.slice(2);
+  let cliPort: number | undefined;
+  let cliHost: string | undefined;
+
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if ((a === '--port' || a === '-p') && args[i + 1]) {
+      const parsed = Number(args[i + 1]);
+      if (Number.isFinite(parsed) && parsed > 0) cliPort = parsed;
+      i++;
+    } else if (a.startsWith('--port=')) {
+      const parsed = Number(a.slice(7));
+      if (Number.isFinite(parsed) && parsed > 0) cliPort = parsed;
+    } else if (a === '--host' && args[i + 1]) {
+      cliHost = args[i + 1];
+      i++;
+    } else if (a.startsWith('--host=')) {
+      cliHost = a.slice(7);
+    }
+  }
+
+  const isProd = process.env.NODE_ENV === 'production';
+  const envPort = Number(process.env.PORT);
+  // In development, nginx owns container PORT=8080; prefer CLI --port or 3000
+  const PORT =
+    cliPort ??
+    (!isProd && envPort === 8080 ? 3000 : Number.isFinite(envPort) && envPort > 0 ? envPort : 3000);
+  const HOST = cliHost || '0.0.0.0';
+  return { PORT, HOST, isProd };
+}
+
+async function createServer() {
+  const app = express();
+  app.use((_req, res, next) => {
+    res.setHeader('Permissions-Policy', 'microphone=(self), autoplay=(self)');
+    next();
+  });
+  app.use(express.json({ limit: '16mb' }));
+  const { PORT, HOST, isProd } = resolveListenConfig();
+
+  const pdfWorkerFile = path.join(__dirname, 'node_modules/pdfjs-dist/build/pdf.worker.min.mjs');
+  const pdfStandardFontsDir = path.join(__dirname, 'node_modules/pdfjs-dist/standard_fonts');
+  const pdfCmapsDir = path.join(__dirname, 'node_modules/pdfjs-dist/cmaps');
+  const pdfWasmDir = path.join(__dirname, 'node_modules/pdfjs-dist/wasm');
+  const pdfIccsDir = path.join(__dirname, 'node_modules/pdfjs-dist/iccs');
+  if (fs.existsSync(pdfWorkerFile)) {
+    app.get('/pdfjs/pdf.worker.min.mjs', (_req, res) => {
+      res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+      res.setHeader('Cache-Control', 'public, max-age=604800');
+      res.sendFile(pdfWorkerFile);
+    });
+  }
+  if (fs.existsSync(pdfStandardFontsDir)) {
+    app.use(
+      '/pdfjs/standard_fonts',
+      express.static(pdfStandardFontsDir, { maxAge: '7d' })
+    );
+  }
+  if (fs.existsSync(pdfCmapsDir)) {
+    app.use('/pdfjs/cmaps', express.static(pdfCmapsDir, { maxAge: '7d' }));
+  }
+  if (fs.existsSync(pdfWasmDir)) {
+    app.use(
+      '/pdfjs/wasm',
+      express.static(pdfWasmDir, {
+        maxAge: '7d',
+        setHeaders: (res, filePath) => {
+          if (filePath.endsWith('.wasm')) {
+            res.setHeader('Content-Type', 'application/wasm');
+          }
+        },
+      })
+    );
+  }
+  if (fs.existsSync(pdfIccsDir)) {
+    app.use('/pdfjs/iccs', express.static(pdfIccsDir, { maxAge: '7d' }));
+  }
+
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true, port: PORT });
+  });
+
+  /**
+   * Real-time title auto-suggestion endpoint delegating to the modular library adapter aggregator.
+   */
+  app.get('/api/world-suggest', async (req, res) => {
+    const query = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    const rawCat = typeof req.query.category === 'string' ? req.query.category.trim() : 'All Books';
+    if (query.length < 2) {
+      res.json({ suggestions: [] });
+      return;
+    }
+
+    const cacheKey = `${query.toLowerCase()}::${rawCat.toLowerCase()}`;
+    const cached = getCached<{ suggestions: unknown[] }>(worldSuggestCache, cacheKey);
+    if (cached) {
+      res.json(cached);
+      return;
+    }
+
+    const suggestions = await aggregateBookTitleSuggestions(query, rawCat);
+    const payload = { suggestions };
+    if (suggestions.length > 0) {
+      setCached(worldSuggestCache, cacheKey, payload);
+    }
+    res.json(payload);
+  });
+
+  /**
+   * High-speed federated world book search across modular external library adapters.
+   * Uses bounded cache + single-flight request coalescing for zero redundant upstream calls.
+   */
+  app.get('/api/world-search', async (req, res) => {
+    const query = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    const rawCat = typeof req.query.category === 'string' ? req.query.category.trim() : 'All Books';
+
+    const cacheKey = `${query.toLowerCase()}::${rawCat.toLowerCase()}`;
+    const cached = getCached(worldSearchCache, cacheKey);
+    if (cached) {
+      res.setHeader('X-BhashaBook-Search-Cache', 'HIT');
+      res.json(cached);
+      return;
+    }
+
+    let pending = inFlightWorldSearch.get(cacheKey);
+    if (!pending) {
+      pending = (async () => {
+        try {
+          const payload = await aggregateWorldBookSearch(query, rawCat);
+          if (payload.results.length > 0) {
+            setCached(worldSearchCache, cacheKey, payload);
+          }
+          return payload;
+        } finally {
+          inFlightWorldSearch.delete(cacheKey);
+        }
+      })();
+      inFlightWorldSearch.set(cacheKey, pending);
+    }
+
+    const payload = await pending;
+    res.setHeader('X-BhashaBook-Search-Cache', 'MISS');
+    res.json(payload);
+  });
+
+  /**
+   * Lightweight PDF byte-range & Archive metadata page-count extractor.
+   * Strictly validates external URLs via assertSafePublicUrl to prevent SSRF.
+   */
+  app.post('/api/extract-metadata', async (req, res) => {
+    const rawPdfUrl = typeof req.body?.pdfUrl === 'string' ? req.body.pdfUrl.trim() : '';
+    const rawIa = typeof req.body?.iaIdentifier === 'string' ? req.body.iaIdentifier.trim() : '';
+
+    if (!rawPdfUrl && !rawIa) {
+      res.status(400).json({ error: 'Provide either pdfUrl or iaIdentifier.' });
+      return;
+    }
+    if (rawIa && !/^[a-zA-Z0-9._-]+$/.test(rawIa)) {
+      res.status(400).json({ error: 'Invalid Internet Archive identifier format.' });
+      return;
+    }
+    if (rawPdfUrl) {
+      try {
+        await assertSafePublicUrl(rawPdfUrl);
+      } catch (err) {
+        res.status(403).json({
+          error: err instanceof Error ? err.message : 'Target URL is not permitted.',
+        });
+        return;
+      }
+    }
+
+    const cacheKey = `${rawIa}::${rawPdfUrl}`;
+    const cached = getCached<RemoteMetadataResult>(metadataExtractCache, cacheKey);
+    if (cached) {
+      res.setHeader('X-BhashaBook-Metadata-Cache', 'HIT');
+      res.json(cached);
+      return;
+    }
+
+    let pending = inFlightMetadataRequests.get(cacheKey);
+    if (!pending) {
+      pending = (async () => {
+        try {
+          const result = await extractRemoteDocumentMetadata(
+            { pdfUrl: rawPdfUrl || undefined, iaIdentifier: rawIa || undefined },
+            assertSafePublicUrl
+          );
+          if (result.pageCount && result.pageCount > 0) {
+            setCached(metadataExtractCache, cacheKey, result);
+          }
+          return result;
+        } finally {
+          inFlightMetadataRequests.delete(cacheKey);
+        }
+      })();
+      inFlightMetadataRequests.set(cacheKey, pending);
+    }
+
+    try {
+      const result = await pending;
+      res.setHeader('X-BhashaBook-Metadata-Cache', 'MISS');
+      res.json(result);
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Unable to extract document metadata.',
+      });
+    }
+  });
+
+  async function inspectInternetArchiveItem(id: string): Promise<IaInspectResult> {
+    const cached = getCached<IaInspectResult>(iaItemCache, id);
+    if (cached) return cached;
+
+    const existing = inFlightIaInspect.get(id);
+    if (existing) return existing;
+
+    const pending = (async () => {
+      try {
+        const meta = await fetchJsonWithTimeout<{
+          metadata?: {
+            title?: string | string[];
+            volume?: string | string[];
+            'access-restricted-item'?: string;
+            imagecount?: string | number;
+            pages?: string | number;
+            num_pages?: string | number;
+          };
+          files?: Array<{ name: string; format?: string; size?: string | number }>;
+        }>(`https://archive.org/metadata/${encodeURIComponent(id)}`, 3800);
+
+        const rawItemTitle = Array.isArray(meta.metadata?.title)
+          ? meta.metadata?.title[0]
+          : meta.metadata?.title;
+        const volMeta = detectPartialVolumeMarker(
+          rawItemTitle ? String(rawItemTitle) : undefined,
+          meta.metadata?.volume,
+          id
+        );
+        const restricted =
+          String(meta.metadata?.['access-restricted-item'] || '').toLowerCase() === 'true';
+        const files = meta.files || [];
+        const base = `https://archive.org/download/${encodeURIComponent(id)}`;
+
+        const pickBest = (predicate: (name: string, fmt: string) => boolean) => {
+          const matches = files.filter((f) => {
+            const lower = (f.name || '').toLowerCase();
+            if (lower.includes('_encrypted') || lower.endsWith('.lcpdf')) return false;
+            if (f.size !== undefined && Number(f.size) === 0) return false;
+            return predicate(lower, (f.format || '').toLowerCase());
+          });
+          if (!matches.length) return undefined;
+          matches.sort((a, b) => (a.name.length || 0) - (b.name.length || 0));
+          return `${base}/${encodeURIComponent(matches[0].name).replace(/%2F/g, '/')}`;
+        };
+
+        const pickBestPdf = () => {
+          const matches = files.filter((f) => {
+            const lower = (f.name || '').toLowerCase();
+            const fmt = (f.format || '').toLowerCase();
+            if (lower.includes('_encrypted') || lower.endsWith('.lcpdf')) return false;
+            if (f.size !== undefined && Number(f.size) === 0) return false;
+            return (
+              lower.endsWith('.pdf') ||
+              fmt.includes('text pdf') ||
+              fmt.includes('image container pdf') ||
+              fmt === 'pdf'
+            );
+          });
+          if (!matches.length) return undefined;
+
+          const scorePdf = (f: { name: string; format?: string; size?: string | number }) => {
+            const n = (f.name || '').toLowerCase();
+            const fmt = (f.format || '').toLowerCase();
+            const sz = Number(f.size || 0);
+            let score = 0;
+            if (!n.includes('_bw') && !fmt.includes('grayscale')) score += 1000;
+            if (!/(?:sample|excerpt|preview|cover|toc|index|errata|frontmatter)/i.test(n)) {
+              score += 800;
+            }
+            if (fmt === 'text pdf' || fmt === 'pdf' || fmt.includes('image container pdf')) {
+              score += 400;
+            } else if (fmt.includes('additional text pdf')) {
+              score += 200;
+            }
+            if (Number.isFinite(sz) && sz > 0) {
+              if (sz < 10_000) score -= 500;
+              // Favor complete books (>250KB) over tiny supplementary PDFs; cap influence
+              score += Math.min(350, Math.round(sz / (1024 * 64)));
+            }
+            return score;
+          };
+
+          matches.sort((a, b) => scorePdf(b) - scorePdf(a) || (a.name.length || 0) - (b.name.length || 0));
+          return `${base}/${encodeURIComponent(matches[0].name).replace(/%2F/g, '/')}`;
+        };
+
+        const epub = restricted
+          ? undefined
+          : pickBest((n, fmt) => n.endsWith('.epub') || fmt.includes('epub'));
+        const txt = restricted
+          ? undefined
+          : pickBest(
+              (n, fmt) =>
+                (n.endsWith('.txt') && !n.includes('_meta')) || fmt.includes('djvutxt') || fmt === 'text'
+            );
+        const pdf = restricted ? undefined : pickBestPdf();
+
+        const metaAny = meta.metadata as Record<string, unknown> | undefined;
+        const rawImgCount = Number(
+          metaAny?.imagecount || metaAny?.pages || metaAny?.num_pages || 0
+        );
+        const exactPageCount =
+          Number.isFinite(rawImgCount) && rawImgCount > 0 ? Math.min(2500, Math.round(rawImgCount)) : undefined;
+        const totalScanPages = exactPageCount ?? 24;
+
+        const scanPageUrls = !restricted
+          ? Array.from({ length: totalScanPages }, (_, idx) => `${base}/page/n${idx}_w900.jpg`)
+          : undefined;
+
+        const result: IaInspectResult = {
+          title: rawItemTitle ? String(rawItemTitle) : undefined,
+          epub,
+          txt,
+          pdf,
+          coverUrl: `https://archive.org/services/img/${encodeURIComponent(id)}`,
+          scanPageUrls,
+          isPartialVolume: volMeta.isPartial || undefined,
+          volumeInfo: volMeta.volumeLabel,
+          pageCount: exactPageCount,
+        };
+        setCached(iaItemCache, id, result);
+        return result;
+      } finally {
+        inFlightIaInspect.delete(id);
+      }
+    })();
+
+    inFlightIaInspect.set(id, pending);
+    return pending;
+  }
+
+  async function discoverOriginalPdfFromWebpage(rawUrl: string): Promise<{
+    pdf?: string;
+    epub?: string;
+    txt?: string;
+    iaIdentifier?: string;
+    scanPageUrls?: string[];
+  }> {
+    const parsed = await assertSafePublicUrl(rawUrl);
+    const href = parsed.toString();
+
+    if (/\.pdf(\?|$)/i.test(parsed.pathname)) {
+      return { pdf: href };
+    }
+
+    const iaDetailsMatch = parsed.hostname.includes('archive.org')
+      ? parsed.pathname.match(/\/(?:details|download)\/([a-zA-Z0-9._-]+)/)
+      : null;
+    if (iaDetailsMatch?.[1]) {
+      const info = await inspectInternetArchiveItem(iaDetailsMatch[1]);
+      return { ...info, iaIdentifier: iaDetailsMatch[1] };
+    }
+
+    const arxivMatch = parsed.hostname.includes('arxiv.org')
+      ? parsed.pathname.match(/\/abs\/([^/?#]+)/)
+      : null;
+    if (arxivMatch?.[1]) {
+      return { pdf: `https://arxiv.org/pdf/${arxivMatch[1]}.pdf` };
+    }
+
+    if (parsed.hostname.includes('openlibrary.org') && /^\/(works|books)\//.test(parsed.pathname)) {
+      try {
+        const jsonUrl = `https://openlibrary.org${parsed.pathname.replace(/\/$/, '')}.json`;
+        const olData = await fetchJsonWithTimeout<{ ocaid?: string }>(jsonUrl, 3800);
+        if (olData.ocaid && !/^bwb_/i.test(olData.ocaid)) {
+          const info = await inspectInternetArchiveItem(olData.ocaid);
+          if (!info.isPartialVolume && (info.pdf || info.scanPageUrls)) {
+            return { ...info, iaIdentifier: olData.ocaid };
+          }
+        }
+        if (parsed.pathname.startsWith('/works/')) {
+          const eds = await fetchJsonWithTimeout<{
+            entries?: Array<{ ocaid?: string; title?: string; number_of_pages?: number }>;
+          }>(`https://openlibrary.org${parsed.pathname.replace(/\/$/, '')}/editions.json?limit=20`, 3800);
+          const withOcaid = (eds.entries || []).filter((e) => Boolean(e.ocaid));
+          withOcaid.sort((a, b) => {
+            const aBwb = /^bwb_/i.test(a.ocaid || '') ? 1 : 0;
+            const bBwb = /^bwb_/i.test(b.ocaid || '') ? 1 : 0;
+            if (aBwb !== bBwb) return aBwb - bBwb;
+            const aPart = detectPartialVolumeMarker(a.title, undefined, a.ocaid).isPartial ? 1 : 0;
+            const bPart = detectPartialVolumeMarker(b.title, undefined, b.ocaid).isPartial ? 1 : 0;
+            if (aPart !== bPart) return aPart - bPart;
+            return (b.number_of_pages || 0) - (a.number_of_pages || 0);
+          });
+          const candidateId = withOcaid[0]?.ocaid || olData.ocaid;
+          if (candidateId) {
+            const info = await inspectInternetArchiveItem(candidateId);
+            return { ...info, iaIdentifier: candidateId };
+          }
+        } else if (olData.ocaid) {
+          const info = await inspectInternetArchiveItem(olData.ocaid);
+          if (info.pdf || info.scanPageUrls) {
+            return { ...info, iaIdentifier: olData.ocaid };
+          }
+        }
+      } catch {
+        // Fallback to HTML parsing below
+      }
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 4200);
+    try {
+      const upstream = await fetch(href, {
+        signal: controller.signal,
+        redirect: 'follow',
+        headers: { 'User-Agent': 'BhashaBook/2.0 (+global-open-library)' },
+      });
+      if (!upstream.ok) return {};
+      const ct = (upstream.headers.get('content-type') || '').toLowerCase();
+      if (ct.includes('pdf')) {
+        return { pdf: upstream.url || href };
+      }
+      if (!ct.includes('html')) return {};
+
+      const html = (await upstream.text()).slice(0, 400_000);
+      const baseUri = upstream.url || href;
+      const metaPdfMatch = html.match(
+        /<meta[^>]+name=["']citation_pdf_url["'][^>]+content=["']([^"']+)["']/i
+      );
+      if (metaPdfMatch?.[1]) {
+        return { pdf: new URL(metaPdfMatch[1], baseUri).toString() };
+      }
+
+      const hrefMatches = Array.from(
+        html.matchAll(/(?:href|src)=["']([^"']+\.pdf(?:\?[^"']*)?)["']/gi)
+      );
+      for (const m of hrefMatches) {
+        if (m[1] && !m[1].startsWith('javascript:')) {
+          return { pdf: new URL(m[1], baseUri).toString() };
+        }
+      }
+
+      const iaEmbed = html.match(/archive\.org\/(?:details|download)\/([a-zA-Z0-9._-]+)/i);
+      if (iaEmbed?.[1]) {
+        const info = await inspectInternetArchiveItem(iaEmbed[1]);
+        return { ...info, iaIdentifier: iaEmbed[1] };
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+
+    return {};
+  }
+
+  /**
+   * Resolves exact verified EPUB, TXT, and PDF filenames inside an Internet Archive item
+   * so 1-click full-book downloads never hit 404 on differently-named archive files.
+   */
+  app.get('/api/resolve-ia', async (req, res) => {
+    const id = typeof req.query.id === 'string' ? req.query.id.trim() : '';
+    if (!id || !/^[a-zA-Z0-9._-]+$/.test(id)) {
+      res.status(400).json({ error: 'Invalid Internet Archive identifier' });
+      return;
+    }
+
+    try {
+      const resolved = await inspectInternetArchiveItem(id);
+      res.json(resolved);
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Unable to inspect archive metadata',
+      });
+    }
+  });
+
+  app.get('/api/discover-pdf', async (req, res) => {
+    const rawUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
+    if (!rawUrl) {
+      res.status(400).json({ error: 'Missing url parameter' });
+      return;
+    }
+    const cached = getCached(discoverPdfCache, rawUrl);
+    if (cached) {
+      res.json(cached);
+      return;
+    }
+    try {
+      const discovered = await discoverOriginalPdfFromWebpage(rawUrl);
+      setCached(discoverPdfCache, rawUrl, discovered);
+      res.json(discovered);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Unable to inspect website URL',
+      });
+    }
+  });
+
+  /**
+   * Universal fast Scan Copy & Save File format resolver for ANY book returned by search.
+   * Uses cached Internet Archive item metadata, skips duplicate previewUrl inspections,
+   * and executes fallback lookups concurrently within a tight latency budget.
+   */
+  app.get('/api/resolve-book-formats', async (req, res) => {
+    const ia = typeof req.query.ia === 'string' ? req.query.ia.trim() : '';
+    const title = typeof req.query.title === 'string' ? req.query.title.trim() : '';
+    const author = typeof req.query.author === 'string' ? req.query.author.trim() : '';
+    const previewUrl = typeof req.query.previewUrl === 'string' ? req.query.previewUrl.trim() : '';
+    const fastMode = req.query.mode === 'fast';
+
+    const baseKey = `${ia}::${title.toLowerCase()}::${author.toLowerCase()}::${previewUrl}`;
+    const cacheKey = `${baseKey}::${fastMode ? 'fast' : 'full'}`;
+    const cachedFull = getCached(resolveFormatCache, `${baseKey}::full`);
+    const cached = cachedFull || getCached(resolveFormatCache, cacheKey);
+    if (cached) {
+      res.setHeader('X-BhashaBook-Format-Cache', 'HIT');
+      res.json(cached);
+      return;
+    }
+
+    let pending = inFlightResolveFormats.get(cacheKey) || inFlightResolveFormats.get(`${baseKey}::full`);
+    if (!pending) {
+      pending = (async () => {
+        try {
+          let pdf: string | undefined;
+          let epub: string | undefined;
+          let txt: string | undefined;
+          let coverUrl: string | undefined;
+          let iaIdentifier = ia || undefined;
+          let scanPageUrls: string[] | undefined;
+
+          // 1. Direct Internet Archive inspection (cached & coalesced)
+          let directWasWeakOrPartial = false;
+          if (ia && /^[a-zA-Z0-9._-]+$/.test(ia)) {
+            try {
+              const direct = await inspectInternetArchiveItem(ia);
+              pdf = direct.pdf;
+              epub = direct.epub;
+              txt = direct.txt;
+              coverUrl = direct.coverUrl;
+              scanPageUrls = direct.scanPageUrls;
+              directWasWeakOrPartial = Boolean(
+                direct.isPartialVolume ||
+                /^bwb_/i.test(ia) ||
+                detectPartialVolumeMarker(direct.title || title, direct.volumeInfo, ia, title).isPartial
+              );
+            } catch {
+              // Fall through to concurrent cross-archive fallback
+            }
+          }
+
+          // Fast mode short-circuit: any verified complete readable edition (PDF/EPUB/TXT) is immediately ready
+          const hasFastReadable = Boolean(pdf || epub || txt);
+          const needsFallbackSearch =
+            (!pdf || directWasWeakOrPartial) && (!fastMode || !hasFastReadable || directWasWeakOrPartial);
+
+          if (needsFallbackSearch) {
+            const fallbackTasks: Array<Promise<void>> = [];
+
+            // Avoid re-fetching archive.org/details/<ia> when we already inspected that exact IA item
+            const previewIsSameIa = Boolean(
+              ia &&
+              previewUrl &&
+              previewUrl.includes('archive.org/') &&
+              previewUrl.includes(encodeURIComponent(ia))
+            );
+
+            if (previewUrl && !previewIsSameIa) {
+              fallbackTasks.push(
+                (async () => {
+                  try {
+                    const fromWeb = await discoverOriginalPdfFromWebpage(previewUrl);
+                    const allowUpgradeFromWeb =
+                      directWasWeakOrPartial &&
+                      fromWeb.iaIdentifier &&
+                      !/^bwb_/i.test(fromWeb.iaIdentifier) &&
+                      fromWeb.pdf;
+                    pdf = allowUpgradeFromWeb ? fromWeb.pdf : pdf || fromWeb.pdf;
+                    epub = epub || fromWeb.epub;
+                    txt = txt || fromWeb.txt;
+                    iaIdentifier = allowUpgradeFromWeb
+                      ? fromWeb.iaIdentifier
+                      : iaIdentifier || fromWeb.iaIdentifier;
+                    scanPageUrls = allowUpgradeFromWeb
+                      ? fromWeb.scanPageUrls || scanPageUrls
+                      : scanPageUrls || fromWeb.scanPageUrls;
+                  } catch {
+                    // Ignore webpage discovery failure
+                  }
+                })()
+              );
+            }
+
+            if (title) {
+              const cleanTitle = title.split(/[:(\[]/)[0].replace(/["']/g, '').trim();
+              const authorWord =
+                author
+                  .replace(/Open Library Author|Google Books Open|Public Domain Author|Internet Archive/gi, '')
+                  .split(/[\s,]+/)
+                  .filter((w) => w.length > 2)
+                  .slice(-1)[0] || '';
+              const searchStr = [cleanTitle, authorWord].filter(Boolean).join(' ').trim();
+
+              if (cleanTitle) {
+                const safeTitle = cleanTitle
+                  .replace(/[()":^{}[\]~*?\\]/g, ' ')
+                  .replace(/\s+/g, ' ')
+                  .trim();
+                const safeAuthor = authorWord
+                  .replace(/[()":^{}[\]~*?\\]/g, ' ')
+                  .replace(/\s+/g, ' ')
+                  .trim();
+                const titleClause = safeTitle.includes(' ')
+                  ? `title:("${safeTitle}")`
+                  : `title:(${safeTitle})`;
+                const authorClause = safeAuthor ? ` AND (${safeAuthor})` : '';
+                const pdfSearchClause = `mediatype:(texts) AND ${titleClause}${authorClause} AND NOT access-restricted-item:true AND (format:(PDF) OR format:("Text PDF") OR format:("Image Container PDF") OR format:("Additional Text PDF"))`;
+                const pdfSearchUrl = `https://archive.org/advancedsearch.php?q=${encodeURIComponent(
+                  pdfSearchClause
+                )}&fl[]=identifier&fl[]=title&fl[]=creator&fl[]=volume&fl[]=imagecount&fl[]=downloads&sort[]=downloads+desc&rows=40&page=1&output=json`;
+
+                const normalizeWords = (s: string) =>
+                  s
+                    .toLowerCase()
+                    .replace(/^(the|a|an)\s+/i, '')
+                    .replace(/[^a-z0-9\u0900-\u097f]+/g, ' ')
+                    .trim()
+                    .split(/\s+/)
+                    .filter((w) => w.length > 1);
+                const expectedWords = normalizeWords(cleanTitle);
+                const normalizedCleanTitle = normalizeWords(cleanTitle).join(' ');
+                const derivativePenaltyRe =
+                  /\b(study guide|companion|epigraphs|mirrors|fantasies|notes|criticism|commentary|essays? on|guide to|adaptation|summary|cliffs?notes)\b/i;
+                const queryWantsDerivative = derivativePenaltyRe.test(title);
+                const titleMatchesCandidate = (candTitle?: string) => {
+                  if (!candTitle || expectedWords.length === 0) return false;
+                  if (!queryWantsDerivative && derivativePenaltyRe.test(candTitle)) return false;
+                  const candSet = new Set(normalizeWords(candTitle));
+                  const matched = expectedWords.filter((w) => candSet.has(w)).length;
+                  return expectedWords.length <= 2
+                    ? matched === expectedWords.length
+                    : matched / expectedWords.length >= 0.75;
+                };
+
+                fallbackTasks.push(
+                  (async () => {
+                    try {
+                      const iaPdfDocs = await fetchJsonWithTimeout<{
+                        response?: {
+                          docs?: Array<{
+                            identifier?: string;
+                            title?: string;
+                            creator?: string | string[];
+                            volume?: string | string[] | number;
+                            imagecount?: number;
+                            downloads?: number;
+                          }>;
+                        };
+                      }>(pdfSearchUrl, 3200);
+                      const scoredCandidates = (iaPdfDocs.response?.docs || [])
+                        .filter(
+                          (
+                            d
+                          ): d is {
+                            identifier: string;
+                            title?: string;
+                            creator?: string | string[];
+                            volume?: string | string[] | number;
+                            imagecount?: number;
+                            downloads?: number;
+                          } =>
+                            Boolean(d.identifier) &&
+                            d.identifier !== ia &&
+                            (!d.title || titleMatchesCandidate(d.title))
+                        )
+                        .map((d) => {
+                          const partial = detectPartialVolumeMarker(
+                            d.title,
+                            d.volume,
+                            d.identifier,
+                            title
+                          ).isPartial;
+                          const isBwb = /^bwb_/i.test(d.identifier);
+                          const pages = Number(d.imagecount || 0);
+                          const dl = Number(d.downloads || 0);
+                          const candBaseTitle = normalizeWords((d.title || '').split(/[:(\[]/)[0]).join(' ');
+                          const exactTitleBonus =
+                            normalizedCleanTitle && candBaseTitle === normalizedCleanTitle ? 35_000 : 0;
+                          const creatorText = (
+                            Array.isArray(d.creator) ? d.creator.join(' ') : d.creator || ''
+                          ).toLowerCase();
+                          const authorBonus =
+                            authorWord && creatorText.includes(authorWord.toLowerCase()) ? 25_000 : 0;
+                          const pageScore = pages > 0 ? Math.min(12_000, pages * 12) : 4_000;
+                          const score =
+                            (partial ? -120_000 : 100_000) +
+                            (isBwb ? -25_000 : 20_000) +
+                            exactTitleBonus +
+                            authorBonus +
+                            pageScore +
+                            Math.min(500, Math.round(Math.log10(1 + Math.max(0, dl)) * 80));
+                          return { id: d.identifier, score, partial };
+                        })
+                        .sort((a, b) => b.score - a.score);
+
+                      const candidates = scoredCandidates.map((c) => c.id).slice(0, 3);
+                      if (candidates.length > 0) {
+                        const inspectedAll = await Promise.allSettled(
+                          candidates.map((id) => inspectInternetArchiveItem(id))
+                        );
+
+                        let bestReplacement: { id: string; info: IaInspectResult } | null = null;
+                        for (let i = 0; i < inspectedAll.length; i++) {
+                          const resItem = inspectedAll[i];
+                          if (
+                            resItem.status === 'fulfilled' &&
+                            resItem.value.pdf &&
+                            !isWeakExternalPdfUrl(resItem.value.pdf) &&
+                            titleMatchesCandidate(resItem.value.title)
+                          ) {
+                            const candPartial = Boolean(resItem.value.isPartialVolume);
+                            if (!candPartial && !/^bwb_/i.test(candidates[i])) {
+                              bestReplacement = { id: candidates[i], info: resItem.value };
+                              break;
+                            }
+                            if (!bestReplacement) {
+                              bestReplacement = { id: candidates[i], info: resItem.value };
+                            }
+                          }
+                        }
+
+                        if (bestReplacement) {
+                          const shouldUpgradeExisting =
+                            !pdf ||
+                            isWeakExternalPdfUrl(pdf) ||
+                            (directWasWeakOrPartial && !bestReplacement.info.isPartialVolume);
+                          if (shouldUpgradeExisting) {
+                            pdf = bestReplacement.info.pdf;
+                            epub = bestReplacement.info.epub || epub;
+                            txt = bestReplacement.info.txt || txt;
+                            coverUrl = bestReplacement.info.coverUrl || coverUrl;
+                            scanPageUrls = bestReplacement.info.scanPageUrls || scanPageUrls;
+                            iaIdentifier = bestReplacement.id;
+                            directWasWeakOrPartial = Boolean(bestReplacement.info.isPartialVolume);
+                          }
+                        }
+                      }
+                    } catch {
+                      // Non-fatal IA search timeout
+                    }
+                  })()
+                );
+
+                fallbackTasks.push(
+                  (async () => {
+                    try {
+                      const gutenRes = await searchGutendex(
+                        {
+                          query: searchStr,
+                          category: 'All Books',
+                          categoryTerm: '',
+                          categoryKeywords: [],
+                        },
+                        2400
+                      );
+                      if (gutenRes.length > 0) {
+                        const topG = gutenRes[0];
+                        pdf = pdf || topG.formats.pdf;
+                        epub = epub || topG.formats.epub;
+                        txt = txt || topG.formats.txt;
+                        coverUrl = coverUrl || topG.coverUrl;
+                      }
+                    } catch {
+                      // Non-fatal Gutendex timeout
+                    }
+                  })()
+                );
+              }
+            }
+
+            if (fallbackTasks.length > 0) {
+              // Run fallback webpage, IA search, and Gutendex lookups concurrently
+              const fallbackCeilingMs = fastMode ? 3200 : 5000;
+              await Promise.race([
+                Promise.allSettled(fallbackTasks),
+                new Promise<void>((resolve) => setTimeout(resolve, fallbackCeilingMs)),
+              ]);
+            }
+          }
+
+          const result = {
+            pdf,
+            epub,
+            txt,
+            iaIdentifier,
+            coverUrl,
+            scanPageUrls,
+          };
+          if (pdf || epub || txt || (scanPageUrls && scanPageUrls.length > 0)) {
+            setCached(resolveFormatCache, cacheKey, result);
+            if (!needsFallbackSearch) {
+              setCached(resolveFormatCache, `${baseKey}::full`, result);
+            }
+          }
+          return result;
+        } finally {
+          inFlightResolveFormats.delete(cacheKey);
+        }
+      })();
+      inFlightResolveFormats.set(cacheKey, pending);
+    }
+
+    const result = await pending;
+    res.setHeader('X-BhashaBook-Format-Cache', 'MISS');
+    res.json(result);
+  });
+
+  const stripHtmlTags = (input: string): string =>
+    input
+      .replace(/<br\s*\/?>/gi, '\n')
+      .replace(/<\/p>/gi, '\n\n')
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/&nbsp;/gi, ' ')
+      .replace(/&amp;/gi, '&')
+      .replace(/&lt;/gi, '<')
+      .replace(/&gt;/gi, '>')
+      .replace(/&quot;/gi, '"')
+      .replace(/&#39;/gi, "'")
+      .replace(/[ \t]+\n/g, '\n')
+      .replace(/\n{3,}/g, '\n\n')
+      .replace(/[ \t]{2,}/g, ' ')
+      .trim();
+
+  async function fetchInitialTextSnippet(rawUrl: string, maxBytes = 16000): Promise<string> {
+    const parsed = await assertSafePublicUrl(rawUrl);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 3800);
+    try {
+      const upstream = await fetch(parsed.toString(), {
+        signal: controller.signal,
+        headers: {
+          'User-Agent': 'BhashaBook/2.0 (+global-open-library)',
+          Range: `bytes=0-${maxBytes - 1}`,
+        },
+      });
+      if (!upstream.ok && upstream.status !== 206) return '';
+      if (!upstream.body) {
+        return (await upstream.text()).slice(0, maxBytes);
+      }
+      const reader = upstream.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let total = 0;
+      while (total < maxBytes) {
+        const { done, value } = await reader.read();
+        if (done || !value) break;
+        const take = value.slice(0, maxBytes - total);
+        chunks.push(take);
+        total += take.byteLength;
+        if (total >= maxBytes) {
+          await reader.cancel().catch(() => {});
+          break;
+        }
+      }
+      const merged = new Uint8Array(total);
+      let off = 0;
+      for (const c of chunks) {
+        merged.set(c, off);
+        off += c.byteLength;
+      }
+      return new TextDecoder('utf-8', { fatal: false }).decode(merged);
+    } catch {
+      return '';
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  function splitSnippetIntoInitialPages(
+    raw: string
+  ): Array<{ pageNumber: number; label: string; text: string }> {
+    if (!raw || !raw.trim()) return [];
+    let clean = raw.replace(/\r\n/g, '\n').replace(/\u000c/g, '\n\n');
+    const gutenStart = clean.search(/\*\*\*\s*START OF (?:THE|THIS) PROJECT GUTENBERG EBOOK/i);
+    if (gutenStart !== -1) {
+      const afterMarker = clean.indexOf('\n', gutenStart);
+      if (afterMarker !== -1) {
+        clean = clean.slice(afterMarker + 1);
+      }
+    }
+    clean = clean
+      .replace(/^\s*(?:Title|Author|Release Date|Language|Credits|Produced by):.*$/gim, '')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+    if (!clean) return [];
+
+    const paragraphs = clean
+      .split(/\n{2,}/)
+      .map((p) => p.replace(/\s+/g, ' ').trim())
+      .filter((p) => p.length > 20);
+
+    const pages: Array<{ pageNumber: number; label: string; text: string }> = [];
+    let buffer = '';
+    const PAGE_TARGET = 780;
+
+    for (const para of paragraphs) {
+      if (pages.length >= 4) break;
+      const candidate = buffer ? `${buffer}\n\n${para}` : para;
+      if (buffer && candidate.length > PAGE_TARGET) {
+        pages.push({
+          pageNumber: pages.length + 1,
+          label: `Opening Page ${pages.length + 1}`,
+          text: buffer,
+        });
+        buffer = para.slice(0, PAGE_TARGET + 200);
+      } else {
+        buffer = candidate;
+      }
+    }
+    if (buffer && pages.length < 4) {
+      pages.push({
+        pageNumber: pages.length + 1,
+        label: `Opening Page ${pages.length + 1}`,
+        text: buffer,
+      });
+    }
+    if (pages.length === 0 && clean.length > 40) {
+      pages.push({
+        pageNumber: 1,
+        label: 'Opening Page 1',
+        text: clean.slice(0, 900),
+      });
+    }
+    return pages;
+  }
+
+  /**
+   * Fast metadata + summary + author bio + initial pages preview WITHOUT downloading full PDF.
+   */
+  app.get('/api/quick-preview', async (req, res) => {
+    const id = typeof req.query.id === 'string' ? req.query.id.trim() : '';
+    const title = typeof req.query.title === 'string' ? req.query.title.trim() : 'Untitled Book';
+    const author = typeof req.query.author === 'string' ? req.query.author.trim() : 'Unknown Author';
+    const ia = typeof req.query.ia === 'string' ? req.query.ia.trim() : '';
+    const previewUrl = typeof req.query.previewUrl === 'string' ? req.query.previewUrl.trim() : '';
+    const txtUrl = typeof req.query.txt === 'string' ? req.query.txt.trim() : '';
+    const language = typeof req.query.language === 'string' ? req.query.language.trim() : 'en';
+    const yearStr = typeof req.query.year === 'string' ? req.query.year.trim() : '';
+    const pagesStr = typeof req.query.pages === 'string' ? req.query.pages.trim() : '';
+    const subjectsRaw = typeof req.query.subjects === 'string' ? req.query.subjects.trim() : '';
+    const hintDesc = typeof req.query.description === 'string' ? req.query.description.trim() : '';
+    const hintAuthorDetails =
+      typeof req.query.authorDetails === 'string' ? req.query.authorDetails.trim() : '';
+    const hintPublisher = typeof req.query.publisher === 'string' ? req.query.publisher.trim() : '';
+
+    const cacheKey = `${id}::${ia}::${previewUrl}::${txtUrl}::${title.toLowerCase()}`;
+    const cached = getCached(quickPreviewCache, cacheKey);
+    if (cached) {
+      res.json(cached);
+      return;
+    }
+
+    let pending = inFlightQuickPreview.get(cacheKey);
+    if (!pending) {
+      pending = (async () => {
+        try {
+          let summary = hintDesc ? stripHtmlTags(hintDesc) : '';
+    let authorName = author;
+    let authorDetails = hintAuthorDetails;
+    let authorLifespan = '';
+    let publisher = hintPublisher;
+    let publishedYear = yearStr ? Number(yearStr) || undefined : undefined;
+    let pageCount = pagesStr ? Number(pagesStr) || undefined : undefined;
+    let subjects = subjectsRaw
+      ? subjectsRaw.split('||').map((s) => s.trim()).filter(Boolean)
+      : [];
+    let resolvedTxtUrl = txtUrl;
+    let resolvedIa = ia && /^[a-zA-Z0-9._-]+$/.test(ia) ? ia : '';
+    const initialPageImages: string[] = [];
+
+    const tasks: Array<Promise<void>> = [];
+
+    // 1. Open Library work & author details
+    if (previewUrl && previewUrl.includes('openlibrary.org/works/')) {
+      tasks.push(
+        (async () => {
+          try {
+            const u = new URL(previewUrl);
+            const workJson = await fetchJsonWithTimeout<{
+              description?: string | { value?: string };
+              first_publish_date?: string;
+              subjects?: string[];
+              excerpts?: Array<{ excerpt?: string; pages?: string }>;
+              authors?: Array<{ author?: { key?: string } }>;
+            }>(`https://openlibrary.org${u.pathname.replace(/\/$/, '')}.json`, 3600);
+
+            if (!summary && workJson.description) {
+              const rawDesc =
+                typeof workJson.description === 'string'
+                  ? workJson.description
+                  : workJson.description.value || '';
+              if (rawDesc) summary = stripHtmlTags(rawDesc);
+            }
+            if (subjects.length === 0 && Array.isArray(workJson.subjects)) {
+              subjects = workJson.subjects.slice(0, 6);
+            }
+            const firstAuthorKey = workJson.authors?.[0]?.author?.key;
+            if (firstAuthorKey && /^\/authors\/OL[A-Z0-9]+$/.test(firstAuthorKey)) {
+              const authorJson = await fetchJsonWithTimeout<{
+                personal_name?: string;
+                name?: string;
+                birth_date?: string;
+                death_date?: string;
+                bio?: string | { value?: string };
+              }>(`https://openlibrary.org${firstAuthorKey}.json`, 3200);
+              if (authorJson.personal_name || authorJson.name) {
+                authorName = authorJson.personal_name || authorJson.name || authorName;
+              }
+              if (authorJson.birth_date || authorJson.death_date) {
+                authorLifespan = `${authorJson.birth_date || '?'} – ${authorJson.death_date || ''}`.trim();
+              }
+              const rawBio =
+                typeof authorJson.bio === 'string'
+                  ? authorJson.bio
+                  : authorJson.bio?.value || '';
+              if (rawBio) {
+                authorDetails = stripHtmlTags(rawBio).slice(0, 460);
+              }
+            }
+          } catch {
+            // Non-fatal
+          }
+        })()
+      );
+    }
+
+    // 2. Gutendex metadata
+    if (id.startsWith('gutendex-')) {
+      const gId = id.replace('gutendex-', '');
+      if (/^\d+$/.test(gId)) {
+        tasks.push(
+          (async () => {
+            try {
+              const gBook = await fetchJsonWithTimeout<{
+                summaries?: string[];
+                authors?: Array<{ name?: string; birth_year?: number | null; death_year?: number | null }>;
+                subjects?: string[];
+                bookshelves?: string[];
+                formats?: Record<string, string>;
+              }>(`https://gutendex.com/books/${gId}`, 3600);
+              if (!summary && gBook.summaries?.[0]) {
+                summary = stripHtmlTags(gBook.summaries[0]);
+              }
+              const a = gBook.authors?.[0];
+              if (a) {
+                if (a.name) authorName = a.name;
+                if (a.birth_year || a.death_year) {
+                  authorLifespan = `${a.birth_year ?? '?'} – ${a.death_year ?? ''}`.trim();
+                }
+              }
+              if (!resolvedTxtUrl && gBook.formats) {
+                resolvedTxtUrl =
+                  gBook.formats['text/plain; charset=utf-8'] ||
+                  gBook.formats['text/plain; charset=us-ascii'] ||
+                  gBook.formats['text/plain'] ||
+                  '';
+              }
+            } catch {
+              // Non-fatal
+            }
+          })()
+        );
+      }
+    }
+
+    // 3. Google Books volume details
+    if (id.startsWith('gb-')) {
+      const volId = id.replace('gb-', '');
+      if (/^[a-zA-Z0-9_-]+$/.test(volId)) {
+        tasks.push(
+          (async () => {
+            try {
+              const vol = await fetchJsonWithTimeout<{
+                volumeInfo?: {
+                  description?: string;
+                  authors?: string[];
+                  publisher?: string;
+                  publishedDate?: string;
+                  pageCount?: number;
+                  categories?: string[];
+                };
+              }>(`https://www.googleapis.com/books/v1/volumes/${encodeURIComponent(volId)}`, 3600);
+              const vi = vol.volumeInfo;
+              if (vi) {
+                if (!summary && vi.description) summary = stripHtmlTags(vi.description);
+                if (!publisher && vi.publisher) publisher = vi.publisher;
+                if (!pageCount && vi.pageCount) pageCount = vi.pageCount;
+                if (vi.authors?.length) authorName = vi.authors.join(', ');
+              }
+            } catch {
+              // Non-fatal
+            }
+          })()
+        );
+      }
+    }
+
+    // 4. Internet Archive rich metadata + initial 4 scan page images
+    if (resolvedIa) {
+      tasks.push(
+        (async () => {
+          try {
+            const meta = await fetchJsonWithTimeout<{
+              metadata?: {
+                description?: string | string[];
+                creator?: string | string[];
+                publisher?: string | string[];
+                date?: string | string[];
+                imagecount?: string | number;
+                'access-restricted-item'?: string;
+              };
+              files?: Array<{ name: string; format?: string }>;
+            }>(`https://archive.org/metadata/${encodeURIComponent(resolvedIa)}`, 3800);
+
+            const m = meta.metadata;
+            if (m) {
+              const rawDesc = Array.isArray(m.description) ? m.description[0] : m.description;
+              if (!summary && rawDesc) summary = stripHtmlTags(rawDesc);
+              const rawPub = Array.isArray(m.publisher) ? m.publisher[0] : m.publisher;
+              if (!publisher && rawPub) publisher = rawPub;
+              const rawYear = Array.isArray(m.date) ? m.date[0] : m.date;
+              if (!publishedYear && rawYear) {
+                const yr = Number(String(rawYear).slice(0, 4));
+                if (!Number.isNaN(yr) && yr > 0) publishedYear = yr;
+              }
+              const imgCount = Number(m.imagecount || 0);
+              if (!pageCount && Number.isFinite(imgCount) && imgCount > 0) {
+                pageCount = Math.round(imgCount);
+              }
+              const restricted =
+                String(m['access-restricted-item'] || '').toLowerCase() === 'true';
+              if (!restricted) {
+                const count = Number.isFinite(imgCount) && imgCount > 0 ? Math.min(4, Math.round(imgCount)) : 4;
+                const probeUrl = `https://archive.org/download/${encodeURIComponent(resolvedIa)}/page/n0_w600.jpg`;
+                try {
+                  const pCtrl = new AbortController();
+                  const pTimer = setTimeout(() => pCtrl.abort(), 2600);
+                  const probeRes = await fetch(probeUrl, { method: 'HEAD', signal: pCtrl.signal });
+                  clearTimeout(pTimer);
+                  if (probeRes.ok && (probeRes.headers.get('content-type') || '').startsWith('image/')) {
+                    for (let i = 0; i < count; i++) {
+                      const imgUrl = `https://archive.org/download/${encodeURIComponent(resolvedIa)}/page/n${i}_w600.jpg`;
+                      initialPageImages.push(`/api/proxy-book?url=${encodeURIComponent(imgUrl)}`);
+                    }
+                  }
+                } catch {
+                  // No public scan page thumbnails available
+                }
+              }
+            }
+            if (!resolvedTxtUrl && Array.isArray(meta.files)) {
+              const txtFile = meta.files.find(
+                (f) => f.name.endsWith('.txt') && !f.name.includes('_meta')
+              );
+              if (txtFile) {
+                resolvedTxtUrl = `https://archive.org/download/${encodeURIComponent(
+                  resolvedIa
+                )}/${encodeURIComponent(txtFile.name).replace(/%2F/g, '/')}`;
+              }
+            }
+          } catch {
+            // Non-fatal
+          }
+        })()
+      );
+    }
+
+    await Promise.allSettled(tasks);
+
+    let initialPageExcerpts: Array<{ pageNumber: number; label: string; text: string }> = [];
+    if (resolvedTxtUrl) {
+      const rawSnippet = await fetchInitialTextSnippet(resolvedTxtUrl, 16000);
+      initialPageExcerpts = splitSnippetIntoInitialPages(rawSnippet);
+    }
+
+    if (!summary) {
+      const subjPart = subjects.length > 0 ? ` covering ${subjects.slice(0, 3).join(', ')}` : '';
+      const yearPart = publishedYear ? ` (published ${publishedYear})` : '';
+      const pagesPart = pageCount ? ` spanning approximately ${pageCount} pages` : '';
+      summary = `“${title}” by ${authorName}${yearPart} is an archival edition${pagesPart}${subjPart}. Preview the available details and opening pages below before initiating a full scan.`;
+    }
+
+    if (!authorDetails) {
+      const lifePart = authorLifespan ? `Active / Lifespan: ${authorLifespan}. ` : '';
+      const subjPart =
+        subjects.length > 0 ? `Known for works in ${subjects.slice(0, 3).join(', ')}. ` : '';
+      const pubPart = publisher ? `Edition published by ${publisher}.` : '';
+      authorDetails =
+        `${lifePart}${subjPart}${pubPart}`.trim() ||
+        `Cataloged work attributed to ${authorName}.`;
+    }
+
+          const previewPayload = {
+            summary: summary.slice(0, 1400),
+            authorName,
+            authorDetails,
+            authorLifespan: authorLifespan || undefined,
+            publisher: publisher || undefined,
+            publishedYear,
+            pageCount,
+            language,
+            subjects: subjects.slice(0, 6),
+            initialPageImages,
+            initialPageExcerpts,
+          };
+
+          setCached(quickPreviewCache, cacheKey, previewPayload);
+          return previewPayload;
+        } finally {
+          inFlightQuickPreview.delete(cacheKey);
+        }
+      })();
+      inFlightQuickPreview.set(cacheKey, pending);
+    }
+
+    const previewPayload = await pending;
+    res.json(previewPayload);
+  });
+
+  /**
+   * Smart Book Cover endpoint:
+   * - Fetches covers server-side (bypassing browser CORS/ISP/rate-limit drops),
+   * - Forces Open Library `default=false` so missing covers aren't 1x1 transparent GIFs,
+   * - Rejects tiny (<800 byte) blank IA/OL placeholders and falls back cleanly to Archive page-0/page-1 scans,
+   * - Disk-caches verified cover images for instant rendering across World Books & Quick View.
+   */
+  app.get('/api/book-cover', async (req, res) => {
+    const rawUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
+    const ia = typeof req.query.ia === 'string' ? req.query.ia.trim() : '';
+    const safeIa = ia && /^[a-zA-Z0-9._-]+$/.test(ia) ? ia : '';
+
+    const candidates: string[] = [];
+    const seen = new Set<string>();
+    const pushCandidate = (u: string) => {
+      if (!u || seen.has(u)) return;
+      seen.add(u);
+      candidates.push(u);
+    };
+
+    if (rawUrl) {
+      try {
+        const parsed = await assertSafePublicUrl(rawUrl);
+        if (parsed.hostname === 'covers.openlibrary.org' && !parsed.searchParams.has('default')) {
+          parsed.searchParams.set('default', 'false');
+        }
+        pushCandidate(parsed.toString());
+      } catch {
+        // Ignore invalid primary URL if Archive fallback exists
+      }
+    }
+
+    if (safeIa) {
+      pushCandidate(`https://archive.org/services/img/${encodeURIComponent(safeIa)}`);
+      pushCandidate(`https://archive.org/download/${encodeURIComponent(safeIa)}/page/n0_w400.jpg`);
+      pushCandidate(`https://archive.org/download/${encodeURIComponent(safeIa)}/page/n1_w400.jpg`);
+    }
+
+    if (candidates.length === 0) {
+      res.status(404).end();
+      return;
+    }
+
+    const coverKey = hashProxyKey(`cover::${candidates.join('|')}`);
+    const missAt = coverMissCache.get(coverKey);
+    if (missAt && Date.now() - missAt < 120_000) {
+      res.status(404).end();
+      return;
+    }
+
+    const cachedEntry = proxyDiskCache.get(coverKey);
+    if (cachedEntry && Date.now() - cachedEntry.timestamp <= PROXY_CACHE_TTL_MS) {
+      try {
+        const stat = await fs.promises.stat(cachedEntry.filePath);
+        if (stat.isFile() && stat.size >= 800) {
+          proxyDiskCache.delete(coverKey);
+          proxyDiskCache.set(coverKey, cachedEntry);
+          res.setHeader('Content-Type', cachedEntry.contentType);
+          res.setHeader('Content-Length', String(stat.size));
+          res.setHeader('Cache-Control', 'public, max-age=86400');
+          res.setHeader('X-BhashaBook-Cover-Cache', 'HIT');
+          const readStream = fs.createReadStream(cachedEntry.filePath);
+          readStream.on('error', () => {
+            if (!res.headersSent) res.status(502).end();
+            else res.destroy();
+          });
+          req.on('close', () => readStream.destroy());
+          readStream.pipe(res);
+          return;
+        }
+      } catch {
+        proxyDiskCache.delete(coverKey);
+      }
+    }
+
+    for (const candidateUrl of candidates) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 5000);
+      try {
+        const upstream = await fetch(candidateUrl, {
+          signal: controller.signal,
+          redirect: 'follow',
+          headers: {
+            'User-Agent': 'BhashaBook/2.0 (+book-cover)',
+            Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+          },
+        });
+        if (!upstream.ok || upstream.status === 204) continue;
+        await assertSafePublicUrl(upstream.url);
+        const contentType = (upstream.headers.get('content-type') || '').toLowerCase();
+        if (!contentType.startsWith('image/')) continue;
+
+        const arrayBuf = await upstream.arrayBuffer();
+        if (arrayBuf.byteLength < 800 || arrayBuf.byteLength > 8 * 1024 * 1024) {
+          // Reject 1x1 transparent GIFs (43B) and blank IA placeholder thumbs (350B)
+          continue;
+        }
+
+        const buffer = Buffer.from(arrayBuf);
+        const finalPath = path.join(PROXY_CACHE_DIR, `${coverKey}.img`);
+        evictProxyCacheIfNeeded(buffer.byteLength);
+        fs.promises
+          .writeFile(finalPath, buffer)
+          .then(() => {
+            proxyDiskCache.delete(coverKey);
+            proxyDiskCache.set(coverKey, {
+              key: coverKey,
+              filePath: finalPath,
+              size: buffer.byteLength,
+              contentType,
+              timestamp: Date.now(),
+            });
+            proxyDiskCacheTotalBytes += buffer.byteLength;
+          })
+          .catch(() => {});
+
+        res.setHeader('Content-Type', contentType);
+        res.setHeader('Content-Length', String(buffer.byteLength));
+        res.setHeader('Cache-Control', 'public, max-age=86400');
+        res.setHeader('X-BhashaBook-Cover-Cache', 'MISS');
+        res.send(buffer);
+        return;
+      } catch {
+        // Try next candidate
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    coverMissCache.set(coverKey, Date.now());
+    if (coverMissCache.size > 500) {
+      const oldest = coverMissCache.keys().next().value;
+      if (oldest) coverMissCache.delete(oldest);
+    }
+    res.status(404).end();
+  });
+
+  /**
+   * High-speed streaming public book proxy (up to 150MB) with:
+   * - Server-side disk cache for rapid reload & zero external repo timeouts
+   * - Strict DNS SSRF protection, 0-byte & HTML rejection, and activity-aware timeout
+   */
+  app.get('/api/proxy-book', async (req, res) => {
+    const rawUrl = typeof req.query.url === 'string' ? req.query.url : '';
+    const expectPdf =
+      req.query.expect === 'pdf' || /\.pdf(\?|$)/i.test(rawUrl);
+    if (!rawUrl) {
+      res.status(400).json({ error: 'Missing url parameter' });
+      return;
+    }
+
+    let parsed: URL;
+    try {
+      parsed = await assertSafePublicUrl(rawUrl);
+    } catch (err) {
+      res.status(403).json({ error: err instanceof Error ? err.message : 'URL not permitted' });
+      return;
+    }
+
+    const cacheKey = hashProxyKey(parsed.toString());
+    const cachedEntry = proxyDiskCache.get(cacheKey);
+    if (cachedEntry && Date.now() - cachedEntry.timestamp <= PROXY_CACHE_TTL_MS) {
+      try {
+        const stat = await fs.promises.stat(cachedEntry.filePath);
+        if (stat.isFile() && stat.size > 0) {
+          // Refresh LRU order
+          proxyDiskCache.delete(cacheKey);
+          proxyDiskCache.set(cacheKey, cachedEntry);
+          res.setHeader('Accept-Ranges', 'bytes');
+          res.setHeader('Content-Type', cachedEntry.contentType);
+          res.setHeader('Cache-Control', 'public, max-age=3600');
+          res.setHeader('X-BhashaBook-Cache', 'HIT');
+
+          const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range : '';
+          const rangeMatch = rangeHeader.match(/^bytes=(\d+)-(\d*)$/);
+          if (rangeMatch) {
+            const start = Math.max(0, Number(rangeMatch[1]));
+            const requestedEnd = rangeMatch[2] ? Number(rangeMatch[2]) : stat.size - 1;
+            const end = Math.min(stat.size - 1, Math.max(start, requestedEnd));
+            if (start < stat.size && start <= end) {
+              res.status(206);
+              res.setHeader('Content-Range', `bytes ${start}-${end}/${stat.size}`);
+              res.setHeader('Content-Length', String(end - start + 1));
+              const sliceStream = fs.createReadStream(cachedEntry.filePath, { start, end });
+              sliceStream.on('error', () => {
+                if (!res.headersSent) res.status(502).end();
+                else res.destroy();
+              });
+              req.on('close', () => sliceStream.destroy());
+              sliceStream.pipe(res);
+              return;
+            }
+          }
+
+          res.setHeader('Content-Length', String(stat.size));
+          const readStream = fs.createReadStream(cachedEntry.filePath);
+          readStream.on('error', () => {
+            if (!res.headersSent) res.status(502).end();
+            else res.destroy();
+          });
+          req.on('close', () => readStream.destroy());
+          readStream.pipe(res);
+          return;
+        }
+      } catch {
+        proxyDiskCache.delete(cacheKey);
+      }
+    }
+
+    const controller = new AbortController();
+    let idleTimeout: ReturnType<typeof setTimeout> | null = null;
+    const armIdleTimeout = (ms = 60000) => {
+      if (idleTimeout) clearTimeout(idleTimeout);
+      idleTimeout = setTimeout(() => controller.abort(), ms);
+    };
+    armIdleTimeout(45000);
+    const hardTimeout = setTimeout(() => controller.abort(), 180000);
+
+    req.on('close', () => {
+      if (!res.writableEnded) controller.abort();
+    });
+
+    const tmpPartPath = path.join(
+      PROXY_CACHE_DIR,
+      `${cacheKey}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.part`
+    );
+    let cacheWriteStream: fs.WriteStream | null = null;
+    let cacheAborted = false;
+
+    const cleanupTempFile = () => {
+      if (cacheWriteStream) {
+        try {
+          cacheWriteStream.destroy();
+        } catch {
+          // ignore
+        }
+        cacheWriteStream = null;
+      }
+      fs.promises.unlink(tmpPartPath).catch(() => {});
+    };
+
+    try {
+      const upstream = await fetch(parsed.toString(), {
+        signal: controller.signal,
+        redirect: 'follow',
+        headers: {
+          'User-Agent': 'BhashaBook/2.0 (+public-domain-reader)',
+        },
+      });
+
+      if (!upstream.ok || upstream.status === 204) {
+        res.status(upstream.status === 204 ? 502 : upstream.status).json({
+          error: `Upstream HTTP ${upstream.status}`,
+        });
+        return;
+      }
+
+      await assertSafePublicUrl(upstream.url);
+
+      const contentLengthHeader = upstream.headers.get('content-length');
+      const contentLength = contentLengthHeader !== null ? Number(contentLengthHeader) : -1;
+      if (contentLength === 0) {
+        res.status(502).json({ error: 'Upstream returned an empty (0-byte) file.' });
+        return;
+      }
+      if (contentLength > 150 * 1024 * 1024) {
+        res.status(413).json({ error: 'Book exceeds 150MB limit' });
+        return;
+      }
+
+      const contentType = upstream.headers.get('content-type') || 'application/octet-stream';
+      if (expectPdf && contentType.toLowerCase().includes('text/html')) {
+        res.status(502).json({ error: 'Upstream returned an HTML page instead of a PDF file.' });
+        return;
+      }
+
+      if (!upstream.body) {
+        res.status(502).json({ error: 'Empty upstream body' });
+        return;
+      }
+
+      const shouldCacheOnDisk =
+        contentLength <= 0 || contentLength <= PROXY_CACHE_MAX_FILE_BYTES;
+      if (shouldCacheOnDisk) {
+        try {
+          cacheWriteStream = fs.createWriteStream(tmpPartPath);
+          cacheWriteStream.on('error', () => {
+            cacheAborted = true;
+            cleanupTempFile();
+          });
+        } catch {
+          cacheWriteStream = null;
+        }
+      }
+
+      const nodeStream = Readable.fromWeb(
+        upstream.body as unknown as Parameters<typeof Readable.fromWeb>[0]
+      );
+
+      let headersWritten = false;
+      let bytesSent = 0;
+
+      const writeResponseHeaders = () => {
+        if (headersWritten) return;
+        headersWritten = true;
+        res.setHeader('Content-Type', contentType);
+        if (contentLength > 0) {
+          res.setHeader('Content-Length', String(contentLength));
+        }
+        res.setHeader('Cache-Control', 'public, max-age=3600');
+        res.setHeader('X-BhashaBook-Cache', 'MISS');
+      };
+
+      nodeStream.on('data', (chunk: Buffer) => {
+        armIdleTimeout(60000);
+        if (!headersWritten) {
+          if (expectPdf) {
+            const head = chunk.subarray(0, 256).toString('latin1').trimStart();
+            if (/^(?:<!doctype|<html|<head|<script)/i.test(head)) {
+              nodeStream.destroy();
+              cleanupTempFile();
+              res.status(502).json({
+                error: 'Upstream served HTML instead of PDF binary content.',
+              });
+              return;
+            }
+          }
+          writeResponseHeaders();
+        }
+        bytesSent += chunk.byteLength;
+        if (cacheWriteStream && !cacheAborted) {
+          if (bytesSent > PROXY_CACHE_MAX_FILE_BYTES) {
+            cacheAborted = true;
+            cleanupTempFile();
+          } else {
+            cacheWriteStream.write(chunk);
+          }
+        }
+        if (!res.write(chunk)) {
+          nodeStream.pause();
+          res.once('drain', () => nodeStream.resume());
+        }
+      });
+
+      nodeStream.on('end', () => {
+        if (!headersWritten && bytesSent === 0) {
+          cleanupTempFile();
+          res.status(502).json({ error: 'Upstream returned 0 bytes.' });
+          return;
+        }
+        if (contentLength > 0 && bytesSent < contentLength) {
+          cleanupTempFile();
+          res.destroy();
+          return;
+        }
+
+        if (cacheWriteStream && !cacheAborted && bytesSent > 0) {
+          const finalPath = path.join(PROXY_CACHE_DIR, `${cacheKey}.bin`);
+          const writer = cacheWriteStream;
+          cacheWriteStream = null;
+          writer.end(() => {
+            evictProxyCacheIfNeeded(bytesSent);
+            fs.promises
+              .rename(tmpPartPath, finalPath)
+              .then(() => {
+                proxyDiskCache.delete(cacheKey);
+                proxyDiskCache.set(cacheKey, {
+                  key: cacheKey,
+                  filePath: finalPath,
+                  size: bytesSent,
+                  contentType,
+                  timestamp: Date.now(),
+                });
+                proxyDiskCacheTotalBytes += bytesSent;
+              })
+              .catch(() => {
+                fs.promises.unlink(tmpPartPath).catch(() => {});
+              });
+          });
+        } else {
+          cleanupTempFile();
+        }
+        res.end();
+      });
+
+      nodeStream.on('error', () => {
+        cleanupTempFile();
+        if (!headersWritten && !res.headersSent) {
+          res.status(502).json({ error: 'Stream interrupted while fetching file.' });
+        } else {
+          res.destroy();
+        }
+      });
+    } catch (err) {
+      cleanupTempFile();
+      const message = err instanceof Error ? err.message : 'Proxy fetch failed';
+      if (!res.headersSent) {
+        res.status(502).json({ error: message });
+      }
+    } finally {
+      if (idleTimeout) clearTimeout(idleTimeout);
+      clearTimeout(hardTimeout);
+    }
+  });
+
+  const GEMINI_ONLY_INDIAN_LANGS = new Set(['ks', 'sat', 'brx', 'tcy', 'mag', 'hne', 'lus']);
+  const TARGET_LANGUAGE_LABELS: Record<string, string> = {
+    hi: 'Hindi (हिन्दी, Devanagari script)',
+    ur: 'Urdu (اردو, Nastaliq/Arabic script)',
+    en: 'English',
+    ar: 'Arabic (العربية)',
+    bn: 'Bengali (বাংলা)',
+    ta: 'Tamil (தமிழ்)',
+    te: 'Telugu (తెలుగు)',
+    mr: 'Marathi (मराठी, Devanagari script)',
+    gu: 'Gujarati (ગુજરાતી)',
+    pa: 'Punjabi (ਪੰਜਾਬੀ, Gurmukhi script)',
+    kn: 'Kannada (ಕನ್ನಡ)',
+    ml: 'Malayalam (മലയാളം)',
+    or: 'Odia (ଓଡ଼ିଆ)',
+    as: 'Assamese (অসমীয়া)',
+    ne: 'Nepali (नेपाली, Devanagari script)',
+    sa: 'Sanskrit (संस्कृतम्, Devanagari script)',
+    sd: 'Sindhi (سنڌي)',
+    ks: 'Kashmiri (کٲشُر, standard Perso-Arabic script ONLY — never use Gurmukhi, Punjabi, or Devanagari characters)',
+    bho: 'Bhojpuri (भोजपुरी, Devanagari script)',
+    mai: 'Maithili (मैथिली, Devanagari script)',
+    doi: 'Dogri (डोगरी, Devanagari script)',
+    kok: 'Konkani (कोंकणी, Devanagari script)',
+    'mni-Mtei': 'Manipuri / Meitei (ꯃꯩꯇꯩꯂꯣꯟ)',
+    sat: 'Santali (ᱥᱟᱱᱛᱟᱲᱤ / संताली)',
+    brx: 'Bodo (बर’ / बोडो, Devanagari script)',
+    tcy: 'Tulu (ತುಳು)',
+    mag: 'Magahi (मगही, Devanagari script)',
+    hne: 'Chhattisgarhi (छत्तीसगढ़ी, Devanagari script)',
+    lus: 'Mizo (Mizo ṭawng)',
+  };
+
+  const normalizeServerLangForGtx = (rawLang: string, fallback = 'en'): string => {
+    const trimmed = (rawLang || '').trim();
+    if (!trimmed) return fallback;
+    const lower = trimmed.toLowerCase();
+    if (lower === 'auto') return 'auto';
+    if (/^zh[-_]?(tw|hk|hant)/i.test(trimmed)) return 'zh-TW';
+    if (/^zh(?:[-_](cn|sg|hans))?$/i.test(trimmed)) return 'zh-CN';
+    if (lower === 'mni' || lower === 'mni-mtei') return 'mni-Mtei';
+    const base = trimmed.split(/[-_]/)[0].toLowerCase();
+    return base || fallback;
+  };
+
+  const detectServerArabicScriptLang = (text: string): 'ar' | 'ur' | 'fa' | null => {
+    const clean = (text || '').slice(0, 3000);
+    const arabicScript = (clean.match(/[\u0600-\u06FF]/g) || []).length;
+    const nonWs = Math.max(1, clean.replace(/\s+/g, '').length);
+    if (arabicScript / nonWs <= 0.15) return null;
+    const urduMarkers = (
+      clean.match(/[\u0679\u0688\u0691\u06BA\u06C1\u06D2\u06BE\u06AF\u0686\u067E\u0698]/g) || []
+    ).length;
+    const urduWords = (
+      clean.match(/(?:^|\s)(?:کے|کی|کا|کو|میں|ہے|ہیں|نہیں|اور|سے|پر)(?=\s|$)/g) || []
+    ).length;
+    if (urduMarkers >= 2 || urduWords >= 2) return 'ur';
+    const persianMarkers = (
+      clean.match(/(?:^|\s)(?:است|در|را|به|از|این|می‌|شد|با)(?=\s|$)/g) || []
+    ).length;
+    if (persianMarkers >= 2) return 'fa';
+    return 'ar';
+  };
+
+  const stripOuterTranslationWrappers = (text: string): string => {
+    let out = (text || '').trim();
+    if (!out) return '';
+    if (out.startsWith('```') && out.endsWith('```')) {
+      out = out.replace(/^```[a-zA-Z]*\s*\n?/, '').replace(/\n?```$/, '').trim();
+    }
+    out = out.replace(
+      /^(?:Here is(?: the)?(?: literal| direct| standard)? translation\s*:?|Translation|Translated text|Literal translation|Word-for-word translation|Hindi translation|यहाँ[^:\n]{0,40}अनुवाद(?:\s*है)?\s*:?|शब्दशः अनुवाद|सीधा अनुवाद|अनुवाद)\s*:?\s*\n*/i,
+      ''
+    );
+    return out.trim();
+  };
+
+  const ISLAMIC_HINDI_LEXICON_RULE = [
+    'Strictly employ authentic Islamic theological Hindi terminology in standard Devanagari script, reflecting traditional Islamic discourse, dignity, and respect while avoiding Sanskritized or culturally mismatched religious vocabulary:',
+    '- Always use "अल्लाह" for الله (never ईश्वर, भगवान, परमात्मा, परमेश्वर, or प्रभु), "रब" or "परवरदिगार" for رب, and "सारे जहाँ के रब" for رب العالمين.',
+    '- Always use "दुआ" for دعاء (never प्रार्थना, वंदना, or अर्चना), "नमाज़" for صلاة (never पूजा or अर्चना), "इबादत" for عبادة (never आराधना or भक्ति), "गुनाह" for ذنب/إثم (never पाप), "मग़फ़िरत" or "बख़्शिश" for مغفرة, "तौबा" for توبة, "सवाब" or "अज्र" for ثواب/أجر, "जन्नत" for جنة (never स्वर्ग), "जहन्नम" for جهنم (never नर्क/नरक/पाताल), "आख़िरत" for آخرة, "क़यामत" for قيامة (never प्रलय), "फ़रिश्ते" / "फ़रिश्ता" for ملائكة (never देवता/देवदूत), "रोज़ा" for صيام/صوم (never व्रत/उपवास), "ज़कात" / "सदक़ा" for زكاة/صدقة (never दान/भिक्षा), "हज" for حج, "आयत" for آية, "वही" for وحي, "ईमान" for إيمان, "मोमिन" for مؤمن (never भक्त/श्रद्धालु), "तक़वा" for تقوى, "हिदायत" for هداية, "अज़ाब" for عذاب, "रहमत" for رحمة, "बरकत" for بركة, "नेमत" for نعمة, "शैतान" / "इब्लीस" for شيطان/إبليس.',
+    '- Translate scholarly titles accurately ("मुहद्दिस" for المحدث — never अद्यतन, "अल्लामा" for العلامة, "आभार एवं सराहना" or "शुक्रिया और क़द्रदानी" for شكر وتقدير).',
+    '- Use "नबी" and "रसूल" for prophets/messengers (never भविष्यवक्ता/ईश्वरदूत) and "सहाबा" / "सहाबी" for companions (صحابہ) instead of शिष्य/अनुयायी/साथियों.',
+    '- Include appropriate traditional Islamic honorifics and respectful phrasing whenever prophets, angels, or companions are mentioned or referred to: "सल्लल्लाहु अलैहि वसल्लम" for Prophet Muhammad ﷺ (صلى الله عليه وسلم), "अलैहिस्सलाम" for other prophets and angels (عليه السلام), "रज़ियल्लाहु अन्हु / अन्हा / अन्हुम" for companions (رضي الله عنه/عنها/عنهم), and respectful discourse verbs such as "फ़रमाया", "इर्शाद फ़रमाया", "अता फ़रमाया", "नाज़िल फ़रमाया", and "हुक्म दिया".',
+  ].join(' ');
+
+  const enforceIslamicHindiLexiconFallback = (
+    text: string,
+    slCode: string,
+    tlCode: string,
+    sourceText = ''
+  ): string => {
+    const isArabicSource = slCode === 'ar' || /[\u0600-\u06FF]/.test(sourceText);
+    if (!isArabicSource || tlCode !== 'hi') return text;
+    return text
+      .replace(/ﷺ/g, ' सल्लल्लाहु अलैहि वसल्लम')
+      .replace(/हमारे भगवान/g, 'हमारे रब')
+      .replace(/हे भगवान|हे ईश्वर|हे प्रभु/g, 'या अल्लाह')
+      .replace(
+        /दुनिया\s+के\s+(?:अल्लाह|भगवान|ईश्वर|रब|स्वामी)|जगत\s+के\s+(?:स्वामी|ईश्वर|अल्लाह|रब)/g,
+        'सारे जहाँ के रब'
+      )
+      .replace(
+        /(?:अल्लाह|ईश्वर|भगवान)\s+(?:की\s+)?शांति\s+(?:और\s+आशीर्वाद\s+)?उन\s+पर\s+हो/g,
+        'सल्लल्लाहु अलैहि वसल्लम'
+      )
+      .replace(/उन\s+पर\s+शांति\s+हो/g, 'अलैहिस्सलाम')
+      .replace(/(?:अल्लाह|ईश्वर|भगवान)\s+उनसे\s+प्रसन्न\s+हो/g, 'रज़ियल्लाहु अन्हु')
+      .replace(/(?<![\u0900-\u097F])(भगवान|ईश्वर|परमात्मा|परमेश्वर)(?![\u0900-\u097F])/g, 'अल्लाह')
+      .replace(/(?<![\u0900-\u097F])प्रभु(?![\u0900-\u097F])/g, 'रब')
+      .replace(/अद्यतन\s+शेख/g, 'मुहद्दिस शेख')
+      .replace(/प्रार्थनाएँ/g, 'दुआएँ')
+      .replace(/प्रार्थनाओं/g, 'दुआओं')
+      .replace(/प्रार्थनाओ/g, 'दुआओ')
+      .replace(/(?<![\u0900-\u097F])प्रार्थना(?![\u0900-\u097F])/g, 'दुआ')
+      .replace(/आशीर्वादों/g, 'बरकतों')
+      .replace(/आशीर्वाद\s+और\s+आशीर्वाद/g, 'रहमत और बरकत')
+      .replace(/(?<![\u0900-\u097F])आशीर्वाद(?![\u0900-\u097F])/g, 'बरकत')
+      .replace(/परिवार\s+और\s+साथियों/g, 'आल और सहाबा')
+      .replace(/(मुहम्मद|नबी|रसूल)([^।.\n]{0,45})साथियों/g, '$1$2सहाबा')
+      .replace(/शांति\s+प्रदान\s+करें/g, 'सलामती अता फ़रमाएँ')
+      .replace(/अल्लाह\s+की\s+स्तुति\s+(?:करो|हो)/g, 'तमाम तारीफ़ें अल्लाह के लिए हैं')
+      .replace(/(?<![\u0900-\u097F])स्तुति(?![\u0900-\u097F])/g, 'तारीफ़')
+      .replace(/(?<![\u0900-\u097F])(पूजा|अर्चना|आराधना)(?![\u0900-\u097F])/g, 'इबादत')
+      .replace(/(?<![\u0900-\u097F])स्वर्ग(?![\u0900-\u097F])/g, 'जन्नत')
+      .replace(/(?<![\u0900-\u097F])(नर्क|नरक)(?![\u0900-\u097F])/g, 'जहन्नम')
+      .replace(/(?<![\u0900-\u097F])पापों(?![\u0900-\u097F])/g, 'गुनाहों')
+      .replace(/(?<![\u0900-\u097F])पाप(?![\u0900-\u097F])/g, 'गुनाह')
+      .replace(/देवदूतों|देवताओं/g, 'फ़रिश्तों')
+      .replace(/देवदूत/g, 'फ़रिश्ता')
+      .replace(/(?<![\u0900-\u097F])(भविष्यवक्ता|ईश्वरदूत)(?![\u0900-\u097F])/g, 'नबी')
+      .replace(/(?<![\u0900-\u097F])उपवासों(?![\u0900-\u097F])/g, 'रोज़ों')
+      .replace(/(?<![\u0900-\u097F])उपवास(?![\u0900-\u097F])/g, 'रोज़ा')
+      .replace(/श्रद्धालुओं|भक्तों/g, 'मोमिनों')
+      .replace(/(?<![\u0900-\u097F])(श्रद्धालु|भक्त)(?![\u0900-\u097F])/g, 'मोमिन')
+      .replace(/(?<![\u0900-\u097F])प्रलय(?![\u0900-\u097F])/g, 'क़यामत');
+  };
+
+  const serverTranslateCache = new Map<string, unknown>();
+  const inFlightTranslateRequests = new Map<
+    string,
+    Promise<{ status: number; payload?: unknown; error?: string }>
+  >();
+
+  const fetchGtxFromHost = async (
+    baseUrl: string,
+    q: string,
+    timeoutMs: number
+  ): Promise<{ ok: boolean; status: number; data?: unknown }> => {
+    const hostCtrl = new AbortController();
+    const hostTimer = setTimeout(() => hostCtrl.abort(), timeoutMs);
+    try {
+      let upstream: Response;
+      if (q.length > 450) {
+        const form = new URLSearchParams({ q });
+        upstream = await fetch(baseUrl, {
+          method: 'POST',
+          signal: hostCtrl.signal,
+          headers: {
+            'User-Agent': 'Mozilla/5.0',
+            'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
+          },
+          body: form.toString(),
+        });
+      } else {
+        upstream = await fetch(`${baseUrl}&q=${encodeURIComponent(q)}`, {
+          signal: hostCtrl.signal,
+          headers: { 'User-Agent': 'Mozilla/5.0' },
+        });
+      }
+      if (!upstream.ok) {
+        return { ok: false, status: upstream.status };
+      }
+      const data = await upstream.json();
+      if (Array.isArray(data) && Array.isArray(data[0])) {
+        return { ok: true, status: upstream.status, data };
+      }
+      return { ok: false, status: 502 };
+    } catch {
+      return { ok: false, status: 502 };
+    } finally {
+      clearTimeout(hostTimer);
+    }
+  };
+
+  const fetchGtxRace = async (
+    gtxHosts: string[],
+    q: string,
+    timeoutMs = 4200
+  ): Promise<{ data?: unknown; status: number }> => {
+    let lastStatus = 502;
+    try {
+      const winner = await Promise.any(
+        gtxHosts.map(async (baseUrl) => {
+          const result = await fetchGtxFromHost(baseUrl, q, timeoutMs);
+          lastStatus = result.status;
+          if (!result.ok || !result.data) {
+            throw new Error(`GTX_${result.status}`);
+          }
+          return result.data;
+        })
+      );
+      return { data: winner, status: 200 };
+    } catch {
+      return { status: lastStatus };
+    }
+  };
+
+  const handleTranslateRequest = async (
+    rawSl: string,
+    rawTl: string,
+    rawQ: string,
+    rawMode: string,
+    res: express.Response,
+    simple = false
+  ) => {
+    const normalizedSl = normalizeServerLangForGtx(rawSl, 'auto');
+    const inferredArabicLang =
+      normalizedSl === 'auto' || normalizedSl === 'en'
+        ? detectServerArabicScriptLang(rawQ)
+        : null;
+    const sl = inferredArabicLang || normalizedSl;
+    const tl = normalizeServerLangForGtx(rawTl === 'auto' ? 'hi' : rawTl, 'hi');
+    const mode =
+      rawMode === 'literal' || rawMode === 'tutor' || rawMode === 'transliterate'
+        ? rawMode
+        : 'free';
+    const isTransliterate = mode === 'transliterate';
+    const q = rawQ;
+
+    if (!q || q.length > 5000) {
+      res.status(400).json({ error: 'Invalid query text' });
+      return;
+    }
+
+    const cacheKey = `${sl}::${tl}::${mode}::${simple ? '1' : '0'}::${q}`;
+    const cached = serverTranslateCache.get(cacheKey);
+    if (cached) {
+      res.json(cached);
+      return;
+    }
+
+    let pending = inFlightTranslateRequests.get(cacheKey);
+    if (!pending) {
+      pending = (async (): Promise<{ status: number; payload?: unknown; error?: string }> => {
+        const gtxHosts = [
+          `https://translate.googleapis.com/translate_a/single?client=gtx&sl=${encodeURIComponent(sl)}&tl=${encodeURIComponent(tl)}&dt=t`,
+          `https://clients5.google.com/translate_a/single?client=dict-chrome-ex&sl=${encodeURIComponent(sl)}&tl=${encodeURIComponent(tl)}&dt=t`,
+        ];
+
+        let lastStatus = 502;
+        const containsArabicScript = /[\u0600-\u06FF\uFB50-\uFDFF\uFE70-\uFEFF]/.test(q);
+        const isIndianGeminiOnly =
+          GEMINI_ONLY_INDIAN_LANGS.has(tl.toLowerCase()) ||
+          GEMINI_ONLY_INDIAN_LANGS.has(sl.toLowerCase());
+        const preferGeminiDirect =
+          simple ||
+          isTransliterate ||
+          mode === 'literal' ||
+          mode === 'tutor' ||
+          isIndianGeminiOnly ||
+          (tl === 'hi' && (sl === 'ar' || containsArabicScript));
+
+        const cacheSave = (payload: unknown) => {
+          if (serverTranslateCache.size >= 2500) {
+            const oldest = serverTranslateCache.keys().next().value;
+            if (oldest) serverTranslateCache.delete(oldest);
+          }
+          serverTranslateCache.set(cacheKey, payload);
+          return { status: 200, payload };
+        };
+
+        try {
+          if (!preferGeminiDirect) {
+            const raced = await fetchGtxRace(gtxHosts, q, 4200);
+            lastStatus = raced.status;
+            if (raced.data) {
+              return cacheSave(raced.data);
+            }
+          }
+
+          // Direct Server Gemini translation / phonetic transliteration
+          const ai = getServerGeminiClient();
+          if (ai) {
+            const isHindiTarget = tl === 'hi';
+            const isStrictLiteral = mode === 'literal';
+            const targetDesc = TARGET_LANGUAGE_LABELS[tl] || tl;
+            const simpleRule = simple
+              ? 'Write in exceptionally clear, simple, everyday plain words with short natural sentences so both children and elderly readers understand immediately. Avoid rare literary words, archaic jargon, or tangled clauses.'
+              : '';
+
+            const systemInstruction = isTransliterate
+              ? [
+                  'You are a precision phonetic script transliteration engine.',
+                  isHindiTarget
+                    ? 'Phonetically transliterate every Arabic, Urdu, or source word directly into Devanagari script sound-for-sound verbatim — do NOT translate meaning or replace original vocabulary with synonyms.'
+                    : `Phonetically transliterate the source text verbatim into the script of ${targetDesc} without translating meaning.`,
+                  'For Arabic and Urdu into Devanagari: render accurate Devanagari pronunciation with proper nukta consonants (क़, ख़, ग़, ज़, ड़, ढ़, फ़), Arabic sun-letter assimilation for ال (e.g., "الشمس" -> "अश-शम्स", "السلام" -> "अस-सलाम", "الكتاب" -> "अल-किताब"), proper vowel matras, nasalization (ं/ँ for noon ghunna ں), gemination, and Urdu izafat (-ए-).',
+                  'Examples: "خدا حافظ" -> "ख़ुदा हाफ़िज़", "محبت" -> "मोहब्बत", "وقت" -> "वक़्त", "کتاب" -> "किताब", "عشق" -> "इश्क़", "شکریہ" -> "शुक्रिया", "الحمد لله" -> "अल-हम्दु लिल्लाह".',
+                  'Convert Arabic/Urdu punctuation cleanly (۔ -> ।, ؟ -> ?, ، -> ,).',
+                  'Output ONLY the transliterated text without commentary, labels, parentheses, or markdown.',
+                  'Preserve all line breaks, paragraph breaks, and delimiter symbols (§, §L§, [[TT0]]) in their exact positions.',
+                ].join(' ')
+              : isStrictLiteral
+              ? [
+                  `Ignore any contextual interpretation, tafsir, or paraphrasing and provide a strictly literal, word-for-word translation of the source text into ${targetDesc}.`,
+                  isHindiTarget
+                    ? `Output the Hindi translation directly in Devanagari script without any Roman transliteration. Preserve word order and literal meanings closely. ${ISLAMIC_HINDI_LEXICON_RULE}`
+                    : `Output directly in the native script of ${targetDesc}.`,
+                  'Translate directly from source (including Arabic, Urdu, English, or Indian languages) without pivoting through another language.',
+                  simpleRule,
+                  'Output ONLY the translated text without introductory remarks, explanations, summaries, parenthetical notes, brackets, labels, or markdown formatting.',
+                  'Preserve all line breaks, paragraph breaks, and delimiter symbols (§, §L§, [[TT0]]) in their exact positions.',
+                ]
+                  .filter(Boolean)
+                  .join(' ')
+              : [
+                  `Translate the source text directly into clear, accurate, natural ${targetDesc} without pivoting through another language.`,
+                  isHindiTarget
+                    ? `Translate into standard Hindi in Devanagari script. ${ISLAMIC_HINDI_LEXICON_RULE}`
+                    : tl === 'ks'
+                    ? `Write strictly in standard Kashmiri Perso-Arabic script (${targetDesc}) using natural everyday Kashmiri words — never output Gurmukhi, Punjabi, or Devanagari characters.`
+                    : `Write strictly in the standard script and natural everyday phrasing of ${targetDesc}.`,
+                  simpleRule,
+                  'STRICT PROHIBITIONS: Do NOT add commentary, tafsir, summaries, introductory remarks, parenthetical explanations, footnotes, transliteration, labels, or markdown formatting.',
+                  'Preserve all line breaks, paragraph breaks, and delimiter symbols (§, §L§, [[TT0]]) in their exact positions.',
+                  'Output ONLY the translated text.',
+                ]
+                  .filter(Boolean)
+                  .join(' ');
+
+            const prompt = isTransliterate
+              ? `Source language: ${
+                  sl === 'auto' ? (containsArabicScript ? 'ur' : 'auto-detect') : sl
+                }\nTarget script language: ${targetDesc}\nTask: Verbatim phonetic script transliteration only (preserve every original word sound-for-sound without meaning translation).\n\n${q}`
+              : `Source language: ${
+                  sl === 'auto' ? 'auto-detect' : sl
+                }\nTarget language: ${targetDesc}\nStyle: ${
+                  isStrictLiteral
+                    ? `strict literal word-for-word translation${simple ? ' in very clear simple words' : ''}`
+                    : simple
+                    ? 'exceptionally clear, warm, simple everyday language easy for children and elderly readers'
+                    : 'accurate, natural standard phrasing'
+                }\n\n${q}`;
+
+            const geminiAttempts: Array<{
+              model: string;
+              thinkingLevel: ThinkingLevel;
+              temperature?: number;
+              timeoutMs: number;
+            }> = [
+              { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW, timeoutMs: 18000 },
+              {
+                model: 'gemini-3.5-flash-lite',
+                thinkingLevel: ThinkingLevel.MINIMAL,
+                temperature: 0.1,
+                timeoutMs: 10000,
+              },
+            ];
+            for (const attempt of geminiAttempts) {
+              try {
+                const gemRes = await ai.models.generateContent({
+                  model: attempt.model,
+                  contents: prompt,
+                  config: {
+                    systemInstruction,
+                    ...(typeof attempt.temperature === 'number'
+                      ? { temperature: attempt.temperature }
+                      : {}),
+                    thinkingConfig: { thinkingLevel: attempt.thinkingLevel },
+                    abortSignal: AbortSignal.timeout(attempt.timeoutMs),
+                  },
+                });
+                const rawTranslated = stripOuterTranslationWrappers(gemRes.text || '');
+                let translated = isTransliterate
+                  ? rawTranslated
+                  : enforceIslamicHindiLexiconFallback(rawTranslated, sl, tl, q);
+                if (
+                  isTransliterate &&
+                  isHindiTarget &&
+                  /[\u0600-\u06FF\uFB50-\uFDFF\uFE70-\uFEFF]/.test(translated)
+                ) {
+                  translated = transliterateUrduToDevanagari(translated);
+                }
+                if (translated) {
+                  const detected = sl === 'auto' ? detectServerArabicScriptLang(q) || 'en' : sl;
+                  return cacheSave([[[translated, q]], null, detected]);
+                }
+              } catch {
+                // try next Gemini fallback model
+              }
+            }
+          }
+
+          // Deterministic phonetic fallback when transliterate mode is requested without Gemini API
+          if (isTransliterate) {
+            const transliterated = transliterateUrduToDevanagari(q);
+            const detected = sl === 'auto' ? detectServerArabicScriptLang(q) || 'ur' : sl;
+            return cacheSave([[[transliterated, q]], null, detected]);
+          }
+
+          // Fallback to GTX race if Gemini direct failed or wasn't configured
+          if (preferGeminiDirect) {
+            const gtxTl = GEMINI_ONLY_INDIAN_LANGS.has(tl.toLowerCase())
+              ? tl === 'tcy'
+                ? 'kn'
+                : tl === 'ks'
+                ? 'ur'
+                : 'hi'
+              : tl;
+            const gtxSl = GEMINI_ONLY_INDIAN_LANGS.has(sl.toLowerCase()) ? 'auto' : sl;
+            const fallbackHosts = [
+              `https://translate.googleapis.com/translate_a/single?client=gtx&sl=${encodeURIComponent(gtxSl)}&tl=${encodeURIComponent(gtxTl)}&dt=t`,
+              `https://clients5.google.com/translate_a/single?client=dict-chrome-ex&sl=${encodeURIComponent(gtxSl)}&tl=${encodeURIComponent(gtxTl)}&dt=t`,
+            ];
+            const raced = await fetchGtxRace(fallbackHosts, q, 4500);
+            lastStatus = raced.status;
+            if (raced.data && Array.isArray(raced.data) && Array.isArray(raced.data[0])) {
+              const data = raced.data;
+              if ((sl === 'ar' || containsArabicScript) && gtxTl === 'hi') {
+                data[0] = (data[0] as Array<[string, ...unknown[]]>).map((seg) =>
+                  typeof seg?.[0] === 'string'
+                    ? [enforceIslamicHindiLexiconFallback(seg[0], sl, gtxTl, q), ...seg.slice(1)]
+                    : seg
+                );
+              }
+              return cacheSave(data);
+            }
+          }
+
+          return {
+            status: lastStatus >= 400 ? lastStatus : 502,
+            error: `Translate upstream ${lastStatus}`,
+          };
+        } catch (err) {
+          const message = err instanceof Error ? err.message : 'Translation failed';
+          return { status: 502, error: message };
+        } finally {
+          inFlightTranslateRequests.delete(cacheKey);
+        }
+      })();
+      inFlightTranslateRequests.set(cacheKey, pending);
+    }
+
+    const result = await pending;
+    if (result.payload) {
+      res.json(result.payload);
+    } else {
+      res.status(result.status || 502).json({ error: result.error || 'Translation failed' });
+    }
+  };
+
+  app.get('/api/translate', async (req, res) => {
+    const sl = typeof req.query.sl === 'string' ? req.query.sl : 'auto';
+    const tl = typeof req.query.tl === 'string' ? req.query.tl : 'hi';
+    const q = typeof req.query.q === 'string' ? req.query.q : '';
+    const mode = typeof req.query.mode === 'string' ? req.query.mode : 'free';
+    const simple = req.query.simple === 'true' || req.query.simple === '1';
+    await handleTranslateRequest(sl, tl, q, mode, res, simple);
+  });
+
+  app.post('/api/translate', async (req, res) => {
+    const sl = typeof req.body?.sl === 'string' ? req.body.sl : 'auto';
+    const tl = typeof req.body?.tl === 'string' ? req.body.tl : 'hi';
+    const q = typeof req.body?.q === 'string' ? req.body.q : '';
+    const mode = typeof req.body?.mode === 'string' ? req.body.mode : 'free';
+    const simple = req.body?.simple === true || req.body?.simple === 'true';
+    await handleTranslateRequest(sl, tl, q, mode, res, simple);
+  });
+
+  const ttsAudioCache = new Map<
+    string,
+    { buf: Buffer; mime: string; engine: 'gemini' | 'fallback' }
+  >();
+  const inFlightTtsRequests = new Map<
+    string,
+    Promise<
+      | { ok: true; buf: Buffer; mime: string; engine: 'gemini' | 'fallback' }
+      | { ok: false; status: number; error: string }
+    >
+  >();
+  const MAX_SERVER_TTS_CACHE = 220;
+  const detectServerTtsLang = (text: string, rawTl: string): string => {
+    const rawBase = (rawTl === 'auto' ? 'en' : rawTl || 'en').split(/[-_]/)[0].toLowerCase();
+    const ttsAlias: Record<string, string> = {
+      ks: 'ur',
+      brx: 'hi',
+      sat: 'hi',
+      mag: 'hi',
+      hne: 'hi',
+      bho: 'hi',
+      mai: 'hi',
+      doi: 'hi',
+      sa: 'hi',
+      kok: 'mr',
+      mni: 'bn',
+      tcy: 'kn',
+    };
+    const normalized = ttsAlias[rawBase] || normalizeServerLangForGtx(rawTl === 'auto' ? 'en' : rawTl, 'en');
+    const devanagariCount = (text.match(/[\u0900-\u097F]/g) || []).length;
+    if (devanagariCount >= 2) {
+      return normalized === 'mr' || normalized === 'ne' ? normalized : 'hi';
+    }
+    const arabicScript = detectServerArabicScriptLang(text);
+    if (arabicScript) {
+      return normalized === 'ur' || normalized === 'ar' || normalized === 'fa' || normalized === 'sd'
+        ? normalized
+        : arabicScript;
+    }
+    if ((text.match(/[\u0980-\u09FF]/g) || []).length >= 2) return normalized === 'as' ? 'as' : 'bn';
+    if ((text.match(/[\u0B00-\u0B7F]/g) || []).length >= 2) return 'or';
+    if ((text.match(/[\u0B80-\u0BFF]/g) || []).length >= 2) return 'ta';
+    if ((text.match(/[\u0C00-\u0C7F]/g) || []).length >= 2) return 'te';
+    if ((text.match(/[\u0A80-\u0AFF]/g) || []).length >= 2) return 'gu';
+    if ((text.match(/[\u0A00-\u0A7F]/g) || []).length >= 2) return 'pa';
+    if ((text.match(/[\u0C80-\u0CFF]/g) || []).length >= 2) return 'kn';
+    if ((text.match(/[\u0D00-\u0D7F]/g) || []).length >= 2) return 'ml';
+    return ttsAlias[normalized.toLowerCase()] || normalized;
+  };
+
+  const splitServerTtsChunks = (text: string, maxLen = 185): string[] => {
+    const clean = text
+      .replace(/॥/g, '।')
+      .replace(/([।.?!,;:])([^\s"'”’)\]])/g, '$1 $2')
+      .replace(/\s*[—–]+\s*/g, ', ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!clean || !/[\p{L}\p{N}]/u.test(clean)) return [];
+    if (clean.length <= maxLen) return [clean];
+    const parts: string[] = [];
+    const clauses = clean.split(/(?<=[।?!.,;:\u060C\u061F])\s+|\n+/);
+    let buf = '';
+    const isCombining = (ch: string) =>
+      /[\u0900-\u0903\u093A-\u094F\u0951-\u0957\u0962-\u0963\u200C\u200D]/.test(ch);
+    const flush = (val: string) => {
+      const t = val.trim();
+      if (!t || !/[\p{L}\p{N}]/u.test(t)) return;
+      if (t.length <= maxLen) {
+        parts.push(t);
+        return;
+      }
+      let idx = 0;
+      while (idx < t.length) {
+        let end = Math.min(t.length, idx + maxLen);
+        while (end < t.length && isCombining(t[end])) {
+          end++;
+        }
+        const slice = t.slice(idx, end).trim();
+        if (slice && /[\p{L}\p{N}]/u.test(slice)) parts.push(slice);
+        idx = end;
+      }
+    };
+    for (const rawC of clauses) {
+      const c = rawC.trim();
+      if (!c || !/[\p{L}\p{N}]/u.test(c)) continue;
+      if (c.length <= maxLen) {
+        if (buf && buf.length + 1 + c.length > maxLen) {
+          flush(buf);
+          buf = c;
+        } else {
+          buf = buf ? `${buf} ${c}` : c;
+        }
+      } else {
+        if (buf) {
+          flush(buf);
+          buf = '';
+        }
+        const words = c.split(/\s+/);
+        let sub = '';
+        for (const w of words) {
+          if (w.length > maxLen) {
+            if (sub) {
+              flush(sub);
+              sub = '';
+            }
+            flush(w);
+          } else if (sub && sub.length + 1 + w.length > maxLen) {
+            flush(sub);
+            sub = w;
+          } else {
+            sub = sub ? `${sub} ${w}` : w;
+          }
+        }
+        if (sub) flush(sub);
+      }
+    }
+    if (buf) flush(buf);
+    return parts;
+  };
+
+  const resolveGeminiTtsVoice = (persona: string, gender: string): string => {
+    const p = (persona || '').toLowerCase().trim();
+    if (p === 'puck') return 'Puck';
+    if (p === 'zephyr') return 'Zephyr';
+    if (p === 'charon' || p === 'tariq' || p === 'umar') return 'Charon';
+    if (p === 'fenrir' || p === 'aarav') return 'Fenrir';
+    if (p === 'kore' || p === 'meera' || p === 'aria' || p === 'zainab' || p === 'layla') {
+      return 'Kore';
+    }
+    return (gender || '').toLowerCase() === 'male' ? 'Fenrir' : 'Kore';
+  };
+
+  const buildGeminiTtsStyle = (
+    category: string,
+    tone: string,
+    tl: string,
+    customStyle?: string
+  ): string => {
+    if (customStyle && customStyle.trim()) {
+      return customStyle.trim().slice(0, 320);
+    }
+    const cat = (category || 'teacher').toLowerCase().trim();
+    const t = (tone || 'teacher').toLowerCase().trim();
+    const langLower = (tl || 'en').toLowerCase();
+
+    let baseStyle: string;
+    if (cat === 'teacher' || t === 'teacher') {
+      baseStyle =
+        'Speak in a warm, engaging tone, like a patient teacher explaining to children. Maintain a pace of 0.9x. Pause briefly at commas, and take a longer, natural breath at each period to make the reading feel human and expressive.';
+    } else if (t === 'calm' || cat === 'narrator') {
+      baseStyle =
+        'Speak in a calm, warm, thoughtful audiobook narrator tone with steady measured phrasing, gentle pitch modulation, brief comma pauses, and a natural breath at each period.';
+    } else {
+      baseStyle =
+        'Speak in a bright, engaging, expressive storytelling tone with lively emphasis, brief comma pauses, and a natural breath at each period.';
+    }
+
+    if (langLower === 'hi') {
+      return `${baseStyle} Pronounce Hindi Devanagari cleanly with natural Indian warmth and clear diction.`;
+    }
+    if (langLower === 'ur' || langLower === 'ar') {
+      return `${baseStyle} Articulate words with crisp, respectful classical pronunciation.`;
+    }
+    return baseStyle;
+  };
+
+  const handleTtsRequest = async (
+    rawTl: string,
+    rawQ: string,
+    res: express.Response,
+    opts?: {
+      persona?: string;
+      gender?: string;
+      category?: string;
+      tone?: string;
+      style?: string;
+    }
+  ): Promise<void> => {
+    const q = rawQ.trim().slice(0, 4000).trim();
+
+    if (!q) {
+      res.status(400).json({ error: 'TTS query text is required.' });
+      return;
+    }
+
+    const tl = detectServerTtsLang(q, rawTl);
+    const persona = (opts?.persona || 'meera').trim().toLowerCase();
+    const gender = (opts?.gender || 'female').trim().toLowerCase();
+    const category = (opts?.category || 'teacher').trim().toLowerCase();
+    const tone = (opts?.tone || 'teacher').trim().toLowerCase();
+    const voiceName = resolveGeminiTtsVoice(persona, gender);
+    const resolvedStyle = buildGeminiTtsStyle(category, tone, tl, opts?.style);
+
+    const cacheKey = `${tl}::${voiceName}::${category}::${tone}::${opts?.style || ''}::${q}`;
+    const cached = ttsAudioCache.get(cacheKey);
+    if (cached) {
+      res.setHeader('Content-Type', cached.mime);
+      res.setHeader('X-TTS-Engine', cached.engine);
+      res.setHeader('Cache-Control', 'public, max-age=3600');
+      res.send(cached.buf);
+      return;
+    }
+
+    let pending = inFlightTtsRequests.get(cacheKey);
+    if (!pending) {
+      pending = (async () => {
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 24000);
+
+        try {
+          let finalBuf: Buffer | null = null;
+          let finalMime = 'audio/mpeg';
+          let finalEngine: 'gemini' | 'fallback' = 'fallback';
+
+          const ttsAi = getServerTtsGeminiClient();
+          if (ttsAi && q.length <= 1600) {
+            try {
+              const gemTts = await ttsAi.models.generateContent({
+                model: 'gemini-3.8-flash-lite-tts',
+                contents: [
+                  {
+                    role: 'user',
+                    parts: [
+                      {
+                        text: q,
+                        speechMetadata: {
+                          style: resolvedStyle,
+                        },
+                      },
+                    ],
+                  },
+                ],
+                config: {
+                  responseModalities: ['AUDIO'],
+                  speechConfig: {
+                    voiceConfig: {
+                      prebuiltVoiceConfig: { voiceName },
+                    },
+                  },
+                  abortSignal: AbortSignal.timeout(14000),
+                },
+              });
+              const b64 = gemTts.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+              if (b64) {
+                const wav = Buffer.from(b64, 'base64');
+                if (wav.length > 64) {
+                  finalBuf = wav;
+                  finalMime = 'audio/wav';
+                  finalEngine = 'gemini';
+                }
+              }
+            } catch {
+              // Gracefully fall back to Google Translate TTS upstream
+            }
+          }
+
+          let lastStatus = 502;
+          if (!finalBuf) {
+            const segments = splitServerTtsChunks(q, 185);
+            if (segments.length === 0) {
+              return { ok: false as const, status: 400, error: 'No speakable text found for TTS.' };
+            }
+
+            const fetchSegmentAudio = async (seg: string): Promise<Buffer | null> => {
+              const encodedQ = encodeURIComponent(seg);
+              const lenParam = encodeURIComponent(String(seg.length));
+              const candidates = [
+                `https://translate.googleapis.com/translate_tts?ie=UTF-8&client=tw-ob&tl=${encodeURIComponent(tl)}&total=1&idx=0&textlen=${lenParam}&q=${encodedQ}`,
+                `https://translate.googleapis.com/translate_tts?ie=UTF-8&client=gtx&tl=${encodeURIComponent(tl)}&total=1&idx=0&textlen=${lenParam}&q=${encodedQ}`,
+                `https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=${encodeURIComponent(tl)}&total=1&idx=0&textlen=${lenParam}&q=${encodedQ}`,
+              ];
+
+              for (const ttsUrl of candidates) {
+                try {
+                  const upstream = await fetch(ttsUrl, {
+                    signal: controller.signal,
+                    headers: {
+                      'User-Agent': 'Mozilla/5.0',
+                      Referer: 'https://translate.google.com/',
+                    },
+                  });
+                  lastStatus = upstream.status;
+                  const ctype = (upstream.headers.get('content-type') || '').toLowerCase();
+                  if (upstream.ok && !ctype.includes('text/html')) {
+                    const buf = Buffer.from(await upstream.arrayBuffer());
+                    if (buf.length > 64) return buf;
+                  }
+                } catch {
+                  // try next candidate
+                }
+              }
+              return null;
+            };
+
+            const chunkBuffers: Buffer[] = new Array(segments.length);
+            let allSegmentsOk = true;
+            for (let i = 0; i < segments.length; i += 3) {
+              const batch = segments.slice(i, i + 3);
+              const results = await Promise.all(batch.map((seg) => fetchSegmentAudio(seg)));
+              for (let j = 0; j < results.length; j++) {
+                const buf = results[j];
+                if (!buf) {
+                  allSegmentsOk = false;
+                  break;
+                }
+                chunkBuffers[i + j] = buf;
+              }
+              if (!allSegmentsOk) break;
+            }
+
+            if (allSegmentsOk) {
+              finalBuf = Buffer.concat(chunkBuffers);
+              finalMime = 'audio/mpeg';
+              finalEngine = 'fallback';
+            }
+          }
+
+          if (!finalBuf) {
+            return {
+              ok: false as const,
+              status: lastStatus >= 400 ? lastStatus : 502,
+              error: `TTS upstream HTTP ${lastStatus}`,
+            };
+          }
+
+          if (ttsAudioCache.size >= MAX_SERVER_TTS_CACHE) {
+            const oldest = ttsAudioCache.keys().next().value;
+            if (oldest) ttsAudioCache.delete(oldest);
+          }
+          ttsAudioCache.set(cacheKey, { buf: finalBuf, mime: finalMime, engine: finalEngine });
+
+          return { ok: true as const, buf: finalBuf, mime: finalMime, engine: finalEngine };
+        } catch (err) {
+          const message = err instanceof Error ? err.message : 'TTS audio fetch failed';
+          return { ok: false as const, status: 502, error: message };
+        } finally {
+          clearTimeout(timeout);
+          inFlightTtsRequests.delete(cacheKey);
+        }
+      })();
+      inFlightTtsRequests.set(cacheKey, pending);
+    }
+
+    const result = await pending;
+    if (result.ok) {
+      res.setHeader('Content-Type', result.mime);
+      res.setHeader('X-TTS-Engine', result.engine);
+      res.setHeader('Cache-Control', 'public, max-age=3600');
+      res.send(result.buf);
+    } else {
+      res.status(result.status).json({ error: result.error });
+    }
+  };
+
+  app.get('/api/tts', async (req, res) => {
+    const rawTl = typeof req.query.tl === 'string' ? req.query.tl : 'en';
+    const rawQ = typeof req.query.q === 'string' ? req.query.q : '';
+    const persona = typeof req.query.persona === 'string' ? req.query.persona : undefined;
+    const gender = typeof req.query.gender === 'string' ? req.query.gender : undefined;
+    const category = typeof req.query.category === 'string' ? req.query.category : undefined;
+    const tone = typeof req.query.tone === 'string' ? req.query.tone : undefined;
+    const style = typeof req.query.style === 'string' ? req.query.style : undefined;
+    await handleTtsRequest(rawTl, rawQ, res, { persona, gender, category, tone, style });
+  });
+
+  app.post('/api/tts', async (req, res) => {
+    const rawTl = typeof req.body?.tl === 'string' ? req.body.tl : 'en';
+    const rawQ = typeof req.body?.q === 'string' ? req.body.q : '';
+    const persona = typeof req.body?.persona === 'string' ? req.body.persona : undefined;
+    const gender = typeof req.body?.gender === 'string' ? req.body.gender : undefined;
+    const category = typeof req.body?.category === 'string' ? req.body.category : undefined;
+    const tone = typeof req.body?.tone === 'string' ? req.body.tone : undefined;
+    const style = typeof req.body?.style === 'string' ? req.body.style : undefined;
+    await handleTtsRequest(rawTl, rawQ, res, { persona, gender, category, tone, style });
+  });
+
+  let cachedGeminiKey = '';
+  let cachedGeminiClient: GoogleGenAI | null = null;
+  let cachedTtsGeminiClient: GoogleGenAI | null = null;
+  const getServerGeminiClient = (): GoogleGenAI | null => {
+    const key = (process.env.GEMINI_API_KEY || '').trim();
+    if (!key) return null;
+    if (!cachedGeminiClient || cachedGeminiKey !== key) {
+      cachedGeminiKey = key;
+      cachedGeminiClient = new GoogleGenAI({
+        apiKey: key,
+        httpOptions: {
+          headers: {
+            'User-Agent': 'aistudio-build',
+          },
+        },
+      });
+      cachedTtsGeminiClient = new GoogleGenAI({
+        apiKey: key,
+        apiVersion: 'v1beta',
+        httpOptions: {
+          headers: {
+            'User-Agent': 'aistudio-build',
+          },
+        },
+      });
+    }
+    return cachedGeminiClient;
+  };
+  const getServerTtsGeminiClient = (): GoogleGenAI | null => {
+    getServerGeminiClient();
+    return cachedTtsGeminiClient;
+  };
+
+  const normalizeAudioMimeType = (rawMime: string): string => {
+    const base = (rawMime || '').split(';')[0].trim().toLowerCase();
+    if (!base) return 'audio/webm';
+    if (base === 'audio/x-wav' || base === 'audio/wave') return 'audio/wav';
+    if (base === 'audio/x-m4a' || base === 'audio/m4a' || base === 'audio/aac') return 'audio/mp4';
+    if (base === 'audio/mpeg' || base === 'audio/mpga') return 'audio/mp3';
+    if (base === 'video/webm') return 'audio/webm';
+    return base.startsWith('audio/') ? base : 'audio/webm';
+  };
+
+  app.post('/api/transcribe-audio', async (req, res) => {
+    const ai = getServerGeminiClient();
+    if (!ai) {
+      res.status(503).json({
+        error:
+          'Speech transcription service requires GEMINI_API_KEY on server. Use live browser voice or type/paste text below.',
+      });
+      return;
+    }
+
+    const rawBase64 = typeof req.body?.audioBase64 === 'string' ? req.body.audioBase64 : '';
+    const cleanBase64 = rawBase64.replace(/^data:[^;]+;base64,/i, '').trim();
+    const rawMime = typeof req.body?.mimeType === 'string' ? req.body.mimeType : 'audio/webm';
+    const mimeType = normalizeAudioMimeType(rawMime);
+    const langHint = typeof req.body?.langHint === 'string' ? req.body.langHint : 'auto';
+
+    if (!cleanBase64 || cleanBase64.length > 14_000_000) {
+      res.status(400).json({ error: 'Invalid or empty audio payload.' });
+      return;
+    }
+
+    try {
+      const response = await ai.models.generateContent({
+        model: 'gemini-3.5-transcribe',
+        contents: {
+          parts: [
+            {
+              inlineData: {
+                mimeType,
+                data: cleanBase64,
+              },
+            },
+            {
+              text: `Transcribe the spoken audio cleanly as plain text only (no timestamps, labels, or commentary).${
+                langHint && langHint !== 'auto' ? ` Expected language: ${langHint}.` : ''
+              }`,
+            },
+          ],
+        },
+        config: {
+          abortSignal: AbortSignal.timeout(25000),
+        },
+      });
+      const text = (response.text || '').trim();
+      res.json({ text, empty: !text });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to transcribe audio.';
+      res.status(502).json({ error: msg });
+    }
+  });
+
+  app.post('/api/ocr-layout', async (req, res) => {
+    const ai = getServerGeminiClient();
+    if (!ai) {
+      res.status(503).json({
+        error: 'Server OCR vision service requires GEMINI_API_KEY.',
+      });
+      return;
+    }
+
+    const rawBase64 = typeof req.body?.imageBase64 === 'string' ? req.body.imageBase64 : '';
+    const cleanBase64 = rawBase64.replace(/^data:[^;]+;base64,/i, '').trim();
+    const mimeType =
+      typeof req.body?.mimeType === 'string' && req.body.mimeType.startsWith('image/')
+        ? req.body.mimeType
+        : 'image/jpeg';
+    const targetLang = typeof req.body?.targetLang === 'string' ? req.body.targetLang : 'hi';
+    const sourceLang = typeof req.body?.sourceLang === 'string' ? req.body.sourceLang : 'auto';
+    const mode = typeof req.body?.mode === 'string' ? req.body.mode : 'free';
+    const simple = req.body?.simple === true || req.body?.simple === 'true';
+
+    if (!cleanBase64 || cleanBase64.length > 14_000_000) {
+      res.status(400).json({ error: 'Invalid or empty page image payload.' });
+      return;
+    }
+
+    const imgHash = crypto.createHash('sha256').update(cleanBase64).digest('hex').slice(0, 32);
+    const ocrCacheKey = `${imgHash}::${sourceLang}::${targetLang}::${mode}::${simple ? '1' : '0'}`;
+    const cachedOcr = getCached<{ blocks: unknown[] }>(ocrLayoutCache, ocrCacheKey);
+    if (cachedOcr) {
+      res.setHeader('X-BhashaBook-OCR-Cache', 'HIT');
+      res.json(cachedOcr);
+      return;
+    }
+
+    const runOcrPromise = async (): Promise<{ blocks: unknown[] }> => {
+      const isHindi = targetLang === 'hi';
+      const isStrictLiteral = mode === 'literal';
+      const isTransliterate = mode === 'transliterate';
+      const islamicRule = isHindi && !isTransliterate ? ISLAMIC_HINDI_LEXICON_RULE : '';
+      const targetDesc = TARGET_LANGUAGE_LABELS[targetLang] || targetLang;
+      const simpleOcrRule = simple && !isTransliterate
+        ? 'Keep "translatedText" exceptionally clear, simple, and easy for children and elderly readers using everyday plain words and short sentences.'
+        : '';
+
+      const systemInstruction = isTransliterate
+        ? [
+            'You are a precision Urdu Nastaliq/Naskh, Arabic & multilingual document OCR and phonetic script transliteration engine.',
+            'Inspect the scanned document page image carefully (supporting right-to-left Urdu Nastaliq, Naskh, Arabic, Persian, Hindi, Indian regional scripts, and Latin) and identify every readable text block/paragraph in natural reading order.',
+            'Return bounding boxes normalized to a 0-1000 coordinate grid: ymin, xmin, ymax, xmax. If the image is blank or contains no readable text, return [] without inventing text.',
+            'For each block, extract the exact original text verbatim into "text" (in its original script such as Urdu اردو or Arabic العربية).',
+            isHindi
+              ? 'For "translatedText", phonetically transliterate the extracted Arabic/Urdu/source text verbatim into Devanagari script sound-for-sound — do NOT translate meaning or swap words for synonyms. Use proper nukta consonants (क़, ख़, ग़, ज़, ड़, ढ़, फ़), Arabic sun-letter ال assimilation, proper vowel matras, nasalization (ं/ँ), and izafat (-ए-).'
+              : `For "translatedText", phonetically transliterate the extracted text verbatim into the target script (${targetDesc}) without meaning translation.`,
+          ]
+            .filter(Boolean)
+            .join(' ')
+        : [
+            'You are a precision document layout OCR & translation engine.',
+            'Inspect the scanned document page image carefully (supporting Urdu Nastaliq/Naskh, Arabic, Hindi, Indian regional scripts, and Latin scripts) and identify every readable text block/paragraph (headings, body paragraphs, captions, list items).',
+            'Return bounding boxes normalized to a 0-1000 coordinate grid: ymin, xmin, ymax, xmax. If the image is blank or contains no readable text, return [] without inventing text.',
+            `Extract exact original text for each block AND translate it cleanly into ${targetDesc}.`,
+            isStrictLiteral
+              ? 'Provide a strictly literal word-for-word translation without interpretation or commentary.'
+              : 'Provide an accurate, natural translation preserving exact meaning without commentary or summaries.',
+            simpleOcrRule,
+            isHindi ? 'Write Hindi translation strictly in Devanagari script.' : '',
+            islamicRule,
+          ]
+            .filter(Boolean)
+            .join(' ');
+
+      const ocrModelAttempts: Array<{
+        model: string;
+        thinkingLevel: ThinkingLevel;
+        timeoutMs: number;
+      }> = [
+        { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW, timeoutMs: 22000 },
+        { model: 'gemini-3.5-flash-lite', thinkingLevel: ThinkingLevel.MINIMAL, timeoutMs: 16000 },
+      ];
+
+      let lastErr: unknown = null;
+      for (const attempt of ocrModelAttempts) {
+        try {
+          const response = await ai.models.generateContent({
+            model: attempt.model,
+            contents: {
+              parts: [
+                {
+                  inlineData: {
+                    mimeType,
+                    data: cleanBase64,
+                  },
+                },
+                {
+                  text: isTransliterate
+                    ? `Source language hint: ${
+                        sourceLang === 'auto' || sourceLang === 'en' ? 'ur / auto-detect Urdu/Arabic' : sourceLang
+                      }. Target script language: ${targetDesc}. Extract all text regions in reading order with 0-1000 bounding boxes [ymin, xmin, ymax, xmax], put exact OCR text in "text", and put exact phonetic transliteration in "translatedText".`
+                    : `Source language hint: ${sourceLang}. Target language: ${targetDesc}. Extract all text regions in reading order with 0-1000 bounding boxes [ymin, xmin, ymax, xmax], original text, and translatedText${simple ? ' (in clear simple everyday words for children and elderly readers)' : ''}.`,
+                },
+              ],
+            },
+            config: {
+              systemInstruction,
+              thinkingConfig: { thinkingLevel: attempt.thinkingLevel },
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    ymin: { type: Type.INTEGER },
+                    xmin: { type: Type.INTEGER },
+                    ymax: { type: Type.INTEGER },
+                    xmax: { type: Type.INTEGER },
+                    text: { type: Type.STRING },
+                    translatedText: { type: Type.STRING },
+                  },
+                  required: ['ymin', 'xmin', 'ymax', 'xmax', 'text', 'translatedText'],
+                },
+              },
+              abortSignal: AbortSignal.timeout(attempt.timeoutMs),
+            },
+          });
+
+          const rawJson = (response.text ?? '[]').trim();
+          const parsed = JSON.parse(rawJson);
+          const blocks = Array.isArray(parsed)
+            ? parsed
+                .filter(
+                  (b) =>
+                    b &&
+                    typeof b.text === 'string' &&
+                    b.text.trim().length > 0 &&
+                    typeof b.ymin === 'number' &&
+                    typeof b.xmin === 'number' &&
+                    typeof b.ymax === 'number' &&
+                    typeof b.xmax === 'number'
+                )
+                .map((b) => {
+                  let rawOut =
+                    typeof b.translatedText === 'string' && b.translatedText.trim().length > 0
+                      ? b.translatedText
+                      : isTransliterate
+                      ? transliterateUrduToDevanagari(b.text)
+                      : b.text;
+                  if (
+                    isTransliterate &&
+                    isHindi &&
+                    /[\u0600-\u06FF\uFB50-\uFDFF\uFE70-\uFEFF]/.test(rawOut)
+                  ) {
+                    rawOut = transliterateUrduToDevanagari(rawOut);
+                  }
+                  return {
+                    ...b,
+                    translatedText: isTransliterate
+                      ? rawOut
+                      : enforceIslamicHindiLexiconFallback(rawOut, sourceLang, targetLang, b.text),
+                  };
+                })
+            : [];
+          const resultPayload = { blocks };
+          setCached(ocrLayoutCache, ocrCacheKey, resultPayload);
+          return resultPayload;
+        } catch (err) {
+          lastErr = err;
+        }
+      }
+      throw lastErr instanceof Error
+        ? lastErr
+        : new Error('Unable to extract layout text from scanned page.');
+    };
+
+    try {
+      let pending = inFlightOcrRequests.get(ocrCacheKey);
+      if (!pending) {
+        pending = runOcrPromise().finally(() => {
+          inFlightOcrRequests.delete(ocrCacheKey);
+        });
+        inFlightOcrRequests.set(ocrCacheKey, pending);
+      }
+      const ocrPayload = await pending;
+      res.setHeader('X-BhashaBook-OCR-Cache', 'MISS');
+      res.json(ocrPayload);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to extract layout text from scanned page.';
+      res.status(502).json({ error: msg });
+    }
+  });
+
+  if (isProd) {
+    const distPath = path.resolve(__dirname, 'dist');
+    app.use(express.static(distPath));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distPath, 'index.html'));
+    });
+
+    app.listen(PORT, HOST, () => {
+      console.log(`BhashaBook listening on http://${HOST}:${PORT}`);
+    });
+    return;
+  }
+
+  const hmrEnabled = process.env.ENABLE_HMR === 'true' && process.env.DISABLE_HMR !== 'true';
+
+  if (!hmrEnabled) {
+    const noOpViteClientJs = [
+      'import "/node_modules/vite/dist/client/env.mjs";',
+      'const sheetsMap = new Map();',
+      'const linkSheetsMap = new Map();',
+      'if (typeof document !== "undefined") {',
+      '  document.querySelectorAll("style[data-vite-dev-id]").forEach((el) => {',
+      '    sheetsMap.set(el.getAttribute("data-vite-dev-id"), el);',
+      '  });',
+      '  document.querySelectorAll(\'link[rel="stylesheet"][data-vite-dev-id]\').forEach((el) => {',
+      '    linkSheetsMap.set(el.getAttribute("data-vite-dev-id"), el);',
+      '  });',
+      '}',
+      'let lastInsertedStyle;',
+      'function updateStyle(id, content) {',
+      '  if (typeof document === "undefined" || linkSheetsMap.has(id)) return;',
+      '  let style = sheetsMap.get(id);',
+      '  if (!style) {',
+      '    style = document.createElement("style");',
+      '    style.setAttribute("type", "text/css");',
+      '    style.setAttribute("data-vite-dev-id", id);',
+      '    style.textContent = content;',
+      '    if (!lastInsertedStyle) {',
+      '      document.head.appendChild(style);',
+      '      setTimeout(() => { lastInsertedStyle = undefined; }, 0);',
+      '    } else {',
+      '      lastInsertedStyle.insertAdjacentElement("afterend", style);',
+      '    }',
+      '    lastInsertedStyle = style;',
+      '  } else if (style.textContent !== content) {',
+      '    style.textContent = content;',
+      '  }',
+      '  sheetsMap.set(id, style);',
+      '}',
+      'function removeStyle(id) {',
+      '  if (typeof document === "undefined") return;',
+      '  if (linkSheetsMap.has(id)) {',
+      '    document.querySelectorAll(`link[rel="stylesheet"][data-vite-dev-id="${CSS.escape(id)}"]`).forEach((el) => el.remove());',
+      '    linkSheetsMap.delete(id);',
+      '  }',
+      '  const style = sheetsMap.get(id);',
+      '  if (style) {',
+      '    style.remove();',
+      '    sheetsMap.delete(id);',
+      '  }',
+      '}',
+      'function createHotContext() {',
+      '  const noop = () => {};',
+      '  return { data: {}, accept: noop, acceptExports: noop, dispose: noop, prune: noop, invalidate: noop, decline: noop, on: noop, off: noop, send: noop };',
+      '}',
+      'function injectQuery(url, queryToInject) {',
+      '  if (url[0] !== "." && url[0] !== "/") return url;',
+      '  const pathname = url.replace(/[?#].*$/, "");',
+      '  const { search, hash } = new URL(url, "http://vite.dev");',
+      '  return `${pathname}?${queryToInject}${search ? `&${search.slice(1)}` : ""}${hash || ""}`;',
+      '}',
+      'class ErrorOverlay extends (typeof HTMLElement !== "undefined" ? HTMLElement : Object) {}',
+      'export { ErrorOverlay, createHotContext, injectQuery, removeStyle, updateStyle };',
+    ].join('\n');
+
+    app.get('/@vite/client', (_req, res) => {
+      res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache');
+      res.send(noOpViteClientJs);
+    });
+  }
+
+  let viteMiddleware: express.RequestHandler | null = null;
+  let viteInitError: Error | null = null;
+
+  const httpServer = app.listen(PORT, HOST, () => {
+    console.log(`BhashaBook listening on http://${HOST}:${PORT}`);
+  });
+
+  const viteReady = import('vite')
+    .then(({ createServer: createViteServer }) =>
+      createViteServer({
+        server: {
+          middlewareMode: true,
+          hmr: hmrEnabled ? { server: httpServer } : false,
+          ws: hmrEnabled ? { server: httpServer } : false,
+          watch: hmrEnabled ? {} : null,
+        },
+        appType: 'spa',
+      })
+    )
+    .then((vite) => {
+      viteMiddleware = vite.middlewares;
+      return vite.middlewares;
+    })
+    .catch((err) => {
+      viteInitError = err instanceof Error ? err : new Error(String(err));
+      console.error('Failed to initialize Vite dev middleware:', viteInitError);
+      return null;
+    });
+
+  app.use(async (req, res, next) => {
+    if (viteMiddleware) {
+      viteMiddleware(req, res, next);
+      return;
+    }
+    const loaded = await viteReady;
+    if (loaded) {
+      loaded(req, res, next);
+      return;
+    }
+    res.status(500).send(viteInitError?.message || 'Vite dev middleware failed to initialize.');
+  });
+}
+
+createServer().catch((err) => {
+  console.error('Failed to start server:', err);
+  process.exit(1);
+});
