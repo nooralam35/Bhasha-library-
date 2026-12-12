@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Headphones, Loader2, RefreshCw, Volume2 } from 'lucide-react';
 import { findWorldLanguage } from '../data/languages';
 import { speakPhraseOnce, unlockAudioPlayback } from '../services/audiobookEngine';
+import { loadSessionPrefs, saveSessionPrefs } from '../services/sessionStateStore';
 import { translateParagraphsAligned } from '../services/translator';
 import type { TranslationMode } from '../types';
 
@@ -63,8 +64,14 @@ export const QuranView: React.FC<QuranViewProps> = ({
   onWordLookup,
 }) => {
   const [surahs, setSurahs] = useState<SurahMeta[]>(OFFLINE_SURAHS);
-  const [selectedSurah, setSelectedSurah] = useState<number>(1);
-  const [ayahs, setAyahs] = useState<AyahItem[]>(OFFLINE_AYAH_CACHE[1]);
+  const [selectedSurah, setSelectedSurah] = useState<number>(() => loadSessionPrefs().quranSelectedSurah);
+  const [ayahs, setAyahs] = useState<AyahItem[]>(
+    () => OFFLINE_AYAH_CACHE[loadSessionPrefs().quranSelectedSurah] || OFFLINE_AYAH_CACHE[1]
+  );
+
+  useEffect(() => {
+    saveSessionPrefs({ quranSelectedSurah: selectedSurah });
+  }, [selectedSurah]);
   const [translatedAyahs, setTranslatedAyahs] = useState<string[]>([]);
   const [loadingSurah, setLoadingSurah] = useState(false);
   const [translating, setTranslating] = useState(false);

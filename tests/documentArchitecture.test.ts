@@ -24,6 +24,7 @@ import {
 import { deduplicateAndRank } from '../src/services/worldBooks';
 import { buildPdfDocumentParams, resolvePdfJsAssetUrl } from '../src/services/pdfConfig';
 import {
+  computeEffectiveSpeechRate,
   detectAutoToneCue,
   splitProsodySegments,
   TEACHER_VOICE_STYLE_INSTRUCTION,
@@ -37,7 +38,20 @@ import {
   syncMediaSessionPlaybackState,
   syncMediaSessionPosition,
 } from '../src/services/mediaSessionManager';
-import type { BookRecord, WorldBookResult } from '../src/types';
+import {
+  buildTranslationCacheKey,
+  DEFAULT_SESSION_PREFERENCES,
+  extractBookIdFromTranslationCacheKey,
+  loadSessionPrefs,
+  resolveResumeBookTarget,
+  sanitizeSessionPreferences,
+  saveSessionPrefs,
+} from '../src/services/sessionStateStore';
+import {
+  analyzeAndRewriteLiteraryStyle,
+  translateParagraphsAligned,
+} from '../src/services/translator';
+import type { BookRecord, ReadingProgress, WorldBookResult } from '../src/types';
 
 function encodeLatin1(str: string): Uint8Array {
   const bytes = new Uint8Array(str.length);
@@ -772,3 +786,887 @@ test('all 23 voice personas bind to valid Neural Voice Studio models with accura
   assert.equal(legacyCustomMaleTeacher.pitch, 0.95);
   assert.equal(legacyCustomMaleTeacher.defaultPace, 0.9);
 });
+
+test('sessionStateStore persists language, translation mode, voice studio, and reader state across reloads', () => {
+  const mem = new Map<string, string>();
+  const mockStorage = {
+    getItem: (k: string) => (mem.has(k) ? mem.get(k)! : null),
+    setItem: (k: string, v: string) => {
+      mem.set(k, v);
+    },
+  };
+
+  // Fresh storage returns valid defaults
+  const initial = loadSessionPrefs(mockStorage);
+  assert.equal(initial.targetLang, DEFAULT_SESSION_PREFERENCES.targetLang);
+  assert.equal(initial.translationMode, 'free');
+
+  // Partial update persists target language, voice settings, and active book/page/sentence
+  saveSessionPrefs(
+    {
+      activeTab: 'library',
+      readerSubTab: 'translated',
+      lastReadingSubTab: 'translated',
+      targetLang: 'ta',
+      translationMode: 'tutor',
+      keepTechTerms: true,
+      simpleOutput: true,
+      activeBookId: 'book-42',
+      chapterIndex: 3,
+      sentenceIndex: 14,
+      pdfPage: 19,
+      isDualPane: true,
+      isTranslatedAudio: true,
+      personaId: 'antariksh',
+      studioCategory: 'teacher',
+      studioTone: 'teacher',
+      rate: 0.85,
+      voiceTranslatorTargetLang: 'kn',
+      quranSelectedSurah: 36,
+    },
+    mockStorage
+  );
+
+  // Subsequent incremental update must preserve previously stored keys
+  saveSessionPrefs({ zoomPercent: 140 }, mockStorage);
+
+  const reloaded = loadSessionPrefs(mockStorage);
+  assert.equal(reloaded.activeTab, 'library');
+  assert.equal(reloaded.readerSubTab, 'translated');
+  assert.equal(reloaded.lastReadingSubTab, 'translated');
+  assert.equal(reloaded.targetLang, 'ta');
+  assert.equal(reloaded.translationMode, 'tutor');
+  assert.equal(reloaded.keepTechTerms, true);
+  assert.equal(reloaded.simpleOutput, true);
+  assert.equal(reloaded.activeBookId, 'book-42');
+  assert.equal(reloaded.chapterIndex, 3);
+  assert.equal(reloaded.sentenceIndex, 14);
+  assert.equal(reloaded.pdfPage, 19);
+  assert.equal(reloaded.isDualPane, true);
+  assert.equal(reloaded.isTranslatedAudio, true);
+  assert.equal(reloaded.personaId, 'antariksh');
+  assert.equal(reloaded.rate, 0.85);
+  assert.equal(reloaded.zoomPercent, 140);
+  assert.equal(reloaded.voiceTranslatorTargetLang, 'kn');
+  assert.equal(reloaded.quranSelectedSurah, 36);
+
+  // Out-of-bounds / corrupted values are sanitized safely
+  const sanitized = sanitizeSessionPreferences({
+    chapterIndex: -5,
+    pdfPage: 0,
+    zoomPercent: 999,
+    quranSelectedSurah: 999,
+    targetLang: '   ',
+  });
+  assert.equal(sanitized.chapterIndex, 0);
+  assert.equal(sanitized.pdfPage, 1);
+  assert.equal(sanitized.zoomPercent, 200);
+  assert.equal(sanitized.quranSelectedSurah, 114);
+  assert.equal(sanitized.targetLang, 'hi');
+});
+
+test('buildTranslationCacheKey, extractBookIdFromTranslationCacheKey, and resolveResumeBookTarget preserve language and Resume position', () => {
+  const key = buildTranslationCacheKey('book-xyz', 'page-12', 'bn', 'literal', true, false);
+  assert.equal(key, 'book-xyz::page-12::bn::literal::1::0');
+  assert.equal(extractBookIdFromTranslationCacheKey(key), 'book-xyz');
+
+  const bookA: BookRecord = {
+    id: 'book-a',
+    title: 'Book A',
+    author: 'Author A',
+    language: 'en',
+    category: 'Fiction',
+    format: 'pdf',
+    totalWords: 1000,
+    totalPages: 25,
+    createdAt: 1000,
+    chapters: [
+      { index: 0, title: 'Ch 1', paragraphs: ['p1'], wordCount: 500, startPage: 1, endPage: 10 },
+      { index: 1, title: 'Ch 2', paragraphs: ['p2'], wordCount: 500, startPage: 11, endPage: 25 },
+    ],
+  };
+
+  const bookB: BookRecord = {
+    id: 'book-b',
+    title: 'Book B',
+    author: 'Author B',
+    language: 'ur',
+    category: 'Philosophy',
+    format: 'epub',
+    totalWords: 800,
+    totalPages: 12,
+    createdAt: 2000,
+    chapters: [
+      { index: 0, title: 'Ch 1', paragraphs: ['p1'], wordCount: 400, startPage: 1, endPage: 6 },
+      { index: 1, title: 'Ch 2', paragraphs: ['p2'], wordCount: 400, startPage: 7, endPage: 12 },
+    ],
+  };
+
+  const progressMap: Record<string, ReadingProgress> = {
+    'book-a': {
+      bookId: 'book-a',
+      chapterIndex: 1,
+      sentenceIndex: 7,
+      pageNumber: 14,
+      percentage: 68,
+      updatedAt: 5000,
+      targetLang: 'hi',
+      readerSubTab: 'translated',
+      isDualPane: true,
+      isTranslatedAudio: true,
+    },
+    'book-b': {
+      bookId: 'book-b',
+      chapterIndex: 1,
+      sentenceIndex: 3,
+      percentage: 55,
+      updatedAt: 4000,
+      // Legacy record without optional readerSubTab/pageNumber fields
+    },
+  };
+
+  // User changed targetLang to Gujarati ('gu') before resuming Book A
+  const prefs = sanitizeSessionPreferences({
+    activeBookId: 'book-a',
+    chapterIndex: 1,
+    sentenceIndex: 7,
+    pdfPage: 14,
+    readerSubTab: 'translated',
+    lastReadingSubTab: 'translated',
+    isDualPane: true,
+    isTranslatedAudio: true,
+    targetLang: 'gu',
+    translationMode: 'tutor',
+    keepTechTerms: true,
+    simpleOutput: false,
+  });
+
+  const resumeSameBook = resolveResumeBookTarget([bookA, bookB], progressMap, prefs, 'book-a');
+  assert.equal(resumeSameBook.book?.id, 'book-a');
+  assert.equal(resumeSameBook.chapterIndex, 1);
+  assert.equal(resumeSameBook.sentenceIndex, 7);
+  assert.equal(resumeSameBook.pdfPage, 14);
+  assert.equal(resumeSameBook.readerSubTab, 'translated');
+  assert.equal(resumeSameBook.isDualPane, true);
+  assert.equal(resumeSameBook.isTranslatedAudio, true);
+  // Preserves current targetLang ('gu') and translation config without resetting to 'hi'
+  assert.equal(resumeSameBook.targetLang, 'gu');
+  assert.equal(resumeSameBook.translationMode, 'tutor');
+  assert.equal(resumeSameBook.keepTechTerms, true);
+
+  // Switching via Resume to legacy Book B restores its progress + chapter startPage and still preserves targetLang ('gu')
+  const resumeLegacyBook = resolveResumeBookTarget([bookA, bookB], progressMap, prefs, 'book-b');
+  assert.equal(resumeLegacyBook.book?.id, 'book-b');
+  assert.equal(resumeLegacyBook.chapterIndex, 1);
+  assert.equal(resumeLegacyBook.sentenceIndex, 3);
+  assert.equal(resumeLegacyBook.pdfPage, 7);
+  assert.equal(resumeLegacyBook.readerSubTab, 'original');
+  assert.equal(resumeLegacyBook.isDualPane, false);
+  assert.equal(resumeLegacyBook.targetLang, 'gu');
+
+  // Initial boot without explicit activeBookId picks most recently updated ReadingProgress
+  const coldBootPrefs = sanitizeSessionPreferences({ activeBookId: null, targetLang: 'mr' });
+  const coldBoot = resolveResumeBookTarget([bookB, bookA], progressMap, coldBootPrefs, undefined, {
+    initialBoot: true,
+  });
+  assert.equal(coldBoot.book?.id, 'book-a');
+  assert.equal(coldBoot.pdfPage, 14);
+  assert.equal(coldBoot.readerSubTab, 'translated');
+  assert.equal(coldBoot.targetLang, 'mr');
+});
+
+test('sessionStateStore persists and sanitizes accurate audio resume checkpoints', () => {
+  const mem = new Map<string, string>();
+  const mockStorage = {
+    getItem: (k: string) => (mem.has(k) ? mem.get(k)! : null),
+    setItem: (k: string, v: string) => {
+      mem.set(k, v);
+    },
+  };
+
+  saveSessionPrefs(
+    {
+      audioBookId: 'book-resume-9',
+      audioChapterIndex: 4,
+      audioSentenceIndex: 27,
+      audioPdfPage: 42,
+      audioIsTranslated: true,
+      audioTargetLang: 'bn',
+      audioUpdatedAt: 1700000123,
+    },
+    mockStorage
+  );
+
+  // Changing reader view preferences must not wipe the saved audio checkpoint
+  saveSessionPrefs({ activeBookId: 'other-book', chapterIndex: 0, sentenceIndex: 0 }, mockStorage);
+
+  const reloaded = loadSessionPrefs(mockStorage);
+  assert.equal(reloaded.audioBookId, 'book-resume-9');
+  assert.equal(reloaded.audioChapterIndex, 4);
+  assert.equal(reloaded.audioSentenceIndex, 27);
+  assert.equal(reloaded.audioPdfPage, 42);
+  assert.equal(reloaded.audioIsTranslated, true);
+  assert.equal(reloaded.audioTargetLang, 'bn');
+  assert.equal(reloaded.audioUpdatedAt, 1700000123);
+
+  const sanitized = sanitizeSessionPreferences({
+    audioBookId: '   ',
+    audioChapterIndex: -3,
+    audioSentenceIndex: -10,
+    audioPdfPage: 0,
+    audioTargetLang: '',
+    targetLang: 'ta',
+    audioUpdatedAt: -100,
+  });
+  assert.equal(sanitized.audioBookId, null);
+  assert.equal(sanitized.audioChapterIndex, 0);
+  assert.equal(sanitized.audioSentenceIndex, 0);
+  assert.equal(sanitized.audioPdfPage, 1);
+  assert.equal(sanitized.audioTargetLang, 'ta');
+  assert.equal(sanitized.audioUpdatedAt, 0);
+});
+
+test('AudiobookEngine maintains continuous playback offline until manually stopped', async () => {
+  const { AudiobookEngine, isDeviceOffline } = await import('../src/services/audiobookEngine');
+  const origWindow = (globalThis as { window?: unknown }).window;
+  const origNavigatorDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  const origAudio = (globalThis as { Audio?: unknown }).Audio;
+
+  class MockAudio {
+    src = '';
+    muted = false;
+    volume = 1;
+    playbackRate = 1;
+    duration = 1;
+    currentTime = 0;
+    onplay: (() => void) | null = null;
+    onended: (() => void) | null = null;
+    onerror: (() => void) | null = null;
+    setAttribute() {}
+    removeAttribute() {}
+    load() {}
+    pause() {}
+    play() {
+      return Promise.resolve();
+    }
+  }
+
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: { onLine: false, userAgent: 'node-test' },
+  });
+  (globalThis as { Audio?: unknown }).Audio = MockAudio;
+  (globalThis as { window?: unknown }).window = {
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    setTimeout: (fn: (...args: unknown[]) => void, ms?: number) =>
+      globalThis.setTimeout(fn, Math.min(ms ?? 0, 5)),
+    clearTimeout: (id: ReturnType<typeof setTimeout>) => globalThis.clearTimeout(id),
+    setInterval: (fn: (...args: unknown[]) => void, ms?: number) =>
+      globalThis.setInterval(fn, Math.max(20, ms ?? 50)),
+    clearInterval: (id: ReturnType<typeof setInterval>) => globalThis.clearInterval(id),
+  };
+
+  try {
+    assert.equal(isDeviceOffline(), true);
+
+    const playEvents: Array<{ playing: boolean; reason?: string }> = [];
+    const fallbackNotices: string[] = [];
+    const sentenceEvents: number[] = [];
+    let chapterCompleted = 0;
+
+    const engine = new AudiobookEngine({
+      onSentenceChange: (idx) => sentenceEvents.push(idx),
+      onWordChange: () => {},
+      onPlayStateChange: (playing, reason) => playEvents.push({ playing, reason }),
+      onFallbackNotice: (mode) => fallbackNotices.push(mode),
+      onChapterComplete: () => {
+        chapterCompleted++;
+      },
+    });
+
+    engine.setQueue(['Hello.', 'World.'], 'en-US', 0);
+    engine.play(0);
+
+    const deadline = Date.now() + 300;
+    while (chapterCompleted < 1 && Date.now() < deadline) {
+      await new Promise((r) => globalThis.setTimeout(r, 15));
+    }
+
+    assert.ok(fallbackNotices.includes('offline-local'));
+    assert.ok(sentenceEvents.includes(0));
+    assert.ok(sentenceEvents.includes(1));
+    assert.equal(chapterCompleted, 1);
+
+    // Manual pause triggers explicit 'manual' stop reason
+    engine.setQueue(['One.', 'Two.', 'Three.'], 'en-US', 0);
+    engine.play(0);
+    engine.pause();
+    const lastStop = playEvents[playEvents.length - 1];
+    assert.deepEqual(lastStop, { playing: false, reason: 'manual' });
+    engine.destroy();
+  } finally {
+    (globalThis as { window?: unknown }).window = origWindow;
+    (globalThis as { Audio?: unknown }).Audio = origAudio;
+    if (origNavigatorDesc) {
+      Object.defineProperty(globalThis, 'navigator', origNavigatorDesc);
+    }
+  }
+});
+
+test('computeEffectiveSpeechRate and sanitizeSessionPreferences enforce natural conversational speech speed bounds', () => {
+  const normalEnergetic = computeEffectiveSpeechRate(1.0, 1.01, 'energetic', 'balanced');
+  assert.ok(normalEnergetic >= 1.0 && normalEnergetic <= 1.06, `Expected natural ~1.03, got ${normalEnergetic}`);
+
+  const calmTeacher = computeEffectiveSpeechRate(0.9, 0.96, 'teacher', 'teacher');
+  assert.ok(calmTeacher >= 0.8 && calmTeacher <= 0.88, `Expected gentle ~0.84, got ${calmTeacher}`);
+
+  assert.equal(computeEffectiveSpeechRate(2.2, 1.2, 'energetic', 'balanced'), 1.35);
+  assert.equal(computeEffectiveSpeechRate(0.3, 0.8, 'narrator', 'calm'), 0.65);
+
+  const clampedHigh = sanitizeSessionPreferences({ rate: 2.2 });
+  const clampedLow = sanitizeSessionPreferences({ rate: 0.4 });
+  assert.equal(clampedHigh.rate, 1.35);
+  assert.equal(clampedLow.rate, 0.7);
+});
+
+test('AudiobookEngine handles async Promise<boolean> auto-next page continuation without premature stop', async () => {
+  const { AudiobookEngine } = await import('../src/services/audiobookEngine');
+  const origWindow = (globalThis as { window?: unknown }).window;
+  const origNavigatorDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  const origAudio = (globalThis as { Audio?: unknown }).Audio;
+
+  class MockAudio {
+    src = '';
+    muted = false;
+    volume = 1;
+    playbackRate = 1;
+    duration = 1;
+    currentTime = 0;
+    onplay: (() => void) | null = null;
+    onended: (() => void) | null = null;
+    onerror: (() => void) | null = null;
+    setAttribute() {}
+    removeAttribute() {}
+    load() {}
+    pause() {}
+    play() {
+      return Promise.resolve();
+    }
+  }
+
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: { onLine: false, userAgent: 'node-test' },
+  });
+  (globalThis as { Audio?: unknown }).Audio = MockAudio;
+  (globalThis as { window?: unknown }).window = {
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    setTimeout: (fn: (...args: unknown[]) => void, ms?: number) =>
+      globalThis.setTimeout(fn, Math.min(ms ?? 0, 5)),
+    clearTimeout: (id: ReturnType<typeof setTimeout>) => globalThis.clearTimeout(id),
+    setInterval: (fn: (...args: unknown[]) => void, ms?: number) =>
+      globalThis.setInterval(fn, Math.max(20, ms ?? 50)),
+    clearInterval: (id: ReturnType<typeof setInterval>) => globalThis.clearInterval(id),
+  };
+
+  try {
+    const playEvents: Array<{ playing: boolean; reason?: string }> = [];
+    let pageAdvances = 0;
+
+    let engineRef!: InstanceType<typeof AudiobookEngine>;
+    engineRef = new AudiobookEngine({
+      onSentenceChange: () => {},
+      onWordChange: () => {},
+      onPlayStateChange: (playing, reason) => playEvents.push({ playing, reason }),
+      onFallbackNotice: () => {},
+      onChapterComplete: async () => {
+        pageAdvances++;
+        if (pageAdvances === 1) {
+          await new Promise((r) => globalThis.setTimeout(r, 15));
+          engineRef.setQueue(['Page two sentence.'], 'en-US', 0);
+          engineRef.play(0);
+          return true;
+        }
+        return false;
+      },
+    });
+
+    engineRef.setQueue(['Page one sentence.'], 'en-US', 0);
+    engineRef.play(0);
+
+    await new Promise((r) => globalThis.setTimeout(r, 120));
+
+    assert.equal(pageAdvances, 2);
+    // Only one 'complete' stop should occur—at the very end after the second page returns false.
+    const completeStops = playEvents.filter((e) => !e.playing && e.reason === 'complete');
+    assert.equal(completeStops.length, 1);
+    engineRef.destroy();
+  } finally {
+    (globalThis as { window?: unknown }).window = origWindow;
+    (globalThis as { Audio?: unknown }).Audio = origAudio;
+    if (origNavigatorDesc) {
+      Object.defineProperty(globalThis, 'navigator', origNavigatorDesc);
+    }
+  }
+});
+
+test('SpeechSynthesisService configures voice settings, creates SpeechSynthesisUtterance, and supports start, pause, resume, and stop', async () => {
+  const { SpeechSynthesisService } = await import('../src/services/speechSynthesisService');
+  const origWindow = (globalThis as { window?: unknown }).window;
+  const origUtterance = (globalThis as { SpeechSynthesisUtterance?: unknown }).SpeechSynthesisUtterance;
+  const origNavigatorDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+
+  class MockUtterance {
+    text: string;
+    lang = '';
+    rate = 1;
+    pitch = 1;
+    volume = 1;
+    voice: SpeechSynthesisVoice | null = null;
+    onstart: (() => void) | null = null;
+    onboundary: ((ev: { charIndex: number; charLength?: number }) => void) | null = null;
+    onpause: (() => void) | null = null;
+    onresume: (() => void) | null = null;
+    onend: (() => void) | null = null;
+    onerror: ((ev: { error?: string }) => void) | null = null;
+    constructor(text = '') {
+      this.text = text;
+    }
+  }
+
+  const mockVoices = [
+    {
+      voiceURI: 'en-local-1',
+      name: 'David Local',
+      lang: 'en-US',
+      localService: true,
+      default: false,
+    },
+    {
+      voiceURI: 'en-neural-f',
+      name: 'Jenny Natural Online',
+      lang: 'en-US',
+      localService: false,
+      default: true,
+    },
+    {
+      voiceURI: 'hi-neural-f',
+      name: 'Swara Natural',
+      lang: 'hi-IN',
+      localService: false,
+      default: false,
+    },
+  ] as unknown as SpeechSynthesisVoice[];
+
+  const spokenUtterances: MockUtterance[] = [];
+  let pauseCalls = 0;
+  let resumeCalls = 0;
+  let cancelCalls = 0;
+  const uttHolder: { current: MockUtterance | null } = { current: null };
+
+  const mockSynth = {
+    speaking: false,
+    paused: false,
+    pending: false,
+    getVoices: () => mockVoices,
+    speak(utt: MockUtterance) {
+      uttHolder.current = utt;
+      spokenUtterances.push(utt);
+      mockSynth.speaking = true;
+      mockSynth.paused = false;
+      utt.onstart?.();
+      utt.onboundary?.({ charIndex: 0, charLength: 4 });
+    },
+    pause() {
+      pauseCalls++;
+      mockSynth.paused = true;
+      uttHolder.current?.onpause?.();
+    },
+    resume() {
+      resumeCalls++;
+      mockSynth.paused = false;
+      uttHolder.current?.onresume?.();
+    },
+    cancel() {
+      cancelCalls++;
+      mockSynth.speaking = false;
+      mockSynth.paused = false;
+      uttHolder.current = null;
+    },
+  };
+
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: { onLine: true, userAgent: 'node-test' },
+  });
+  (globalThis as { SpeechSynthesisUtterance?: unknown }).SpeechSynthesisUtterance = MockUtterance;
+  (globalThis as { window?: unknown }).window = {
+    speechSynthesis: mockSynth,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    setTimeout: (fn: (...args: unknown[]) => void, ms?: number) =>
+      globalThis.setTimeout(fn, Math.min(ms ?? 0, 5)),
+    clearTimeout: (id: ReturnType<typeof setTimeout>) => globalThis.clearTimeout(id),
+    setInterval: (fn: (...args: unknown[]) => void, ms?: number) =>
+      globalThis.setInterval(fn, Math.max(20, ms ?? 50)),
+    clearInterval: (id: ReturnType<typeof setInterval>) => globalThis.clearInterval(id),
+  };
+
+  let service: InstanceType<typeof SpeechSynthesisService> | null = null;
+  try {
+    const events: string[] = [];
+    const boundaryOffsets: number[] = [];
+
+    service = new SpeechSynthesisService(
+      {
+        lang: 'en-US',
+        rate: 0.95,
+        pitch: 1.05,
+        volume: 0.85,
+        voiceMode: 'neural',
+      },
+      {
+        onStateChange: (state, reason) => events.push(`state:${state}:${reason}`),
+        onStart: () => events.push('start'),
+        onPause: () => events.push('pause'),
+        onResume: () => events.push('resume'),
+        onEnd: () => events.push('end'),
+        onChunkStart: (idx, total) => events.push(`chunk:${idx}/${total}`),
+        onBoundary: (ev) => boundaryOffsets.push(ev.overallCharIndex),
+      }
+    );
+
+    assert.equal(service.isSupported(), true);
+
+    // 1. Utterance creation applies resolved language, rate, pitch, volume, and selects matching voice
+    const uttEn = service.createUtterance('Hello learner, welcome back.');
+    assert.equal(uttEn.text, 'Hello learner, welcome back.');
+    assert.equal(uttEn.lang, 'en-US');
+    assert.equal(uttEn.volume, 0.85);
+    assert.ok(uttEn.rate >= 0.7 && uttEn.rate <= 1.1);
+    assert.equal(uttEn.voice?.voiceURI, 'en-neural-f');
+
+    const uttHi = service.createUtterance('नमस्ते, आज हम विज्ञान पढ़ेंगे।', {
+      lang: 'hi',
+      voiceMode: 'neural',
+    });
+    assert.equal(uttHi.lang, 'hi-IN');
+    assert.equal(uttHi.voice?.voiceURI, 'hi-neural-f');
+
+    // 2. Continuous reading lifecycle: start -> pause -> resume -> complete
+    const readingPromise = service.speak([
+      'First reading sentence.',
+      'Second reading sentence.',
+    ]);
+
+    assert.equal(service.getState(), 'playing');
+    assert.equal(spokenUtterances.length, 1);
+
+    assert.equal(service.pause(), true);
+    assert.equal(service.getState(), 'paused');
+    assert.equal(pauseCalls, 1);
+
+    assert.equal(service.resume(), true);
+    assert.equal(service.getState(), 'playing');
+    assert.equal(resumeCalls, 1);
+
+    // Finish first chunk -> advances automatically to second chunk
+    uttHolder.current?.onend?.();
+    await new Promise((r) => globalThis.setTimeout(r, 25));
+    assert.equal(spokenUtterances.length, 2);
+    assert.equal(spokenUtterances[1].text, 'Second reading sentence.');
+
+    // Finish second chunk -> completes naturally and resolves true
+    mockSynth.speaking = false;
+    uttHolder.current?.onend?.();
+    const completed = await readingPromise;
+    assert.equal(completed, true);
+    assert.equal(service.getState(), 'idle');
+    assert.ok(boundaryOffsets.includes(0));
+    assert.ok(events.includes('start'));
+    assert.ok(events.includes('pause'));
+    assert.ok(events.includes('resume'));
+    assert.ok(events.includes('end'));
+    assert.ok(events.includes('state:idle:complete'));
+
+    // 3. Stop cancels active utterance and resolves false
+    const cancelPromise = service.speak('Third sentence interrupted.');
+    assert.equal(service.getState(), 'playing');
+    service.stop();
+    assert.equal(service.getState(), 'idle');
+    assert.ok(cancelCalls >= 1);
+    const stoppedCompleted = await cancelPromise;
+    assert.equal(stoppedCompleted, false);
+  } finally {
+    service?.destroy();
+    (globalThis as { window?: unknown }).window = origWindow;
+    (globalThis as { SpeechSynthesisUtterance?: unknown }).SpeechSynthesisUtterance = origUtterance;
+    if (origNavigatorDesc) {
+      Object.defineProperty(globalThis, 'navigator', origNavigatorDesc);
+    }
+  }
+});
+
+test('AudiobookEngine pauses and resumes native SpeechSynthesis without restarting the current sentence', async () => {
+  const { AudiobookEngine } = await import('../src/services/audiobookEngine');
+  const origWindow = (globalThis as { window?: unknown }).window;
+  const origUtterance = (globalThis as { SpeechSynthesisUtterance?: unknown }).SpeechSynthesisUtterance;
+  const origAudio = (globalThis as { Audio?: unknown }).Audio;
+  const origNavigatorDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+
+  class MockAudio {
+    src = '';
+    muted = false;
+    volume = 1;
+    playbackRate = 1;
+    duration = 1;
+    currentTime = 0;
+    onplay: (() => void) | null = null;
+    onended: (() => void) | null = null;
+    onerror: (() => void) | null = null;
+    setAttribute() {}
+    removeAttribute() {}
+    load() {}
+    pause() {}
+    play() {
+      return Promise.resolve();
+    }
+  }
+
+  class MockUtterance {
+    text: string;
+    lang = '';
+    rate = 1;
+    pitch = 1;
+    volume = 1;
+    voice: SpeechSynthesisVoice | null = null;
+    onstart: (() => void) | null = null;
+    onboundary: ((ev: { charIndex: number }) => void) | null = null;
+    onpause: (() => void) | null = null;
+    onresume: (() => void) | null = null;
+    onend: (() => void) | null = null;
+    onerror: ((ev: { error?: string }) => void) | null = null;
+    constructor(text = '') {
+      this.text = text;
+    }
+  }
+
+  const spoken: MockUtterance[] = [];
+  let pauseCalls = 0;
+  let resumeCalls = 0;
+  const activeHolder: { current: MockUtterance | null } = { current: null };
+
+  const mockSynth = {
+    speaking: false,
+    paused: false,
+    pending: false,
+    getVoices: () => [
+      {
+        voiceURI: 'en-local-1',
+        name: 'Local English',
+        lang: 'en-US',
+        localService: true,
+        default: true,
+      } as unknown as SpeechSynthesisVoice,
+    ],
+    speak(utt: MockUtterance) {
+      activeHolder.current = utt;
+      spoken.push(utt);
+      mockSynth.speaking = true;
+      mockSynth.paused = false;
+      utt.onstart?.();
+    },
+    pause() {
+      pauseCalls++;
+      mockSynth.paused = true;
+      activeHolder.current?.onpause?.();
+    },
+    resume() {
+      resumeCalls++;
+      mockSynth.paused = false;
+      activeHolder.current?.onresume?.();
+    },
+    cancel() {
+      mockSynth.speaking = false;
+      mockSynth.paused = false;
+      activeHolder.current = null;
+    },
+  };
+
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: { onLine: true, userAgent: 'node-test' },
+  });
+  (globalThis as { Audio?: unknown }).Audio = MockAudio;
+  (globalThis as { SpeechSynthesisUtterance?: unknown }).SpeechSynthesisUtterance = MockUtterance;
+  (globalThis as { window?: unknown }).window = {
+    speechSynthesis: mockSynth,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    setTimeout: (fn: (...args: unknown[]) => void, ms?: number) =>
+      globalThis.setTimeout(fn, Math.min(ms ?? 0, 5)),
+    clearTimeout: (id: ReturnType<typeof setTimeout>) => globalThis.clearTimeout(id),
+    setInterval: (fn: (...args: unknown[]) => void, ms?: number) =>
+      globalThis.setInterval(fn, Math.max(20, ms ?? 50)),
+    clearInterval: (id: ReturnType<typeof setInterval>) => globalThis.clearInterval(id),
+  };
+
+  let engine: InstanceType<typeof AudiobookEngine> | null = null;
+  try {
+    const sentenceEvents: number[] = [];
+    const playStates: Array<{ playing: boolean; reason?: string }> = [];
+
+    engine = new AudiobookEngine({
+      onSentenceChange: (idx) => sentenceEvents.push(idx),
+      onWordChange: () => {},
+      onPlayStateChange: (playing, reason) => playStates.push({ playing, reason }),
+      onChapterComplete: () => {},
+    });
+
+    engine.setSettings({ voiceMode: 'system', speechLang: 'en-US' });
+    engine.setQueue(['Opening sentence.', 'Follow-up sentence.'], 'en-US', 0);
+    engine.play(0);
+
+    assert.equal(spoken.length, 1);
+    assert.equal(spoken[0].text, 'Opening sentence.');
+
+    // Pause native speech mid-sentence
+    engine.pause();
+    assert.equal(pauseCalls, 1);
+    assert.deepEqual(playStates[playStates.length - 1], { playing: false, reason: 'manual' });
+
+    // Resume via togglePlay -> calls window.speechSynthesis.resume() without re-creating sentence 0
+    engine.togglePlay();
+    assert.equal(resumeCalls, 1);
+    assert.equal(spoken.length, 1);
+    assert.deepEqual(playStates[playStates.length - 1], { playing: true, reason: 'manual' });
+
+    // Complete first sentence -> automatically advances to second sentence
+    mockSynth.speaking = false;
+    activeHolder.current?.onend?.();
+    await new Promise((r) => globalThis.setTimeout(r, 25));
+
+    assert.equal(spoken.length, 2);
+    assert.equal(spoken[1].text, 'Follow-up sentence.');
+    assert.ok(sentenceEvents.includes(1));
+  } finally {
+    engine?.destroy();
+    (globalThis as { window?: unknown }).window = origWindow;
+    (globalThis as { SpeechSynthesisUtterance?: unknown }).SpeechSynthesisUtterance = origUtterance;
+    (globalThis as { Audio?: unknown }).Audio = origAudio;
+    if (origNavigatorDesc) {
+      Object.defineProperty(globalThis, 'navigator', origNavigatorDesc);
+    }
+  }
+});
+
+test('literary mode persists in sessionStateStore and analyzeAndRewriteLiteraryStyle preserves style & propagates errors', async () => {
+  const sanitized = sanitizeSessionPreferences({ translationMode: 'literary', targetLang: 'en' });
+  assert.equal(sanitized.translationMode, 'literary');
+  assert.equal(
+    buildTranslationCacheKey('book-lit', 2, 'hi', 'literary', false, false),
+    'book-lit::2::hi::literary::0::0'
+  );
+
+  const origFetch = globalThis.fetch;
+  const origNavigatorDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  const requests: Array<{ url: string; body: Record<string, unknown> }> = [];
+
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: { onLine: true, userAgent: 'node-test' },
+  });
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input.toString();
+    const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+    requests.push({ url, body });
+
+    if (url === '/api/literary-rewrite') {
+      if (String(body.text || '').includes('TRIGGER_ERR')) {
+        return new Response(JSON.stringify({ error: 'Gemini key missing' }), {
+          status: 503,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(
+        JSON.stringify({
+          analysis: {
+            tone: 'Elegiac, unhurried, and quietly observant',
+            sentenceStructure: 'Long, balanced periodic clauses punctuated by brief pauses',
+            emotionalDepth: 'Deeply nostalgic undercurrent restrained by understated diction',
+            authorVoice: 'Intimate literary realism with tactile sensory imagery',
+            cadenceNotes: 'Flows naturally with measured breathing across clauses',
+          },
+          rewrittenText:
+            'The rain lingered against the shuttered glass, carrying the quiet weight of years left unspoken.',
+          sourceLang: 'en',
+          targetLang: 'same',
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+
+    if (url === '/api/translate') {
+      return new Response(
+        JSON.stringify([
+          [
+            [
+              'The rain lingered against the shuttered glass, carrying the quiet weight of years left unspoken.',
+              body.q,
+            ],
+          ],
+          null,
+          'en',
+        ]),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+
+    throw new Error(`Unexpected fetch URL: ${url}`);
+  }) as typeof fetch;
+
+  try {
+    const res = await analyzeAndRewriteLiteraryStyle(
+      'The rain fell softly against the window, holding the memory of every unspoken year.',
+      'en',
+      'en'
+    );
+    assert.equal(requests[0].url, '/api/literary-rewrite');
+    assert.equal(requests[0].body.targetLang, 'same');
+    assert.equal(res.analysis.tone, 'Elegiac, unhurried, and quietly observant');
+    assert.ok(res.rewrittenText.includes('shuttered glass'));
+
+    // Literary mode in translateParagraphsAligned must NOT short-circuit when sourceLang === targetLang
+    const aligned = await translateParagraphsAligned(
+      ['A short literary sentence in English.'],
+      'en',
+      'en',
+      () => {},
+      undefined,
+      { mode: 'literary', simple: true }
+    );
+    assert.equal(aligned.length, 1);
+    const translateReq = requests.find((r) => r.url === '/api/translate');
+    assert.ok(translateReq);
+    assert.equal(translateReq.body.mode, 'literary');
+    assert.equal(translateReq.body.simple, false);
+
+    // Errors from /api/literary-rewrite must propagate cleanly (no masked fallback)
+    await assert.rejects(
+      () => analyzeAndRewriteLiteraryStyle('TRIGGER_ERR sample passage.', 'en', 'hi'),
+      /Gemini key missing/
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+    if (origNavigatorDesc) {
+      Object.defineProperty(globalThis, 'navigator', origNavigatorDesc);
+    }
+  }
+});
+
+
+
+

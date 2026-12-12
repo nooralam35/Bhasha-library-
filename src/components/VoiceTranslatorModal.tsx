@@ -37,6 +37,7 @@ import {
   type MicPermissionState,
 } from '../services/microphonePipeline';
 import { resolveVoiceProfileBinding } from '../services/customizationStore';
+import { loadSessionPrefs, saveSessionPrefs } from '../services/sessionStateStore';
 import { translateParagraphsAligned } from '../services/translator';
 import type {
   LanguageOption,
@@ -172,11 +173,19 @@ export const VoiceTranslatorModal: React.FC<VoiceTranslatorModalProps> = ({
   onClose,
   onChangeVoiceMode,
 }) => {
-  const [sourceLang, setSourceLang] = useState<string>('en');
-  const [targetLang, setTargetLang] = useState<string>(defaultTargetLang || 'hi');
-  const [langScope, setLangScope] = useState<'all' | 'indian'>('all');
+  const [sourceLang, setSourceLang] = useState<string>(
+    () => loadSessionPrefs().voiceTranslatorSourceLang
+  );
+  const [targetLang, setTargetLang] = useState<string>(
+    () => loadSessionPrefs().voiceTranslatorTargetLang || defaultTargetLang || 'hi'
+  );
+  const [langScope, setLangScope] = useState<'all' | 'indian'>(
+    () => loadSessionPrefs().voiceTranslatorLangScope
+  );
   const [localSimple, setLocalSimple] = useState<boolean>(simpleOutput);
-  const [autoAiMode, setAutoAiMode] = useState<boolean>(true);
+  const [autoAiMode, setAutoAiMode] = useState<boolean>(
+    () => loadSessionPrefs().voiceTranslatorAutoAi
+  );
   const [sourceText, setSourceText] = useState<string>('');
   const [translatedText, setTranslatedText] = useState<string>('');
   const [aiGeneratedText, setAiGeneratedText] = useState<string>('');
@@ -187,7 +196,9 @@ export const VoiceTranslatorModal: React.FC<VoiceTranslatorModalProps> = ({
   const [transcribing, setTranscribing] = useState<boolean>(false);
   const [translating, setTranslating] = useState<boolean>(false);
   const [speaking, setSpeaking] = useState<boolean>(false);
-  const [autoSpeak, setAutoSpeak] = useState<boolean>(true);
+  const [autoSpeak, setAutoSpeak] = useState<boolean>(
+    () => loadSessionPrefs().voiceTranslatorAutoSpeak
+  );
   const [downloadingMp3, setDownloadingMp3] = useState<boolean>(false);
   const [copied, setCopied] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -213,7 +224,18 @@ export const VoiceTranslatorModal: React.FC<VoiceTranslatorModalProps> = ({
   }, [simpleOutput]);
 
   useEffect(() => {
-    if (defaultTargetLang && open) {
+    saveSessionPrefs({
+      voiceTranslatorSourceLang: sourceLang,
+      voiceTranslatorTargetLang: targetLang,
+      voiceTranslatorLangScope: langScope,
+      voiceTranslatorAutoAi: autoAiMode,
+      voiceTranslatorAutoSpeak: autoSpeak,
+    });
+  }, [sourceLang, targetLang, langScope, autoAiMode, autoSpeak]);
+
+  useEffect(() => {
+    const persisted = loadSessionPrefs().voiceTranslatorTargetLang;
+    if (!persisted && defaultTargetLang && open) {
       setTargetLang(defaultTargetLang);
     }
   }, [defaultTargetLang, open]);

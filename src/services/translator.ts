@@ -1,4 +1,4 @@
-import type { TranslationMode } from '../types';
+import type { LiteraryRewriteResult, LiteraryStyleAnalysis, TranslationMode } from '../types';
 import {
   hasArabicOrUrduScript,
   hasDevanagariScript,
@@ -441,6 +441,34 @@ const SERVER_PREFERRED_INDIAN_LANGS = new Set([
   'mni',
 ]);
 
+function isTranslatorOffline(): boolean {
+  return typeof navigator !== 'undefined' && navigator.onLine === false;
+}
+
+async function fetchJsonWithTimeout(
+  url: string,
+  init: RequestInit | undefined,
+  timeoutMs = 8500,
+  externalSignal?: AbortSignal
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(new Error('Translation request timed out')), timeoutMs);
+  const onAbort = () => controller.abort(externalSignal?.reason);
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      clearTimeout(timer);
+      throw new DOMException('Aborted', 'AbortError');
+    }
+    externalSignal.addEventListener('abort', onAbort, { once: true });
+  }
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+    externalSignal?.removeEventListener('abort', onAbort);
+  }
+}
+
 async function fetchGoogleGtxWithRetry(
   text: string,
   sourceLang: string,
@@ -451,6 +479,13 @@ async function fetchGoogleGtxWithRetry(
 ): Promise<string> {
   const sl = inferSourceLangForText(text, sourceLang);
   const tl = targetLang;
+  if (isTranslatorOffline()) {
+    if (mode === 'transliterate') {
+      return transliterateTextLocally(text, sl, tl);
+    }
+    throw new Error('Offline mode: cached translations remain available');
+  }
+
   const maxAttempts = 3;
   const containsArabicScript = /[\u0600-\u06FF\uFB50-\uFDFF\uFE70-\uFEFF]/.test(text);
   const tlBase = tl.split('-')[0].toLowerCase();
@@ -458,26 +493,39 @@ async function fetchGoogleGtxWithRetry(
   const isHindiTarget = tlBase === 'hi';
   const isServerIndian =
     SERVER_PREFERRED_INDIAN_LANGS.has(tlBase) || SERVER_PREFERRED_INDIAN_LANGS.has(slBase);
+  const isLiterary = mode === 'literary';
+  const effectiveSimple = isLiterary ? false : simple;
   const preferServerDirect =
-    simple ||
+    effectiveSimple ||
     isServerIndian ||
     mode === 'transliterate' ||
+    isLiterary ||
     mode === 'literal' ||
     mode === 'tutor' ||
     (isHindiTarget && (slBase === 'ar' || containsArabicScript));
 
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+    if (isTranslatorOffline()) {
+      if (mode === 'transliterate') {
+        return transliterateTextLocally(text, sl, tl);
+      }
+      throw new Error('Offline mode: cached translations remain available');
+    }
 
     try {
       let res: Response;
       if (preferServerDirect) {
-        res = await fetch('/api/translate', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ sl, tl, q: text, mode, simple }),
-          signal,
-        });
+        res = await fetchJsonWithTimeout(
+          '/api/translate',
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ sl, tl, q: text, mode, simple: effectiveSimple }),
+          },
+          9000,
+          signal
+        );
         if (!res.ok) {
           if (mode === 'transliterate') {
             return transliterateTextLocally(text, sl, tl);
@@ -485,7 +533,7 @@ async function fetchGoogleGtxWithRetry(
           const directUrl = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=${encodeURIComponent(
             sl
           )}&tl=${encodeURIComponent(tl)}&dt=t&q=${encodeURIComponent(text)}`;
-          res = await fetch(directUrl, { signal });
+          res = await fetchJsonWithTimeout(directUrl, undefined, 9000, signal);
           if (!res.ok) throw new Error(`HTTP ${res.status}`);
         }
       } else {
@@ -493,16 +541,22 @@ async function fetchGoogleGtxWithRetry(
           sl
         )}&tl=${encodeURIComponent(tl)}&dt=t&q=${encodeURIComponent(text)}`;
         try {
-          res = await fetch(directUrl, { signal });
+          res = await fetchJsonWithTimeout(directUrl, undefined, 9000, signal);
           if (!res.ok) throw new Error(`HTTP ${res.status}`);
         } catch (err) {
-          if (err instanceof DOMException && err.name === 'AbortError') throw err;
-          res = await fetch('/api/translate', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ sl, tl, q: text, mode, simple }),
-            signal,
-          });
+          if (signal?.aborted || (err instanceof DOMException && err.name === 'AbortError' && signal?.aborted)) {
+            throw err;
+          }
+          res = await fetchJsonWithTimeout(
+            '/api/translate',
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ sl, tl, q: text, mode, simple }),
+            },
+            9000,
+            signal
+          );
           if (!res.ok) throw new Error(`Proxy HTTP ${res.status}`);
         }
       }
@@ -510,8 +564,10 @@ async function fetchGoogleGtxWithRetry(
       const json = await res.json();
       return sanitizeDirectTranslation(parseGtxResponse(json).translated);
     } catch (err) {
-      if (err instanceof DOMException && err.name === 'AbortError') throw err;
-      if (attempt === maxAttempts - 1) {
+      if (signal?.aborted || (err instanceof DOMException && err.name === 'AbortError' && signal?.aborted)) {
+        throw err;
+      }
+      if (attempt === maxAttempts - 1 || isTranslatorOffline()) {
         if (mode === 'transliterate') {
           return transliterateTextLocally(text, sl, tl);
         }
@@ -601,13 +657,15 @@ async function translateRawChunk(
         simple ||
         isServerIndian ||
         mode === 'transliterate' ||
+        mode === 'literary' ||
         mode === 'literal' ||
         mode === 'tutor' ||
         (isHindiTarget && (slBase === 'ar' || /[\u0600-\u06FF\uFB50-\uFDFF\uFE70-\uFEFF]/.test(chunk)));
 
-      const onDevice = preferDirectServer
-        ? null
-        : await tryChromeBuiltInTranslator(chunk, sl, targetLang, signal);
+      const onDevice =
+        !preferDirectServer || isTranslatorOffline()
+          ? await tryChromeBuiltInTranslator(chunk, sl, targetLang, signal)
+          : null;
       const result = sanitizeDirectTranslation(
         onDevice !== null
           ? onDevice
@@ -671,7 +729,12 @@ export async function translateTextCascaded(
   const simple = Boolean(options?.simple);
   const effectiveSource = inferSourceLangForText(trimmed, sourceLang);
 
-  if (effectiveSource !== 'auto' && effectiveSource.toLowerCase() === targetLang.toLowerCase()) {
+  if (
+    mode !== 'transliterate' &&
+    mode !== 'literary' &&
+    effectiveSource !== 'auto' &&
+    effectiveSource.toLowerCase() === targetLang.toLowerCase()
+  ) {
     return trimmed;
   }
 
@@ -809,6 +872,7 @@ export async function translateParagraphsAligned(
   if (paragraphs.length === 0) return [];
   if (
     options?.mode !== 'transliterate' &&
+    options?.mode !== 'literary' &&
     sourceLang !== 'auto' &&
     sourceLang.toLowerCase() === targetLang.toLowerCase()
   ) {
@@ -942,3 +1006,144 @@ export async function translateParagraphsAligned(
   await Promise.all(Array.from({ length: concurrency }, () => worker()));
   return results;
 }
+
+const literaryRewriteClientCache = new Map<string, LiteraryRewriteResult>();
+
+async function requestLiteraryRewriteChunk(
+  text: string,
+  sourceLang: string,
+  targetLang: string,
+  signal?: AbortSignal,
+  styleContext?: string
+): Promise<LiteraryRewriteResult> {
+  const res = await fetchJsonWithTimeout(
+    '/api/literary-rewrite',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        text,
+        sourceLang,
+        targetLang,
+        styleContext,
+      }),
+    },
+    48000,
+    signal
+  );
+
+  if (!res.ok) {
+    let errMsg = `HTTP ${res.status}`;
+    try {
+      const errBody = (await res.json()) as { error?: string };
+      if (errBody?.error) errMsg = errBody.error;
+    } catch {
+      // keep default HTTP status message
+    }
+    throw new Error(errMsg);
+  }
+
+  const data = (await res.json()) as Partial<LiteraryRewriteResult>;
+  const analysis: LiteraryStyleAnalysis = {
+    tone: String(data.analysis?.tone || '').trim(),
+    sentenceStructure: String(data.analysis?.sentenceStructure || '').trim(),
+    emotionalDepth: String(data.analysis?.emotionalDepth || '').trim(),
+    authorVoice: String(data.analysis?.authorVoice || '').trim(),
+    cadenceNotes: data.analysis?.cadenceNotes ? String(data.analysis.cadenceNotes).trim() : undefined,
+  };
+  const rewrittenText = sanitizeDirectTranslation(String(data.rewrittenText || '').trim());
+  if (!rewrittenText) {
+    throw new Error('Literary style service returned empty rewritten prose.');
+  }
+
+  return {
+    analysis,
+    rewrittenText,
+    sourceLang: data.sourceLang || sourceLang,
+    targetLang: data.targetLang || targetLang,
+  };
+}
+
+/**
+ * Analyzes tone, sentence structure, emotional depth, and author voice of the original text,
+ * then rewrites it in the exact same style so it flows like the original book without
+ * changing or simplifying the meaning.
+ */
+export async function analyzeAndRewriteLiteraryStyle(
+  text: string,
+  sourceLang = 'auto',
+  targetLang = 'same',
+  signal?: AbortSignal
+): Promise<LiteraryRewriteResult> {
+  const trimmed = text.trim();
+  if (!trimmed) {
+    throw new Error('Enter or paste text to analyze its style and rewrite.');
+  }
+  if (isTranslatorOffline()) {
+    throw new Error('Offline mode: literary style analysis requires an active connection.');
+  }
+
+  const effectiveSource = inferSourceLangForText(trimmed, sourceLang);
+  const normalizedTarget =
+    !targetLang || targetLang === 'same'
+      ? 'same'
+      : effectiveSource !== 'auto' && targetLang.toLowerCase() === effectiveSource.toLowerCase()
+      ? 'same'
+      : targetLang;
+
+  const cacheKey = `${effectiveSource}::${normalizedTarget}::${trimmed}`;
+  const cached = literaryRewriteClientCache.get(cacheKey);
+  if (cached) return cached;
+
+  let result: LiteraryRewriteResult;
+  if (trimmed.length <= 14000) {
+    result = await requestLiteraryRewriteChunk(trimmed, effectiveSource, normalizedTarget, signal);
+  } else {
+    const chunks = chunkTextSemantically(
+      trimmed,
+      6000,
+      11500,
+      effectiveSource === 'auto' ? 'en' : effectiveSource
+    );
+    const first = await requestLiteraryRewriteChunk(
+      chunks[0],
+      effectiveSource,
+      normalizedTarget,
+      signal
+    );
+    const styleAnchor = [
+      `Tone: ${first.analysis.tone}`,
+      `Sentence Structure: ${first.analysis.sentenceStructure}`,
+      `Emotional Depth: ${first.analysis.emotionalDepth}`,
+      `Author Voice: ${first.analysis.authorVoice}`,
+    ].join(' | ');
+
+    const parts: string[] = [first.rewrittenText];
+    for (let i = 1; i < chunks.length; i++) {
+      if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+      const next = await requestLiteraryRewriteChunk(
+        chunks[i],
+        effectiveSource,
+        normalizedTarget,
+        signal,
+        styleAnchor
+      );
+      parts.push(next.rewrittenText);
+    }
+
+    result = {
+      analysis: first.analysis,
+      rewrittenText: parts.join('\n\n'),
+      sourceLang: first.sourceLang,
+      targetLang: first.targetLang,
+    };
+  }
+
+  if (literaryRewriteClientCache.size >= 80) {
+    const oldest = literaryRewriteClientCache.keys().next().value;
+    if (oldest) literaryRewriteClientCache.delete(oldest);
+  }
+  literaryRewriteClientCache.set(cacheKey, result);
+  return result;
+}
+

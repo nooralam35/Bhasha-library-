@@ -5,6 +5,7 @@ import {
   Check,
   Copy,
   Download,
+  Feather,
   FileDown,
   Languages,
   Loader2,
@@ -18,10 +19,15 @@ import { findWorldLanguage, isIndianLanguageCode } from '../data/languages';
 import { downloadChapterAudioMp3 } from '../services/audioDownloader';
 import { speakPhraseOnce, stopPhraseAudio, unlockAudioPlayback } from '../services/audiobookEngine';
 import { resolveVoiceProfileBinding, useAppCustomization } from '../services/customizationStore';
+import { loadSessionPrefs, saveSessionPrefs } from '../services/sessionStateStore';
 import { exportSectionsToPdfBlob } from '../services/pdfExporter';
 import { detectArabicOrUrduLang, hasArabicOrUrduScript } from '../services/transliterator';
-import { translateParagraphsAligned } from '../services/translator';
+import {
+  analyzeAndRewriteLiteraryStyle,
+  translateParagraphsAligned,
+} from '../services/translator';
 import type {
+  LiteraryStyleAnalysis,
   StudioTone,
   StudioVoiceCategory,
   TranslationMode,
@@ -71,21 +77,32 @@ export const TextConverterView: React.FC<TextConverterViewProps> = ({
   volume,
   onSaveAsBook,
 }) => {
-  const [sourceLang, setSourceLang] = useState<string>('auto');
+  const [sourceLang, setSourceLang] = useState<string>(() => loadSessionPrefs().converterSourceLang);
   const [inputText, setInputText] = useState<string>('');
   const [outputText, setOutputText] = useState<string>('');
   const [aiGeneratedOutput, setAiGeneratedOutput] = useState<string>('');
   const [localSimple, setLocalSimple] = useState<boolean>(false);
-  const [autoConvert, setAutoConvert] = useState<boolean>(false);
-  const [indianOnly, setIndianOnly] = useState<boolean>(false);
-  const [textScale, setTextScale] = useState<TextScalePreset>('normal');
+  const [autoConvert, setAutoConvert] = useState<boolean>(() => loadSessionPrefs().converterAutoConvert);
+  const [indianOnly, setIndianOnly] = useState<boolean>(() => loadSessionPrefs().converterIndianOnly);
+  const [textScale, setTextScale] = useState<TextScalePreset>(() => loadSessionPrefs().converterTextScale);
   const [converting, setConverting] = useState<boolean>(false);
   const [speaking, setSpeaking] = useState<boolean>(false);
   const [downloadingMp3, setDownloadingMp3] = useState<boolean>(false);
+  const [sameLanguageRewrite, setSameLanguageRewrite] = useState<boolean>(false);
+  const [styleAnalysis, setStyleAnalysis] = useState<LiteraryStyleAnalysis | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState<boolean>(false);
   const abortRef = useRef<AbortController | null>(null);
   const { activeLanguages } = useAppCustomization();
+
+  useEffect(() => {
+    saveSessionPrefs({
+      converterSourceLang: sourceLang,
+      converterAutoConvert: autoConvert,
+      converterIndianOnly: indianOnly,
+      converterTextScale: textScale,
+    });
+  }, [sourceLang, autoConvert, indianOnly, textScale]);
 
   const isSimple = typeof externalSimple === 'boolean' ? externalSimple : localSimple;
   const handleToggleSimple = () => {
@@ -124,11 +141,22 @@ export const TextConverterView: React.FC<TextConverterViewProps> = ({
 
   const isManuallyEdited = Boolean(aiGeneratedOutput && outputText !== aiGeneratedOutput);
 
+  const effectiveOutputLang = sameLanguageRewrite
+    ? sourceLang === 'auto'
+      ? 'en'
+      : sourceLang
+    : targetLang;
+  const outputMeta = useMemo(
+    () => findWorldLanguage(effectiveOutputLang),
+    [effectiveOutputLang]
+  );
+
   const runConversion = async (
     textToConvert: string,
     overrideSourceLang?: string,
     overrideTargetLang?: string,
-    overrideMode?: TranslationMode
+    overrideMode?: TranslationMode,
+    overrideSameLanguage?: boolean
   ) => {
     const trimmed = textToConvert.trim();
     if (!trimmed) return;
@@ -140,22 +168,43 @@ export const TextConverterView: React.FC<TextConverterViewProps> = ({
     setError(null);
 
     try {
-      const paragraphs = trimmed.split(/\n{2,}/);
       const effectiveMode = overrideMode || translationMode;
       const effectiveSource = overrideSourceLang || sourceLang;
-      const effectiveTarget = overrideTargetLang || targetLang;
-      const translatedParas = await translateParagraphsAligned(
-        paragraphs,
-        effectiveSource,
-        effectiveTarget,
-        () => {},
-        controller.signal,
-        { mode: effectiveMode, keepTechTerms, simple: isSimple }
-      );
-      if (!controller.signal.aborted) {
-        const joined = translatedParas.join('\n\n');
-        setAiGeneratedOutput(joined);
-        setOutputText(joined);
+      const useSameLang =
+        typeof overrideSameLanguage === 'boolean' ? overrideSameLanguage : sameLanguageRewrite;
+      const effectiveTarget =
+        effectiveMode === 'literary' && useSameLang
+          ? 'same'
+          : overrideTargetLang || targetLang;
+
+      if (effectiveMode === 'literary') {
+        const result = await analyzeAndRewriteLiteraryStyle(
+          trimmed,
+          effectiveSource,
+          effectiveTarget,
+          controller.signal
+        );
+        if (!controller.signal.aborted) {
+          setStyleAnalysis(result.analysis);
+          setAiGeneratedOutput(result.rewrittenText);
+          setOutputText(result.rewrittenText);
+        }
+      } else {
+        setStyleAnalysis(null);
+        const paragraphs = trimmed.split(/\n{2,}/);
+        const translatedParas = await translateParagraphsAligned(
+          paragraphs,
+          effectiveSource,
+          effectiveTarget,
+          () => {},
+          controller.signal,
+          { mode: effectiveMode, keepTechTerms, simple: isSimple }
+        );
+        if (!controller.signal.aborted) {
+          const joined = translatedParas.join('\n\n');
+          setAiGeneratedOutput(joined);
+          setOutputText(joined);
+        }
       }
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') return;
@@ -169,6 +218,15 @@ export const TextConverterView: React.FC<TextConverterViewProps> = ({
 
   const handleConvert = () => {
     void runConversion(inputText);
+  };
+
+  const handleAnalyzeAndRewriteAuthorVoice = () => {
+    if (onChangeMode && translationMode !== 'literary') {
+      onChangeMode('literary');
+    }
+    if (inputText.trim()) {
+      void runConversion(inputText, sourceLang, targetLang, 'literary', sameLanguageRewrite);
+    }
   };
 
   useEffect(() => {
@@ -234,20 +292,22 @@ export const TextConverterView: React.FC<TextConverterViewProps> = ({
     const content = outputText || inputText;
     if (!content.trim()) return;
     const blob = exportSectionsToPdfBlob(
-      `Manual Translation (${targetMeta.label})`,
-      `Converted via BhashaBook · Mode: ${translationMode}${isSimple ? ' · Simple Language' : ''}`,
+      `Manual Translation (${outputMeta.label})`,
+      `Converted via BhashaBook · Mode: ${translationMode}${
+        translationMode !== 'literary' && isSimple ? ' · Simple Language' : ''
+      }`,
       [
         {
-          heading: targetMeta.label,
+          heading: outputMeta.label,
           paragraphs: content.split(/\n{2,}/).filter(Boolean),
-          rtl: targetMeta.rtl,
+          rtl: outputMeta.rtl,
         },
       ]
     );
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `bhashabook-converted-${targetLang}.pdf`;
+    a.download = `bhashabook-converted-${effectiveOutputLang}.pdf`;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
@@ -290,7 +350,11 @@ export const TextConverterView: React.FC<TextConverterViewProps> = ({
     try {
       await downloadChapterAudioMp3(
         content.split(/(?<=[.!?।\n])\s+/).filter(Boolean),
-        outputText.trim() ? targetLang : sourceLang === 'auto' ? 'en' : sourceLang,
+        outputText.trim()
+          ? effectiveOutputLang
+          : sourceLang === 'auto'
+          ? 'en'
+          : sourceLang,
         'converted-text',
         undefined,
         {
@@ -342,16 +406,22 @@ export const TextConverterView: React.FC<TextConverterViewProps> = ({
                 { id: 'free', label: 'Standard' },
                 { id: 'tutor', label: 'Respectful' },
                 { id: 'literal', label: 'Word-for-Word' },
+                { id: 'literary', label: 'Author Voice' },
                 { id: 'transliterate', label: 'Arabic/Urdu → Dev.' },
               ] as const
             ).map((m) => (
               <button
                 key={m.id}
                 type="button"
-                onClick={() => onChangeMode(m.id)}
-                className={`h-[30px] px-2.5 rounded text-xs font-medium whitespace-nowrap cursor-pointer transition-colors ${
+                onClick={() => {
+                  onChangeMode(m.id);
+                  if (m.id !== 'literary') {
+                    setSameLanguageRewrite(false);
+                  }
+                }}
+                className={`h-[30px] px-2.5 rounded text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
                   translationMode === m.id
-                    ? m.id === 'transliterate'
+                    ? m.id === 'transliterate' || m.id === 'literary'
                       ? 'bg-[#9A3412] text-[#FBF9F5]'
                       : 'bg-[#1C1917] dark:bg-[#F5F2EB] text-[#FBF9F5] dark:text-[#161412]'
                     : 'text-[#57534E] dark:text-[#B8B0A4] hover:text-[#1C1917] dark:hover:text-[#F5F2EB]'
@@ -394,11 +464,17 @@ export const TextConverterView: React.FC<TextConverterViewProps> = ({
 
           <button
             type="button"
+            disabled={translationMode === 'literary'}
             role="switch"
-            aria-checked={isSimple}
+            aria-checked={translationMode !== 'literary' && isSimple}
             onClick={handleToggleSimple}
-            className={`h-[34px] px-3 rounded-md border text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
-              isSimple
+            title={
+              translationMode === 'literary'
+                ? 'Disabled in Author Voice mode so original depth and complexity are never simplified'
+                : 'Use simple everyday words'
+            }
+            className={`h-[34px] px-3 rounded-md border text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed transition-colors ${
+              translationMode !== 'literary' && isSimple
                 ? 'border-[#9A3412] bg-[#9A3412]/12 text-[#9A3412] dark:text-[#FDBA74]'
                 : 'border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] text-[#44403C] dark:text-[#D6CFC4]'
             }`}
@@ -409,8 +485,21 @@ export const TextConverterView: React.FC<TextConverterViewProps> = ({
 
           <button
             type="button"
+            onClick={handleAnalyzeAndRewriteAuthorVoice}
+            className={`h-[34px] px-3 rounded-md border text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+              translationMode === 'literary'
+                ? 'border-[#9A3412] bg-[#9A3412]/12 text-[#9A3412] dark:text-[#FDBA74]'
+                : 'border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] hover:bg-[#EDE7DA] dark:hover:bg-[#2A2622] text-[#1C1917] dark:text-[#F5F2EB]'
+            }`}
+          >
+            <Feather className="w-3.5 h-3.5 text-[#9A3412] dark:text-[#FDBA74]" />
+            Analyze &amp; Rewrite Style
+          </button>
+
+          <button
+            type="button"
             onClick={handleArabicUrduToDevanagariPreset}
-            className="h-[34px] px-3 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] hover:bg-[#EDE7DA] dark:hover:bg-[#2A2622] text-xs font-medium text-[#1C1917] dark:text-[#F5F2EB] inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+            className="h-[34px] px-3 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] hover:bg-[#EDE7DA] dark:hover:bg-[#2A2622] text-xs font-medium text-[#1C1917] dark:text-[#F5F2EB] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
           >
             <Languages className="w-3.5 h-3.5 text-[#9A3412] dark:text-[#FDBA74]" />
             Arabic / Urdu → Devanagari
@@ -419,7 +508,7 @@ export const TextConverterView: React.FC<TextConverterViewProps> = ({
           <button
             type="button"
             onClick={handleDevanagariToUrduPreset}
-            className="h-[34px] px-3 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] hover:bg-[#EDE7DA] dark:hover:bg-[#2A2622] text-xs font-medium text-[#1C1917] dark:text-[#F5F2EB] inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+            className="h-[34px] px-3 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] hover:bg-[#EDE7DA] dark:hover:bg-[#2A2622] text-xs font-medium text-[#1C1917] dark:text-[#F5F2EB] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
           >
             <Languages className="w-3.5 h-3.5 text-[#9A3412] dark:text-[#FDBA74]" />
             Hindi Dev. → Urdu
@@ -508,10 +597,23 @@ export const TextConverterView: React.FC<TextConverterViewProps> = ({
 
         <select
           aria-label="Target language"
-          value={targetLang}
-          onChange={(e) => onChangeTargetLang(e.target.value)}
+          value={translationMode === 'literary' && sameLanguageRewrite ? 'same' : targetLang}
+          onChange={(e) => {
+            if (e.target.value === 'same') {
+              setSameLanguageRewrite(true);
+              if (onChangeMode && translationMode !== 'literary') {
+                onChangeMode('literary');
+              }
+            } else {
+              setSameLanguageRewrite(false);
+              onChangeTargetLang(e.target.value);
+            }
+          }}
           className="flex-1 min-w-[160px] h-[42px] px-3 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] text-sm font-medium text-[#1C1917] dark:text-[#F5F2EB] cursor-pointer"
         >
+          {translationMode === 'literary' && (
+            <option value="same">Same as Source (Book Style Rewrite)</option>
+          )}
           {visibleLanguages.map((lang) => (
             <option key={`dst-${lang.code}`} value={lang.code}>
               {lang.label}
@@ -523,10 +625,22 @@ export const TextConverterView: React.FC<TextConverterViewProps> = ({
           type="button"
           disabled={converting || !inputText.trim()}
           onClick={handleConvert}
-          className="h-[42px] px-5 rounded-md bg-[#9A3412] hover:bg-[#7C2D12] disabled:opacity-50 text-[#FBF9F5] text-sm font-semibold flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
+          className="h-[42px] px-5 rounded-md bg-[#9A3412] hover:bg-[#7C2D12] disabled:opacity-50 text-[#FBF9F5] text-sm font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
         >
-          {converting ? <Loader2 className="w-4 h-4 animate-spin" /> : <Languages className="w-4 h-4" />}
-          {converting ? 'Converting…' : 'Convert Text'}
+          {converting ? (
+            <Loader2 className="w-4 h-4 animate-spin" />
+          ) : translationMode === 'literary' ? (
+            <Feather className="w-4 h-4" />
+          ) : (
+            <Languages className="w-4 h-4" />
+          )}
+          {converting
+            ? translationMode === 'literary'
+              ? 'Analyzing & Rewriting…'
+              : 'Converting…'
+            : translationMode === 'literary'
+            ? 'Analyze & Rewrite'
+            : 'Convert Text'}
         </button>
       </div>
 
@@ -534,6 +648,57 @@ export const TextConverterView: React.FC<TextConverterViewProps> = ({
         <p className="text-xs font-medium text-[#9A3412] dark:text-[#FDBA74] bg-[#9A3412]/10 px-3 py-2 rounded-md">
           {error}
         </p>
+      )}
+
+      {styleAnalysis && (
+        <div
+          aria-label="Original text style analysis"
+          className="rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] p-4 space-y-3"
+        >
+          <div className="flex flex-wrap items-baseline justify-between gap-2 pb-2.5 border-b border-[#EBE6DF] dark:border-[#3A342E]">
+            <h2 className="font-serif text-base font-semibold text-[#1C1917] dark:text-[#F5F2EB]">
+              Original Style &amp; Author Voice Analysis
+            </h2>
+            <span className="text-xs text-[#57534E] dark:text-[#B8B0A4]">
+              Preserving full meaning without simplification
+            </span>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-x-6 gap-y-3 text-sm">
+            <div>
+              <div className="text-xs font-semibold text-[#57534E] dark:text-[#B8B0A4]">
+                Tone &amp; Atmosphere
+              </div>
+              <p className="mt-1 text-[#1C1917] dark:text-[#F5F2EB] leading-relaxed">
+                {styleAnalysis.tone}
+              </p>
+            </div>
+            <div>
+              <div className="text-xs font-semibold text-[#57534E] dark:text-[#B8B0A4]">
+                Sentence Structure &amp; Cadence
+              </div>
+              <p className="mt-1 text-[#1C1917] dark:text-[#F5F2EB] leading-relaxed">
+                {styleAnalysis.sentenceStructure}
+              </p>
+            </div>
+            <div>
+              <div className="text-xs font-semibold text-[#57534E] dark:text-[#B8B0A4]">
+                Emotional Depth &amp; Subtext
+              </div>
+              <p className="mt-1 text-[#1C1917] dark:text-[#F5F2EB] leading-relaxed">
+                {styleAnalysis.emotionalDepth}
+              </p>
+            </div>
+            <div>
+              <div className="text-xs font-semibold text-[#57534E] dark:text-[#B8B0A4]">
+                Author’s Voice &amp; Flow
+              </div>
+              <p className="mt-1 text-[#1C1917] dark:text-[#F5F2EB] leading-relaxed">
+                {styleAnalysis.authorVoice}
+                {styleAnalysis.cadenceNotes ? ` ${styleAnalysis.cadenceNotes}` : ''}
+              </p>
+            </div>
+          </div>
+        </div>
       )}
 
       {/* Side-by-side Input & Editable Output */}
@@ -567,6 +732,7 @@ export const TextConverterView: React.FC<TextConverterViewProps> = ({
                   setInputText('');
                   setOutputText('');
                   setAiGeneratedOutput('');
+                  setStyleAnalysis(null);
                 }}
                 aria-label="Clear source text"
                 className="p-1.5 rounded hover:bg-[#EBE6DF] dark:hover:bg-[#3A342E] text-[#78716C] disabled:opacity-40 cursor-pointer"
@@ -589,7 +755,10 @@ export const TextConverterView: React.FC<TextConverterViewProps> = ({
           <div className="px-3.5 py-2.5 border-b border-[#E5DEC9] dark:border-[#3A342E] bg-[#EFEAE0] dark:bg-[#2A2622] flex items-center justify-between gap-2 text-xs text-[#57534E] dark:text-[#B8B0A4]">
             <div className="flex items-center gap-2 min-w-0">
               <span className="font-medium truncate">
-                {targetMeta.label} · Editable Output
+                {sameLanguageRewrite && translationMode === 'literary'
+                  ? `${outputMeta.label} (Author Voice)`
+                  : outputMeta.label}{' '}
+                · Editable Output
               </span>
               {isManuallyEdited && (
                 <span className="px-1.5 py-0.5 rounded border border-[#9A3412]/40 bg-[#9A3412]/10 text-[#9A3412] dark:text-[#FDBA74] text-[10px] font-semibold shrink-0">
@@ -612,7 +781,7 @@ export const TextConverterView: React.FC<TextConverterViewProps> = ({
               <button
                 type="button"
                 disabled={!outputText.trim()}
-                onClick={() => handleSpeakText(outputText, targetLang)}
+                onClick={() => handleSpeakText(outputText, effectiveOutputLang)}
                 aria-label="Speak converted text"
                 className="p-1.5 rounded hover:bg-[#E5DEC9] dark:hover:bg-[#3A342E] text-[#1C1917] dark:text-[#F5F2EB] disabled:opacity-40 cursor-pointer"
               >
@@ -638,10 +807,10 @@ export const TextConverterView: React.FC<TextConverterViewProps> = ({
             </div>
           </div>
           <textarea
-            dir={targetMeta.rtl ? 'rtl' : 'ltr'}
+            dir={outputMeta.rtl ? 'rtl' : 'ltr'}
             value={outputText}
             onChange={(e) => setOutputText(e.target.value)}
-            placeholder="Clear translated or Devanagari text appears here — click anywhere to edit or correct manually…"
+            placeholder="Clear translated or style-matched literary prose appears here — click anywhere to edit manually…"
             rows={10}
             className={`w-full p-4 bg-transparent font-serif ${textareaFontClass} text-[#1C1917] dark:text-[#F5F2EB] placeholder:text-[#78716C] focus:outline-none resize-y`}
           />
@@ -653,8 +822,8 @@ export const TextConverterView: React.FC<TextConverterViewProps> = ({
         <button
           type="button"
           disabled={!outputText.trim()}
-          onClick={() => handleSpeakText(outputText, targetLang)}
-          className="h-[40px] px-4 rounded-md bg-[#1C1917] hover:bg-[#292524] dark:bg-[#F5F2EB] dark:hover:bg-[#E7E1D6] disabled:opacity-40 text-xs font-medium text-[#FBF9F5] dark:text-[#161412] flex items-center gap-1.5 cursor-pointer transition-colors"
+          onClick={() => handleSpeakText(outputText, effectiveOutputLang)}
+          className="h-[40px] px-4 rounded-md bg-[#1C1917] hover:bg-[#292524] dark:bg-[#F5F2EB] dark:hover:bg-[#E7E1D6] disabled:opacity-40 text-xs font-medium text-[#FBF9F5] dark:text-[#161412] flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
         >
           {speaking ? <Square className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
           {speaking ? 'Stop Reading' : 'Read Aloud'}
@@ -664,7 +833,7 @@ export const TextConverterView: React.FC<TextConverterViewProps> = ({
           type="button"
           disabled={!outputText.trim()}
           onClick={handleDownloadPdf}
-          className="h-[40px] px-4 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#201D1A] hover:bg-[#EBE6DF] dark:hover:bg-[#2A2622] disabled:opacity-40 text-xs font-medium text-[#1C1917] dark:text-[#F5F2EB] flex items-center gap-1.5 cursor-pointer"
+          className="h-[40px] px-4 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#201D1A] hover:bg-[#EBE6DF] dark:hover:bg-[#2A2622] disabled:opacity-40 text-xs font-medium text-[#1C1917] dark:text-[#F5F2EB] flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
         >
           <FileDown className="w-3.5 h-3.5" />
           Download PDF
@@ -674,7 +843,7 @@ export const TextConverterView: React.FC<TextConverterViewProps> = ({
           type="button"
           disabled={downloadingMp3 || !outputText.trim()}
           onClick={handleDownloadMp3}
-          className="h-[40px] px-4 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#201D1A] hover:bg-[#EBE6DF] dark:hover:bg-[#2A2622] disabled:opacity-40 text-xs font-medium text-[#1C1917] dark:text-[#F5F2EB] flex items-center gap-1.5 cursor-pointer"
+          className="h-[40px] px-4 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#201D1A] hover:bg-[#EBE6DF] dark:hover:bg-[#2A2622] disabled:opacity-40 text-xs font-medium text-[#1C1917] dark:text-[#F5F2EB] flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
         >
           {downloadingMp3 ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
           Download MP3
@@ -685,14 +854,14 @@ export const TextConverterView: React.FC<TextConverterViewProps> = ({
           disabled={!inputText.trim() || !outputText.trim()}
           onClick={() =>
             onSaveAsBook(
-              `Manual Conversion (${targetMeta.shortLabel})`,
+              `Manual Conversion (${outputMeta.shortLabel})`,
               inputText,
               outputText,
               sourceLang === 'auto' ? 'en' : sourceLang,
-              targetLang
+              effectiveOutputLang
             )
           }
-          className="h-[40px] px-4 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] hover:bg-[#F3EFE6] dark:hover:bg-[#201D1A] disabled:opacity-40 text-xs font-medium text-[#1C1917] dark:text-[#F5F2EB] flex items-center gap-1.5 cursor-pointer"
+          className="h-[40px] px-4 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] hover:bg-[#F3EFE6] dark:hover:bg-[#201D1A] disabled:opacity-40 text-xs font-medium text-[#1C1917] dark:text-[#F5F2EB] flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
         >
           <BookPlus className="w-3.5 h-3.5" />
           Save to Library

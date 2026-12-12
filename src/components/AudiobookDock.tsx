@@ -12,6 +12,7 @@ import {
   Mic,
   Pause,
   Play,
+  RotateCcw,
   SkipBack,
   SkipForward,
   SlidersHorizontal,
@@ -19,6 +20,7 @@ import {
   Square,
   Volume2,
   VolumeX,
+  WifiOff,
   X,
 } from 'lucide-react';
 import { findWorldLanguage } from '../data/languages';
@@ -128,12 +130,18 @@ interface AudiobookDockProps {
   downloadingAudioPct: number | null;
   dockModules: DockModuleConfig;
   ambientSettings: AmbientSoundSettings;
+  isOnline?: boolean;
+  offlineCachePct?: number | null;
+  hasSeparateAudioResume?: boolean;
+  audioResumeLabel?: string;
   disabled: boolean;
   onTogglePlay: () => void;
   onStop: () => void;
   onPrevSentence: () => void;
   onNextSentence: () => void;
   onSeekSentence: (index: number) => void;
+  onResumeAudio?: () => void;
+  onCacheChapterOffline?: () => void;
   onChangeRate: (rate: number) => void;
   onChangePitch: (pitch: number) => void;
   onChangeVolume: (volume: number) => void;
@@ -176,12 +184,18 @@ export const AudiobookDock: React.FC<AudiobookDockProps> = ({
   downloadingAudioPct,
   dockModules,
   ambientSettings,
+  isOnline = true,
+  offlineCachePct = null,
+  hasSeparateAudioResume = false,
+  audioResumeLabel,
   disabled,
   onTogglePlay,
   onStop,
   onPrevSentence,
   onNextSentence,
   onSeekSentence,
+  onResumeAudio,
+  onCacheChapterOffline,
   onChangeRate,
   onChangePitch,
   onChangeVolume,
@@ -340,16 +354,16 @@ export const AudiobookDock: React.FC<AudiobookDockProps> = ({
                 Speed
               </span>
               <AmberSlider
-                min={0.5}
-                max={2.0}
+                min={0.7}
+                max={1.3}
                 step={0.05}
-                value={rate}
+                value={Math.max(0.7, Math.min(1.3, rate))}
                 ariaLabel="Narration speed"
                 widthClass="w-16 sm:w-20"
                 onChange={onChangeRate}
               />
-              <span className="text-[11px] font-mono tabular-nums text-[#1C1917] dark:text-[#F5F2EB] w-8">
-                {rate.toFixed(1)}x
+              <span className="text-[11px] font-mono tabular-nums text-[#1C1917] dark:text-[#F5F2EB] w-9">
+                {Math.max(0.7, Math.min(1.3, rate)).toFixed(2).replace(/0$/, '')}x
               </span>
             </div>
           )}
@@ -449,6 +463,22 @@ export const AudiobookDock: React.FC<AudiobookDockProps> = ({
           >
             <Square className="w-3.5 h-3.5" />
           </button>
+
+          {hasSeparateAudioResume && onResumeAudio && !isPlaying && (
+            <button
+              type="button"
+              onClick={onResumeAudio}
+              title={
+                audioResumeLabel
+                  ? `Resume exact audio position (${audioResumeLabel})`
+                  : 'Resume exact audio position where you left off'
+              }
+              className="h-[34px] px-2.5 rounded-md border border-[#9A3412]/40 dark:border-[#EA580C]/50 bg-[#9A3412]/10 hover:bg-[#9A3412]/20 text-[#9A3412] dark:text-[#FDBA74] text-xs font-medium inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+            >
+              <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+              <span className="hidden sm:inline">Resume Audio</span>
+            </button>
+          )}
         </div>
 
         {/* Voice Persona Selector -> Opens Neural Voice Studio */}
@@ -611,6 +641,35 @@ export const AudiobookDock: React.FC<AudiobookDockProps> = ({
                 }`}
               />
             )}
+          </button>
+        )}
+
+        {!isOnline && (
+          <span
+            title="Offline mode active — cached Neural clips & local browser voice keep playing continuously"
+            className="h-[26px] px-2 rounded border border-[#9A3412]/40 dark:border-[#EA580C]/50 bg-[#9A3412]/10 text-[11px] font-medium text-[#9A3412] dark:text-[#FDBA74] inline-flex items-center gap-1 whitespace-nowrap shrink-0"
+          >
+            <WifiOff className="w-3 h-3" aria-hidden="true" />
+            <span>Offline · Local Voice</span>
+          </span>
+        )}
+
+        {onCacheChapterOffline && isOnline && totalSentences > 0 && (
+          <button
+            type="button"
+            disabled={offlineCachePct !== null}
+            onClick={onCacheChapterOffline}
+            title="Pre-cache current chapter Neural Voice clips into local storage for seamless offline playback"
+            className="h-[26px] px-2.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2622] disabled:opacity-60 text-[11px] font-medium text-[#1C1917] dark:text-[#F5F2EB] inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            {offlineCachePct !== null ? (
+              <Loader2 className="w-3 h-3 animate-spin text-[#B45309]" />
+            ) : (
+              <Download className="w-3 h-3 text-[#9A3412] dark:text-[#EA580C]" />
+            )}
+            <span>
+              {offlineCachePct !== null ? `Caching ${offlineCachePct}%` : 'Save Offline'}
+            </span>
           </button>
         )}
 

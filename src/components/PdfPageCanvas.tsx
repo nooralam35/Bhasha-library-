@@ -677,10 +677,21 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
 
   useEffect(() => {
     if (!showOverlay || !isPlaying || activeSegmentIndex < 0) return;
-    const activeEl = overlayLayerRef.current?.querySelector<HTMLElement>(
-      '[data-active-segment="true"]'
-    );
-    activeEl?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    const scrollActive = () => {
+      const activeEl = overlayLayerRef.current?.querySelector<HTMLElement>(
+        '[data-active-segment="true"]'
+      );
+      activeEl?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    };
+    const rafId = window.requestAnimationFrame(scrollActive);
+    const onVis = () => {
+      if (document.visibilityState === 'visible') scrollActive();
+    };
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      document.removeEventListener('visibilitychange', onVis);
+    };
   }, [activeSegmentIndex, isPlaying, effectiveOverlays, showOverlay]);
 
   // Clear stale page buffers immediately and paint synchronously when cached (never clear on overlay toggles)

@@ -1,15 +1,20 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { BookOpen, Columns2, Download, Headphones, Trash2, Upload } from 'lucide-react';
+import { BookOpen, Columns2, Download, Headphones, Languages, Play, Trash2, Upload } from 'lucide-react';
+import { findWorldLanguage } from '../data/languages';
 import { generateTypographicCoverSvg } from '../services/coverCropper';
-import type { BookRecord, ReadingProgress } from '../types';
+import type { BookRecord, ReaderSubTab, ReadingProgress } from '../types';
 import { CatalogPagination } from './CatalogPagination';
 
 interface LibraryViewProps {
   books: BookRecord[];
   activeBookId: string | null;
   progressMap: Record<string, ReadingProgress>;
+  targetLangLabel: string;
+  readerSubTab?: ReaderSubTab;
+  isDualPane?: boolean;
   importProgress: { stage: string; percent: number } | null;
   onOpenBook: (bookId: string, mode: 'reader' | 'dual') => void;
+  onResumeBook: (bookId: string) => void;
   onListenBook: (bookId: string) => void;
   onDeleteBook: (bookId: string) => void;
   onImportFiles: (files: FileList) => void;
@@ -57,8 +62,12 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   books,
   activeBookId,
   progressMap,
+  targetLangLabel,
+  readerSubTab = 'original',
+  isDualPane = false,
   importProgress,
   onOpenBook,
+  onResumeBook,
   onListenBook,
   onDeleteBook,
   onImportFiles,
@@ -87,6 +96,27 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
     const start = (safePage - 1) * pageSize;
     return books.slice(start, start + pageSize);
   }, [books, safePage, pageSize]);
+
+  const resumeCandidate = useMemo(() => {
+    if (books.length === 0) return null;
+    if (activeBookId) {
+      const found = books.find((b) => b.id === activeBookId);
+      if (found) return found;
+    }
+    const sorted = Object.values(progressMap).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+    for (const p of sorted) {
+      const found = books.find((b) => b.id === p.bookId);
+      if (found) return found;
+    }
+    return null;
+  }, [books, activeBookId, progressMap]);
+
+  const resumeProg = resumeCandidate ? progressMap[resumeCandidate.id] : undefined;
+  const resumeWasTranslating = Boolean(
+    resumeProg?.readerSubTab === 'translated' ||
+      resumeProg?.isDualPane ||
+      (resumeCandidate?.id === activeBookId && (readerSubTab === 'translated' || isDualPane))
+  );
 
   const handlePageChange = (nextPage: number) => {
     const clamped = Math.max(1, Math.min(nextPage, totalPages));
@@ -151,6 +181,55 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
           </button>
         </div>
       </div>
+
+      {/* Resume Last Reading & Translation Session Strip */}
+      {resumeCandidate && (
+        <div className="p-4 rounded-lg border border-[#9A3412]/45 bg-[#F6EFE4] dark:bg-[#231D17] flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="flex items-center gap-3.5 min-w-0">
+            <div className="w-12 h-16 shrink-0 rounded overflow-hidden border border-[#D6CEBE] dark:border-[#3A342E] bg-[#EBE6DF]">
+              <BookCoverImage book={resumeCandidate} />
+            </div>
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2 text-[11px] font-medium text-[#9A3412] dark:text-[#EA580C]">
+                <span className="uppercase tracking-wider font-semibold">Last Session</span>
+                {resumeWasTranslating && (
+                  <span className="inline-flex items-center gap-1">
+                    · <Languages className="w-3 h-3" /> Translating in {targetLangLabel}
+                  </span>
+                )}
+              </div>
+              <h2 className="font-serif text-base font-semibold text-[#1C1917] dark:text-[#F5F2EB] truncate mt-0.5">
+                {resumeCandidate.title}
+              </h2>
+              <p className="text-xs text-[#57534E] dark:text-[#B8B0A4] font-mono tabular-nums mt-0.5">
+                Ch {(resumeProg?.chapterIndex ?? 0) + 1}
+                {resumeProg?.pageNumber ? ` · p. ${resumeProg.pageNumber}` : ''}
+                {resumeProg && resumeProg.percentage > 0 ? ` · ${resumeProg.percentage}%` : ''}
+                {` · Target: ${targetLangLabel}`}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => onResumeBook(resumeCandidate.id)}
+              className="h-[38px] px-4 rounded-md bg-[#9A3412] hover:bg-[#7C2D12] text-[#FBF9F5] text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
+            >
+              <Play className="w-3.5 h-3.5 fill-current" />
+              {resumeWasTranslating ? `Resume in ${targetLangLabel}` : 'Resume Reading'}
+            </button>
+            <button
+              type="button"
+              onClick={() => onListenBook(resumeCandidate.id)}
+              className="h-[38px] px-3 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] hover:bg-[#F3EFE6] text-xs font-medium text-[#1C1917] dark:text-[#F5F2EB] flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
+            >
+              <Headphones className="w-3.5 h-3.5 text-[#9A3412]" />
+              Resume Audio
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Parsing Progress Banner */}
       {importProgress && (
@@ -241,6 +320,24 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
             {paginatedBooks.map((book) => {
             const prog = progressMap[book.id];
             const isActive = book.id === activeBookId;
+            const hasSavedState = Boolean(
+              isActive ||
+                (prog &&
+                  (prog.percentage > 0 ||
+                    prog.chapterIndex > 0 ||
+                    (prog.pageNumber ?? 1) > 1 ||
+                    prog.readerSubTab === 'translated' ||
+                    prog.isDualPane))
+            );
+            const savedTranslated = Boolean(
+              prog?.readerSubTab === 'translated' ||
+                prog?.isDualPane ||
+                (isActive && (readerSubTab === 'translated' || isDualPane))
+            );
+            const savedLangShort = prog?.targetLang
+              ? findWorldLanguage(prog.targetLang)?.shortLabel
+              : undefined;
+
             return (
               <article
                 key={book.id}
@@ -272,17 +369,21 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                     </div>
 
                     <h2
-                      onClick={() => onOpenBook(book.id, 'reader')}
+                      onClick={() => (hasSavedState ? onResumeBook(book.id) : onOpenBook(book.id, 'reader'))}
                       className="font-serif text-base font-semibold text-[#1C1917] dark:text-[#F5F2EB] leading-snug line-clamp-2 mt-1 cursor-pointer hover:text-[#9A3412]"
                     >
                       {book.title}
                     </h2>
                     <p className="text-xs text-[#57534E] dark:text-[#B8B0A4] truncate mt-0.5">{book.author}</p>
 
-                    {prog && prog.percentage > 0 && (
+                    {prog && (prog.percentage > 0 || savedTranslated || (prog.pageNumber ?? 1) > 1) && (
                       <div className="mt-2.5">
                         <div className="flex justify-between text-[11px] text-[#57534E] dark:text-[#B8B0A4] font-mono tabular-nums mb-1">
-                          <span>Ch {prog.chapterIndex + 1}</span>
+                          <span>
+                            Ch {prog.chapterIndex + 1}
+                            {prog.pageNumber ? ` · p.${prog.pageNumber}` : ''}
+                            {savedTranslated ? ` · ${savedLangShort || targetLangLabel}` : ''}
+                          </span>
                           <span>{prog.percentage}%</span>
                         </div>
                         <div className="w-full h-1 bg-[#EBE6DF] dark:bg-[#2E2924] rounded-full overflow-hidden">
@@ -298,11 +399,19 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                   <div className="flex flex-wrap items-center gap-1.5 mt-3 pt-2 border-t border-[#EBE6DF]">
                     <button
                       type="button"
-                      onClick={() => onOpenBook(book.id, 'reader')}
-                      className="h-[34px] px-2.5 rounded bg-[#1C1917] hover:bg-[#292524] text-[#FBF9F5] text-xs font-medium flex items-center gap-1 whitespace-nowrap cursor-pointer transition-colors"
+                      onClick={() => (hasSavedState ? onResumeBook(book.id) : onOpenBook(book.id, 'reader'))}
+                      className={`h-[34px] px-2.5 rounded text-[#FBF9F5] text-xs font-medium flex items-center gap-1 whitespace-nowrap cursor-pointer transition-colors ${
+                        hasSavedState
+                          ? 'bg-[#9A3412] hover:bg-[#7C2D12]'
+                          : 'bg-[#1C1917] hover:bg-[#292524]'
+                      }`}
                     >
-                      <BookOpen className="w-3.5 h-3.5" />
-                      Read
+                      {hasSavedState ? (
+                        <Play className="w-3 h-3 fill-current" />
+                      ) : (
+                        <BookOpen className="w-3.5 h-3.5" />
+                      )}
+                      {hasSavedState ? 'Resume' : 'Read'}
                     </button>
                     <button
                       type="button"

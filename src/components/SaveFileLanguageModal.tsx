@@ -322,12 +322,13 @@ export const SaveFileLanguageModal: React.FC<SaveFileLanguageModalProps> = ({
                 <p className="text-[11px] uppercase tracking-wider font-semibold text-[#57534E] dark:text-[#B8B0A4]">
                   Translation Accuracy Mode
                 </p>
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5">
                   {(
                     [
                       { id: 'free', label: 'Standard Hindi' },
                       { id: 'tutor', label: 'Respectful Idiom' },
                       { id: 'literal', label: 'Word-for-Word' },
+                      { id: 'literary', label: 'Author Voice' },
                       { id: 'transliterate', label: 'Transliterate' },
                     ] as const
                   ).map((m) => {

@@ -14,14 +14,31 @@ import type {
 } from '../types';
 
 const DB_NAME = 'BhashaBook_Master_DB';
-const DB_VERSION = 1;
+const DB_VERSION = 3;
 
 const STORES = {
   BOOKS: 'books',
   PROGRESS: 'progress',
   BOOKMARKS: 'bookmarks',
   VOCABULARY: 'vocabulary',
+  TRANSLATIONS: 'translations',
+  AUDIO_CACHE: 'audio_cache',
 } as const;
+
+export interface PersistedTranslationEntry {
+  key: string;
+  bookId: string;
+  paragraphs: string[];
+  updatedAt: number;
+}
+
+export interface PersistedAudioCacheEntry {
+  key: string;
+  bytes: ArrayBuffer;
+  contentType: string;
+  engine: 'gemini' | 'fallback';
+  updatedAt: number;
+}
 
 let dbPromise: Promise<IDBDatabase> | null = null;
 
@@ -46,6 +63,14 @@ function openMasterDb(): Promise<IDBDatabase> {
       if (!db.objectStoreNames.contains(STORES.VOCABULARY)) {
         const vocabStore = db.createObjectStore(STORES.VOCABULARY, { keyPath: 'id' });
         vocabStore.createIndex('bookId', 'bookId', { unique: false });
+      }
+      if (!db.objectStoreNames.contains(STORES.TRANSLATIONS)) {
+        const transStore = db.createObjectStore(STORES.TRANSLATIONS, { keyPath: 'key' });
+        transStore.createIndex('bookId', 'bookId', { unique: false });
+      }
+      if (!db.objectStoreNames.contains(STORES.AUDIO_CACHE)) {
+        const audioStore = db.createObjectStore(STORES.AUDIO_CACHE, { keyPath: 'key' });
+        audioStore.createIndex('updatedAt', 'updatedAt', { unique: false });
       }
     };
 
@@ -108,8 +133,12 @@ export async function saveBook(book: BookRecord): Promise<void> {
 
 export async function deleteBook(bookId: string): Promise<void> {
   const db = await openMasterDb();
+  const stores: string[] = [STORES.BOOKS, STORES.PROGRESS, STORES.BOOKMARKS];
+  if (db.objectStoreNames.contains(STORES.TRANSLATIONS)) {
+    stores.push(STORES.TRANSLATIONS);
+  }
   await new Promise<void>((resolve, reject) => {
-    const tx = db.transaction([STORES.BOOKS, STORES.PROGRESS, STORES.BOOKMARKS], 'readwrite');
+    const tx = db.transaction(stores, 'readwrite');
     tx.objectStore(STORES.BOOKS).delete(bookId);
     tx.objectStore(STORES.PROGRESS).delete(bookId);
 
@@ -122,6 +151,18 @@ export async function deleteBook(bookId: string): Promise<void> {
         cursor.continue();
       }
     };
+
+    if (stores.includes(STORES.TRANSLATIONS)) {
+      const transStore = tx.objectStore(STORES.TRANSLATIONS);
+      const transReq = transStore.index('bookId').openCursor(IDBKeyRange.only(bookId));
+      transReq.onsuccess = () => {
+        const cursor = transReq.result;
+        if (cursor) {
+          cursor.delete();
+          cursor.continue();
+        }
+      };
+    }
 
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error);
@@ -173,6 +214,162 @@ export async function toggleVocabularyMastered(id: string): Promise<VocabularyRe
 
 export async function deleteVocabulary(id: string): Promise<void> {
   await runTx(STORES.VOCABULARY, 'readwrite', (s) => s.delete(id));
+}
+
+export async function getAllTranslatedCache(): Promise<Record<string, string[]>> {
+  try {
+    const db = await openMasterDb();
+    if (!db.objectStoreNames.contains(STORES.TRANSLATIONS)) return {};
+    const list = await runTx<PersistedTranslationEntry[]>(STORES.TRANSLATIONS, 'readonly', (s) =>
+      s.getAll()
+    );
+    const map: Record<string, string[]> = {};
+    for (const item of list) {
+      if (item && typeof item.key === 'string' && Array.isArray(item.paragraphs)) {
+        map[item.key] = item.paragraphs;
+      }
+    }
+    return map;
+  } catch {
+    return {};
+  }
+}
+
+export async function saveTranslatedCacheEntry(
+  key: string,
+  bookId: string,
+  paragraphs: string[]
+): Promise<void> {
+  if (!key || !Array.isArray(paragraphs) || paragraphs.length === 0) return;
+  try {
+    const db = await openMasterDb();
+    if (!db.objectStoreNames.contains(STORES.TRANSLATIONS)) return;
+    await runTx(STORES.TRANSLATIONS, 'readwrite', (s) =>
+      s.put({
+        key,
+        bookId,
+        paragraphs,
+        updatedAt: Date.now(),
+      } satisfies PersistedTranslationEntry)
+    );
+  } catch {
+    // Non-fatal quota or transient IndexedDB write failure
+  }
+}
+
+export async function saveTranslatedCacheBatch(
+  entries: Array<{ key: string; bookId: string; paragraphs: string[] }>
+): Promise<void> {
+  if (!entries || entries.length === 0) return;
+  try {
+    const db = await openMasterDb();
+    if (!db.objectStoreNames.contains(STORES.TRANSLATIONS)) return;
+    await new Promise<void>((resolve) => {
+      const tx = db.transaction(STORES.TRANSLATIONS, 'readwrite');
+      const store = tx.objectStore(STORES.TRANSLATIONS);
+      const now = Date.now();
+      for (const entry of entries) {
+        if (!entry.key || !Array.isArray(entry.paragraphs) || entry.paragraphs.length === 0) {
+          continue;
+        }
+        store.put({
+          key: entry.key,
+          bookId: entry.bookId,
+          paragraphs: entry.paragraphs,
+          updatedAt: now,
+        } satisfies PersistedTranslationEntry);
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    });
+  } catch {
+    // Non-fatal
+  }
+}
+
+const MAX_INDEXEDDB_AUDIO_ENTRIES = 450;
+
+export async function getCachedNeuralAudioEntry(
+  key: string
+): Promise<{ bytes: ArrayBuffer; contentType: string; engine: 'gemini' | 'fallback' } | null> {
+  if (!key || typeof indexedDB === 'undefined') return null;
+  try {
+    const db = await openMasterDb();
+    if (!db.objectStoreNames.contains(STORES.AUDIO_CACHE)) return null;
+    const entry = await runTx<PersistedAudioCacheEntry | undefined>(
+      STORES.AUDIO_CACHE,
+      'readonly',
+      (s) => s.get(key)
+    );
+    if (!entry || !(entry.bytes instanceof ArrayBuffer) || entry.bytes.byteLength < 64) {
+      return null;
+    }
+    return {
+      bytes: entry.bytes,
+      contentType: entry.contentType || 'audio/mpeg',
+      engine: entry.engine === 'gemini' ? 'gemini' : 'fallback',
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function saveCachedNeuralAudioEntry(
+  key: string,
+  bytes: ArrayBuffer,
+  contentType: string,
+  engine: 'gemini' | 'fallback'
+): Promise<void> {
+  if (!key || !(bytes instanceof ArrayBuffer) || bytes.byteLength < 64 || typeof indexedDB === 'undefined') {
+    return;
+  }
+  try {
+    const db = await openMasterDb();
+    if (!db.objectStoreNames.contains(STORES.AUDIO_CACHE)) return;
+    await runTx(STORES.AUDIO_CACHE, 'readwrite', (s) =>
+      s.put({
+        key,
+        bytes: bytes.slice(0),
+        contentType: contentType || 'audio/mpeg',
+        engine,
+        updatedAt: Date.now(),
+      } satisfies PersistedAudioCacheEntry)
+    );
+
+    const count = await runTx<number>(STORES.AUDIO_CACHE, 'readonly', (s) => s.count());
+    if (count > MAX_INDEXEDDB_AUDIO_ENTRIES) {
+      const toRemove = count - MAX_INDEXEDDB_AUDIO_ENTRIES;
+      await new Promise<void>((resolve) => {
+        const tx = db.transaction(STORES.AUDIO_CACHE, 'readwrite');
+        const index = tx.objectStore(STORES.AUDIO_CACHE).index('updatedAt');
+        let removed = 0;
+        const req = index.openCursor();
+        req.onsuccess = () => {
+          const cursor = req.result;
+          if (cursor && removed < toRemove) {
+            cursor.delete();
+            removed++;
+            cursor.continue();
+          }
+        };
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+      });
+    }
+  } catch {
+    // Non-fatal IndexedDB quota or transient error
+  }
+}
+
+export async function getOfflineAudioCacheCount(): Promise<number> {
+  if (typeof indexedDB === 'undefined') return 0;
+  try {
+    const db = await openMasterDb();
+    if (!db.objectStoreNames.contains(STORES.AUDIO_CACHE)) return 0;
+    return await runTx<number>(STORES.AUDIO_CACHE, 'readonly', (s) => s.count());
+  } catch {
+    return 0;
+  }
 }
 
 export interface BhashaBookBackupPayload {

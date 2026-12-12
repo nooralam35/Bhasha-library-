@@ -2050,10 +2050,15 @@ async function createServer() {
     const sl = inferredArabicLang || normalizedSl;
     const tl = normalizeServerLangForGtx(rawTl === 'auto' ? 'hi' : rawTl, 'hi');
     const mode =
-      rawMode === 'literal' || rawMode === 'tutor' || rawMode === 'transliterate'
+      rawMode === 'literal' ||
+      rawMode === 'tutor' ||
+      rawMode === 'literary' ||
+      rawMode === 'transliterate'
         ? rawMode
         : 'free';
     const isTransliterate = mode === 'transliterate';
+    const isLiterary = mode === 'literary';
+    const effectiveSimple = isLiterary ? false : simple;
     const q = rawQ;
 
     if (!q || q.length > 5000) {
@@ -2061,7 +2066,7 @@ async function createServer() {
       return;
     }
 
-    const cacheKey = `${sl}::${tl}::${mode}::${simple ? '1' : '0'}::${q}`;
+    const cacheKey = `${sl}::${tl}::${mode}::${effectiveSimple ? '1' : '0'}::${q}`;
     const cached = serverTranslateCache.get(cacheKey);
     if (cached) {
       res.json(cached);
@@ -2082,8 +2087,9 @@ async function createServer() {
           GEMINI_ONLY_INDIAN_LANGS.has(tl.toLowerCase()) ||
           GEMINI_ONLY_INDIAN_LANGS.has(sl.toLowerCase());
         const preferGeminiDirect =
-          simple ||
+          effectiveSimple ||
           isTransliterate ||
+          isLiterary ||
           mode === 'literal' ||
           mode === 'tutor' ||
           isIndianGeminiOnly ||
@@ -2113,7 +2119,7 @@ async function createServer() {
             const isHindiTarget = tl === 'hi';
             const isStrictLiteral = mode === 'literal';
             const targetDesc = TARGET_LANGUAGE_LABELS[tl] || tl;
-            const simpleRule = simple
+            const simpleRule = effectiveSimple
               ? 'Write in exceptionally clear, simple, everyday plain words with short natural sentences so both children and elderly readers understand immediately. Avoid rare literary words, archaic jargon, or tangled clauses.'
               : '';
 
@@ -2129,6 +2135,22 @@ async function createServer() {
                   'Output ONLY the transliterated text without commentary, labels, parentheses, or markdown.',
                   'Preserve all line breaks, paragraph breaks, and delimiter symbols (§, §L§, [[TT0]]) in their exact positions.',
                 ].join(' ')
+              : isLiterary
+              ? [
+                  `You are a master literary translator and prose stylist writing in ${targetDesc}.`,
+                  'First silently analyze the original text’s tone, sentence structure (clause rhythm, length variation, syntax, punctuation), emotional depth, and distinctive authorial voice.',
+                  `Then render or rewrite the passage into ${targetDesc} in the exact same style, cadence, and emotional register so it reads and flows like the original book.`,
+                  'CRITICAL FIDELITY RULE: Maintain the author’s voice, metaphors, psychological nuance, and intellectual or poetic weight completely — NEVER change, omit, condense, or simplify the meaning.',
+                  isHindiTarget
+                    ? `Write in refined, evocative standard Hindi Devanagari script that mirrors the author's exact cadence and emotional depth. ${ISLAMIC_HINDI_LEXICON_RULE}`
+                    : tl === 'ks'
+                    ? `Write strictly in standard Kashmiri Perso-Arabic script (${targetDesc}) honoring the original literary cadence and depth.`
+                    : `Write strictly in the native script of ${targetDesc}, preserving the author's exact voice and book-like prose flow.`,
+                  'Output ONLY the literary rewritten/translated text without commentary, analysis labels, footnotes, or markdown.',
+                  'Preserve all line breaks, paragraph breaks, and delimiter symbols (§, §L§, [[TT0]]) in their exact positions.',
+                ]
+                  .filter(Boolean)
+                  .join(' ')
               : isStrictLiteral
               ? [
                   `Ignore any contextual interpretation, tafsir, or paraphrasing and provide a strictly literal, word-for-word translation of the source text into ${targetDesc}.`,
@@ -2164,9 +2186,11 @@ async function createServer() {
               : `Source language: ${
                   sl === 'auto' ? 'auto-detect' : sl
                 }\nTarget language: ${targetDesc}\nStyle: ${
-                  isStrictLiteral
-                    ? `strict literal word-for-word translation${simple ? ' in very clear simple words' : ''}`
-                    : simple
+                  isLiterary
+                    ? 'exact author voice, matching tone, sentence structure, and emotional depth — book-quality literary flow without changing or simplifying meaning'
+                    : isStrictLiteral
+                    ? `strict literal word-for-word translation${effectiveSimple ? ' in very clear simple words' : ''}`
+                    : effectiveSimple
                     ? 'exceptionally clear, warm, simple everyday language easy for children and elderly readers'
                     : 'accurate, natural standard phrasing'
                 }\n\n${q}`;
@@ -2294,6 +2318,190 @@ async function createServer() {
     const mode = typeof req.body?.mode === 'string' ? req.body.mode : 'free';
     const simple = req.body?.simple === true || req.body?.simple === 'true';
     await handleTranslateRequest(sl, tl, q, mode, res, simple);
+  });
+
+  interface LiteraryRewriteResponsePayload {
+    analysis: {
+      tone: string;
+      sentenceStructure: string;
+      emotionalDepth: string;
+      authorVoice: string;
+      cadenceNotes: string;
+    };
+    rewrittenText: string;
+    sourceLang: string;
+    targetLang: string;
+  }
+
+  const literaryRewriteCache = new Map<string, LiteraryRewriteResponsePayload>();
+  const inFlightLiteraryRewrite = new Map<string, Promise<LiteraryRewriteResponsePayload>>();
+
+  app.post('/api/literary-rewrite', async (req, res) => {
+    const ai = getServerGeminiClient();
+    if (!ai) {
+      res.status(503).json({
+        error: 'Server Gemini API key is not configured for literary style analysis and rewriting.',
+      });
+      return;
+    }
+
+    const rawText = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
+    const rawSl = typeof req.body?.sourceLang === 'string' ? req.body.sourceLang.trim() : 'auto';
+    const rawTl = typeof req.body?.targetLang === 'string' ? req.body.targetLang.trim() : 'same';
+    const styleContext =
+      typeof req.body?.styleContext === 'string' ? req.body.styleContext.trim().slice(0, 1200) : '';
+
+    if (!rawText) {
+      res.status(400).json({ error: 'Provide text to analyze and rewrite.' });
+      return;
+    }
+    if (rawText.length > 16000) {
+      res.status(400).json({ error: 'Text exceeds the 16,000-character limit per literary analysis request.' });
+      return;
+    }
+
+    const sl = normalizeServerLangForGtx(rawSl, 'auto');
+    const isSameLangRewrite =
+      !rawTl || rawTl === 'same' || (sl !== 'auto' && rawTl.toLowerCase() === sl.toLowerCase());
+    const tl = isSameLangRewrite ? 'same' : normalizeServerLangForGtx(rawTl, 'en');
+    const targetDesc =
+      tl === 'same'
+        ? 'the EXACT SAME language as the original text'
+        : TARGET_LANGUAGE_LABELS[tl] || tl;
+
+    const cacheKey = crypto
+      .createHash('sha256')
+      .update(`${sl}::${tl}::${styleContext}::${rawText}`)
+      .digest('hex');
+    const cached = literaryRewriteCache.get(cacheKey);
+    if (cached) {
+      res.json(cached);
+      return;
+    }
+
+    let pending = inFlightLiteraryRewrite.get(cacheKey);
+    if (!pending) {
+      pending = (async (): Promise<LiteraryRewriteResponsePayload> => {
+        const systemInstruction = [
+          'You are an acclaimed literary critic, stylometrist, and master book editor/translator.',
+          'Your task has two tightly coupled steps:',
+          '1. ANALYZE the original text deeply across four dimensions:',
+          '   - tone: mood, register, emotional atmosphere, irony/gravity, narrative distance.',
+          '   - sentenceStructure: clause architecture, pacing, parataxis vs. hypotaxis, sentence-length rhythm, punctuation habits, syntactic cadence.',
+          '   - emotionalDepth: subtext, vulnerability, psychological resonance, sensory imagery, emotional arc.',
+          '   - authorVoice: diction, vocabulary texture, rhetorical habits, figurative signatures, and distinctive narrative presence.',
+          '   - cadenceNotes: concise rhythmic guidance explaining how the flow of the prose breathes from sentence to sentence.',
+          `2. REWRITE the provided text in ${targetDesc} in the EXACT SAME literary style, ensuring it flows seamlessly like the original book.`,
+          'NON-NEGOTIABLE FIDELITY RULES:',
+          '- Maintain the author’s authentic voice without changing, diluting, censoring, or simplifying the meaning.',
+          '- Preserve every idea, nuance, metaphor, clause tension, paragraph break, and emotional weight.',
+          '- Never reduce complex literary syntax into flat or simplified modern summary prose.',
+          '- Do not insert translator notes, parenthetical explanations, or commentary inside rewrittenText.',
+          tl === 'hi'
+            ? `Write rewrittenText strictly in evocative Devanagari Hindi honoring the author's voice. ${ISLAMIC_HINDI_LEXICON_RULE}`
+            : '',
+        ]
+          .filter(Boolean)
+          .join('\n');
+
+        const promptParts = [
+          `Source language hint: ${sl === 'auto' ? 'Auto-detect from original text' : sl}`,
+          `Output language for rewrittenText: ${targetDesc}`,
+        ];
+        if (styleContext) {
+          promptParts.push(`Prior book style anchor (keep continuity with this voice):\n${styleContext}`);
+        }
+        promptParts.push(`Original text:\n${rawText}`);
+
+        const response = await ai.models.generateContent({
+          model: 'gemini-4-hydrogen',
+          contents: promptParts.join('\n\n'),
+          config: {
+            systemInstruction,
+            thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                analysis: {
+                  type: Type.OBJECT,
+                  properties: {
+                    tone: { type: Type.STRING },
+                    sentenceStructure: { type: Type.STRING },
+                    emotionalDepth: { type: Type.STRING },
+                    authorVoice: { type: Type.STRING },
+                    cadenceNotes: { type: Type.STRING },
+                  },
+                  required: [
+                    'tone',
+                    'sentenceStructure',
+                    'emotionalDepth',
+                    'authorVoice',
+                    'cadenceNotes',
+                  ],
+                },
+                rewrittenText: { type: Type.STRING },
+              },
+              required: ['analysis', 'rewrittenText'],
+            },
+            abortSignal: AbortSignal.timeout(45000),
+          },
+        });
+
+        const rawJson = (response.text ?? '').trim();
+        if (!rawJson) {
+          throw new Error('Model returned an empty response for literary style analysis.');
+        }
+
+        const parsed = JSON.parse(rawJson) as {
+          analysis?: Partial<LiteraryRewriteResponsePayload['analysis']>;
+          rewrittenText?: string;
+        };
+
+        const rewritten = stripOuterTranslationWrappers(String(parsed.rewrittenText || '').trim());
+        if (!rewritten) {
+          throw new Error('Model did not produce rewritten prose.');
+        }
+
+        const payload: LiteraryRewriteResponsePayload = {
+          analysis: {
+            tone: String(parsed.analysis?.tone || '').trim(),
+            sentenceStructure: String(parsed.analysis?.sentenceStructure || '').trim(),
+            emotionalDepth: String(parsed.analysis?.emotionalDepth || '').trim(),
+            authorVoice: String(parsed.analysis?.authorVoice || '').trim(),
+            cadenceNotes: String(parsed.analysis?.cadenceNotes || '').trim(),
+          },
+          rewrittenText: rewritten,
+          sourceLang: sl,
+          targetLang: tl,
+        };
+
+        if (literaryRewriteCache.size >= 300) {
+          const oldest = literaryRewriteCache.keys().next().value;
+          if (oldest) literaryRewriteCache.delete(oldest);
+        }
+        literaryRewriteCache.set(cacheKey, payload);
+        return payload;
+      })().finally(() => {
+        inFlightLiteraryRewrite.delete(cacheKey);
+      });
+
+      inFlightLiteraryRewrite.set(cacheKey, pending);
+    }
+
+    try {
+      const payload = await pending;
+      res.json(payload);
+    } catch (err) {
+      const status =
+        typeof (err as { status?: number })?.status === 'number' &&
+        (err as { status: number }).status >= 400
+          ? (err as { status: number }).status
+          : 502;
+      res.status(status).json({
+        error: err instanceof Error ? err.message : 'Unable to analyze and rewrite literary style.',
+      });
+    }
   });
 
   const ttsAudioCache = new Map<
@@ -3002,12 +3210,14 @@ async function createServer() {
     const runOcrPromise = async (): Promise<{ blocks: unknown[] }> => {
       const isHindi = targetLang === 'hi';
       const isStrictLiteral = mode === 'literal';
+      const isLiterary = mode === 'literary';
       const isTransliterate = mode === 'transliterate';
       const islamicRule = isHindi && !isTransliterate ? ISLAMIC_HINDI_LEXICON_RULE : '';
       const targetDesc = TARGET_LANGUAGE_LABELS[targetLang] || targetLang;
-      const simpleOcrRule = simple && !isTransliterate
-        ? 'Keep "translatedText" exceptionally clear, simple, and easy for children and elderly readers using everyday plain words and short sentences.'
-        : '';
+      const simpleOcrRule =
+        simple && !isTransliterate && !isLiterary
+          ? 'Keep "translatedText" exceptionally clear, simple, and easy for children and elderly readers using everyday plain words and short sentences.'
+          : '';
 
       const systemInstruction = isTransliterate
         ? [
@@ -3026,7 +3236,9 @@ async function createServer() {
             'Inspect the scanned document page image carefully (supporting Urdu Nastaliq/Naskh, Arabic, Hindi, Indian regional scripts, and Latin scripts) and identify every readable text block/paragraph (headings, body paragraphs, captions, list items).',
             'Return bounding boxes normalized to a 0-1000 coordinate grid: ymin, xmin, ymax, xmax. If the image is blank or contains no readable text, return [] without inventing text.',
             `Extract exact original text for each block AND translate it cleanly into ${targetDesc}.`,
-            isStrictLiteral
+            isLiterary
+              ? 'Analyze the original tone, sentence structure, and emotional depth, then render each block in the exact same literary style and author voice so it flows like the original book without changing or simplifying the meaning.'
+              : isStrictLiteral
               ? 'Provide a strictly literal word-for-word translation without interpretation or commentary.'
               : 'Provide an accurate, natural translation preserving exact meaning without commentary or summaries.',
             simpleOcrRule,

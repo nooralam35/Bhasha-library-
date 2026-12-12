@@ -13,6 +13,7 @@ import {
   Columns2,
   Crosshair,
   Eye,
+  Feather,
   Gauge,
   Headphones,
   Languages,
@@ -35,6 +36,7 @@ import {
 import { findWorldLanguage } from '../data/languages';
 import { tokenizeSentenceWords, unlockAudioPlayback } from '../services/audiobookEngine';
 import { useAppCustomization } from '../services/customizationStore';
+import { loadSessionPrefs, saveSessionPrefs } from '../services/sessionStateStore';
 import { extractPageLayoutBlocks } from '../services/pdfLayoutEngine';
 import {
   getCachedPageOverlay,
@@ -42,6 +44,7 @@ import {
   makeOverlayCacheKey,
   prefetchTextLayerOverlay,
   renderAndCachePdfPage,
+  scheduleAdjacentPdfPrefetch,
 } from '../services/pdfPageCache';
 import {
   buildSegmentedParagraphModel,
@@ -149,6 +152,11 @@ export interface ReaderViewProps {
   isTranslatedAudio: boolean;
   translatedCache: Record<string, string[]>;
   fullBookProgress: { current: number; total: number } | null;
+  pdfPage?: number;
+  onChangePdfPage?: (page: number) => void;
+  lastReadingSubTab?: 'original' | 'translated';
+  pendingAutoListenTranslated?: boolean;
+  onConsumePendingAutoListenTranslated?: () => void;
   voicePersona?: VoicePersona;
   studioCategory?: StudioVoiceCategory;
   studioTone?: StudioTone;
@@ -168,12 +176,13 @@ export interface ReaderViewProps {
   onBookmarkPageOrSentence: (pageNumber: number, sentenceIdx: number, excerpt: string) => void;
   onTranslateFullBook: () => void;
   onCacheChapterTranslation: (cacheKey: string, paragraphs: string[]) => void;
-  onSelectChapter: (chapterIndex: number, preserveAudio?: boolean) => void;
+  onSelectChapter: (chapterIndex: number, preserveAudio?: boolean, keepCurrentPage?: boolean) => void;
   onClickOriginalSentence: (sentenceIndex: number, customSentences?: string[]) => void;
   onListenChapter: (chapterIndex: number) => void;
   onListenTranslated: (sentences: string[], startIndex?: number) => void;
   onSyncTranslatedView?: (sentences: string[], isTranslatedTab: boolean) => void;
-  onRegisterContinueHandler?: (fn: (() => Promise<void> | void) | null) => void;
+  onSyncOriginalView?: (sentences: string[], bookId: string, pageNumber: number) => void;
+  onRegisterContinueHandler?: (fn: (() => Promise<boolean> | boolean | void) | null) => void;
   onRegisterCancelContinuation?: (fn: (() => void) | null) => void;
   onWordLookup: (
     word: string,
@@ -210,6 +219,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   isTranslatedAudio,
   translatedCache,
   fullBookProgress,
+  pdfPage: controlledPdfPage,
+  onChangePdfPage,
+  lastReadingSubTab = 'original',
+  pendingAutoListenTranslated = false,
+  onConsumePendingAutoListenTranslated,
   voicePersona,
   studioCategory,
   studioTone,
@@ -234,6 +248,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   onListenChapter,
   onListenTranslated,
   onSyncTranslatedView,
+  onSyncOriginalView,
   onRegisterContinueHandler,
   onRegisterCancelContinuation,
   onWordLookup,
@@ -246,22 +261,33 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const targetMeta = useMemo(() => findWorldLanguage(targetLang), [targetLang]);
   const { activeLanguages } = useAppCustomization();
 
-  const [zoomPercent, setZoomPercent] = useState<number>(115);
-  const [textScale, setTextScale] = useState<'normal' | 'large' | 'xlarge'>('normal');
-  const [scriptFilter, setScriptFilter] = useState<string>('auto');
-  const [pdfPage, setPdfPage] = useState<number>(1);
+  const initialReaderPrefs = useMemo(() => loadSessionPrefs(), []);
+  const [zoomPercent, setZoomPercent] = useState<number>(initialReaderPrefs.zoomPercent);
+  const [textScale, setTextScale] = useState<'normal' | 'large' | 'xlarge'>(initialReaderPrefs.textScale);
+  const [scriptFilter, setScriptFilter] = useState<string>(initialReaderPrefs.scriptFilter);
+  const [localPdfPage, setLocalPdfPage] = useState<number>(
+    typeof controlledPdfPage === 'number' ? controlledPdfPage : initialReaderPrefs.pdfPage
+  );
+  const pdfPage = typeof controlledPdfPage === 'number' ? controlledPdfPage : localPdfPage;
+  const setPdfPage = useCallback(
+    (nextPage: number) => {
+      setLocalPdfPage(nextPage);
+      onChangePdfPage?.(nextPage);
+    },
+    [onChangePdfPage]
+  );
   const [pdfTotalPages, setPdfTotalPages] = useState<number>(book?.totalPages || 1);
-  const [pageInput, setPageInput] = useState<string>('1');
+  const [pageInput, setPageInput] = useState<string>(String(pdfPage));
   const [savedFlag, setSavedFlag] = useState<boolean>(false);
-  const [preservePdfLayout, setPreservePdfLayout] = useState<boolean>(true);
-  const [showTranslationOverlay, setShowTranslationOverlay] = useState<boolean>(true);
-  const [showLeftOriginalText, setShowLeftOriginalText] = useState<boolean>(false);
+  const [preservePdfLayout, setPreservePdfLayout] = useState<boolean>(initialReaderPrefs.preservePdfLayout);
+  const [showTranslationOverlay, setShowTranslationOverlay] = useState<boolean>(initialReaderPrefs.showTranslationOverlay);
+  const [showLeftOriginalText, setShowLeftOriginalText] = useState<boolean>(initialReaderPrefs.showLeftOriginalText);
   const [dynamicPageParas, setDynamicPageParas] = useState<string[]>([]);
   const [editingOriginal, setEditingOriginal] = useState<boolean>(false);
   const [originalDraft, setOriginalDraft] = useState<string>('');
   const [editingTranslated, setEditingTranslated] = useState<boolean>(false);
   const [translatedDraft, setTranslatedDraft] = useState<string>('');
-  const skipNextChapterPageResetRef = useRef<boolean>(false);
+  const [transRetryTick, setTransRetryTick] = useState<number>(0);
 
   const comfortMultiplier = textScale === 'xlarge' ? 1.38 : textScale === 'large' ? 1.18 : 1;
 
@@ -279,8 +305,28 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
   const [preparingTargetAudio, setPreparingTargetAudio] = useState<boolean>(false);
   const [autoAdvancingPage, setAutoAdvancingPage] = useState<number | null>(null);
-  const [showTranslatedText, setShowTranslatedText] = useState<boolean>(false);
+  const [showTranslatedText, setShowTranslatedText] = useState<boolean>(initialReaderPrefs.showTranslatedText);
   const [moreToolsOpen, setMoreToolsOpen] = useState<boolean>(false);
+
+  useEffect(() => {
+    saveSessionPrefs({
+      zoomPercent,
+      textScale,
+      scriptFilter,
+      preservePdfLayout,
+      showTranslationOverlay,
+      showLeftOriginalText,
+      showTranslatedText,
+    });
+  }, [
+    zoomPercent,
+    textScale,
+    scriptFilter,
+    preservePdfLayout,
+    showTranslationOverlay,
+    showLeftOriginalText,
+    showTranslatedText,
+  ]);
   const moreToolsRef = useRef<HTMLDivElement | null>(null);
   const autoAdvanceAbortRef = useRef<AbortController | null>(null);
   const autoAdvanceActiveRef = useRef<boolean>(false);
@@ -331,13 +377,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     };
   }, [moreToolsOpen]);
 
-  // Never automatically switch to text view when opening/switching a book
+  // Preserve user display & translation settings across book switches and sessions; only clear transient buffers
   useEffect(() => {
     cancelContinuation();
-    setShowLeftOriginalText(false);
-    setShowTranslatedText(false);
-    setPreservePdfLayout(true);
-    setShowTranslationOverlay(true);
     setDynamicPageParas([]);
     setTranslatedParas([]);
     setTransError(null);
@@ -430,14 +472,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   }, [book?.id, book?.totalPages]);
 
   useEffect(() => {
-    if (skipNextChapterPageResetRef.current) {
-      skipNextChapterPageResetRef.current = false;
-      return;
-    }
-    const startP = chapter?.startPage || chapterIndex + 1;
-    setPdfPage(startP);
-    setPageInput(String(startP));
-  }, [chapterIndex, chapter?.startPage]);
+    setPageInput(String(pdfPage));
+  }, [pdfPage]);
 
   const navigateToPdfPage = useCallback(
     (nextPage: number, preserveAudio = false) => {
@@ -455,12 +491,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             (typeof c.endPage !== 'number' || clamped <= c.endPage)
         );
         if (matchedIdx !== -1 && matchedIdx !== chapterIndex) {
-          skipNextChapterPageResetRef.current = true;
-          onSelectChapter(matchedIdx, preserveAudio);
+          onSelectChapter(matchedIdx, preserveAudio, true);
         }
       }
     },
-    [pdfTotalPages, cancelContinuation, book, chapterIndex, onSelectChapter]
+    [pdfTotalPages, cancelContinuation, setPdfPage, book, chapterIndex, onSelectChapter]
   );
 
   // Update WPM estimate cleanly as sentences/chapters advance
@@ -545,6 +580,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     simpleOutput,
     translatedCache,
     onCacheChapterTranslation,
+    transRetryTick,
   ]);
 
   const originalModel = useMemo(() => {
@@ -569,13 +605,67 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     }
   }, [subTab, isDualPane, translatedModel.flatSentences, onSyncTranslatedView]);
 
-  // Background pre-warm next page/chapter translation during continuous Hindi playback
+  // Keep Original PDF page text tightly synced with the dock audio queue when not playing translated audio
   useEffect(() => {
-    if (!isPlaying || !isTranslatedAudio || !book || !chapter) return;
+    if (!onSyncOriginalView || autoAdvanceActiveRef.current || !book?.rawPdfBlob) return;
+    if (subTab === 'translated' || isTranslatedAudio) return;
+    if (!hasSpeakableSegments(originalModel.flatSentences)) return;
+    onSyncOriginalView(originalModel.flatSentences, book.id, pdfPage);
+  }, [
+    book?.id,
+    book?.rawPdfBlob,
+    pdfPage,
+    subTab,
+    isTranslatedAudio,
+    originalModel.flatSentences,
+    onSyncOriginalView,
+  ]);
+
+  useEffect(() => {
+    if (!pendingAutoListenTranslated || subTab !== 'translated' || translating) return;
+    const hasTranslated = translatedModel.flatSentences.some((s) => s.trim().length > 0);
+    if (!hasTranslated) return;
+    onConsumePendingAutoListenTranslated?.();
+    onListenTranslated(translatedModel.flatSentences, activeSentenceIndex);
+  }, [
+    pendingAutoListenTranslated,
+    subTab,
+    translating,
+    translatedModel.flatSentences,
+    activeSentenceIndex,
+    onConsumePendingAutoListenTranslated,
+    onListenTranslated,
+  ]);
+
+  // Background pre-warm next page/chapter text & translation during continuous playback (works even with screen off)
+  useEffect(() => {
+    if (!isPlaying || !book || !chapter) return;
     const controller = new AbortController();
 
     (async () => {
       try {
+        if (!isTranslatedAudio) {
+          if (book.rawPdfBlob && pdfPage + 1 <= pdfTotalPages) {
+            const nextPage = pdfPage + 1;
+            scheduleAdjacentPdfPrefetch({
+              pdfBlob: book.rawPdfBlob,
+              anchorPage: pdfPage,
+              zoomPercent,
+              stepSize: 1,
+            });
+            const precomputed = (book.pageParagraphs?.[nextPage - 1] || []).filter(
+              (p) => p.trim().length > 0
+            );
+            if (precomputed.length === 0) {
+              const pdfDoc = await getSharedPdfDocument(book.rawPdfBlob);
+              if (controller.signal.aborted) return;
+              const page = await pdfDoc.getPage(nextPage);
+              await extractPageLayoutBlocks(page, page.getViewport({ scale: 1 }));
+            }
+          }
+          return;
+        }
+
         if (book.rawPdfBlob) {
           const nextPage = pdfPage + 1;
           if (nextPage > pdfTotalPages) return;
@@ -679,6 +769,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     onCacheChapterTranslation,
     onListenTranslated,
     onClickOriginalSentence,
+    onApplyOcrText,
     navigateToPdfPage,
   });
   latestPlaybackCtxRef.current = {
@@ -700,6 +791,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     onCacheChapterTranslation,
     onListenTranslated,
     onClickOriginalSentence,
+    onApplyOcrText,
     navigateToPdfPage,
   };
 
@@ -711,9 +803,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
   useEffect(() => {
     if (!onRegisterContinueHandler) return;
-    const handler = async () => {
+    const handler = async (): Promise<boolean> => {
       const ctx = latestPlaybackCtxRef.current;
-      if (!ctx.book) return;
+      if (!ctx.book) return false;
 
       autoAdvanceAbortRef.current?.abort();
       const controller = new AbortController();
@@ -725,7 +817,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
         if (useTranslated) {
           if (ctx.book.rawPdfBlob) {
-            const maxCand = Math.min(ctx.pdfTotalPages, ctx.pdfPage + 4);
+            const maxCand = Math.min(ctx.pdfTotalPages, ctx.pdfPage + 12);
             const ocrLang = resolveEffectiveOcrLang(
               ctx.scriptFilter,
               ctx.book.language,
@@ -733,18 +825,21 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               findWorldLanguage(ctx.targetLang)?.ocrLang,
               true
             );
+            let fallbackOriginal: { page: number; sourceParas: string[]; origFlat: string[] } | null =
+              null;
 
             for (let candPage = ctx.pdfPage + 1; candPage <= maxCand; candPage++) {
-              if (controller.signal.aborted) return;
+              if (controller.signal.aborted) return false;
               setAutoAdvancingPage(candPage);
 
               const candKey = `${ctx.book.id}::page-${candPage}::${ctx.targetLang}::${ctx.translationMode}::${
                 ctx.keepTechTerms ? '1' : '0'
               }::${ctx.simpleOutput ? '1' : '0'}`;
+              const fallbackCandKey = `${ctx.book.id}::page-${candPage}::${ctx.targetLang}`;
               let sourceParas = (ctx.book.pageParagraphs?.[candPage - 1] || []).filter(
                 (p) => p.trim().length > 0
               );
-              let transParas = ctx.translatedCache[candKey] || [];
+              let transParas = ctx.translatedCache[candKey] || ctx.translatedCache[fallbackCandKey] || [];
 
               if (transParas.length === 0) {
                 const ovKey = makeOverlayCacheKey(
@@ -758,58 +853,88 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 );
                 let ov = getCachedPageOverlay(ovKey);
                 if (!ov) {
-                  ov = await prefetchTextLayerOverlay(
-                    ctx.book.rawPdfBlob,
-                    candPage,
-                    ctx.zoomPercent,
-                    ctx.book.language || 'auto',
-                    ctx.targetLang,
-                    ctx.translationMode,
-                    ctx.keepTechTerms,
-                    controller.signal,
-                    Boolean(ctx.simpleOutput)
-                  );
+                  try {
+                    ov = await prefetchTextLayerOverlay(
+                      ctx.book.rawPdfBlob,
+                      candPage,
+                      ctx.zoomPercent,
+                      ctx.book.language || 'auto',
+                      ctx.targetLang,
+                      ctx.translationMode,
+                      ctx.keepTechTerms,
+                      controller.signal,
+                      Boolean(ctx.simpleOutput)
+                    );
+                  } catch (err) {
+                    if (controller.signal.aborted) return false;
+                    void err;
+                  }
                 }
-                if (controller.signal.aborted) return;
+                if (controller.signal.aborted) return false;
                 if (ov && ov.translatedParagraphs.length > 0) {
                   sourceParas = ov.sourceParagraphs;
                   transParas = ov.translatedParagraphs;
                 }
               }
 
+              if (sourceParas.length === 0) {
+                try {
+                  const pdfDoc = await getSharedPdfDocument(ctx.book.rawPdfBlob);
+                  if (controller.signal.aborted) return false;
+                  const page = await pdfDoc.getPage(candPage);
+                  const blocks = await extractPageLayoutBlocks(page, page.getViewport({ scale: 1 }));
+                  sourceParas = blocks
+                    .map((b) => b.text.trim())
+                    .filter((p) => p.length > 0 && !/^Page\s+\d+\s+of\s+\d+$/i.test(p));
+                } catch {
+                  sourceParas = [];
+                }
+              }
+
               if (transParas.length === 0 && sourceParas.length > 0) {
-                transParas = await translateParagraphsAligned(
-                  sourceParas,
-                  ctx.book.language || 'auto',
-                  ctx.targetLang,
-                  () => {},
-                  controller.signal,
-                  {
-                    mode: ctx.translationMode,
-                    keepTechTerms: ctx.keepTechTerms,
-                    simple: Boolean(ctx.simpleOutput),
-                  }
-                );
-                if (controller.signal.aborted) return;
+                try {
+                  transParas = await translateParagraphsAligned(
+                    sourceParas,
+                    ctx.book.language || 'auto',
+                    ctx.targetLang,
+                    () => {},
+                    controller.signal,
+                    {
+                      mode: ctx.translationMode,
+                      keepTechTerms: ctx.keepTechTerms,
+                      simple: Boolean(ctx.simpleOutput),
+                    }
+                  );
+                } catch (err) {
+                  if (controller.signal.aborted) return false;
+                  void err;
+                  transParas = [];
+                }
+                if (controller.signal.aborted) return false;
               }
 
               if (transParas.length === 0) {
-                const scannedOv = await recognizeAndCacheScannedPageOverlay({
-                  pdfBlob: ctx.book.rawPdfBlob,
-                  pageNumber: candPage,
-                  zoomPercent: ctx.zoomPercent,
-                  sourceLang: ctx.book.language || 'auto',
-                  ocrLang,
-                  translateToLang: ctx.targetLang,
-                  translationMode: ctx.translationMode,
-                  keepTechTerms: ctx.keepTechTerms,
-                  simpleOutput: Boolean(ctx.simpleOutput),
-                  signal: controller.signal,
-                });
-                if (controller.signal.aborted) return;
-                if (scannedOv && scannedOv.translatedParagraphs.length > 0) {
-                  sourceParas = scannedOv.sourceParagraphs;
-                  transParas = scannedOv.translatedParagraphs;
+                try {
+                  const scannedOv = await recognizeAndCacheScannedPageOverlay({
+                    pdfBlob: ctx.book.rawPdfBlob,
+                    pageNumber: candPage,
+                    zoomPercent: ctx.zoomPercent,
+                    sourceLang: ctx.book.language || 'auto',
+                    ocrLang,
+                    translateToLang: ctx.targetLang,
+                    translationMode: ctx.translationMode,
+                    keepTechTerms: ctx.keepTechTerms,
+                    simpleOutput: Boolean(ctx.simpleOutput),
+                    signal: controller.signal,
+                  });
+                  if (controller.signal.aborted) return false;
+                  if (scannedOv && scannedOv.translatedParagraphs.length > 0) {
+                    sourceParas = scannedOv.sourceParagraphs;
+                    transParas = scannedOv.translatedParagraphs;
+                  }
+                } catch (err) {
+                  if (controller.signal.aborted) return false;
+                  void err;
                 }
               }
 
@@ -823,14 +948,34 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 autoAdvanceActiveRef.current = false;
                 ctx.onListenTranslated(flat, 0);
                 document.querySelector('main')?.scrollTo({ top: 0, behavior: 'smooth' });
-                return;
+                return true;
               }
+
+              if (!fallbackOriginal && sourceParas.length > 0) {
+                const origFlat = buildSegmentedParagraphModel(
+                  sourceParas,
+                  ctx.book.language || 'en'
+                ).flatSentences;
+                if (hasSpeakableSegments(origFlat)) {
+                  fallbackOriginal = { page: candPage, sourceParas, origFlat };
+                }
+              }
+            }
+
+            if (fallbackOriginal && !controller.signal.aborted) {
+              setDynamicPageParas(fallbackOriginal.sourceParas);
+              ctx.navigateToPdfPage(fallbackOriginal.page, true);
+              setAutoAdvancingPage(null);
+              autoAdvanceActiveRef.current = false;
+              ctx.onClickOriginalSentence(0, fallbackOriginal.origFlat);
+              document.querySelector('main')?.scrollTo({ top: 0, behavior: 'smooth' });
+              return true;
             }
           } else {
             const totalChaps = ctx.book.chapters.length;
-            const maxCand = Math.min(totalChaps - 1, ctx.chapterIndex + 4);
+            const maxCand = Math.min(totalChaps - 1, ctx.chapterIndex + 10);
             for (let candChap = ctx.chapterIndex + 1; candChap <= maxCand; candChap++) {
-              if (controller.signal.aborted) return;
+              if (controller.signal.aborted) return false;
               setAutoAdvancingPage(candChap + 1);
               const chapParas = ctx.book.chapters[candChap]?.paragraphs || [];
               if (chapParas.length === 0) continue;
@@ -838,21 +983,28 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               const candKey = `${ctx.book.id}::${candChap}::${ctx.targetLang}::${ctx.translationMode}::${
                 ctx.keepTechTerms ? '1' : '0'
               }::${ctx.simpleOutput ? '1' : '0'}`;
-              let transParas = ctx.translatedCache[candKey] || [];
+              const fallbackCandKey = `${ctx.book.id}::${candChap}::${ctx.targetLang}`;
+              let transParas = ctx.translatedCache[candKey] || ctx.translatedCache[fallbackCandKey] || [];
               if (transParas.length === 0) {
-                transParas = await translateParagraphsAligned(
-                  chapParas,
-                  ctx.book.language || 'auto',
-                  ctx.targetLang,
-                  () => {},
-                  controller.signal,
-                  {
-                    mode: ctx.translationMode,
-                    keepTechTerms: ctx.keepTechTerms,
-                    simple: Boolean(ctx.simpleOutput),
-                  }
-                );
-                if (controller.signal.aborted) return;
+                try {
+                  transParas = await translateParagraphsAligned(
+                    chapParas,
+                    ctx.book.language || 'auto',
+                    ctx.targetLang,
+                    () => {},
+                    controller.signal,
+                    {
+                      mode: ctx.translationMode,
+                      keepTechTerms: ctx.keepTechTerms,
+                      simple: Boolean(ctx.simpleOutput),
+                    }
+                  );
+                } catch (err) {
+                  if (controller.signal.aborted) return false;
+                  void err;
+                  transParas = [];
+                }
+                if (controller.signal.aborted) return false;
               }
 
               const flat = buildSegmentedParagraphModel(transParas, ctx.targetLang).flatSentences;
@@ -864,20 +1016,43 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 autoAdvanceActiveRef.current = false;
                 ctx.onListenTranslated(flat, 0);
                 document.querySelector('main')?.scrollTo({ top: 0, behavior: 'smooth' });
-                return;
+                return true;
+              }
+
+              // Offline / network resilience: seamlessly continue with original chapter text rather than stopping playback
+              const origFlat = buildSegmentedParagraphModel(
+                chapParas,
+                ctx.book.language || 'en'
+              ).flatSentences;
+              if (hasSpeakableSegments(origFlat)) {
+                ctx.onSelectChapter(candChap, true);
+                setAutoAdvancingPage(null);
+                autoAdvanceActiveRef.current = false;
+                ctx.onClickOriginalSentence(0, origFlat);
+                document.querySelector('main')?.scrollTo({ top: 0, behavior: 'smooth' });
+                return true;
               }
             }
           }
         } else if (ctx.book.rawPdfBlob) {
-          const maxCand = Math.min(ctx.pdfTotalPages, ctx.pdfPage + 4);
+          const maxCand = Math.min(ctx.pdfTotalPages, ctx.pdfPage + 12);
+          const ocrLang = resolveEffectiveOcrLang(
+            ctx.scriptFilter,
+            ctx.book.language,
+            ctx.translationMode,
+            findWorldLanguage(ctx.book.language || 'en')?.ocrLang,
+            true
+          );
           for (let candPage = ctx.pdfPage + 1; candPage <= maxCand; candPage++) {
-            if (controller.signal.aborted) return;
+            if (controller.signal.aborted) return false;
             setAutoAdvancingPage(candPage);
-            let sourceParas = ctx.book.pageParagraphs?.[candPage - 1] || [];
+            let sourceParas = (ctx.book.pageParagraphs?.[candPage - 1] || []).filter(
+              (p) => p.trim().length > 0
+            );
             if (sourceParas.length === 0) {
               try {
                 const pdfDoc = await getSharedPdfDocument(ctx.book.rawPdfBlob);
-                if (controller.signal.aborted) return;
+                if (controller.signal.aborted) return false;
                 const page = await pdfDoc.getPage(candPage);
                 const blocks = await extractPageLayoutBlocks(page, page.getViewport({ scale: 1 }));
                 sourceParas = blocks
@@ -887,7 +1062,33 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 sourceParas = [];
               }
             }
-            if (controller.signal.aborted) return;
+            if (sourceParas.length === 0) {
+              try {
+                const scannedOv = await recognizeAndCacheScannedPageOverlay({
+                  pdfBlob: ctx.book.rawPdfBlob,
+                  pageNumber: candPage,
+                  zoomPercent: ctx.zoomPercent,
+                  sourceLang: ctx.book.language || 'auto',
+                  ocrLang,
+                  translateToLang: ctx.book.language || 'en',
+                  translationMode: 'free',
+                  keepTechTerms: true,
+                  simpleOutput: false,
+                  signal: controller.signal,
+                });
+                if (controller.signal.aborted) return false;
+                if (scannedOv && scannedOv.sourceParagraphs.length > 0) {
+                  sourceParas = scannedOv.sourceParagraphs.filter((p) => p.trim().length > 0);
+                  if (sourceParas.length > 0) {
+                    ctx.onApplyOcrText(candPage, sourceParas.join('\n\n'));
+                  }
+                }
+              } catch (err) {
+                if (controller.signal.aborted) return false;
+                void err;
+              }
+            }
+            if (controller.signal.aborted) return false;
             const flat = buildSegmentedParagraphModel(
               sourceParas,
               ctx.book.language || 'en'
@@ -899,12 +1100,12 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               autoAdvanceActiveRef.current = false;
               ctx.onClickOriginalSentence(0, flat);
               document.querySelector('main')?.scrollTo({ top: 0, behavior: 'smooth' });
-              return;
+              return true;
             }
           }
         } else {
-          const nextChap = ctx.chapterIndex + 1;
-          if (nextChap < ctx.book.chapters.length) {
+          const maxChap = Math.min(ctx.book.chapters.length - 1, ctx.chapterIndex + 10);
+          for (let nextChap = ctx.chapterIndex + 1; nextChap <= maxChap; nextChap++) {
             const nextParas = ctx.book.chapters[nextChap]?.paragraphs || [];
             const flat = buildSegmentedParagraphModel(
               nextParas,
@@ -916,14 +1117,16 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               autoAdvanceActiveRef.current = false;
               ctx.onClickOriginalSentence(0, flat);
               document.querySelector('main')?.scrollTo({ top: 0, behavior: 'smooth' });
-              return;
+              return true;
             }
           }
         }
+        return false;
       } catch (err) {
         if (!(err instanceof DOMException && err.name === 'AbortError')) {
           setTransError(err instanceof Error ? err.message : 'Unable to auto-advance playback.');
         }
+        return false;
       } finally {
         setAutoAdvancingPage(null);
         autoAdvanceActiveRef.current = false;
@@ -941,7 +1144,10 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     setTransError(null);
     const hasExisting = translatedModel.flatSentences.some((s) => s.trim().length > 0);
     if (hasExisting && !translating) {
-      onListenTranslated(translatedModel.flatSentences, 0);
+      const resumeIdx = isTranslatedAudio
+        ? Math.max(0, Math.min(activeSentenceIndex, translatedModel.flatSentences.length - 1))
+        : 0;
+      onListenTranslated(translatedModel.flatSentences, resumeIdx);
       return;
     }
 
@@ -1047,12 +1253,31 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
   useEffect(() => {
     if (!isPlaying) return;
-    if (isTranslatedAudio) {
-      activeTransSentRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    } else {
-      activeSentRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    }
-  }, [activeSentenceIndex, isPlaying, isTranslatedAudio]);
+    const scrollToActive = () => {
+      const target = isTranslatedAudio ? activeTransSentRef.current : activeSentRef.current;
+      target?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    };
+    const rafId = window.requestAnimationFrame(scrollToActive);
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') {
+        window.requestAnimationFrame(scrollToActive);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, [
+    activeSentenceIndex,
+    isPlaying,
+    isTranslatedAudio,
+    pdfPage,
+    chapterIndex,
+    subTab,
+    translatedParas.length,
+    dynamicPageParas.length,
+  ]);
 
   const totalChapters = book?.chapters.length || 0;
   // Enforce true single-page layout: step 1 independent page at a time
@@ -1484,10 +1709,26 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     ? getSinglePageViewportPages(pdfPage, pdfTotalPages)
     : [1];
 
-  const pctRead = Math.min(
-    100,
-    Math.round(((chapterIndex + (activeSentenceIndex + 1) / Math.max(1, originalModel.flatSentences.length)) / Math.max(1, totalChapters)) * 100)
-  );
+  const pctRead = book.rawPdfBlob
+    ? Math.min(
+        100,
+        Math.round(
+          ((pdfPage -
+            1 +
+            (activeSentenceIndex + 1) / Math.max(1, originalModel.flatSentences.length)) /
+            Math.max(1, pdfTotalPages)) *
+            100
+        )
+      )
+    : Math.min(
+        100,
+        Math.round(
+          ((chapterIndex +
+            (activeSentenceIndex + 1) / Math.max(1, originalModel.flatSentences.length)) /
+            Math.max(1, totalChapters)) *
+            100
+        )
+      );
   const remainingWords = Math.max(
     0,
     book.chapters.slice(chapterIndex).reduce((sum, c) => sum + c.wordCount, 0) -
@@ -1591,6 +1832,19 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               >
                 <Wand2 className="w-3 h-3" />
                 AI Literal
+              </button>
+              <button
+                type="button"
+                onClick={() => onChangeMode('literary')}
+                title="Matches original tone, sentence structure, emotional depth, and author's voice without simplifying meaning"
+                className={`h-[28px] px-2.5 rounded text-xs font-medium whitespace-nowrap flex items-center gap-1 cursor-pointer transition-colors ${
+                  translationMode === 'literary'
+                    ? 'bg-[#9A3412] text-[#FBF9F5]'
+                    : 'text-[#57534E] dark:text-[#B8B0A4] hover:text-[#1C1917]'
+                }`}
+              >
+                <Feather className="w-3 h-3" />
+                Author Voice
               </button>
               <button
                 type="button"
@@ -1709,6 +1963,18 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                     >
                       <Wand2 className="w-3 h-3" />
                       Literal
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onChangeMode('literary')}
+                      className={`h-[30px] px-1.5 rounded text-[11px] font-medium flex items-center justify-center gap-1 cursor-pointer transition-colors ${
+                        translationMode === 'literary'
+                          ? 'bg-[#9A3412] text-[#FBF9F5]'
+                          : 'text-[#57534E] dark:text-[#B8B0A4]'
+                      }`}
+                    >
+                      <Feather className="w-3 h-3" />
+                      Author Voice
                     </button>
                     <button
                       type="button"
@@ -2344,7 +2610,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 type="button"
                 onClick={() => {
                   onSelectChapter(ch.index);
-                  onChangeSubTab('original');
+                  onChangeSubTab(lastReadingSubTab);
                   document.querySelector('main')?.scrollTo({ top: 0, behavior: 'smooth' });
                 }}
                 className="min-w-0 flex-1 text-left cursor-pointer"
@@ -2470,6 +2736,19 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                       <Languages className="w-3 h-3" />
                       OCR &amp; Transliterate (Urdu → Devanagari)
                     </button>
+                  </div>
+                </div>
+              )}
+
+              {book.rawPdfBlob && isPlaying && !isTranslatedAudio && activeSentenceText && (
+                <div className="px-3.5 py-2 border-b border-[#D6CEBE] dark:border-[#3A342E] bg-[#FEF7EC] dark:bg-[#241E17] flex items-start justify-between gap-3 text-xs">
+                  <div className="min-w-0 flex-1">
+                    <span className="text-[10px] font-mono uppercase tracking-wider text-[#9A3412] dark:text-[#EA580C] font-semibold mr-2">
+                      Reading p.{currentPageDisplay} · {activeSentenceIndex + 1}/{Math.max(1, originalModel.flatSentences.length)}
+                    </span>
+                    <span className="font-serif text-[#1C1917] dark:text-[#F5F2EB]">
+                      {activeSentenceText}
+                    </span>
                   </div>
                 </div>
               )}
@@ -2745,11 +3024,26 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 )}
                 {preparingTargetAudio
                   ? `Preparing ${targetMeta.shortLabel}…`
+                  : isTranslatedAudio && !isPlaying && activeSentenceIndex > 0
+                  ? `Resume ${targetMeta.shortLabel}`
                   : `Listen ${targetMeta.shortLabel}`}
               </button>
 
               {transError && (
-                <p className="text-xs text-[#9A3412] dark:text-[#EA580C]">{transError}</p>
+                <div className="flex flex-wrap items-center gap-2">
+                  <p className="text-xs text-[#9A3412] dark:text-[#EA580C]">{transError}</p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTransError(null);
+                      setTransRetryTick((t) => t + 1);
+                      onChangeSubTab('translated');
+                    }}
+                    className="h-[30px] px-2.5 rounded border border-[#9A3412]/40 bg-[#9A3412]/10 text-[#9A3412] dark:text-[#FDBA74] text-xs font-medium cursor-pointer"
+                  >
+                    Resume Translation
+                  </button>
+                </div>
               )}
             </div>
           </div>
@@ -2885,6 +3179,22 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                     <div className="h-full bg-[#9A3412] transition-all" style={{ width: `${transPct}%` }} />
                   </div>
                   <span className="font-mono tabular-nums">{transPct}%</span>
+                </div>
+              )}
+
+              {!translating && transError && (
+                <div className="px-4 py-2.5 border-b border-[#E5DEC9] dark:border-[#2E2924] bg-[#9A3412]/10 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="text-[#9A3412] dark:text-[#FDBA74]">{transError}</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTransError(null);
+                      setTransRetryTick((t) => t + 1);
+                    }}
+                    className="h-[30px] px-3 rounded bg-[#9A3412] hover:bg-[#7C2D12] text-[#FBF9F5] text-xs font-medium cursor-pointer shrink-0"
+                  >
+                    Resume {targetMeta.shortLabel} Translation
+                  </button>
                 </div>
               )}
 
@@ -3169,11 +3479,25 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 )}
                 {preparingTargetAudio
                   ? `Preparing ${targetMeta.shortLabel}…`
+                  : isTranslatedAudio && !isPlaying && activeSentenceIndex > 0
+                  ? `Resume ${targetMeta.shortLabel}`
                   : `Listen ${targetMeta.shortLabel}`}
               </button>
 
               {transError && (
-                <p className="text-xs text-[#9A3412] dark:text-[#EA580C]">{transError}</p>
+                <div className="flex flex-wrap items-center gap-2">
+                  <p className="text-xs text-[#9A3412] dark:text-[#EA580C]">{transError}</p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTransError(null);
+                      setTransRetryTick((t) => t + 1);
+                    }}
+                    className="h-[30px] px-2.5 rounded border border-[#9A3412]/40 bg-[#9A3412]/10 text-[#9A3412] dark:text-[#FDBA74] text-xs font-medium cursor-pointer"
+                  >
+                    Resume Translation
+                  </button>
+                </div>
               )}
             </div>
           </div>

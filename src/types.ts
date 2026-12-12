@@ -2,7 +2,22 @@ export type AppTab = 'world' | 'reader' | 'library' | 'export' | 'quran';
 
 export type ReaderSubTab = 'original' | 'translated' | 'chapters' | 'converter';
 
-export type TranslationMode = 'free' | 'tutor' | 'literal' | 'transliterate';
+export type TranslationMode = 'free' | 'tutor' | 'literal' | 'literary' | 'transliterate';
+
+export interface LiteraryStyleAnalysis {
+  tone: string;
+  sentenceStructure: string;
+  emotionalDepth: string;
+  authorVoice: string;
+  cadenceNotes?: string;
+}
+
+export interface LiteraryRewriteResult {
+  analysis: LiteraryStyleAnalysis;
+  rewrittenText: string;
+  sourceLang?: string;
+  targetLang?: string;
+}
 
 export type VoiceMode = 'neural' | 'system';
 
@@ -234,6 +249,13 @@ export interface ReadingProgress {
   pageNumber?: number;
   percentage: number;
   updatedAt: number;
+  targetLang?: string;
+  translationMode?: TranslationMode;
+  keepTechTerms?: boolean;
+  simpleOutput?: boolean;
+  readerSubTab?: 'original' | 'translated';
+  isDualPane?: boolean;
+  isTranslatedAudio?: boolean;
 }
 
 export interface BookmarkRecord {
