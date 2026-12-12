@@ -89,11 +89,12 @@ export const oapenAdapter: DigitalLibraryAdapter = {
   sourceName: 'OAPEN / DOAB',
   supportsEmptyBrowse: true,
   search: async (ctx: LibraryQueryContext): Promise<WorldBookResult[]> => {
+    const pageNum = Math.max(1, ctx.page || 1);
     const term = [ctx.query.trim(), ctx.categoryTerm.trim()].filter(Boolean).join(' ').trim();
     const oapenTerm = term || 'open access';
     const oapenUrl = `https://library.oapen.org/rest/search?query=${encodeURIComponent(
       oapenTerm
-    )}&expand=metadata,bitstreams&limit=14`;
+    )}&expand=metadata,bitstreams&limit=14&offset=${(pageNum - 1) * 14}`;
 
     // Try OAPEN REST directly first; fall back seamlessly to OpenAlex Open Access Books
     try {
@@ -109,7 +110,7 @@ export const oapenAdapter: DigitalLibraryAdapter = {
     const searchParam = ctx.query.trim() || ctx.categoryTerm.trim() || 'history science philosophy';
     const oaUrl = `https://api.openalex.org/works?search=${encodeURIComponent(
       searchParam
-    )}&filter=is_oa:true,type:book&per-page=12`;
+    )}&filter=is_oa:true,type:book&per-page=12&page=${pageNum}`;
 
     const oaData = await fetchJsonWithTimeout<OpenAlexBookResponse>(oaUrl, 4000, ctx.signal);
     return (oaData.results || [])
@@ -211,13 +212,14 @@ export const standardEbooksAdapter: DigitalLibraryAdapter = {
   sourceName: 'Standard Ebooks',
   supportsEmptyBrowse: true,
   search: async (ctx: LibraryQueryContext): Promise<WorldBookResult[]> => {
+    const pageNum = Math.max(1, ctx.page || 1);
     const term = [ctx.query.trim(), ctx.query.trim() ? '' : ctx.categoryTerm.trim()]
       .filter(Boolean)
       .join(' ')
       .trim();
     const htmlUrl = term
-      ? `https://standardebooks.org/ebooks?query=${encodeURIComponent(term)}`
-      : `https://standardebooks.org/ebooks`;
+      ? `https://standardebooks.org/ebooks?query=${encodeURIComponent(term)}&page=${pageNum}`
+      : `https://standardebooks.org/ebooks?page=${pageNum}`;
 
     const html = await fetchTextWithTimeout(htmlUrl, 4200, ctx.signal, {
       Accept: 'text/html,application/xhtml+xml',
@@ -261,6 +263,7 @@ export const googleBooksAdapter: DigitalLibraryAdapter = {
   sourceName: 'Google Books',
   supportsEmptyBrowse: true,
   search: async (ctx: LibraryQueryContext): Promise<WorldBookResult[]> => {
+    const pageNum = Math.max(1, ctx.page || 1);
     const q = ctx.query.trim();
     const cat = ctx.categoryTerm.trim();
     const term = q ? (cat ? `intitle:${q} ${cat}` : q) : cat || 'classics';
@@ -268,7 +271,7 @@ export const googleBooksAdapter: DigitalLibraryAdapter = {
     const keyParam = apiKey ? `&key=${encodeURIComponent(apiKey)}` : '';
     const url = `https://www.googleapis.com/books/v1/volumes?q=${encodeURIComponent(
       term
-    )}&filter=free-ebooks&maxResults=16${keyParam}`;
+    )}&filter=free-ebooks&startIndex=${(pageNum - 1) * 16}&maxResults=16${keyParam}`;
 
     try {
       const data = await fetchJsonWithTimeout<{ items?: GoogleBooksVolume[] }>(
@@ -380,12 +383,13 @@ export const wikisourceAdapter: DigitalLibraryAdapter = {
   sourceName: 'Wikisource',
   supportsEmptyBrowse: true,
   search: async (ctx: LibraryQueryContext): Promise<WorldBookResult[]> => {
+    const pageNum = Math.max(1, ctx.page || 1);
     const q = ctx.query.trim();
     const cat = ctx.categoryTerm.trim();
     const term = q || cat || 'literature history';
     const url = `https://en.wikisource.org/w/api.php?action=query&list=search&srnamespace=0&srsearch=${encodeURIComponent(
       term
-    )}&srlimit=10&format=json`;
+    )}&sroffset=${(pageNum - 1) * 10}&srlimit=10&format=json`;
 
     const data = await fetchJsonWithTimeout<WikisourceSearchResponse>(url, 3800, ctx.signal);
     return (data.query?.search || [])

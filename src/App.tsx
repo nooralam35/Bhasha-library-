@@ -14,6 +14,7 @@ import {
 } from './components/SaveFileLanguageModal';
 import { ScanCopyQuickModal } from './components/ScanCopyQuickModal';
 import { TopNav } from './components/TopNav';
+import { ToastViewport, type ToastItem, type ToastTone } from './components/ToastViewport';
 import { VoiceTranslatorModal } from './components/VoiceTranslatorModal';
 import { WordPopover } from './components/WordPopover';
 import { WorldBooksView, type WorldBookActionMode } from './components/WorldBooksView';
@@ -266,8 +267,9 @@ export default function App() {
   } | null>(null);
   const [wordLookup, setWordLookup] = useState<WordLookupState | null>(null);
   const [savedVocabKey, setSavedVocabKey] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
 
+  const toastTimersRef = useRef<Map<string, number>>(new Map());
   const lookupAbortRef = useRef<AbortController | null>(null);
   const fullBookAbortRef = useRef<AbortController | null>(null);
   const saveModalAbortRef = useRef<AbortController | null>(null);
@@ -382,12 +384,63 @@ export default function App() {
     audioCheckpoint,
   ]);
 
-  const showNotice = useCallback((msg: string) => {
-    setNotice(msg);
-    window.setTimeout(() => {
-      setNotice((prev) => (prev === msg ? null : prev));
-    }, 4200);
+  useEffect(() => {
+    const timers = toastTimersRef.current;
+    return () => {
+      timers.forEach((timerId) => window.clearTimeout(timerId));
+      timers.clear();
+    };
   }, []);
+
+  const dismissToast = useCallback((id: string) => {
+    const existingTimer = toastTimersRef.current.get(id);
+    if (existingTimer !== undefined) {
+      window.clearTimeout(existingTimer);
+      toastTimersRef.current.delete(id);
+    }
+    setToasts((prev) => prev.filter((item) => item.id !== id));
+  }, []);
+
+  const showNotice = useCallback(
+    (msg: string, explicitTone?: ToastTone) => {
+      const trimmed = msg.trim();
+      if (!trimmed) return;
+
+      const resolvedTone: ToastTone =
+        explicitTone ||
+        (/\b(fail(ed)?|unable|error|unavailable)\b/i.test(trimmed)
+          ? 'error'
+          : /\b(saved|restored|exported|downloaded|pinned|applied|cached|completed)\b/i.test(trimmed)
+          ? 'success'
+          : 'info');
+
+      const id = `toast-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      setToasts((prev) => {
+        if (prev.length > 0 && prev[prev.length - 1].message === trimmed) {
+          return prev;
+        }
+        const next = [...prev, { id, message: trimmed, tone: resolvedTone }];
+        if (next.length > 3) {
+          const evicted = next.slice(0, next.length - 3);
+          evicted.forEach((item) => {
+            const t = toastTimersRef.current.get(item.id);
+            if (t !== undefined) {
+              window.clearTimeout(t);
+              toastTimersRef.current.delete(item.id);
+            }
+          });
+          return next.slice(-3);
+        }
+        return next;
+      });
+
+      const timerId = window.setTimeout(() => {
+        dismissToast(id);
+      }, 3800);
+      toastTimersRef.current.set(id, timerId);
+    },
+    [dismissToast]
+  );
 
   // Load browser speech synthesis voices dynamically
   useEffect(() => {
@@ -733,14 +786,22 @@ export default function App() {
   }
 
   // Sleep timer countdown management
-  const handleChangeSleepOption = useCallback((opt: SleepTimerOption) => {
-    setSleepOption(opt);
-    if (opt === 'off' || opt === 'chapter') {
-      setSleepRemainingSeconds(null);
-    } else {
-      setSleepRemainingSeconds(Number(opt) * 60);
-    }
-  }, []);
+  const handleChangeSleepOption = useCallback(
+    (opt: SleepTimerOption) => {
+      setSleepOption(opt);
+      if (opt === 'off') {
+        setSleepRemainingSeconds(null);
+        showNotice('Sleep timer turned off.', 'info');
+      } else if (opt === 'chapter') {
+        setSleepRemainingSeconds(null);
+        showNotice('Sleep timer set: pause at end of chapter.', 'info');
+      } else {
+        setSleepRemainingSeconds(Number(opt) * 60);
+        showNotice(`Sleep timer set for ${opt} minutes.`, 'info');
+      }
+    },
+    [showNotice]
+  );
 
   useEffect(() => {
     if (sleepRemainingSeconds === null || !isPlaying) return;
@@ -2493,8 +2554,9 @@ export default function App() {
       await saveVocabulary(record);
       setVocabulary((prev) => [record, ...prev]);
       setSavedVocabKey(`${lookup.word}::${lookup.targetLang}`);
+      showNotice(`Saved “${lookup.word}” to Vocabulary flashcards.`, 'success');
     },
-    [activeBook]
+    [activeBook, showNotice]
   );
 
   const handleExportJson = useCallback(async () => {
@@ -2597,15 +2659,6 @@ export default function App() {
 
       <OfflineIndicator cachedSegmentsCount={cachedAudioClipsCount} />
 
-      {notice && (
-        <div
-          role="status"
-          className="bg-[#1C1917] dark:bg-[#F5F2EB] text-[#FBF9F5] dark:text-[#161412] text-xs px-4 py-1.5 text-center shrink-0"
-        >
-          {notice}
-        </div>
-      )}
-
       <main className="flex-1 overflow-y-auto bb-main-scroll w-full">
         <div className="max-w-[1040px] mx-auto w-full min-h-full">
           {activeTab === 'world' && (
@@ -2678,10 +2731,17 @@ export default function App() {
                   ) {
                     setReaderSubTab('original');
                   }
+                  showNotice(next ? 'Dual-pane view enabled.' : 'Dual-pane view closed.', 'info');
                   return next;
                 });
               }}
-              onToggleDarkMode={() => setDarkMode((d) => !d)}
+              onToggleDarkMode={() => {
+                setDarkMode((d) => {
+                  const next = !d;
+                  showNotice(next ? 'Dark theme enabled.' : 'Warm paper theme enabled.', 'info');
+                  return next;
+                });
+              }}
               onChangeSubTab={(t) => {
                 setIsDualPane(false);
                 setReaderSubTab(t);
@@ -2738,6 +2798,7 @@ export default function App() {
               onSyncBookTotalPages={handleSyncBookTotalPages}
               onSaveConvertedAsBook={handleSaveConvertedAsBook}
               onGoToLibrary={() => setActiveTab('library')}
+              onNotify={showNotice}
             />
           )}
 
@@ -2775,6 +2836,7 @@ export default function App() {
               simpleOutput={simpleOutput}
               translatedCache={translatedCache}
               onGoToLibrary={() => setActiveTab('library')}
+              onNotify={showNotice}
             />
           )}
 
@@ -2828,6 +2890,7 @@ export default function App() {
         onStop={() => {
           cancelContinuationRef.current?.();
           engineRef.current?.stop();
+          showNotice('Audiobook playback stopped.', 'info');
         }}
         onPrevSentence={() => {
           unlockAudioPlayback();
@@ -2853,20 +2916,42 @@ export default function App() {
           const chosen = activePersonas.find((p) => p.id === nextId);
           if (chosen) {
             const binding = resolveVoiceProfileBinding(chosen);
+            const nextRate =
+              binding.category === 'teacher' && studioCategory !== 'teacher'
+                ? 0.9
+                : binding.category !== 'teacher' && studioCategory === 'teacher' && rate === 0.9
+                ? 1.0
+                : rate;
             setPitch(binding.pitch);
             setVolume(binding.volume);
             setStudioCategory(binding.category);
             setStudioTone(binding.tone);
-            if (binding.category === 'teacher' && studioCategory !== 'teacher') {
-              setRate(0.9);
-            } else if (binding.category !== 'teacher' && studioCategory === 'teacher' && rate === 0.9) {
-              setRate(1.0);
+            if (nextRate !== rate) {
+              setRate(nextRate);
             }
+            engineRef.current?.setSettings({
+              rate: nextRate,
+              pitch: binding.pitch,
+              volume: binding.volume,
+              voiceMode,
+              voiceURI: selectedVoiceURI || null,
+              persona: chosen,
+              studioCategory: binding.category,
+              studioTone: binding.tone,
+              autoTone,
+            });
+            showNotice(`Voice switched to ${chosen.label}.`, 'info');
           }
         }}
         onChangeVoiceMode={(m) => {
           setVoiceMode(m);
           setSelectedVoiceURI('');
+          showNotice(
+            m === 'neural'
+              ? 'Switched to Neural Voice engine.'
+              : 'Switched to Browser Offline voice.',
+            'info'
+          );
         }}
         onChangeVoiceURI={setSelectedVoiceURI}
         onChangeSleepOption={handleChangeSleepOption}
@@ -2910,16 +2995,24 @@ export default function App() {
         onDeleteBookmark={async (id) => {
           await deleteBookmark(id);
           setBookmarks((prev) => prev.filter((b) => b.id !== id));
+          showNotice('Bookmark removed.', 'info');
         }}
         onToggleVocabMastered={async (id) => {
           const updated = await toggleVocabularyMastered(id);
           if (updated) {
             setVocabulary((prev) => prev.map((v) => (v.id === id ? updated : v)));
+            showNotice(
+              updated.mastered
+                ? `Marked “${updated.word}” as mastered.`
+                : `Marked “${updated.word}” for review.`,
+              'info'
+            );
           }
         }}
         onDeleteVocab={async (id) => {
           await deleteVocabulary(id);
           setVocabulary((prev) => prev.filter((v) => v.id !== id));
+          showNotice('Flashcard deleted.', 'info');
         }}
       />
 
@@ -3035,6 +3128,8 @@ export default function App() {
         state={customState}
         onClose={() => setCustomizeOpen(false)}
       />
+
+      <ToastViewport toasts={toasts} onDismiss={dismissToast} />
     </div>
   );
 }

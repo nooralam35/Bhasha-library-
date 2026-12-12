@@ -127,10 +127,12 @@ export async function searchOpenLibrary(
 ): Promise<WorldBookResult[]> {
   const q = ctx.query.trim();
   const cat = ctx.categoryTerm.trim();
+  const pageNum = Math.max(1, ctx.page || 1);
 
   const mainParams = new URLSearchParams();
   mainParams.set('q', q ? (cat ? `${q} ${cat}` : q) : cat || 'world classics');
   mainParams.set('limit', '20');
+  mainParams.set('page', String(pageNum));
   mainParams.set('fields', SEARCH_FIELDS);
 
   const batches: Array<Promise<OpenLibraryRawDoc[]>> = [
@@ -141,6 +143,7 @@ export async function searchOpenLibrary(
     const titleParams = new URLSearchParams();
     titleParams.set('title', q);
     titleParams.set('limit', '12');
+    titleParams.set('page', String(pageNum));
     titleParams.set('fields', SEARCH_FIELDS);
     batches.push(fetchOpenLibraryBatch(titleParams, timeoutMs, ctx.signal));
   }

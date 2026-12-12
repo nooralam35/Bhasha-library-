@@ -12,6 +12,7 @@ import {
   type VerifiedPdfResult,
 } from './parsers';
 import {
+  ensureUnicodePdfFontsReady,
   exportLayoutPreservedPdfBlob,
   exportScanImagesToPdfBlob,
   exportSectionsToPdfBlob,
@@ -65,7 +66,8 @@ function buildDedupKey(title: string, author: string): string {
 function buildClientAdapterContext(
   query: string,
   category: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  page = 1
 ): LibraryQueryContext {
   const cat = (category || 'All Books').trim() || 'All Books';
   return {
@@ -73,6 +75,7 @@ function buildClientAdapterContext(
     category: cat,
     categoryTerm: getCategoryUpstreamTerm(cat),
     categoryKeywords: getCategoryMatchKeywords(cat),
+    page: Math.max(1, page),
     signal,
   };
 }
@@ -80,6 +83,9 @@ function buildClientAdapterContext(
 export interface FederatedSearchResponse {
   results: WorldBookResult[];
   activeSources: string[];
+  failedSources: string[];
+  page: number;
+  hasMore: boolean;
   sourceCounts: {
     archive: number;
     openLibrary: number;
@@ -255,17 +261,32 @@ export function deduplicateAndRank(
 export async function searchWorldBooks(
   query: string,
   category: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  page = 1
 ): Promise<FederatedSearchResponse> {
-  const cacheKey = `${query.trim().toLowerCase()}::${category}`;
+  const pageNum = Math.max(1, Math.floor(page));
+  const cacheKey = `${query.trim().toLowerCase()}::${category}::p${pageNum}`;
   const cached = searchCache.get(cacheKey);
   if (cached && Date.now() - cached.timestamp < SEARCH_CACHE_TTL_MS) {
     return cached.data;
   }
 
+  const sourceLabels: Record<string, string> = {
+    gutendex: 'Gutendex',
+    openLibrary: 'Open Library',
+    internetArchive: 'Internet Archive',
+    oapen: 'OAPEN / DOAB',
+    arxiv: 'arXiv Open',
+    standardEbooks: 'Standard Ebooks',
+    googleBooks: 'Google Books',
+    wikisource: 'Wikisource',
+  };
+
   try {
     const res = await fetch(
-      `/api/world-search?q=${encodeURIComponent(query)}&category=${encodeURIComponent(category)}`,
+      `/api/world-search?q=${encodeURIComponent(query)}&category=${encodeURIComponent(
+        category
+      )}&page=${pageNum}`,
       { signal }
     );
     if (res.ok) {
@@ -274,18 +295,11 @@ export async function searchWorldBooks(
         sourceStatus: Record<string, 'ok' | 'error'>;
         sourceCounts?: Record<string, number>;
       };
-      const sourceLabels: Record<string, string> = {
-        gutendex: 'Gutendex',
-        openLibrary: 'Open Library',
-        internetArchive: 'Internet Archive',
-        oapen: 'OAPEN / DOAB',
-        arxiv: 'arXiv Open',
-        standardEbooks: 'Standard Ebooks',
-        googleBooks: 'Google Books',
-        wikisource: 'Wikisource',
-      };
       const activeSources = Object.entries(data.sourceStatus || {})
         .filter(([, status]) => status === 'ok')
+        .map(([k]) => sourceLabels[k] || k);
+      const failedSources = Object.entries(data.sourceStatus || {})
+        .filter(([, status]) => status === 'error')
         .map(([k]) => sourceLabels[k] || k);
 
       if (data.results && data.results.length > 0) {
@@ -294,6 +308,9 @@ export async function searchWorldBooks(
         const payload: FederatedSearchResponse = {
           results: deduped,
           activeSources,
+          failedSources,
+          page: pageNum,
+          hasMore: deduped.length >= 10 && pageNum < 15,
           sourceCounts: {
             archive: counts.internetArchive || 0,
             openLibrary: counts.openLibrary || 0,
@@ -308,32 +325,69 @@ export async function searchWorldBooks(
         searchCache.set(cacheKey, { timestamp: Date.now(), data: payload });
         return payload;
       }
+
+      // If every upstream adapter errored (e.g. offline server), fall through to client adapters
+      if (activeSources.length > 0) {
+        const emptyPayload: FederatedSearchResponse = {
+          results: [],
+          activeSources,
+          failedSources,
+          page: pageNum,
+          hasMore: false,
+          sourceCounts: {
+            archive: 0,
+            openLibrary: 0,
+            gutenberg: 0,
+            arxiv: 0,
+            oapen: 0,
+            standardEbooks: 0,
+            googleBooks: 0,
+            wikisource: 0,
+          },
+        };
+        return emptyPayload;
+      }
     }
   } catch (err) {
     if (err instanceof DOMException && err.name === 'AbortError') throw err;
   }
 
   // Fallback: modular client-side concurrent search via CORS-friendly Open Library & Gutendex adapters
-  const ctx = buildClientAdapterContext(query, category, signal);
+  const ctx = buildClientAdapterContext(query, category, signal, pageNum);
   const [gutenRes, olRes] = await Promise.allSettled([
     gutendexAdapter.search(ctx),
     openLibraryAdapter.search(ctx),
   ]);
 
+  if (gutenRes.status === 'rejected' && olRes.status === 'rejected') {
+    throw new Error(
+      'Unable to reach Open Library, Gutendex, or Internet Archive. Check your connection and retry.'
+    );
+  }
+
   const combined: WorldBookResult[] = [];
   const activeSources: string[] = [];
+  const failedSources: string[] = [];
   if (gutenRes.status === 'fulfilled') {
     combined.push(...gutenRes.value);
     activeSources.push('Gutendex');
+  } else {
+    failedSources.push('Gutendex');
   }
   if (olRes.status === 'fulfilled') {
     combined.push(...olRes.value);
     activeSources.push('Open Library');
+  } else {
+    failedSources.push('Open Library');
   }
 
+  const dedupedFallback = deduplicateAndRank(combined, query, category);
   const payload: FederatedSearchResponse = {
-    results: deduplicateAndRank(combined, query, category),
+    results: dedupedFallback,
     activeSources,
+    failedSources,
+    page: pageNum,
+    hasMore: dedupedFallback.length >= 8 && pageNum < 15,
     sourceCounts: {
       archive: 0,
       openLibrary: olRes.status === 'fulfilled' ? olRes.value.length : 0,
@@ -1713,6 +1767,9 @@ export async function downloadTranslatedWorldBookFile(
   }
 
   onProgress?.(`Building ${langLabel} PDF (${totalChapters} chapters)…`, 88);
+  await ensureUnicodePdfFontsReady(
+    `${translatedTitle} ${translatedChapters[0]?.slice(0, 3).join(' ') || ''}`
+  );
   const pdfBlob = exportSectionsToPdfBlob(
     translatedTitle,
     `${parsedBook.author} · ${langLabel} Edition`,

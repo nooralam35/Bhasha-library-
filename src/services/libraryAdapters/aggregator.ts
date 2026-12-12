@@ -59,7 +59,8 @@ export const defaultLibraryRegistry = new LibraryAdapterRegistry();
 function buildQueryContext(
   query: string,
   rawCategory: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  page = 1
 ): LibraryQueryContext {
   const category = (rawCategory || 'All Books').trim() || 'All Books';
   return {
@@ -67,6 +68,7 @@ function buildQueryContext(
     category,
     categoryTerm: getCategoryUpstreamTerm(category),
     categoryKeywords: getCategoryMatchKeywords(category),
+    page: Math.max(1, page),
     signal,
   };
 }
@@ -75,9 +77,10 @@ export async function aggregateWorldBookSearch(
   query: string,
   rawCategory = 'All Books',
   signal?: AbortSignal,
-  adapters: readonly DigitalLibraryAdapter[] = defaultLibraryRegistry.list()
+  adapters: readonly DigitalLibraryAdapter[] = defaultLibraryRegistry.list(),
+  page = 1
 ): Promise<AggregatedSearchPayload> {
-  const ctx = buildQueryContext(query, rawCategory, signal);
+  const ctx = buildQueryContext(query, rawCategory, signal, page);
 
   const settled = await Promise.allSettled(
     adapters.map((adapter) => adapter.search(ctx))

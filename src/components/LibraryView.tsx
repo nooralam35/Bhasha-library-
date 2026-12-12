@@ -174,7 +174,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
           <button
             type="button"
             onClick={() => jsonInputRef.current?.click()}
-            className="h-[38px] px-3 rounded-md border border-[#D6CEBE] bg-[#F3EFE6] hover:bg-[#EBE6DF] text-xs font-medium text-[#1C1917] flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
+            className="h-[38px] px-3 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#201D1A] hover:bg-[#EBE6DF] dark:hover:bg-[#2A2622] text-xs font-medium text-[#1C1917] dark:text-[#F5F2EB] flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
           >
             <Upload className="w-3.5 h-3.5" />
             Import JSON
@@ -233,12 +233,12 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
 
       {/* Parsing Progress Banner */}
       {importProgress && (
-        <div className="p-4 rounded-lg border border-[#D6CEBE] bg-[#F3EFE6]">
-          <div className="flex items-center justify-between text-xs font-medium text-[#1C1917] mb-2">
+        <div className="p-4 rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#201D1A]">
+          <div className="flex items-center justify-between text-xs font-medium text-[#1C1917] dark:text-[#F5F2EB] mb-2">
             <span>{importProgress.stage}</span>
             <span className="font-mono tabular-nums">{importProgress.percent}%</span>
           </div>
-          <div className="w-full h-1.5 bg-[#D6CEBE] rounded-full overflow-hidden">
+          <div className="w-full h-1.5 bg-[#D6CEBE] dark:bg-[#3A342E] rounded-full overflow-hidden">
             <div
               className="h-full bg-[#9A3412] transition-all duration-150"
               style={{ width: `${importProgress.percent}%` }}
@@ -311,7 +311,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
         <div className="py-16 text-center border border-[#D6CEBE] dark:border-[#3A342E] rounded-lg bg-[#F3EFE6]/50 dark:bg-[#201D1A]">
           <p className="font-serif text-xl text-[#1C1917] dark:text-[#F5F2EB]">Your shelf is empty</p>
           <p className="text-sm text-[#57534E] dark:text-[#B8B0A4] mt-1 max-w-md mx-auto">
-            Import a PDF, EPUB, or TXT file from your device, or explore 35 categories in World Books.
+            Import a PDF, EPUB, or TXT file from your device, or explore 40 categories in World Books.
           </p>
         </div>
       ) : (
@@ -396,14 +396,14 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                     )}
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-1.5 mt-3 pt-2 border-t border-[#EBE6DF]">
+                  <div className="flex flex-wrap items-center gap-1.5 mt-3 pt-2 border-t border-[#EBE6DF] dark:border-[#2E2924]">
                     <button
                       type="button"
                       onClick={() => (hasSavedState ? onResumeBook(book.id) : onOpenBook(book.id, 'reader'))}
-                      className={`h-[34px] px-2.5 rounded text-[#FBF9F5] text-xs font-medium flex items-center gap-1 whitespace-nowrap cursor-pointer transition-colors ${
+                      className={`h-[34px] px-2.5 rounded text-xs font-medium flex items-center gap-1 whitespace-nowrap cursor-pointer transition-colors ${
                         hasSavedState
-                          ? 'bg-[#9A3412] hover:bg-[#7C2D12]'
-                          : 'bg-[#1C1917] hover:bg-[#292524]'
+                          ? 'bg-[#9A3412] hover:bg-[#7C2D12] text-[#FBF9F5]'
+                          : 'bg-[#1C1917] dark:bg-[#F5F2EB] hover:bg-[#292524] dark:hover:bg-[#E7E1D6] text-[#FBF9F5] dark:text-[#161412]'
                       }`}
                     >
                       {hasSavedState ? (
@@ -416,7 +416,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                     <button
                       type="button"
                       onClick={() => onOpenBook(book.id, 'dual')}
-                      className="h-[34px] px-2.5 rounded border border-[#D6CEBE] bg-[#F3EFE6] hover:bg-[#EBE6DF] text-[#1C1917] text-xs font-medium flex items-center gap-1 whitespace-nowrap cursor-pointer transition-colors"
+                      className="h-[34px] px-2.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#161412] hover:bg-[#EBE6DF] dark:hover:bg-[#2A2622] text-[#1C1917] dark:text-[#F5F2EB] text-xs font-medium flex items-center gap-1 whitespace-nowrap cursor-pointer transition-colors"
                     >
                       <Columns2 className="w-3.5 h-3.5" />
                       Dual-Pane
@@ -424,7 +424,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                     <button
                       type="button"
                       onClick={() => onListenBook(book.id)}
-                      className="h-[34px] px-2.5 rounded border border-[#D6CEBE] bg-[#FBF9F5] hover:bg-[#F3EFE6] text-[#9A3412] text-xs font-medium flex items-center gap-1 whitespace-nowrap cursor-pointer transition-colors"
+                      className="h-[34px] px-2.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2622] text-[#9A3412] dark:text-[#FDBA74] text-xs font-medium flex items-center gap-1 whitespace-nowrap cursor-pointer transition-colors"
                     >
                       <Headphones className="w-3.5 h-3.5" />
                       Listen

@@ -74,11 +74,15 @@ function buildGutendexSearchUrl(ctx: LibraryQueryContext): string {
   const params = new URLSearchParams();
   const q = ctx.query.trim();
   const catTopic = ctx.categoryKeywords[0] || ctx.categoryTerm.split(/\s+/)[0] || '';
+  const pageNum = Math.max(1, ctx.page || 1);
 
   if (q) {
     params.set('search', q);
   } else if (catTopic) {
     params.set('topic', catTopic);
+  }
+  if (pageNum > 1) {
+    params.set('page', String(pageNum));
   }
 
   return `https://gutendex.com/books/?${params.toString()}`;

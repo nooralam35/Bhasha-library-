@@ -307,8 +307,9 @@ async function createServer() {
   app.get('/api/world-search', async (req, res) => {
     const query = typeof req.query.q === 'string' ? req.query.q.trim() : '';
     const rawCat = typeof req.query.category === 'string' ? req.query.category.trim() : 'All Books';
+    const page = Math.max(1, Math.min(20, Math.floor(Number(req.query.page) || 1)));
 
-    const cacheKey = `${query.toLowerCase()}::${rawCat.toLowerCase()}`;
+    const cacheKey = `${query.toLowerCase()}::${rawCat.toLowerCase()}::p${page}`;
     const cached = getCached(worldSearchCache, cacheKey);
     if (cached) {
       res.setHeader('X-BhashaBook-Search-Cache', 'HIT');
@@ -320,7 +321,13 @@ async function createServer() {
     if (!pending) {
       pending = (async () => {
         try {
-          const payload = await aggregateWorldBookSearch(query, rawCat);
+          const payload = await aggregateWorldBookSearch(
+            query,
+            rawCat,
+            undefined,
+            undefined,
+            page
+          );
           if (payload.results.length > 0) {
             setCached(worldSearchCache, cacheKey, payload);
           }

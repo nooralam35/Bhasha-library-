@@ -201,6 +201,7 @@ export interface ReaderViewProps {
     targetLang: string
   ) => void;
   onGoToLibrary: () => void;
+  onNotify?: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }
 
 export const ReaderView: React.FC<ReaderViewProps> = ({
@@ -256,6 +257,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   onSyncBookTotalPages,
   onSaveConvertedAsBook,
   onGoToLibrary,
+  onNotify,
 }) => {
   const chapter = book?.chapters[chapterIndex] || null;
   const targetMeta = useMemo(() => findWorldLanguage(targetLang), [targetLang]);
@@ -1646,26 +1648,34 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             }
             setShowTranslatedText(true);
             onChangeSubTab('translated');
-            setOcrMessage(
-              `OCR extracted ${wordCount} Urdu words & transliterated page ${pdfPage} into Devanagari.`
-            );
+            const msg = `OCR extracted ${wordCount} Urdu words & transliterated page ${pdfPage} into Devanagari.`;
+            setOcrMessage(msg);
+            onNotify?.(msg, 'success');
           } else {
-            setOcrMessage(`OCR extracted ${wordCount} words from page ${pdfPage}.`);
+            const msg = `OCR extracted ${wordCount} words from page ${pdfPage}.`;
+            setOcrMessage(msg);
+            onNotify?.(msg, 'success');
           }
         } else {
-          setOcrMessage('No readable text detected on this page.');
+          const msg = 'No readable text detected on this page.';
+          setOcrMessage(msg);
+          onNotify?.(msg, 'info');
         }
       } else {
         if (isTransliterateFlow && activeSourceParagraphs.length > 0) {
           setShowTranslatedText(true);
           onChangeSubTab('translated');
-          setOcrMessage('Switched to Devanagari transliteration view.');
+          const msg = 'Switched to Devanagari transliteration view.';
+          setOcrMessage(msg);
+          onNotify?.(msg, 'info');
         } else {
           setOcrMessage('Text layer already extracted cleanly for this chapter.');
         }
       }
     } catch {
-      setOcrMessage('OCR unavailable — try checking network or switching script.');
+      const msg = 'OCR unavailable — try checking network or switching script.';
+      setOcrMessage(msg);
+      onNotify?.(msg, 'error');
     } finally {
       setOcrRunning(false);
       window.setTimeout(() => setOcrMessage(null), 5000);
@@ -2586,6 +2596,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           pitch={voicePitch}
           volume={voiceVolume}
           onSaveAsBook={onSaveConvertedAsBook}
+          onNotify={onNotify}
         />
       ) : subTab === 'chapters' ? (
         <section className="px-4 sm:px-6 py-6 space-y-2.5 max-w-2xl mx-auto">

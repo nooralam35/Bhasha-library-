@@ -11,6 +11,7 @@ import {
   Languages,
   LayoutGrid,
   Loader2,
+  RotateCcw,
   Search,
   Sparkles,
   Star,
@@ -175,7 +176,12 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
     wikisource: 0,
   });
   const [loading, setLoading] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [upstreamPage, setUpstreamPage] = useState(1);
+  const [hasMoreUpstream, setHasMoreUpstream] = useState(false);
+  const [failedSources, setFailedSources] = useState<string[]>([]);
   const [error, setError] = useState<string | null>(null);
+  const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
   const [currentPage, setCurrentPage] = useState(1);
   const [pageSize, setPageSize] = useState(10);
   const [enrichedPageCounts, setEnrichedPageCounts] = useState<Record<string, number>>({});
@@ -221,20 +227,75 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
     abortRef.current = controller;
 
     setLoading(true);
+    setLoadingMore(false);
     setError(null);
+    setLoadMoreError(null);
+    setUpstreamPage(1);
+    setCurrentPage(1);
 
     try {
-      const response = await searchWorldBooks(searchText, category, controller.signal);
+      const response = await searchWorldBooks(searchText, category, controller.signal, 1);
       if (controller.signal.aborted) return;
       setResults(response.results);
       setSourceCounts(response.sourceCounts);
+      setFailedSources(response.failedSources || []);
+      setHasMoreUpstream(Boolean(response.hasMore));
+      setUpstreamPage(response.page || 1);
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') return;
+      setFailedSources([]);
+      setHasMoreUpstream(false);
       setError(err instanceof Error ? err.message : 'Unable to query global archives.');
     } finally {
       if (!controller.signal.aborted) {
         setLoading(false);
       }
+    }
+  };
+
+  const handleLoadMoreBooks = async () => {
+    if (loading || loadingMore || !hasMoreUpstream) return;
+    const nextPage = upstreamPage + 1;
+    const controller = new AbortController();
+    setLoadingMore(true);
+    setLoadMoreError(null);
+    try {
+      const response = await searchWorldBooks(query, activeCategory, controller.signal, nextPage);
+      let addedCount = 0;
+      setResults((prev) => {
+        const seenIds = new Set(prev.map((b) => b.id));
+        const seenTitleAuthor = new Set(
+          prev.map((b) => `${b.title.toLowerCase()}::${b.author.toLowerCase()}`)
+        );
+        const uniqueAdditions = response.results.filter((item) => {
+          const taKey = `${item.title.toLowerCase()}::${item.author.toLowerCase()}`;
+          if (seenIds.has(item.id) || seenTitleAuthor.has(taKey)) return false;
+          seenIds.add(item.id);
+          seenTitleAuthor.add(taKey);
+          return true;
+        });
+        addedCount = uniqueAdditions.length;
+        return [...prev, ...uniqueAdditions];
+      });
+      setSourceCounts((prev) => ({
+        archive: prev.archive + (response.sourceCounts.archive || 0),
+        openLibrary: prev.openLibrary + (response.sourceCounts.openLibrary || 0),
+        gutenberg: prev.gutenberg + (response.sourceCounts.gutenberg || 0),
+        arxiv: prev.arxiv + (response.sourceCounts.arxiv || 0),
+        oapen: prev.oapen + (response.sourceCounts.oapen || 0),
+        standardEbooks: prev.standardEbooks + (response.sourceCounts.standardEbooks || 0),
+        googleBooks: prev.googleBooks + (response.sourceCounts.googleBooks || 0),
+        wikisource: prev.wikisource + (response.sourceCounts.wikisource || 0),
+      }));
+      setUpstreamPage(nextPage);
+      setHasMoreUpstream(Boolean(response.hasMore) && addedCount > 0);
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+      setLoadMoreError(
+        err instanceof Error ? err.message : 'Unable to fetch the next batch of books.'
+      );
+    } finally {
+      setLoadingMore(false);
     }
   };
 
@@ -403,7 +464,7 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
 
   useEffect(() => {
     setCurrentPage(1);
-  }, [query, activeCategory, languageFilter, formatFilter, downloadableOnly, sortBy, results]);
+  }, [query, activeCategory, languageFilter, formatFilter, downloadableOnly, sortBy]);
 
   const totalPages = Math.max(1, Math.ceil(displayedResults.length / Math.max(1, pageSize)));
   const safePage = Math.max(1, Math.min(currentPage, totalPages));
@@ -1026,8 +1087,33 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
       )}
 
       {error && !loading && (
-        <div className="p-4 rounded-lg border border-[#9A3412]/40 bg-[#FEF2F2] dark:bg-[#2D1816] text-sm text-[#9A3412] dark:text-[#FCA5A5]">
-          {error}
+        <div className="p-4 rounded-lg border border-[#9A3412]/40 bg-[#FEF2F2] dark:bg-[#2D1816] text-sm text-[#9A3412] dark:text-[#FCA5A5] flex flex-wrap items-center justify-between gap-3">
+          <span>{error}</span>
+          <button
+            type="button"
+            onClick={() => runSearch(query, activeCategory)}
+            className="h-[34px] px-3 rounded-md bg-[#9A3412] hover:bg-[#7C2D12] text-[#FBF9F5] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors shrink-0"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            Retry Search
+          </button>
+        </div>
+      )}
+
+      {!loading && !error && failedSources.length > 0 && displayedResults.length > 0 && (
+        <div className="px-3.5 py-2 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6]/60 dark:bg-[#201D1A] text-xs text-[#57534E] dark:text-[#B8B0A4] flex flex-wrap items-center justify-between gap-2">
+          <span>
+            Some archives timed out ({failedSources.slice(0, 3).join(', ')}
+            {failedSources.length > 3 ? ` +${failedSources.length - 3}` : ''}). Showing available live records.
+          </span>
+          <button
+            type="button"
+            onClick={() => runSearch(query, activeCategory)}
+            className="text-xs font-medium text-[#9A3412] dark:text-[#FDBA74] hover:underline inline-flex items-center gap-1 cursor-pointer"
+          >
+            <RotateCcw className="w-3 h-3" />
+            Retry All Sources
+          </button>
         </div>
       )}
 
@@ -1039,15 +1125,25 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
           <p className="text-xs text-[#57534E] dark:text-[#B8B0A4]">
             Switch language/format/category filter back to All, try another search keyword, or paste a book URL above.
           </p>
-          {activeCategory !== 'All Books' && (
+          <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+            {activeCategory !== 'All Books' && (
+              <button
+                type="button"
+                onClick={() => setActiveCategory('All Books')}
+                className="h-[34px] px-3.5 rounded-md bg-[#B45309] hover:bg-[#9A3412] text-[#FBF9F5] text-xs font-medium cursor-pointer transition-colors"
+              >
+                Search across All Categories
+              </button>
+            )}
             <button
               type="button"
-              onClick={() => setActiveCategory('All Books')}
-              className="mt-1 h-[34px] px-3.5 rounded-md bg-[#B45309] hover:bg-[#9A3412] text-[#FBF9F5] text-xs font-medium cursor-pointer transition-colors"
+              onClick={() => runSearch(query, activeCategory)}
+              className="h-[34px] px-3.5 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] hover:bg-[#EBE6DF] dark:hover:bg-[#2A2622] text-[#1C1917] dark:text-[#F5F2EB] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors"
             >
-              Search across All Categories
+              <RotateCcw className="w-3.5 h-3.5" />
+              Retry Live Search
             </button>
-          )}
+          </div>
         </div>
       )}
 
@@ -1324,6 +1420,29 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
             }}
             itemLabel="books"
           />
+
+          {(hasMoreUpstream || loadMoreError) && (
+            <div className="flex flex-col items-center gap-2 pt-1">
+              {loadMoreError && (
+                <p className="text-xs text-[#9A3412] dark:text-[#FCA5A5]">{loadMoreError}</p>
+              )}
+              <button
+                type="button"
+                disabled={loadingMore}
+                onClick={handleLoadMoreBooks}
+                className="h-[38px] px-4 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2622] disabled:opacity-50 text-xs font-medium text-[#1C1917] dark:text-[#F5F2EB] inline-flex items-center gap-2 cursor-pointer transition-colors"
+              >
+                {loadingMore ? (
+                  <>
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    Fetching more live books…
+                  </>
+                ) : (
+                  <>Load More Books from Live Archives (Batch {upstreamPage + 1})</>
+                )}
+              </button>
+            </div>
+          )}
         </div>
       )}
     </section>

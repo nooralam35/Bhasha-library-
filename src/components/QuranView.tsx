@@ -77,6 +77,7 @@ export const QuranView: React.FC<QuranViewProps> = ({
   const [translating, setTranslating] = useState(false);
   const [transProgress, setTransProgress] = useState(0);
   const [error, setError] = useState<string | null>(null);
+  const [retryNonce, setRetryNonce] = useState(0);
   const abortRef = useRef<AbortController | null>(null);
 
   const targetMeta = useMemo(() => findWorldLanguage(targetLang), [targetLang]);
@@ -96,7 +97,7 @@ export const QuranView: React.FC<QuranViewProps> = ({
     return () => {
       active = false;
     };
-  }, []);
+  }, [retryNonce]);
 
   useEffect(() => {
     let active = true;
@@ -135,7 +136,7 @@ export const QuranView: React.FC<QuranViewProps> = ({
     return () => {
       active = false;
     };
-  }, [selectedSurah]);
+  }, [selectedSurah, retryNonce]);
 
   useEffect(() => {
     abortRef.current?.abort();
@@ -193,30 +194,30 @@ export const QuranView: React.FC<QuranViewProps> = ({
 
   return (
     <section className="px-4 sm:px-6 py-6 space-y-5">
-      <div className="pb-4 border-b border-[#D6CEBE] flex flex-col sm:flex-row sm:items-end justify-between gap-4">
+      <div className="pb-4 border-b border-[#D6CEBE] dark:border-[#3A342E] flex flex-col sm:flex-row sm:items-end justify-between gap-4">
         <div>
-          <p className="text-xs uppercase tracking-widest text-[#57534E]">
+          <p className="text-xs uppercase tracking-widest text-[#57534E] dark:text-[#B8B0A4]">
             Al-Quran Multi-Language Study
           </p>
-          <h1 className="font-serif text-2xl sm:text-3xl font-semibold text-[#1C1917] mt-1">
+          <h1 className="font-serif text-2xl sm:text-3xl font-semibold text-[#1C1917] dark:text-[#F5F2EB] mt-1">
             {currentSurahMeta?.englishName} · {currentSurahMeta?.name}
           </h1>
-          <p className="text-xs text-[#57534E] mt-1">
+          <p className="text-xs text-[#57534E] dark:text-[#B8B0A4] mt-1">
             {currentSurahMeta?.englishNameTranslation} · {currentSurahMeta?.numberOfAyahs} Ayahs · {currentSurahMeta?.revelationType} · Direct Arabic → {targetMeta.label}
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
           {onChangeMode && (
-            <div className="flex items-center rounded-md border border-[#D6CEBE] bg-[#F3EFE6] p-0.5 shrink-0">
+            <div className="flex items-center rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#201D1A] p-0.5 shrink-0">
               <button
                 type="button"
                 onClick={() => onChangeMode('free')}
                 title="Respectful standard translation using appropriate Islamic terminology"
                 className={`h-[30px] px-2.5 rounded text-xs font-medium whitespace-nowrap cursor-pointer transition-colors ${
                   translationMode !== 'literal'
-                    ? 'bg-[#1C1917] text-[#FBF9F5]'
-                    : 'text-[#57534E] hover:text-[#1C1917]'
+                    ? 'bg-[#1C1917] dark:bg-[#F5F2EB] text-[#FBF9F5] dark:text-[#161412]'
+                    : 'text-[#57534E] dark:text-[#B8B0A4] hover:text-[#1C1917] dark:hover:text-[#F5F2EB]'
                 }`}
               >
                 Standard Respectful
@@ -227,8 +228,8 @@ export const QuranView: React.FC<QuranViewProps> = ({
                 title="Strict word-for-word literal translation in Devanagari without interpretation"
                 className={`h-[30px] px-2.5 rounded text-xs font-medium whitespace-nowrap cursor-pointer transition-colors ${
                   translationMode === 'literal'
-                    ? 'bg-[#1C1917] text-[#FBF9F5]'
-                    : 'text-[#57534E] hover:text-[#1C1917]'
+                    ? 'bg-[#1C1917] dark:bg-[#F5F2EB] text-[#FBF9F5] dark:text-[#161412]'
+                    : 'text-[#57534E] dark:text-[#B8B0A4] hover:text-[#1C1917] dark:hover:text-[#F5F2EB]'
                 }`}
               >
                 Word-for-Word
@@ -240,7 +241,7 @@ export const QuranView: React.FC<QuranViewProps> = ({
             aria-label="Select Surah"
             value={selectedSurah}
             onChange={(e) => setSelectedSurah(Number(e.target.value))}
-            className="h-[38px] max-w-[220px] px-3 rounded-md border border-[#D6CEBE] bg-[#FBF9F5] text-xs font-medium text-[#1C1917] cursor-pointer"
+            className="h-[38px] max-w-[220px] px-3 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] text-xs font-medium text-[#1C1917] dark:text-[#F5F2EB] cursor-pointer"
           >
             {surahs.map((s) => (
               <option key={s.number} value={s.number}>
@@ -260,7 +261,7 @@ export const QuranView: React.FC<QuranViewProps> = ({
                 `${currentSurahMeta?.englishName} (Arabic)`
               );
             }}
-            className="h-[38px] px-3 rounded-md border border-[#D6CEBE] bg-[#F3EFE6] hover:bg-[#EBE6DF] text-xs font-medium text-[#1C1917] flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+            className="h-[38px] px-3 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#201D1A] hover:bg-[#EBE6DF] dark:hover:bg-[#2A2622] disabled:opacity-50 text-xs font-medium text-[#1C1917] dark:text-[#F5F2EB] flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
           >
             <Headphones className="w-3.5 h-3.5" />
             Listen Arabic
@@ -277,7 +278,7 @@ export const QuranView: React.FC<QuranViewProps> = ({
                 `${currentSurahMeta?.englishName} (${targetMeta.shortLabel})`
               );
             }}
-            className="h-[38px] px-3 rounded-md bg-[#9A3412] hover:bg-[#7C2D12] text-[#FBF9F5] text-xs font-medium flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+            className="h-[38px] px-3 rounded-md bg-[#9A3412] hover:bg-[#7C2D12] disabled:opacity-50 text-[#FBF9F5] text-xs font-medium flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
           >
             <Volume2 className="w-3.5 h-3.5" />
             Listen {targetMeta.shortLabel}
@@ -286,9 +287,9 @@ export const QuranView: React.FC<QuranViewProps> = ({
       </div>
 
       {translating && (
-        <div className="flex items-center gap-3 text-xs text-[#57534E]">
-          <Loader2 className="w-3.5 h-3.5 animate-spin text-[#9A3412]" />
-          <div className="flex-1 h-1.5 bg-[#EBE6DF] rounded-full overflow-hidden">
+        <div className="flex items-center gap-3 text-xs text-[#57534E] dark:text-[#B8B0A4]">
+          <Loader2 className="w-3.5 h-3.5 animate-spin text-[#9A3412] dark:text-[#EA580C]" />
+          <div className="flex-1 h-1.5 bg-[#EBE6DF] dark:bg-[#2E2924] rounded-full overflow-hidden">
             <div className="h-full bg-[#9A3412]" style={{ width: `${transProgress}%` }} />
           </div>
           <span className="font-mono tabular-nums">{transProgress}%</span>
@@ -296,17 +297,17 @@ export const QuranView: React.FC<QuranViewProps> = ({
       )}
 
       {loadingSurah ? (
-        <div className="py-16 flex flex-col items-center gap-2 text-[#57534E]">
-          <Loader2 className="w-6 h-6 animate-spin text-[#9A3412]" />
+        <div className="py-16 flex flex-col items-center gap-2 text-[#57534E] dark:text-[#B8B0A4]">
+          <Loader2 className="w-6 h-6 animate-spin text-[#9A3412] dark:text-[#EA580C]" />
           <span className="text-sm">Loading Surah {selectedSurah}…</span>
         </div>
       ) : error ? (
-        <div className="p-4 rounded-lg border border-[#D6CEBE] bg-[#F3EFE6] flex items-center justify-between gap-3">
-          <span className="text-xs text-[#9A3412]">{error}</span>
+        <div className="p-4 rounded-lg border border-[#9A3412]/40 bg-[#F3EFE6] dark:bg-[#2D1816] flex items-center justify-between gap-3">
+          <span className="text-xs text-[#9A3412] dark:text-[#FCA5A5]">{error}</span>
           <button
             type="button"
-            onClick={() => setSelectedSurah((s) => s)}
-            className="h-[34px] px-3 rounded border border-[#D6CEBE] bg-[#FBF9F5] text-xs font-medium flex items-center gap-1 cursor-pointer"
+            onClick={() => setRetryNonce((n) => n + 1)}
+            className="h-[34px] px-3 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] text-[#1C1917] dark:text-[#F5F2EB] text-xs font-medium flex items-center gap-1 cursor-pointer shrink-0"
           >
             <RefreshCw className="w-3.5 h-3.5" />
             Retry
@@ -319,10 +320,10 @@ export const QuranView: React.FC<QuranViewProps> = ({
             return (
               <article
                 key={ayah.numberInSurah}
-                className="p-4 sm:p-5 rounded-lg border border-[#D6CEBE] bg-[#FBF9F5] space-y-3"
+                className="p-4 sm:p-5 rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] space-y-3"
               >
-                <div className="flex items-center justify-between gap-2 text-xs text-[#57534E]">
-                  <span className="font-mono tabular-nums font-medium text-[#9A3412]">
+                <div className="flex items-center justify-between gap-2 text-xs text-[#57534E] dark:text-[#B8B0A4]">
+                  <span className="font-mono tabular-nums font-medium text-[#9A3412] dark:text-[#FDBA74]">
                     {selectedSurah}:{ayah.numberInSurah}
                   </span>
                   <div className="flex items-center gap-1.5">
@@ -332,7 +333,7 @@ export const QuranView: React.FC<QuranViewProps> = ({
                         unlockAudioPlayback();
                         speakPhraseOnce(ayah.arabic, 'ar');
                       }}
-                      className="px-2 py-1 rounded border border-[#D6CEBE] bg-[#F3EFE6] hover:bg-[#EBE6DF] text-[11px] text-[#1C1917] flex items-center gap-1 cursor-pointer"
+                      className="px-2 py-1 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#161412] hover:bg-[#EBE6DF] dark:hover:bg-[#2A2622] text-[11px] text-[#1C1917] dark:text-[#F5F2EB] flex items-center gap-1 cursor-pointer transition-colors"
                     >
                       <Volume2 className="w-3 h-3" />
                       AR
@@ -344,7 +345,7 @@ export const QuranView: React.FC<QuranViewProps> = ({
                           unlockAudioPlayback();
                           speakPhraseOnce(trans, targetLang);
                         }}
-                        className="px-2 py-1 rounded border border-[#D6CEBE] bg-[#F3EFE6] hover:bg-[#EBE6DF] text-[11px] text-[#1C1917] flex items-center gap-1 cursor-pointer"
+                        className="px-2 py-1 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#161412] hover:bg-[#EBE6DF] dark:hover:bg-[#2A2622] text-[11px] text-[#1C1917] dark:text-[#F5F2EB] flex items-center gap-1 cursor-pointer transition-colors"
                       >
                         <Volume2 className="w-3 h-3" />
                         {targetMeta.shortLabel}
@@ -361,7 +362,7 @@ export const QuranView: React.FC<QuranViewProps> = ({
                       onWordLookup(sel, ayah.arabic, e.clientX, e.clientY, 'ar');
                     }
                   }}
-                  className="font-serif text-xl sm:text-2xl leading-[2.1] text-[#1C1917] text-right"
+                  className="font-serif text-xl sm:text-2xl leading-[2.1] text-[#1C1917] dark:text-[#F5F2EB] text-right"
                 >
                   {ayah.arabic}
                 </p>
@@ -380,7 +381,7 @@ export const QuranView: React.FC<QuranViewProps> = ({
                       );
                     }
                   }}
-                  className="font-serif text-[15px] leading-relaxed text-[#44403C] pt-2 border-t border-[#EBE6DF]"
+                  className="font-serif text-[15px] leading-relaxed text-[#44403C] dark:text-[#D6CEBE] pt-2 border-t border-[#EBE6DF] dark:border-[#2E2924]"
                 >
                   {trans ||
                     (targetLang === 'en'

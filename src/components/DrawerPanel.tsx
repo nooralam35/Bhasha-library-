@@ -53,15 +53,15 @@ export const DrawerPanel: React.FC<DrawerPanelProps> = ({
       {/* Slide-over Drawer */}
       <aside
         aria-label="Chapters, Bookmarks, and Vocabulary"
-        className="relative z-10 w-[330px] max-w-[88vw] h-full bg-[#FBF9F5] border-r border-[#D6CEBE] flex flex-col shadow-2xl"
+        className="relative z-10 w-[330px] max-w-[88vw] h-full bg-[#FBF9F5] dark:bg-[#1B1815] border-r border-[#D6CEBE] dark:border-[#3A342E] flex flex-col shadow-2xl"
       >
-        <div className="h-[52px] px-4 border-b border-[#D6CEBE] flex items-center justify-between shrink-0">
+        <div className="h-[52px] px-4 border-b border-[#D6CEBE] dark:border-[#3A342E] flex items-center justify-between shrink-0">
           <div className="min-w-0">
-            <span className="font-serif text-base font-semibold text-[#1C1917] truncate block">
+            <span className="font-serif text-base font-semibold text-[#1C1917] dark:text-[#F5F2EB] truncate block">
               {book ? book.title : 'BhashaBook Study'}
             </span>
             {book && (
-              <span className="text-[11px] font-mono text-[#57534E] tabular-nums block">
+              <span className="text-[11px] font-mono text-[#57534E] dark:text-[#B8B0A4] tabular-nums block">
                 {book.totalPages || book.chapters.length} pages · {book.chapters.length} chapters
               </span>
             )}
@@ -70,14 +70,14 @@ export const DrawerPanel: React.FC<DrawerPanelProps> = ({
             type="button"
             onClick={onClose}
             aria-label="Close drawer"
-            className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-md text-[#57534E] hover:bg-[#EBE6DF] cursor-pointer"
+            className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-md text-[#57534E] dark:text-[#B8B0A4] hover:bg-[#EBE6DF] dark:hover:bg-[#2A2622] cursor-pointer"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
         {/* Drawer Sub-tabs */}
-        <div className="p-2 border-b border-[#D6CEBE] bg-[#F3EFE6] grid grid-cols-3 gap-1 shrink-0">
+        <div className="p-2 border-b border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#201D1A] grid grid-cols-3 gap-1 shrink-0">
           {(
             [
               { id: 'chapters', label: 'Chapters', count: book?.chapters.length || 0 },
@@ -91,8 +91,8 @@ export const DrawerPanel: React.FC<DrawerPanelProps> = ({
               onClick={() => setTab(item.id)}
               className={`h-[34px] px-2 rounded text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
                 tab === item.id
-                  ? 'bg-[#FBF9F5] text-[#1C1917] shadow-xs'
-                  : 'text-[#57534E] hover:text-[#1C1917]'
+                  ? 'bg-[#FBF9F5] dark:bg-[#161412] text-[#1C1917] dark:text-[#F5F2EB] shadow-xs'
+                  : 'text-[#57534E] dark:text-[#B8B0A4] hover:text-[#1C1917] dark:hover:text-[#F5F2EB]'
               }`}
             >
               {item.label} ({item.count})
@@ -105,7 +105,7 @@ export const DrawerPanel: React.FC<DrawerPanelProps> = ({
           {tab === 'chapters' && (
             <>
               {!book ? (
-                <p className="text-xs text-[#57534E] p-3">
+                <p className="text-xs text-[#57534E] dark:text-[#B8B0A4] p-3">
                   Open a book from Library or World Books to view chapters.
                 </p>
               ) : (
@@ -116,8 +116,8 @@ export const DrawerPanel: React.FC<DrawerPanelProps> = ({
                       key={ch.index}
                       className={`p-2.5 rounded-md border flex items-center justify-between gap-2 ${
                         active
-                          ? 'border-[#9A3412] bg-[#F3EFE6]'
-                          : 'border-[#E5DEC9] bg-[#FBF9F5]'
+                          ? 'border-[#9A3412] bg-[#F3EFE6] dark:bg-[#2B221C]'
+                          : 'border-[#E5DEC9] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A]'
                       }`}
                     >
                       <button
@@ -128,10 +128,10 @@ export const DrawerPanel: React.FC<DrawerPanelProps> = ({
                         }}
                         className="min-w-0 flex-1 text-left cursor-pointer"
                       >
-                        <div className="text-xs font-medium text-[#1C1917] line-clamp-2">
+                        <div className="text-xs font-medium text-[#1C1917] dark:text-[#F5F2EB] line-clamp-2">
                           {ch.title}
                         </div>
-                        <div className="text-[11px] text-[#57534E] font-mono tabular-nums mt-0.5">
+                        <div className="text-[11px] text-[#57534E] dark:text-[#B8B0A4] font-mono tabular-nums mt-0.5">
                           Ch {ch.index + 1} · {ch.wordCount.toLocaleString()} words
                           {ch.startPage
                             ? ch.endPage && ch.endPage > ch.startPage
@@ -164,24 +164,24 @@ export const DrawerPanel: React.FC<DrawerPanelProps> = ({
           {tab === 'bookmarks' && (
             <>
               {bookBookmarks.length === 0 ? (
-                <p className="text-xs text-[#57534E] p-3">
+                <p className="text-xs text-[#57534E] dark:text-[#B8B0A4] p-3">
                   No bookmarks yet. Tap “Bookmark Sentence” while reading to pin a passage.
                 </p>
               ) : (
                 bookBookmarks.map((bm) => (
                   <div
                     key={bm.id}
-                    className="p-3 rounded-md border border-[#E5DEC9] bg-[#FBF9F5] space-y-1.5"
+                    className="p-3 rounded-md border border-[#E5DEC9] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] space-y-1.5"
                   >
                     <div className="flex items-center justify-between gap-2">
-                      <span className="text-[11px] font-medium text-[#9A3412] truncate">
+                      <span className="text-[11px] font-medium text-[#9A3412] dark:text-[#FDBA74] truncate">
                         {bm.chapterTitle}
                       </span>
                       <button
                         type="button"
                         onClick={() => onDeleteBookmark(bm.id)}
                         aria-label="Remove bookmark"
-                        className="p-1 rounded text-[#78716C] hover:text-[#9A3412] cursor-pointer"
+                        className="p-1 rounded text-[#78716C] dark:text-[#A8A095] hover:text-[#9A3412] dark:hover:text-[#FDBA74] cursor-pointer"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
                       </button>
@@ -194,10 +194,10 @@ export const DrawerPanel: React.FC<DrawerPanelProps> = ({
                       }}
                       className="text-left w-full cursor-pointer"
                     >
-                      <p className="font-serif text-xs text-[#1C1917] line-clamp-3 leading-relaxed">
+                      <p className="font-serif text-xs text-[#1C1917] dark:text-[#F5F2EB] line-clamp-3 leading-relaxed">
                         “{bm.excerpt}”
                       </p>
-                      <span className="text-[10px] font-mono text-[#57534E] mt-1 inline-block">
+                      <span className="text-[10px] font-mono text-[#57534E] dark:text-[#B8B0A4] mt-1 inline-block">
                         Sentence #{bm.sentenceIndex + 1} · Jump to passage
                       </span>
                     </button>
@@ -210,7 +210,7 @@ export const DrawerPanel: React.FC<DrawerPanelProps> = ({
           {tab === 'vocabulary' && (
             <>
               {vocabulary.length === 0 ? (
-                <p className="text-xs text-[#57534E] p-3">
+                <p className="text-xs text-[#57534E] dark:text-[#B8B0A4] p-3">
                   No vocabulary flashcards yet. Double-click any word in the Reader to translate and save it.
                 </p>
               ) : (
@@ -219,16 +219,16 @@ export const DrawerPanel: React.FC<DrawerPanelProps> = ({
                     key={item.id}
                     className={`p-3 rounded-md border space-y-2 ${
                       item.mastered
-                        ? 'border-[#D6CEBE] bg-[#F3EFE6]/70 opacity-85'
-                        : 'border-[#E5DEC9] bg-[#FBF9F5]'
+                        ? 'border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6]/70 dark:bg-[#161412]/70 opacity-85'
+                        : 'border-[#E5DEC9] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A]'
                     }`}
                   >
                     <div className="flex items-start justify-between gap-2">
                       <div className="min-w-0">
-                        <div className="font-serif text-sm font-semibold text-[#1C1917] break-words">
+                        <div className="font-serif text-sm font-semibold text-[#1C1917] dark:text-[#F5F2EB] break-words">
                           {item.word}
                         </div>
-                        <div className="font-serif text-sm text-[#9A3412] break-words">
+                        <div className="font-serif text-sm text-[#9A3412] dark:text-[#FDBA74] break-words">
                           {item.translation}
                         </div>
                       </div>
@@ -240,7 +240,7 @@ export const DrawerPanel: React.FC<DrawerPanelProps> = ({
                             speakPhraseOnce(item.word, item.sourceLang);
                           }}
                           aria-label={`Pronounce ${item.word}`}
-                          className="p-1.5 rounded text-[#57534E] hover:bg-[#EBE6DF] cursor-pointer"
+                          className="p-1.5 rounded text-[#57534E] dark:text-[#B8B0A4] hover:bg-[#EBE6DF] dark:hover:bg-[#2A2622] cursor-pointer"
                         >
                           <Volume2 className="w-3.5 h-3.5" />
                         </button>
@@ -248,7 +248,7 @@ export const DrawerPanel: React.FC<DrawerPanelProps> = ({
                           type="button"
                           onClick={() => onDeleteVocab(item.id)}
                           aria-label={`Delete ${item.word}`}
-                          className="p-1.5 rounded text-[#78716C] hover:text-[#9A3412] cursor-pointer"
+                          className="p-1.5 rounded text-[#78716C] dark:text-[#A8A095] hover:text-[#9A3412] dark:hover:text-[#FDBA74] cursor-pointer"
                         >
                           <Trash2 className="w-3.5 h-3.5" />
                         </button>
@@ -256,28 +256,28 @@ export const DrawerPanel: React.FC<DrawerPanelProps> = ({
                     </div>
 
                     {item.contextSentence && (
-                      <p className="text-[11px] text-[#57534E] line-clamp-2">
+                      <p className="text-[11px] text-[#57534E] dark:text-[#B8B0A4] line-clamp-2">
                         “{item.contextSentence}”
                       </p>
                     )}
 
-                    <div className="flex items-center justify-between pt-1 border-t border-[#EBE6DF]">
-                      <span className="text-[10px] text-[#78716C] truncate max-w-[160px]">
+                    <div className="flex items-center justify-between pt-1 border-t border-[#EBE6DF] dark:border-[#2E2924]">
+                      <span className="text-[10px] text-[#78716C] dark:text-[#A8A095] truncate max-w-[160px]">
                         {item.bookTitle}
                       </span>
                       <button
                         type="button"
                         onClick={() => onToggleVocabMastered(item.id)}
-                        className="text-[11px] font-medium flex items-center gap-1 text-[#1C1917] hover:text-[#9A3412] cursor-pointer"
+                        className="text-[11px] font-medium flex items-center gap-1 text-[#1C1917] dark:text-[#F5F2EB] hover:text-[#9A3412] dark:hover:text-[#FDBA74] cursor-pointer"
                       >
                         {item.mastered ? (
                           <>
-                            <CheckCircle2 className="w-3.5 h-3.5 text-[#14532D]" />
+                            <CheckCircle2 className="w-3.5 h-3.5 text-[#14532D] dark:text-[#4ADE80]" />
                             Mastered
                           </>
                         ) : (
                           <>
-                            <Circle className="w-3.5 h-3.5 text-[#78716C]" />
+                            <Circle className="w-3.5 h-3.5 text-[#78716C] dark:text-[#A8A095]" />
                             Mark Mastered
                           </>
                         )}

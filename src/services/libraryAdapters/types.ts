@@ -15,6 +15,7 @@ export interface LibraryQueryContext {
   category: string;
   categoryTerm: string;
   categoryKeywords: string[];
+  page?: number;
   signal?: AbortSignal;
 }
 

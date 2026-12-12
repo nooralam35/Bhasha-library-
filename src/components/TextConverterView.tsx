@@ -20,7 +20,7 @@ import { downloadChapterAudioMp3 } from '../services/audioDownloader';
 import { speakPhraseOnce, stopPhraseAudio, unlockAudioPlayback } from '../services/audiobookEngine';
 import { resolveVoiceProfileBinding, useAppCustomization } from '../services/customizationStore';
 import { loadSessionPrefs, saveSessionPrefs } from '../services/sessionStateStore';
-import { exportSectionsToPdfBlob } from '../services/pdfExporter';
+import { exportSectionsToPdfBlob, ensureUnicodePdfFontsReady } from '../services/pdfExporter';
 import { detectArabicOrUrduLang, hasArabicOrUrduScript } from '../services/transliterator';
 import {
   analyzeAndRewriteLiteraryStyle,
@@ -58,6 +58,7 @@ interface TextConverterViewProps {
     sourceLang: string,
     targetLang: string
   ) => void;
+  onNotify?: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }
 
 export const TextConverterView: React.FC<TextConverterViewProps> = ({
@@ -76,6 +77,7 @@ export const TextConverterView: React.FC<TextConverterViewProps> = ({
   pitch,
   volume,
   onSaveAsBook,
+  onNotify,
 }) => {
   const [sourceLang, setSourceLang] = useState<string>(() => loadSessionPrefs().converterSourceLang);
   const [inputText, setInputText] = useState<string>('');
@@ -285,12 +287,14 @@ export const TextConverterView: React.FC<TextConverterViewProps> = ({
     if (!outputText) return;
     await navigator.clipboard.writeText(outputText).catch(() => {});
     setCopied(true);
+    onNotify?.('Converted text copied to clipboard.', 'success');
     window.setTimeout(() => setCopied(false), 1800);
   };
 
-  const handleDownloadPdf = () => {
+  const handleDownloadPdf = async () => {
     const content = outputText || inputText;
     if (!content.trim()) return;
+    await ensureUnicodePdfFontsReady(content);
     const blob = exportSectionsToPdfBlob(
       `Manual Translation (${outputMeta.label})`,
       `Converted via BhashaBook · Mode: ${translationMode}${
@@ -312,6 +316,7 @@ export const TextConverterView: React.FC<TextConverterViewProps> = ({
     a.click();
     document.body.removeChild(a);
     URL.revokeObjectURL(url);
+    onNotify?.(`PDF downloaded (${outputMeta.label}).`, 'success');
   };
 
   const handleSpeakText = async (text: string, lang: string) => {
@@ -366,8 +371,11 @@ export const TextConverterView: React.FC<TextConverterViewProps> = ({
           autoTone,
         }
       );
+      onNotify?.('Audio file downloaded.', 'success');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to export MP3 audio.');
+      const msg = err instanceof Error ? err.message : 'Unable to export MP3 audio.';
+      setError(msg);
+      onNotify?.(msg, 'error');
     } finally {
       setDownloadingMp3(false);
     }

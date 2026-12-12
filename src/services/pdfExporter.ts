@@ -140,6 +140,53 @@ export interface PdfExportSection {
   rtl?: boolean;
 }
 
+export function hasRtlScript(text: string): boolean {
+  return /[\u0590-\u05FF\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]/.test(
+    text
+  );
+}
+
+export function hasDevanagariScript(text: string): boolean {
+  return /[\u0900-\u097F]/.test(text);
+}
+
+export function buildUnicodeCanvasFont(
+  weight: string | number,
+  sizePx: number,
+  sampleText: string,
+  italic = false
+): string {
+  const prefix = `${italic ? 'italic ' : ''}${weight} ${sizePx}px`;
+  if (hasDevanagariScript(sampleText)) {
+    return `${prefix} "Noto Sans Devanagari", "Noto Serif Devanagari", "Kohinoor Devanagari", "Mangal", "Noto Sans", system-ui, sans-serif`;
+  }
+  if (hasRtlScript(sampleText)) {
+    return `${prefix} "Noto Naskh Arabic", "Noto Sans Arabic", "Geeza Pro", "Tahoma", system-ui, sans-serif`;
+  }
+  return `${prefix} "Source Serif 4", "Noto Serif", "Noto Sans Devanagari", "Noto Naskh Arabic", "Noto Sans", Georgia, serif`;
+}
+
+export async function ensureUnicodePdfFontsReady(sampleText = ''): Promise<void> {
+  if (typeof document === 'undefined' || !('fonts' in document)) return;
+  try {
+    const loaders: Array<Promise<unknown>> = [document.fonts.ready];
+    if (hasDevanagariScript(sampleText)) {
+      loaders.push(document.fonts.load('400 18px "Noto Sans Devanagari"'));
+      loaders.push(document.fonts.load('700 24px "Noto Sans Devanagari"'));
+    }
+    if (hasRtlScript(sampleText)) {
+      loaders.push(document.fonts.load('400 18px "Noto Naskh Arabic"'));
+      loaders.push(document.fonts.load('700 24px "Noto Naskh Arabic"'));
+    }
+    await Promise.race([
+      Promise.allSettled(loaders),
+      new Promise((resolve) => setTimeout(resolve, 1800)),
+    ]);
+  } catch {
+    // Continue with system fallback fonts if font loading fails offline
+  }
+}
+
 export function exportSectionsToPdfBlob(
   title: string,
   subtitle: string,
@@ -193,17 +240,26 @@ export function exportSectionsToPdfBlob(
     }
   };
 
+  const titleRtl = hasRtlScript(title);
+  ctx.direction = titleRtl ? 'rtl' : 'ltr';
+  ctx.textAlign = titleRtl ? 'right' : 'left';
   ctx.fillStyle = '#1C1917';
-  ctx.font = '700 42px Georgia, serif';
+  ctx.font = buildUnicodeCanvasFont(700, 42, title);
   const titleLines = wrapCanvasLines(ctx, title, CONTENT_W);
   for (const line of titleLines) {
     ensureSpace(54);
-    ctx.fillText(line, MARGIN_X, y);
+    ctx.direction = titleRtl ? 'rtl' : 'ltr';
+    ctx.textAlign = titleRtl ? 'right' : 'left';
+    ctx.fillStyle = '#1C1917';
+    ctx.font = buildUnicodeCanvasFont(700, 42, title);
+    ctx.fillText(line, titleRtl ? PAGE_W - MARGIN_X : MARGIN_X, y);
     y += 52;
   }
 
+  ctx.direction = 'ltr';
+  ctx.textAlign = 'left';
   ctx.fillStyle = '#57534E';
-  ctx.font = '400 24px system-ui, sans-serif';
+  ctx.font = buildUnicodeCanvasFont(400, 24, subtitle);
   ctx.fillText(subtitle, MARGIN_X, y + 6);
   y += 38;
 
@@ -217,27 +273,33 @@ export function exportSectionsToPdfBlob(
 
   sections.forEach((sec, sIdx) => {
     ensureSpace(90);
-    ctx.direction = sec.rtl ? 'rtl' : 'ltr';
-    ctx.textAlign = sec.rtl ? 'right' : 'left';
-    const xPos = sec.rtl ? PAGE_W - MARGIN_X : MARGIN_X;
-
-    ctx.fillStyle = '#9A3412';
-    ctx.font = '600 30px Georgia, serif';
+    const secHeadRtl = Boolean(sec.rtl || hasRtlScript(sec.heading));
+    const headFont = buildUnicodeCanvasFont(600, 30, sec.heading);
+    ctx.font = headFont;
     const headLines = wrapCanvasLines(ctx, sec.heading, CONTENT_W);
     for (const hLine of headLines) {
       ensureSpace(44);
-      ctx.fillText(hLine, xPos, y);
+      ctx.direction = secHeadRtl ? 'rtl' : 'ltr';
+      ctx.textAlign = secHeadRtl ? 'right' : 'left';
+      ctx.fillStyle = '#9A3412';
+      ctx.font = headFont;
+      ctx.fillText(hLine, secHeadRtl ? PAGE_W - MARGIN_X : MARGIN_X, y);
       y += 40;
     }
     y += 14;
 
-    ctx.fillStyle = '#1C1917';
-    ctx.font = '400 24px Georgia, serif';
     for (const para of sec.paragraphs) {
+      const paraRtl = Boolean(sec.rtl || hasRtlScript(para));
+      const paraFont = buildUnicodeCanvasFont(400, 24, para);
+      ctx.font = paraFont;
       const pLines = wrapCanvasLines(ctx, para, CONTENT_W);
       for (const pLine of pLines) {
         ensureSpace(38);
-        ctx.fillText(pLine, xPos, y);
+        ctx.direction = paraRtl ? 'rtl' : 'ltr';
+        ctx.textAlign = paraRtl ? 'right' : 'left';
+        ctx.fillStyle = '#1C1917';
+        ctx.font = paraFont;
+        ctx.fillText(pLine, paraRtl ? PAGE_W - MARGIN_X : MARGIN_X, y);
         y += 36;
       }
       y += 18;
@@ -350,6 +412,13 @@ export async function exportLayoutPreservedPdfBlob(
   const endPage = Math.min(pdfDoc.numPages, pageRange?.end ?? pdfDoc.numPages);
   const totalPages = Math.max(1, endPage - startPage + 1);
   const isRtl = Boolean(findWorldLanguage(targetLang)?.rtl);
+  const sampleHint =
+    targetLang === 'hi' || targetLang === 'mr' || targetLang === 'ne' || targetLang === 'sa'
+      ? '\u0905'
+      : isRtl
+      ? '\u0627'
+      : '';
+  await ensureUnicodePdfFontsReady(sampleHint);
 
   const pagesOut: Array<{ bytes: Uint8Array; width: number; height: number }> = [];
 
@@ -406,17 +475,18 @@ export async function exportLayoutPreservedPdfBlob(
           const maxAllowedHeight = Math.max(b.height * 1.25, b.fontSize * 1.4);
 
           while (fontSize >= 7) {
-            ctx.font = `400 ${fontSize.toFixed(1)}px Georgia, "Noto Sans", system-ui, sans-serif`;
+            ctx.font = buildUnicodeCanvasFont(400, Number(fontSize.toFixed(1)), tText);
             wrapped = wrapCanvasLines(ctx, tText, maxBoxWidth);
             const neededH = wrapped.length * fontSize * 1.18;
             if (neededH <= maxAllowedHeight || fontSize <= 7.5) break;
             fontSize -= 0.75;
           }
 
+          const blockRtl = isRtl || hasRtlScript(tText);
           ctx.fillStyle = isDarkBg ? '#FBF9F5' : '#1C1917';
-          ctx.direction = isRtl ? 'rtl' : 'ltr';
-          ctx.textAlign = isRtl ? 'right' : 'left';
-          const drawX = isRtl ? b.x + maxBoxWidth : b.x;
+          ctx.direction = blockRtl ? 'rtl' : 'ltr';
+          ctx.textAlign = blockRtl ? 'right' : 'left';
+          const drawX = blockRtl ? b.x + maxBoxWidth : b.x;
           let drawY = b.y + fontSize * 0.92;
           const lineStep = fontSize * 1.16;
 
@@ -527,9 +597,13 @@ function createUnicodeBookPdfWithMapping(
     ctx.lineWidth = 1.5;
     ctx.strokeRect(42, 42, PAGE_W - 84, PAGE_H - 84);
 
-    ctx.font = 'italic 15px "Noto Serif", Georgia, serif';
+    const headerStr = `${bookTitle}  —  ${author}`.slice(0, 72);
+    const headerRtl = hasRtlScript(headerStr);
+    ctx.direction = headerRtl ? 'rtl' : 'ltr';
+    ctx.textAlign = headerRtl ? 'right' : 'left';
+    ctx.font = buildUnicodeCanvasFont(400, 15, headerStr, true);
     ctx.fillStyle = '#57534E';
-    ctx.fillText(`${bookTitle}  —  ${author}`.slice(0, 72), MARGIN_X, 82);
+    ctx.fillText(headerStr, headerRtl ? PAGE_W - MARGIN_X : MARGIN_X, 82);
     ctx.beginPath();
     ctx.moveTo(MARGIN_X, 94);
     ctx.lineTo(PAGE_W - MARGIN_X, 94);
@@ -558,30 +632,41 @@ function createUnicodeBookPdfWithMapping(
     const startPage = renderedPages.length + 1;
 
     if (isFirstPage) {
-      cur.ctx.font = '700 28px "Noto Serif", Georgia, serif';
+      const titleRtl = hasRtlScript(bookTitle);
+      cur.ctx.direction = titleRtl ? 'rtl' : 'ltr';
+      cur.ctx.textAlign = titleRtl ? 'right' : 'left';
+      cur.ctx.font = buildUnicodeCanvasFont(700, 28, bookTitle);
       cur.ctx.fillStyle = '#9A3412';
       for (const ln of wrapCanvasLines(cur.ctx, bookTitle, CONTENT_W)) {
-        cur.ctx.fillText(ln, MARGIN_X, cur.y);
+        cur.ctx.fillText(ln, titleRtl ? PAGE_W - MARGIN_X : MARGIN_X, cur.y);
         cur.y += 34;
       }
-      cur.ctx.font = 'italic 17px "Noto Serif", Georgia, serif';
+      const authorLine = `by ${author}`;
+      const authorRtl = hasRtlScript(authorLine);
+      cur.ctx.direction = authorRtl ? 'rtl' : 'ltr';
+      cur.ctx.textAlign = authorRtl ? 'right' : 'left';
+      cur.ctx.font = buildUnicodeCanvasFont(400, 17, authorLine, true);
       cur.ctx.fillStyle = '#57534E';
-      cur.ctx.fillText(`by ${author}`, MARGIN_X, cur.y);
+      cur.ctx.fillText(authorLine, authorRtl ? PAGE_W - MARGIN_X : MARGIN_X, cur.y);
       cur.y += 28;
       isFirstPage = false;
     }
 
-    cur.ctx.font = '700 21px "Noto Serif", Georgia, serif';
+    const chTitleRtl = hasRtlScript(chapters[cIdx].title);
+    cur.ctx.direction = chTitleRtl ? 'rtl' : 'ltr';
+    cur.ctx.textAlign = chTitleRtl ? 'right' : 'left';
+    cur.ctx.font = buildUnicodeCanvasFont(700, 21, chapters[cIdx].title);
     cur.ctx.fillStyle = '#1C1917';
     for (const ln of wrapCanvasLines(cur.ctx, chapters[cIdx].title, CONTENT_W)) {
-      cur.ctx.fillText(ln, MARGIN_X, cur.y);
+      cur.ctx.fillText(ln, chTitleRtl ? PAGE_W - MARGIN_X : MARGIN_X, cur.y);
       cur.y += 28;
     }
     cur.y += 10;
 
-    cur.ctx.font = '400 18px "Noto Serif", Georgia, serif';
-    cur.ctx.fillStyle = '#292524';
     for (const para of chapters[cIdx].paragraphs) {
+      const paraRtl = hasRtlScript(para);
+      const paraFont = buildUnicodeCanvasFont(400, 18, para);
+      cur.ctx.font = paraFont;
       const lines = wrapCanvasLines(cur.ctx, para, CONTENT_W);
       let pushedPara = false;
       for (const ln of lines) {
@@ -589,12 +674,14 @@ function createUnicodeBookPdfWithMapping(
           if (renderedPages.length + 1 >= MAX_CANVAS_PAGES) break;
           renderedPages.push({ canvas: cur.canvas, ctx: cur.ctx, paragraphs: cur.paragraphs });
           cur = startNewPage();
-          cur.ctx.font = '400 18px "Noto Serif", Georgia, serif';
-          cur.ctx.fillStyle = '#292524';
           pushedPara = false;
         }
         if (ln.trim()) {
-          cur.ctx.fillText(ln, MARGIN_X, cur.y);
+          cur.ctx.direction = paraRtl ? 'rtl' : 'ltr';
+          cur.ctx.textAlign = paraRtl ? 'right' : 'left';
+          cur.ctx.font = paraFont;
+          cur.ctx.fillStyle = '#292524';
+          cur.ctx.fillText(ln, paraRtl ? PAGE_W - MARGIN_X : MARGIN_X, cur.y);
           if (!pushedPara) {
             cur.paragraphs.push(para);
             pushedPara = true;
@@ -623,6 +710,7 @@ function createUnicodeBookPdfWithMapping(
     pg.ctx.lineTo(PAGE_W - MARGIN_X, PAGE_H - 86);
     pg.ctx.stroke();
 
+    pg.ctx.direction = 'ltr';
     pg.ctx.font = '400 14px "Plus Jakarta Sans", system-ui, sans-serif';
     pg.ctx.fillStyle = '#57534E';
     pg.ctx.textAlign = 'center';

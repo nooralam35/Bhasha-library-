@@ -2,6 +2,7 @@ import React, { useMemo, useRef, useState } from 'react';
 import { FileDown, Layers, Loader2 } from 'lucide-react';
 import { findWorldLanguage } from '../data/languages';
 import {
+  ensureUnicodePdfFontsReady,
   exportLayoutPreservedPdfBlob,
   exportSectionsToPdfBlob,
   type PdfExportSection,
@@ -18,6 +19,7 @@ interface ExportPdfViewProps {
   simpleOutput?: boolean;
   translatedCache: Record<string, string[]>;
   onGoToLibrary: () => void;
+  onNotify?: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }
 
 export const ExportPdfView: React.FC<ExportPdfViewProps> = ({
@@ -29,6 +31,7 @@ export const ExportPdfView: React.FC<ExportPdfViewProps> = ({
   simpleOutput = false,
   translatedCache,
   onGoToLibrary,
+  onNotify,
 }) => {
   const [scope, setScope] = useState<'chapter' | 'full'>('full');
   const [contentMode, setContentMode] = useState<'original' | 'translated' | 'bilingual'>('translated');
@@ -114,6 +117,7 @@ export const ExportPdfView: React.FC<ExportPdfViewProps> = ({
         );
 
         triggerDownload(blob, `${safeTitle}-${targetLang}-layout.pdf`);
+        onNotify?.(`Exported layout-preserved PDF (${targetMeta.shortLabel}).`, 'success');
         return;
       }
 
@@ -122,6 +126,7 @@ export const ExportPdfView: React.FC<ExportPdfViewProps> = ({
         setProgress(90);
         setStatusStage('Downloading original PDF…');
         triggerDownload(book.rawPdfBlob, `${safeTitle}-original.pdf`);
+        onNotify?.(`Downloaded original PDF (${book.title}).`, 'success');
         return;
       }
 
@@ -186,7 +191,13 @@ export const ExportPdfView: React.FC<ExportPdfViewProps> = ({
         }
       }
 
-      setStatusStage('Rendering Unicode PDF pages…');
+      setStatusStage('Loading Unicode fonts & rendering PDF pages…');
+      const fontSample = sections
+        .slice(0, 2)
+        .map((s) => `${s.heading} ${s.paragraphs.slice(0, 3).join(' ')}`)
+        .join(' ');
+      await ensureUnicodePdfFontsReady(fontSample);
+
       const blob = exportSectionsToPdfBlob(
         book.title,
         `${book.author} · ${contentMode.toUpperCase()} (${targetMeta.label})`,
@@ -195,9 +206,14 @@ export const ExportPdfView: React.FC<ExportPdfViewProps> = ({
       );
 
       triggerDownload(blob, `${safeTitle}-${contentMode}-${targetLang}.pdf`);
+      onNotify?.(`Exported ${contentMode} PDF (${targetMeta.shortLabel}).`, 'success');
     } catch (err) {
-      if (!(err instanceof DOMException && err.name === 'AbortError')) {
-        setErrorMsg(err instanceof Error ? err.message : 'PDF export failed.');
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        onNotify?.('PDF export cancelled.', 'info');
+      } else {
+        const msg = err instanceof Error ? err.message : 'PDF export failed.';
+        setErrorMsg(msg);
+        onNotify?.(msg, 'error');
       }
     } finally {
       setExporting(false);

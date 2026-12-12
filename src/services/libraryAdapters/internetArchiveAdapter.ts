@@ -110,10 +110,11 @@ export const internetArchiveAdapter: DigitalLibraryAdapter = {
       qClause = `mediatype:(texts) AND (${cleanCat}) AND ${fmtClause}`;
     }
 
+    const pageNum = Math.max(1, ctx.page || 1);
     const sortPart = cleanQuery ? '' : '&sort[]=downloads+desc';
     const url = `https://archive.org/advancedsearch.php?q=${encodeURIComponent(
       qClause
-    )}&fl[]=identifier&fl[]=title&fl[]=creator&fl[]=subject&fl[]=language&fl[]=downloads&fl[]=format&fl[]=year&fl[]=avg_rating&fl[]=imagecount&fl[]=volume&fl[]=access-restricted-item${sortPart}&rows=32&page=1&output=json`;
+    )}&fl[]=identifier&fl[]=title&fl[]=creator&fl[]=subject&fl[]=language&fl[]=downloads&fl[]=format&fl[]=year&fl[]=avg_rating&fl[]=imagecount&fl[]=volume&fl[]=access-restricted-item${sortPart}&rows=32&page=${pageNum}&output=json`;
 
     const data = await fetchJsonWithTimeout<InternetArchiveApiResponse>(url, 4500, ctx.signal);
     return (data.response?.docs || [])

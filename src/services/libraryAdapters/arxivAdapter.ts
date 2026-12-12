@@ -82,14 +82,17 @@ export const arxivAdapter: DigitalLibraryAdapter = {
     const term = [q, cat].filter(Boolean).join(' ').trim();
     if (!term) return [];
 
+    const pageNum = Math.max(1, ctx.page || 1);
+    const startOffset = (pageNum - 1) * 12;
+
     // Avoid polluting non-science/humanities empty-query browses with arXiv preprints
     const arxivUrl = q
       ? `https://export.arxiv.org/api/query?search_query=ti:${encodeURIComponent(
           q
-        )}+OR+all:${encodeURIComponent(term)}&start=0&max_results=12`
+        )}+OR+all:${encodeURIComponent(term)}&start=${startOffset}&max_results=12`
       : `https://export.arxiv.org/api/query?search_query=all:${encodeURIComponent(
           term
-        )}&start=0&max_results=10`;
+        )}&start=${startOffset}&max_results=10`;
 
     const xml = await fetchTextWithTimeout(arxivUrl, 4200, ctx.signal);
     return parseArxivEntries(xml);

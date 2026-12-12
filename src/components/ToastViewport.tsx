@@ -1,0 +1,62 @@
+import React from 'react';
+import { AlertCircle, CheckCircle2, Info, X } from 'lucide-react';
+
+export type ToastTone = 'info' | 'success' | 'error';
+
+export interface ToastItem {
+  id: string;
+  message: string;
+  tone: ToastTone;
+}
+
+interface ToastViewportProps {
+  toasts: ToastItem[];
+  onDismiss: (id: string) => void;
+}
+
+export const ToastViewport: React.FC<ToastViewportProps> = ({ toasts, onDismiss }) => {
+  if (toasts.length === 0) return null;
+
+  return (
+    <div
+      role="region"
+      aria-label="Notifications"
+      aria-live="polite"
+      className="fixed bottom-[118px] sm:bottom-[94px] right-4 z-[60] w-[calc(100vw-2rem)] max-w-sm flex flex-col gap-2 pointer-events-none"
+    >
+      {toasts.map((toast) => {
+        const accentBorder =
+          toast.tone === 'success'
+            ? 'border-l-[3px] border-l-[#15803D]'
+            : toast.tone === 'error'
+            ? 'border-l-[3px] border-l-[#DC2626]'
+            : 'border-l-[3px] border-l-[#B45309]';
+
+        return (
+          <div
+            key={toast.id}
+            role={toast.tone === 'error' ? 'alert' : 'status'}
+            className={`pointer-events-auto rounded-lg border border-[#3A342E] dark:border-[#D6CEBE] bg-[#1C1917] dark:bg-[#F5F2EB] text-[#FBF9F5] dark:text-[#161412] shadow-xl px-3.5 py-2.5 flex items-start gap-2.5 ${accentBorder}`}
+          >
+            {toast.tone === 'success' ? (
+              <CheckCircle2 className="w-4 h-4 text-[#4ADE80] dark:text-[#15803D] shrink-0 mt-0.5" />
+            ) : toast.tone === 'error' ? (
+              <AlertCircle className="w-4 h-4 text-[#FCA5A5] dark:text-[#DC2626] shrink-0 mt-0.5" />
+            ) : (
+              <Info className="w-4 h-4 text-[#FDBA74] dark:text-[#B45309] shrink-0 mt-0.5" />
+            )}
+            <p className="text-xs leading-snug flex-1">{toast.message}</p>
+            <button
+              type="button"
+              onClick={() => onDismiss(toast.id)}
+              aria-label="Dismiss notification"
+              className="p-0.5 rounded opacity-70 hover:opacity-100 cursor-pointer shrink-0"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        );
+      })}
+    </div>
+  );
+};

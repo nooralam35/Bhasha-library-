@@ -291,19 +291,19 @@ export const CustomizeManagerModal: React.FC<CustomizeManagerModalProps> = ({
                     value={pName}
                     onChange={(e) => setPName(e.target.value)}
                     placeholder="Voice name (e.g. Ananya)"
-                    className="h-[34px] px-2.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] text-xs"
+                    className="h-[34px] px-2.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] text-[#1C1917] dark:text-[#F5F2EB] text-xs"
                   />
                   <input
                     type="text"
                     value={pRole}
                     onChange={(e) => setPRole(e.target.value)}
                     placeholder="Tone / role (e.g. News, Calm)"
-                    className="h-[34px] px-2.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] text-xs"
+                    className="h-[34px] px-2.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] text-[#1C1917] dark:text-[#F5F2EB] text-xs"
                   />
                   <select
                     value={pGender}
                     onChange={(e) => setPGender(e.target.value as 'female' | 'male')}
-                    className="h-[34px] px-2.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] text-xs"
+                    className="h-[34px] px-2.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] text-[#1C1917] dark:text-[#F5F2EB] text-xs"
                   >
                     <option value="female">Female Voice</option>
                     <option value="male">Male Voice</option>
@@ -320,7 +320,7 @@ export const CustomizeManagerModal: React.FC<CustomizeManagerModalProps> = ({
                       if (nextCat === 'teacher') setPTone('teacher');
                       else if (nextCat === 'energetic') setPTone('balanced');
                     }}
-                    className="h-[34px] px-2.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] text-xs"
+                    className="h-[34px] px-2.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] text-[#1C1917] dark:text-[#F5F2EB] text-xs"
                   >
                     <option value="teacher">Style: Teacher</option>
                     <option value="narrator">Style: Narrator</option>
@@ -330,7 +330,7 @@ export const CustomizeManagerModal: React.FC<CustomizeManagerModalProps> = ({
                     aria-label="Voice tone"
                     value={pTone}
                     onChange={(e) => setPTone(e.target.value as StudioTone)}
-                    className="h-[34px] px-2.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] text-xs"
+                    className="h-[34px] px-2.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] text-[#1C1917] dark:text-[#F5F2EB] text-xs"
                   >
                     <option value="teacher">Tone: Teacher</option>
                     <option value="balanced">Tone: Balanced</option>
@@ -340,7 +340,7 @@ export const CustomizeManagerModal: React.FC<CustomizeManagerModalProps> = ({
                     aria-label="Neural synthesis model"
                     value={pNeuralVoice}
                     onChange={(e) => setPNeuralVoice(e.target.value as NeuralVoiceModel | 'auto')}
-                    className="h-[34px] px-2.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] text-xs"
+                    className="h-[34px] px-2.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] text-[#1C1917] dark:text-[#F5F2EB] text-xs"
                   >
                     <option value="auto">Synthesis Model: Auto</option>
                     {VALID_NEURAL_VOICE_MODELS.map((model) => (
@@ -361,7 +361,7 @@ export const CustomizeManagerModal: React.FC<CustomizeManagerModalProps> = ({
                       step={0.02}
                       value={pPitch}
                       onChange={(e) => setPPitch(Number(e.target.value))}
-                      className="w-16 h-[30px] px-2 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] font-mono text-xs"
+                      className="w-16 h-[30px] px-2 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] text-[#1C1917] dark:text-[#F5F2EB] font-mono text-xs"
                     />
                   </label>
                   <label className="flex items-center gap-2">
@@ -373,7 +373,7 @@ export const CustomizeManagerModal: React.FC<CustomizeManagerModalProps> = ({
                       step={0.02}
                       value={pRate}
                       onChange={(e) => setPRate(Number(e.target.value))}
-                      className="w-16 h-[30px] px-2 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] font-mono text-xs"
+                      className="w-16 h-[30px] px-2 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] text-[#1C1917] dark:text-[#F5F2EB] font-mono text-xs"
                     />
                   </label>
 
@@ -447,14 +447,14 @@ export const CustomizeManagerModal: React.FC<CustomizeManagerModalProps> = ({
                     value={lName}
                     onChange={(e) => setLName(e.target.value)}
                     placeholder="Language name (e.g. Awadhi)"
-                    className="h-[34px] px-2.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] text-xs"
+                    className="h-[34px] px-2.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] text-[#1C1917] dark:text-[#F5F2EB] text-xs"
                   />
                   <input
                     type="text"
                     value={lNative}
                     onChange={(e) => setLNative(e.target.value)}
                     placeholder="Native script (e.g. अवधी)"
-                    className="h-[34px] px-2.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] text-xs"
+                    className="h-[34px] px-2.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] text-[#1C1917] dark:text-[#F5F2EB] text-xs"
                   />
                   <input
                     type="text"
@@ -462,14 +462,14 @@ export const CustomizeManagerModal: React.FC<CustomizeManagerModalProps> = ({
                     value={lCode}
                     onChange={(e) => setLCode(e.target.value)}
                     placeholder="ISO code (e.g. hi, es, ur, ar)"
-                    className="h-[34px] px-2.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] text-xs font-mono"
+                    className="h-[34px] px-2.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] text-[#1C1917] dark:text-[#F5F2EB] text-xs font-mono"
                   />
                   <input
                     type="text"
                     value={lSpeech}
                     onChange={(e) => setLSpeech(e.target.value)}
                     placeholder="Speech locale (e.g. hi-IN)"
-                    className="h-[34px] px-2.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] text-xs font-mono"
+                    className="h-[34px] px-2.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] text-[#1C1917] dark:text-[#F5F2EB] text-xs font-mono"
                   />
                 </div>
                 <div className="flex items-center justify-between">
@@ -497,7 +497,7 @@ export const CustomizeManagerModal: React.FC<CustomizeManagerModalProps> = ({
                 value={langFilter}
                 onChange={(e) => setLangFilter(e.target.value)}
                 placeholder="Filter languages to hide or restore…"
-                className="w-full h-[34px] px-3 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] text-xs"
+                className="w-full h-[34px] px-3 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] text-[#1C1917] dark:text-[#F5F2EB] text-xs"
               />
 
               <div className="space-y-1.5 max-h-56 overflow-y-auto">
@@ -554,7 +554,7 @@ export const CustomizeManagerModal: React.FC<CustomizeManagerModalProps> = ({
                   max={360}
                   value={sleepMinInput}
                   onChange={(e) => setSleepMinInput(e.target.value)}
-                  className="w-24 h-[34px] px-2.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] text-xs font-mono"
+                  className="w-24 h-[34px] px-2.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] text-[#1C1917] dark:text-[#F5F2EB] text-xs font-mono"
                 />
                 <button
                   type="submit"
