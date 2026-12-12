@@ -446,6 +446,25 @@ export function resolveResumeBookTarget(
   if (requestedBookId) {
     targetBook = books.find((b) => b.id === requestedBookId) || null;
   }
+  const hasFreshAudioCheckpoint =
+    Boolean(options?.initialBoot) &&
+    !requestedBookId &&
+    Boolean(fallbackPrefs.audioBookId) &&
+    fallbackPrefs.audioUpdatedAt > 0;
+  const audioCheckpointBook = hasFreshAudioCheckpoint
+    ? books.find((b) => b.id === fallbackPrefs.audioBookId) || null
+    : null;
+
+  if (
+    !targetBook &&
+    audioCheckpointBook &&
+    (!fallbackPrefs.activeBookId ||
+      fallbackPrefs.activeBookId === audioCheckpointBook.id ||
+      fallbackPrefs.audioUpdatedAt >=
+        (progressMap[fallbackPrefs.activeBookId]?.updatedAt || 0))
+  ) {
+    targetBook = audioCheckpointBook;
+  }
   if (!targetBook && fallbackPrefs.activeBookId) {
     targetBook = books.find((b) => b.id === fallbackPrefs.activeBookId) || null;
   }
@@ -484,15 +503,25 @@ export function resolveResumeBookTarget(
 
   const isSameAsActiveSession = fallbackPrefs.activeBookId === targetBook.id;
   const saved = progressMap[targetBook.id];
+  const useAudioCheckpointCoords =
+    Boolean(options?.initialBoot) &&
+    !requestedBookId &&
+    fallbackPrefs.audioBookId === targetBook.id &&
+    fallbackPrefs.audioUpdatedAt > 0 &&
+    (!saved?.updatedAt || fallbackPrefs.audioUpdatedAt >= saved.updatedAt - 2000);
   const maxChapIdx = Math.max(0, targetBook.chapters.length - 1);
 
-  const chapterIndex = isSameAsActiveSession
+  const chapterIndex = useAudioCheckpointCoords
+    ? Math.max(0, Math.min(fallbackPrefs.audioChapterIndex, maxChapIdx))
+    : isSameAsActiveSession
     ? Math.max(0, Math.min(fallbackPrefs.chapterIndex, maxChapIdx))
     : saved
     ? Math.max(0, Math.min(saved.chapterIndex, maxChapIdx))
     : 0;
 
-  const sentenceIndex = isSameAsActiveSession
+  const sentenceIndex = useAudioCheckpointCoords
+    ? Math.max(0, fallbackPrefs.audioSentenceIndex)
+    : isSameAsActiveSession
     ? Math.max(0, fallbackPrefs.sentenceIndex)
     : Math.max(0, saved?.sentenceIndex || 0);
 
@@ -500,7 +529,9 @@ export function resolveResumeBookTarget(
     1,
     targetBook.totalPages || targetBook.chapters.length || 1
   );
-  const rawPage = isSameAsActiveSession
+  const rawPage = useAudioCheckpointCoords
+    ? fallbackPrefs.audioPdfPage || saved?.pageNumber || targetBook.chapters[chapterIndex]?.startPage || chapterIndex + 1
+    : isSameAsActiveSession
     ? fallbackPrefs.pdfPage || saved?.pageNumber || targetBook.chapters[chapterIndex]?.startPage || chapterIndex + 1
     : saved?.pageNumber || targetBook.chapters[chapterIndex]?.startPage || chapterIndex + 1;
   const pdfPage = Math.max(1, Math.min(rawPage, maxPage));
@@ -510,7 +541,9 @@ export function resolveResumeBookTarget(
     : Boolean(saved?.isDualPane);
 
   let readerSubTab: ReaderSubTab;
-  if (options?.initialBoot && isSameAsActiveSession) {
+  if (useAudioCheckpointCoords && fallbackPrefs.audioIsTranslated) {
+    readerSubTab = 'translated';
+  } else if (options?.initialBoot && isSameAsActiveSession) {
     readerSubTab = fallbackPrefs.readerSubTab;
   } else if (saved?.readerSubTab === 'translated' || saved?.readerSubTab === 'original') {
     readerSubTab = saved.readerSubTab;
@@ -522,7 +555,9 @@ export function resolveResumeBookTarget(
     readerSubTab = 'original';
   }
 
-  const isTranslatedAudio = isSameAsActiveSession
+  const isTranslatedAudio = useAudioCheckpointCoords
+    ? fallbackPrefs.audioIsTranslated
+    : isSameAsActiveSession
     ? fallbackPrefs.isTranslatedAudio
     : typeof saved?.isTranslatedAudio === 'boolean'
     ? saved.isTranslatedAudio

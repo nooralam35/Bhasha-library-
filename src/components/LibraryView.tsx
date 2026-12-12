@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { BookOpen, Columns2, Download, Headphones, Languages, Play, Trash2, Upload } from 'lucide-react';
+import { BookOpen, Columns2, Download, Headphones, Trash2, Upload } from 'lucide-react';
 import { findWorldLanguage } from '../data/languages';
 import { generateTypographicCoverSvg } from '../services/coverCropper';
 import type { BookRecord, ReaderSubTab, ReadingProgress } from '../types';
@@ -97,27 +97,6 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
     return books.slice(start, start + pageSize);
   }, [books, safePage, pageSize]);
 
-  const resumeCandidate = useMemo(() => {
-    if (books.length === 0) return null;
-    if (activeBookId) {
-      const found = books.find((b) => b.id === activeBookId);
-      if (found) return found;
-    }
-    const sorted = Object.values(progressMap).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
-    for (const p of sorted) {
-      const found = books.find((b) => b.id === p.bookId);
-      if (found) return found;
-    }
-    return null;
-  }, [books, activeBookId, progressMap]);
-
-  const resumeProg = resumeCandidate ? progressMap[resumeCandidate.id] : undefined;
-  const resumeWasTranslating = Boolean(
-    resumeProg?.readerSubTab === 'translated' ||
-      resumeProg?.isDualPane ||
-      (resumeCandidate?.id === activeBookId && (readerSubTab === 'translated' || isDualPane))
-  );
-
   const handlePageChange = (nextPage: number) => {
     const clamped = Math.max(1, Math.min(nextPage, totalPages));
     setCurrentPage(clamped);
@@ -181,55 +160,6 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
           </button>
         </div>
       </div>
-
-      {/* Resume Last Reading & Translation Session Strip */}
-      {resumeCandidate && (
-        <div className="p-4 rounded-lg border border-[#9A3412]/45 bg-[#F6EFE4] dark:bg-[#231D17] flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-          <div className="flex items-center gap-3.5 min-w-0">
-            <div className="w-12 h-16 shrink-0 rounded overflow-hidden border border-[#D6CEBE] dark:border-[#3A342E] bg-[#EBE6DF]">
-              <BookCoverImage book={resumeCandidate} />
-            </div>
-            <div className="min-w-0">
-              <div className="flex flex-wrap items-center gap-2 text-[11px] font-medium text-[#9A3412] dark:text-[#EA580C]">
-                <span className="uppercase tracking-wider font-semibold">Last Session</span>
-                {resumeWasTranslating && (
-                  <span className="inline-flex items-center gap-1">
-                    · <Languages className="w-3 h-3" /> Translating in {targetLangLabel}
-                  </span>
-                )}
-              </div>
-              <h2 className="font-serif text-base font-semibold text-[#1C1917] dark:text-[#F5F2EB] truncate mt-0.5">
-                {resumeCandidate.title}
-              </h2>
-              <p className="text-xs text-[#57534E] dark:text-[#B8B0A4] font-mono tabular-nums mt-0.5">
-                Ch {(resumeProg?.chapterIndex ?? 0) + 1}
-                {resumeProg?.pageNumber ? ` · p. ${resumeProg.pageNumber}` : ''}
-                {resumeProg && resumeProg.percentage > 0 ? ` · ${resumeProg.percentage}%` : ''}
-                {` · Target: ${targetLangLabel}`}
-              </p>
-            </div>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={() => onResumeBook(resumeCandidate.id)}
-              className="h-[38px] px-4 rounded-md bg-[#9A3412] hover:bg-[#7C2D12] text-[#FBF9F5] text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
-            >
-              <Play className="w-3.5 h-3.5 fill-current" />
-              {resumeWasTranslating ? `Resume in ${targetLangLabel}` : 'Resume Reading'}
-            </button>
-            <button
-              type="button"
-              onClick={() => onListenBook(resumeCandidate.id)}
-              className="h-[38px] px-3 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] hover:bg-[#F3EFE6] text-xs font-medium text-[#1C1917] dark:text-[#F5F2EB] flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
-            >
-              <Headphones className="w-3.5 h-3.5 text-[#9A3412]" />
-              Resume Audio
-            </button>
-          </div>
-        </div>
-      )}
 
       {/* Parsing Progress Banner */}
       {importProgress && (
@@ -400,18 +330,10 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                     <button
                       type="button"
                       onClick={() => (hasSavedState ? onResumeBook(book.id) : onOpenBook(book.id, 'reader'))}
-                      className={`h-[34px] px-2.5 rounded text-xs font-medium flex items-center gap-1 whitespace-nowrap cursor-pointer transition-colors ${
-                        hasSavedState
-                          ? 'bg-[#9A3412] hover:bg-[#7C2D12] text-[#FBF9F5]'
-                          : 'bg-[#1C1917] dark:bg-[#F5F2EB] hover:bg-[#292524] dark:hover:bg-[#E7E1D6] text-[#FBF9F5] dark:text-[#161412]'
-                      }`}
+                      className="h-[34px] px-2.5 rounded bg-[#1C1917] dark:bg-[#F5F2EB] hover:bg-[#292524] dark:hover:bg-[#E7E1D6] text-[#FBF9F5] dark:text-[#161412] text-xs font-medium flex items-center gap-1 whitespace-nowrap cursor-pointer transition-colors"
                     >
-                      {hasSavedState ? (
-                        <Play className="w-3 h-3 fill-current" />
-                      ) : (
-                        <BookOpen className="w-3.5 h-3.5" />
-                      )}
-                      {hasSavedState ? 'Resume' : 'Read'}
+                      <BookOpen className="w-3.5 h-3.5" />
+                      Read
                     </button>
                     <button
                       type="button"

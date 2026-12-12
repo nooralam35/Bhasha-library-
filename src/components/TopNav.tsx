@@ -1,5 +1,5 @@
 import React, { useRef } from 'react';
-import { Play, Upload } from 'lucide-react';
+import { Upload } from 'lucide-react';
 import type { AppTab } from '../types';
 import { PWAInstallButton } from './PWAInstallButton';
 
@@ -136,28 +136,8 @@ export const TopNav: React.FC<TopNavProps> = ({
         })}
       </nav>
 
-      {/* Zone 3: Quick Resume (when outside Reader) + Upload PDF */}
+      {/* Zone 3: Install & Upload PDF */}
       <div className="flex items-center gap-2 shrink-0">
-        {canResume && onResume && activeTab !== 'reader' && (
-          <button
-            type="button"
-            onClick={onResume}
-            title={
-              resumeTitle
-                ? isResumeTranslating && resumeLangLabel
-                  ? `Resume “${resumeTitle}” translating in ${resumeLangLabel}`
-                  : `Resume “${resumeTitle}”`
-                : 'Resume last session'
-            }
-            className="h-[36px] px-2.5 sm:px-3 rounded-md bg-[#9A3412] hover:bg-[#7C2D12] text-[#FBF9F5] text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors duration-150 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#9A3412]"
-          >
-            <Play className="w-3 h-3 fill-current" aria-hidden="true" />
-            <span>
-              Resume{isResumeTranslating && resumeLangLabel ? ` · ${resumeLangLabel}` : ''}
-            </span>
-          </button>
-        )}
-
         <PWAInstallButton />
 
         <input

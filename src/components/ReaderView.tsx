@@ -30,8 +30,6 @@ import {
   Wand2,
   X,
   Zap,
-  ZoomIn,
-  ZoomOut,
 } from 'lucide-react';
 import { findWorldLanguage } from '../data/languages';
 import { tokenizeSentenceWords, unlockAudioPlayback } from '../services/audiobookEngine';
@@ -1466,12 +1464,22 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     if (!book || !chapter || (subTab !== 'original' && subTab !== 'translated')) return;
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
-      if (
+      const isTextInput =
         target &&
-        (target.tagName === 'INPUT' ||
+        ((target.tagName === 'INPUT' &&
+          (target as HTMLInputElement).type !== 'range' &&
+          (target as HTMLInputElement).type !== 'button' &&
+          (target as HTMLInputElement).type !== 'checkbox') ||
           target.tagName === 'TEXTAREA' ||
           target.tagName === 'SELECT' ||
-          target.isContentEditable)
+          target.isContentEditable);
+      if (isTextInput) {
+        return;
+      }
+      if (
+        target?.tagName === 'INPUT' &&
+        (target as HTMLInputElement).type === 'range' &&
+        (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'PageUp' || e.key === 'PageDown')
       ) {
         return;
       }
@@ -1506,6 +1514,12 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       } else if (e.key === '0') {
         e.preventDefault();
         setZoomPercent(115);
+      } else if (e.key === ']') {
+        e.preventDefault();
+        setTextScale((prev) => (prev === 'normal' ? 'large' : 'xlarge'));
+      } else if (e.key === '[') {
+        e.preventDefault();
+        setTextScale((prev) => (prev === 'xlarge' ? 'large' : 'normal'));
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -2452,60 +2466,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               </button>
             </div>
 
-            {/* Right Layout Mode, Zoom, Auto Script, OCR */}
+            {/* Right Layout Mode, Auto Script, OCR (Zoom & Text Scale remain active silently) */}
             <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-
-              <div className="flex items-center rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#201D1A] p-0.5">
-                {(
-                  [
-                    { id: 'normal', label: 'A', title: 'Standard comfortable reading size' },
-                    { id: 'large', label: 'A+', title: 'Larger reading text for comfort' },
-                    { id: 'xlarge', label: 'A++', title: 'Extra large easy-read text for kids & elders' },
-                  ] as const
-                ).map((sz) => (
-                  <button
-                    key={sz.id}
-                    type="button"
-                    onClick={() => setTextScale(sz.id)}
-                    title={sz.title}
-                    className={`h-[24px] px-2 rounded text-[11px] font-semibold cursor-pointer transition-colors ${
-                      textScale === sz.id
-                        ? 'bg-[#9A3412] text-[#FBF9F5]'
-                        : 'text-[#57534E] dark:text-[#B8B0A4]'
-                    }`}
-                  >
-                    {sz.label}
-                  </button>
-                ))}
-              </div>
-
-              <button
-                type="button"
-                onClick={() => setZoomPercent((z) => Math.max(70, z - 10))}
-                aria-label="Zoom out"
-                title="Zoom out (-)"
-                className="p-1.5 rounded hover:bg-[#F3EFE6] dark:hover:bg-[#201D1A] cursor-pointer"
-              >
-                <ZoomOut className="w-3.5 h-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={() => setZoomPercent(115)}
-                title="Reset zoom (0)"
-                className="font-mono tabular-nums text-[11px] w-9 text-center hover:text-[#9A3412] cursor-pointer"
-              >
-                {zoomPercent}%
-              </button>
-              <button
-                type="button"
-                onClick={() => setZoomPercent((z) => Math.min(200, z + 10))}
-                aria-label="Zoom in"
-                title="Zoom in (+)"
-                className="p-1.5 rounded hover:bg-[#F3EFE6] dark:hover:bg-[#201D1A] cursor-pointer"
-              >
-                <ZoomIn className="w-3.5 h-3.5" />
-              </button>
-
               <select
                 aria-label="Script detection mode"
                 value={scriptFilter}
@@ -2550,30 +2512,6 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               </button>
             </div>
           </div>
-
-          {totalPagesDisplay > 1 && (
-            <div className="flex items-center gap-3 pt-0.5">
-              <input
-                type="range"
-                min={1}
-                max={totalPagesDisplay}
-                value={currentPageDisplay}
-                onChange={(e) => {
-                  const val = Number(e.target.value);
-                  if (book.rawPdfBlob) {
-                    navigateToPdfPage(val);
-                  } else {
-                    onSelectChapter(Math.min(totalChapters - 1, Math.max(0, val - 1)));
-                  }
-                }}
-                aria-label="Slide through all document pages"
-                className="flex-1 h-1.5 accent-[#9A3412] cursor-pointer"
-              />
-              <span className="hidden sm:inline text-[10px] font-mono text-[#78716C] dark:text-[#A8A095] whitespace-nowrap">
-                Keys: ←/→ Page · +/- Zoom
-              </span>
-            </div>
-          )}
         </div>
       )}
 
@@ -3035,8 +2973,6 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 )}
                 {preparingTargetAudio
                   ? `Preparing ${targetMeta.shortLabel}…`
-                  : isTranslatedAudio && !isPlaying && activeSentenceIndex > 0
-                  ? `Resume ${targetMeta.shortLabel}`
                   : `Listen ${targetMeta.shortLabel}`}
               </button>
 
@@ -3052,7 +2988,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                     }}
                     className="h-[30px] px-2.5 rounded border border-[#9A3412]/40 bg-[#9A3412]/10 text-[#9A3412] dark:text-[#FDBA74] text-xs font-medium cursor-pointer"
                   >
-                    Resume Translation
+                    Retry Translation
                   </button>
                 </div>
               )}
@@ -3204,7 +3140,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                     }}
                     className="h-[30px] px-3 rounded bg-[#9A3412] hover:bg-[#7C2D12] text-[#FBF9F5] text-xs font-medium cursor-pointer shrink-0"
                   >
-                    Resume {targetMeta.shortLabel} Translation
+                    Retry {targetMeta.shortLabel} Translation
                   </button>
                 </div>
               )}
@@ -3490,8 +3426,6 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 )}
                 {preparingTargetAudio
                   ? `Preparing ${targetMeta.shortLabel}…`
-                  : isTranslatedAudio && !isPlaying && activeSentenceIndex > 0
-                  ? `Resume ${targetMeta.shortLabel}`
                   : `Listen ${targetMeta.shortLabel}`}
               </button>
 
@@ -3506,7 +3440,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                     }}
                     className="h-[30px] px-2.5 rounded border border-[#9A3412]/40 bg-[#9A3412]/10 text-[#9A3412] dark:text-[#FDBA74] text-xs font-medium cursor-pointer"
                   >
-                    Resume Translation
+                    Retry Translation
                   </button>
                 </div>
               )}

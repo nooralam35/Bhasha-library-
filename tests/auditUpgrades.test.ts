@@ -11,6 +11,11 @@ import {
   hasDevanagariScript,
   hasRtlScript,
 } from '../src/services/pdfExporter';
+import {
+  resolveResumeBookTarget,
+  sanitizeSessionPreferences,
+} from '../src/services/sessionStateStore';
+import type { BookRecord, ReadingProgress } from '../src/types';
 
 test('aggregateWorldBookSearch forwards clamped page parameter and handles partial adapter failures', async () => {
   const seenContexts: LibraryQueryContext[] = [];
@@ -133,4 +138,83 @@ test('pdfExporter Unicode script detectors and canvas font builders select Devan
 
   // Should resolve cleanly in headless/Node environments without throwing
   await ensureUnicodePdfFontsReady('नमस्ते اردو English');
+});
+
+test('resolveResumeBookTarget restores exact stopped audio book, page, chapter, and sentence on boot', () => {
+  const book1: BookRecord = {
+    id: 'b-1',
+    title: 'First Book',
+    author: 'Author 1',
+    language: 'en',
+    category: 'History',
+    format: 'pdf',
+    totalWords: 500,
+    totalPages: 20,
+    createdAt: 1000,
+    chapters: [
+      { index: 0, title: 'Ch 1', paragraphs: ['p1'], wordCount: 250, startPage: 1, endPage: 10 },
+      { index: 1, title: 'Ch 2', paragraphs: ['p2'], wordCount: 250, startPage: 11, endPage: 20 },
+    ],
+  };
+  const book2: BookRecord = {
+    id: 'b-2',
+    title: 'Second Book',
+    author: 'Author 2',
+    language: 'ur',
+    category: 'Philosophy',
+    format: 'pdf',
+    totalWords: 600,
+    totalPages: 30,
+    createdAt: 2000,
+    chapters: [
+      { index: 0, title: 'Ch 1', paragraphs: ['p1'], wordCount: 300, startPage: 1, endPage: 15 },
+      { index: 1, title: 'Ch 2', paragraphs: ['p2'], wordCount: 300, startPage: 16, endPage: 30 },
+    ],
+  };
+
+  const progressMap: Record<string, ReadingProgress> = {
+    'b-1': {
+      bookId: 'b-1',
+      chapterIndex: 0,
+      sentenceIndex: 1,
+      pageNumber: 3,
+      percentage: 10,
+      updatedAt: 5000,
+    },
+    'b-2': {
+      bookId: 'b-2',
+      chapterIndex: 0,
+      sentenceIndex: 2,
+      pageNumber: 4,
+      percentage: 15,
+      updatedAt: 7000,
+    },
+  };
+
+  const prefs = sanitizeSessionPreferences({
+    activeBookId: 'b-1',
+    chapterIndex: 0,
+    sentenceIndex: 1,
+    pdfPage: 3,
+    targetLang: 'hi',
+    audioBookId: 'b-2',
+    audioChapterIndex: 1,
+    audioSentenceIndex: 9,
+    audioPdfPage: 19,
+    audioIsTranslated: true,
+    audioTargetLang: 'hi',
+    audioUpdatedAt: 9500,
+  });
+
+  const bootRes = resolveResumeBookTarget([book1, book2], progressMap, prefs, undefined, {
+    initialBoot: true,
+  });
+
+  assert.equal(bootRes.book?.id, 'b-2');
+  assert.equal(bootRes.chapterIndex, 1);
+  assert.equal(bootRes.sentenceIndex, 9);
+  assert.equal(bootRes.pdfPage, 19);
+  assert.equal(bootRes.isTranslatedAudio, true);
+  assert.equal(bootRes.readerSubTab, 'translated');
+  assert.equal(bootRes.targetLang, 'hi');
 });

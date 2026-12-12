@@ -12,7 +12,6 @@ import {
   Mic,
   Pause,
   Play,
-  RotateCcw,
   SkipBack,
   SkipForward,
   SlidersHorizontal,
@@ -463,22 +462,6 @@ export const AudiobookDock: React.FC<AudiobookDockProps> = ({
           >
             <Square className="w-3.5 h-3.5" />
           </button>
-
-          {hasSeparateAudioResume && onResumeAudio && !isPlaying && (
-            <button
-              type="button"
-              onClick={onResumeAudio}
-              title={
-                audioResumeLabel
-                  ? `Resume exact audio position (${audioResumeLabel})`
-                  : 'Resume exact audio position where you left off'
-              }
-              className="h-[34px] px-2.5 rounded-md border border-[#9A3412]/40 dark:border-[#EA580C]/50 bg-[#9A3412]/10 hover:bg-[#9A3412]/20 text-[#9A3412] dark:text-[#FDBA74] text-xs font-medium inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
-            >
-              <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
-              <span className="hidden sm:inline">Resume Audio</span>
-            </button>
-          )}
         </div>
 
         {/* Voice Persona Selector -> Opens Neural Voice Studio */}
