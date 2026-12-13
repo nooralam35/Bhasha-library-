@@ -2767,7 +2767,7 @@ async function createServer() {
     if (PERSONA_EXPLANATORY_STYLE[pKey]) {
       const paceHint =
         cat === 'teacher' || t === 'teacher'
-          ? `Maintain a gentle 0.9x conversational teaching pace with brief pauses at commas, reflective beats at colons and semicolons, and natural relaxed breaths at each period. ${modulationCue}`
+          ? `Maintain a calm, natural everyday conversational teaching pace with brief pauses at commas, reflective beats at colons and semicolons, and natural relaxed breaths at each period. ${modulationCue}`
           : t === 'calm'
           ? `Keep a serene, calm, unhurried audiobook reading rhythm with gentle comma pauses and soft natural breaths at each period. ${modulationCue}`
           : cat === 'energetic'
@@ -2775,7 +2775,7 @@ async function createServer() {
           : `Keep a balanced, warm, natural conversational reading rhythm with steady pacing, clear comma pauses, and natural breaths at each period. ${modulationCue}`;
       baseStyle = `${PERSONA_EXPLANATORY_STYLE[pKey]} ${paceHint}`;
     } else if (cat === 'teacher' || t === 'teacher') {
-      baseStyle = `Speak in a warm, natural, conversational tone, like a patient teacher explaining thoughtfully to a learner. Maintain a gentle 0.9x pace, pause briefly at commas and semicolons, and take a relaxed breath at each period. ${modulationCue}`;
+      baseStyle = `Speak in a warm, natural, conversational tone, like a patient teacher explaining thoughtfully to a learner. Maintain a calm, natural everyday pace, pause briefly at commas and semicolons, and take a relaxed breath at each period. ${modulationCue}`;
     } else if (t === 'calm') {
       baseStyle = `Speak in a calm, soothing, conversational audiobook narrator tone with serene unhurried phrasing, brief comma pauses, and a relaxed breath at each period. ${modulationCue}`;
     } else if (cat === 'energetic') {

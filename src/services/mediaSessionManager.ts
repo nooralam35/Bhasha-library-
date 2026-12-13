@@ -27,10 +27,10 @@ export interface MediaSessionActionCallbacks {
   onSeekTo: (targetSeconds: number) => void;
 }
 
-// 0.25s silent 8kHz 16-bit mono PCM WAV (~4KB base64) so OS keeps background audio focus alive across pauses & Web Audio chunks
+// 1.0s silent 8kHz 16-bit mono PCM WAV so OS keeps background audio focus alive smoothly across pauses & screen lock
 function createSilentKeepAliveWavUri(): string {
   const sampleRate = 8000;
-  const numSamples = 2000; // 250ms loop
+  const numSamples = 8000; // 1.0s loop minimizes wakeup overhead while locking OS media focus
   const dataSize = numSamples * 2;
   const buffer = new ArrayBuffer(44 + dataSize);
   const view = new DataView(buffer);
@@ -83,6 +83,7 @@ const DEFAULT_ARTWORK_SVG_URI =
 const keepAliveReasons = new Set<'narration' | 'ambient'>();
 let keepAliveAudio: HTMLAudioElement | null = null;
 let keepAliveWavUri: string | null = null;
+let keepAliveIntentActive = false;
 
 function getKeepAliveAudio(): HTMLAudioElement | null {
   if (typeof window === 'undefined' || typeof Audio === 'undefined') return null;
@@ -93,9 +94,14 @@ function getKeepAliveAudio(): HTMLAudioElement | null {
     keepAliveAudio = new Audio(keepAliveWavUri);
     keepAliveAudio.loop = true;
     keepAliveAudio.muted = false;
-    keepAliveAudio.volume = 0.01;
+    keepAliveAudio.volume = 0.015;
     keepAliveAudio.preload = 'auto';
     keepAliveAudio.setAttribute('playsinline', '');
+    keepAliveAudio.addEventListener?.('pause', () => {
+      if (keepAliveIntentActive && keepAliveReasons.size > 0 && keepAliveAudio?.paused) {
+        keepAliveAudio.play().catch(() => {});
+      }
+    });
   }
   return keepAliveAudio;
 }
@@ -115,10 +121,11 @@ export function setBackgroundAudioKeepAlive(
     keepAliveReasons.delete(reason);
   }
 
+  keepAliveIntentActive = keepAliveReasons.size > 0;
   const audio = getKeepAliveAudio();
   if (!audio) return;
 
-  if (keepAliveReasons.size > 0) {
+  if (keepAliveIntentActive) {
     if (audio.paused) {
       audio.play().catch(() => {
         // Autoplay restriction before user gesture; unlocked on next Play interaction
@@ -135,6 +142,7 @@ export function setBackgroundAudioKeepAlive(
 
 export function resumeBackgroundKeepAliveIfActive(): void {
   if (keepAliveReasons.size === 0) return;
+  keepAliveIntentActive = true;
   const audio = getKeepAliveAudio();
   if (audio && audio.paused) {
     audio.play().catch(() => {});

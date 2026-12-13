@@ -234,10 +234,8 @@ export function createSpeechUtterance(
     binding.category,
     binding.tone
   );
-  const basePitch = settings.pitch ?? binding.pitch;
-  const personaDelta =
-    Math.abs(basePitch - binding.pitch) < 0.01 ? 0 : persona.pitchOffset;
-  const effectivePitch = Math.max(0.65, Math.min(1.6, basePitch + personaDelta));
+  const basePitch = settings.pitch ?? binding.pitch ?? 1.0;
+  const effectivePitch = Math.max(0.65, Math.min(1.6, basePitch));
   const effectiveVolume = Math.max(
     0,
     Math.min(1, settings.volume ?? binding.volume ?? 1.0)
@@ -282,8 +280,10 @@ export class SpeechSynthesisService {
   private generationId = 0;
   private pauseTimer: number | null = null;
   private watchdogTimer: number | null = null;
+  private startVerifyTimer: number | null = null;
   private heartbeatTimer: number | null = null;
   private resumeVerifyTimer: number | null = null;
+  private visibilityListener: (() => void) | null = null;
   private activeRunResolve: ((completed: boolean) => void) | null = null;
 
   constructor(
@@ -447,6 +447,7 @@ export class SpeechSynthesisService {
 
     this.callbacks.onStateChange?.('playing', 'manual');
     this.callbacks.onStart?.();
+    this.ensureVisibilityRecovery();
     this.startDesktopHeartbeat();
 
     return new Promise<boolean>((resolve) => {
@@ -487,6 +488,7 @@ export class SpeechSynthesisService {
     this.state = 'playing';
     this.callbacks.onResume?.();
     this.callbacks.onStateChange?.('playing', 'manual');
+    this.ensureVisibilityRecovery();
     this.startDesktopHeartbeat();
 
     if (this.pausedBetweenChunks) {
@@ -538,6 +540,7 @@ export class SpeechSynthesisService {
   }
 
   public destroy(): void {
+    this.detachVisibilityRecovery();
     this.cancelInternal(false);
   }
 
@@ -622,6 +625,7 @@ export class SpeechSynthesisService {
     this.currentUtterance = utterance;
 
     let settled = false;
+    let chunkStarted = false;
     this.armWatchdog(segment.text, activeGen, chunkIdx, () => {
       if (settled || activeGen !== this.generationId || this.state !== 'playing') return;
       settled = true;
@@ -633,7 +637,31 @@ export class SpeechSynthesisService {
       this.speakChunkAt(chunkIdx + 1, activeGen);
     });
 
+    this.clearStartVerifyTimer();
+    this.startVerifyTimer = window.setTimeout(() => {
+      this.startVerifyTimer = null;
+      if (settled || chunkStarted || activeGen !== this.generationId || this.state !== 'playing') {
+        return;
+      }
+      const synth = window.speechSynthesis;
+      if (synth.paused) {
+        try {
+          synth.resume();
+        } catch {
+          // ignore
+        }
+      } else if (!synth.speaking && !synth.pending) {
+        try {
+          synth.speak(utterance);
+        } catch {
+          // handled by watchdog if synth permanently fails
+        }
+      }
+    }, 2600);
+
     utterance.onstart = () => {
+      chunkStarted = true;
+      this.clearStartVerifyTimer();
       if (activeGen !== this.generationId || this.state !== 'playing') return;
       this.callbacks.onChunkStart?.(chunkIdx, this.segments.length, segment.text);
     };
@@ -767,6 +795,32 @@ export class SpeechSynthesisService {
     }, 10000);
   }
 
+  private ensureVisibilityRecovery(): void {
+    if (typeof document === 'undefined' || this.visibilityListener) return;
+    this.visibilityListener = () => {
+      if (this.state !== 'playing' || !this.isSupported()) return;
+      if (this.pauseTimer !== null || this.pausedBetweenChunks) return;
+      const synth = window.speechSynthesis;
+      try {
+        if (synth.paused) {
+          synth.resume();
+        } else if (!synth.speaking && !synth.pending && this.currentChunkIndex < this.segments.length) {
+          this.speakChunkAt(this.currentChunkIndex, this.generationId);
+        }
+      } catch {
+        // ignore visibility transition errors
+      }
+    };
+    document.addEventListener('visibilitychange', this.visibilityListener);
+  }
+
+  private detachVisibilityRecovery(): void {
+    if (typeof document !== 'undefined' && this.visibilityListener) {
+      document.removeEventListener('visibilitychange', this.visibilityListener);
+      this.visibilityListener = null;
+    }
+  }
+
   private clearHeartbeat(): void {
     if (this.heartbeatTimer !== null) {
       window.clearInterval(this.heartbeatTimer);
@@ -781,6 +835,13 @@ export class SpeechSynthesisService {
     }
   }
 
+  private clearStartVerifyTimer(): void {
+    if (this.startVerifyTimer !== null) {
+      window.clearTimeout(this.startVerifyTimer);
+      this.startVerifyTimer = null;
+    }
+  }
+
   private clearResumeVerifyTimer(): void {
     if (this.resumeVerifyTimer !== null) {
       window.clearTimeout(this.resumeVerifyTimer);
@@ -791,6 +852,7 @@ export class SpeechSynthesisService {
   private clearAllTimers(): void {
     this.clearHeartbeat();
     this.clearWatchdog();
+    this.clearStartVerifyTimer();
     this.clearResumeVerifyTimer();
     if (this.pauseTimer !== null) {
       window.clearTimeout(this.pauseTimer);

@@ -107,8 +107,8 @@ export const DEFAULT_SESSION_PREFERENCES: SessionPreferences = {
   showLeftOriginalText: false,
   showTranslatedText: false,
 
-  rate: 0.9,
-  pitch: 1.02,
+  rate: 1.0,
+  pitch: 1.0,
   volume: 1.0,
   personaId: 'meera',
   studioCategory: 'teacher',

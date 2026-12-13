@@ -218,3 +218,120 @@ test('resolveResumeBookTarget restores exact stopped audio book, page, chapter, 
   assert.equal(bootRes.readerSubTab, 'translated');
   assert.equal(bootRes.targetLang, 'hi');
 });
+
+test('pitchShiftProcessor shifts pitch via WSOLA without changing audio duration or playback speed', async () => {
+  const {
+    encodePcmToWavBytes,
+    formatPitchDisplay,
+    parsePcmWav,
+    shiftPitchWsolaPcm,
+  } = await import('../src/services/pitchShiftProcessor');
+
+  assert.equal(formatPitchDisplay(1.0), 'Normal');
+  assert.equal(formatPitchDisplay(1.01), 'Normal');
+  assert.match(formatPitchDisplay(0.88), /^-\d+\.\d st$/);
+  assert.match(formatPitchDisplay(1.12), /^\+\d+\.\d st$/);
+
+  const sampleRate = 24000;
+  const numSamples = 12000; // 0.5s sine wave at 220Hz
+  const sine = new Float32Array(numSamples);
+  for (let i = 0; i < numSamples; i++) {
+    sine[i] = 0.6 * Math.sin((2 * Math.PI * 220 * i) / sampleRate);
+  }
+
+  const shiftedDown = shiftPitchWsolaPcm([sine], sampleRate, 0.85);
+  const shiftedUp = shiftPitchWsolaPcm([sine], sampleRate, 1.18);
+
+  // Duration / sample count must stay 100% unchanged so Speed stays completely separate
+  assert.equal(shiftedDown[0].length, numSamples);
+  assert.equal(shiftedUp[0].length, numSamples);
+
+  const countZeroCrossings = (buf: Float32Array) => {
+    let crossings = 0;
+    for (let i = Math.floor(buf.length * 0.2); i < Math.floor(buf.length * 0.8); i++) {
+      if ((buf[i - 1] < 0 && buf[i] >= 0) || (buf[i - 1] >= 0 && buf[i] < 0)) crossings++;
+    }
+    return crossings;
+  };
+  const baseCross = countZeroCrossings(sine);
+  const downCross = countZeroCrossings(shiftedDown[0]);
+  const upCross = countZeroCrossings(shiftedUp[0]);
+  assert.ok(downCross < baseCross, `Expected lower frequency crossings (${downCross} < ${baseCross})`);
+  assert.ok(upCross > baseCross, `Expected higher frequency crossings (${upCross} > ${baseCross})`);
+
+  // Round-trip WAV encode/parse preserves sampleRate and channel length
+  const wavBytes = encodePcmToWavBytes(shiftedUp, sampleRate);
+  const parsed = parsePcmWav(wavBytes);
+  assert.ok(parsed);
+  assert.equal(parsed.sampleRate, sampleRate);
+  assert.equal(parsed.channels[0].length, numSamples);
+});
+
+test('Speed and Pitch stay decoupled in defaults and SpeechSynthesis utterances', async () => {
+  const { DEFAULT_SESSION_PREFERENCES } = await import('../src/services/sessionStateStore');
+  const { DEFAULT_VOICE_PERSONAS } = await import('../src/services/customizationStore');
+  const { createSpeechUtterance } = await import('../src/services/speechSynthesisService');
+
+  assert.equal(DEFAULT_SESSION_PREFERENCES.rate, 1.0);
+  assert.equal(DEFAULT_SESSION_PREFERENCES.pitch, 1.0);
+
+  const origUtt = (globalThis as { SpeechSynthesisUtterance?: unknown }).SpeechSynthesisUtterance;
+  const origWindow = (globalThis as { window?: unknown }).window;
+
+  class MockUtterance {
+    text: string;
+    lang = '';
+    rate = 1;
+    pitch = 1;
+    volume = 1;
+    voice: SpeechSynthesisVoice | null = null;
+    constructor(text = '') {
+      this.text = text;
+    }
+  }
+  (globalThis as { SpeechSynthesisUtterance?: unknown }).SpeechSynthesisUtterance = MockUtterance;
+  (globalThis as { window?: unknown }).window = {
+    speechSynthesis: { getVoices: () => [] },
+  };
+
+  try {
+    const meera = DEFAULT_VOICE_PERSONAS.find((p) => p.id === 'meera')!;
+    // Changing Pitch must NOT double-add persona.pitchOffset and must NOT change rate
+    const u1 = createSpeechUtterance('Hello world.', {
+      persona: meera,
+      rate: 1.0,
+      pitch: 0.9,
+      lang: 'en-US',
+    });
+    const u2 = createSpeechUtterance('Hello world.', {
+      persona: meera,
+      rate: 1.0,
+      pitch: 1.15,
+      lang: 'en-US',
+    });
+    assert.equal(u1.pitch, 0.9);
+    assert.equal(u2.pitch, 1.15);
+    assert.equal(u1.rate, u2.rate);
+
+    // Changing Speed must NOT change Pitch
+    const uFast = createSpeechUtterance('Hello world.', {
+      persona: meera,
+      rate: 1.25,
+      pitch: 1.0,
+      lang: 'en-US',
+    });
+    const uSlow = createSpeechUtterance('Hello world.', {
+      persona: meera,
+      rate: 0.8,
+      pitch: 1.0,
+      lang: 'en-US',
+    });
+    assert.equal(uFast.pitch, 1.0);
+    assert.equal(uSlow.pitch, 1.0);
+    assert.ok(uFast.rate > uSlow.rate);
+  } finally {
+    (globalThis as { SpeechSynthesisUtterance?: unknown }).SpeechSynthesisUtterance = origUtt;
+    (globalThis as { window?: unknown }).window = origWindow;
+  }
+});
+

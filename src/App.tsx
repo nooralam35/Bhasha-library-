@@ -161,12 +161,7 @@ export default function App() {
 
   // Full Audio Dock controls
   const [rate, setRate] = useState<number>(initialSessionPrefs.rate);
-  const [pitch, setPitch] = useState<number>(
-    () =>
-      initialSessionPrefs.pitch ??
-      activePersonas.find((p) => p.id === initialSessionPrefs.personaId)?.defaultPitch ??
-      1.02
-  );
+  const [pitch, setPitch] = useState<number>(() => initialSessionPrefs.pitch ?? 1.0);
   const [volume, setVolume] = useState<number>(initialSessionPrefs.volume);
   const [personaId, setPersonaId] = useState<string>(
     () =>
@@ -1208,14 +1203,7 @@ export default function App() {
       );
       const nextPitch = binding.pitch;
       const nextVol = binding.volume;
-      const nextRate =
-        typeof payload.paceOverride === 'number'
-          ? payload.paceOverride
-          : binding.category === 'teacher' && studioCategory !== 'teacher'
-          ? 0.9
-          : binding.category !== 'teacher' && studioCategory === 'teacher' && rate === 0.9
-          ? 1.0
-          : rate;
+      const nextRate = typeof payload.paceOverride === 'number' ? payload.paceOverride : rate;
 
       setPersonaId(payload.persona.id);
       setStudioCategory(binding.category);
@@ -3025,21 +3013,12 @@ export default function App() {
           const chosen = activePersonas.find((p) => p.id === nextId);
           if (chosen) {
             const binding = resolveVoiceProfileBinding(chosen);
-            const nextRate =
-              binding.category === 'teacher' && studioCategory !== 'teacher'
-                ? 0.9
-                : binding.category !== 'teacher' && studioCategory === 'teacher' && rate === 0.9
-                ? 1.0
-                : rate;
             setPitch(binding.pitch);
             setVolume(binding.volume);
             setStudioCategory(binding.category);
             setStudioTone(binding.tone);
-            if (nextRate !== rate) {
-              setRate(nextRate);
-            }
             engineRef.current?.setSettings({
-              rate: nextRate,
+              rate,
               pitch: binding.pitch,
               volume: binding.volume,
               voiceMode,

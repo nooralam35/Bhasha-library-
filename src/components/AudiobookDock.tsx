@@ -12,6 +12,7 @@ import {
   Mic,
   Pause,
   Play,
+  RotateCcw,
   SkipBack,
   SkipForward,
   SlidersHorizontal,
@@ -27,6 +28,7 @@ import {
   estimateSentenceSeconds,
   type BrowserVoiceInfo,
 } from '../services/audiobookEngine';
+import { formatPitchDisplay } from '../services/pitchShiftProcessor';
 import type {
   AmbientSoundSettings,
   DockModuleConfig,
@@ -337,9 +339,9 @@ export const AudiobookDock: React.FC<AudiobookDockProps> = ({
         </div>
       )}
 
-      {/* Row 2: Neural Voice Studio · Speed, Pitch & Volume Sliders */}
+      {/* Row 2: Neural Voice Studio · Independent Speed, Pitch & Volume Sliders */}
       {showSlidersRow && (
-        <div className="w-full max-w-[1160px] mx-auto flex flex-wrap items-center justify-center gap-x-4 sm:gap-x-6 gap-y-1">
+        <div className="w-full max-w-[1160px] mx-auto flex flex-wrap items-center justify-center gap-x-4 sm:gap-x-5 gap-y-1.5">
           <button
             type="button"
             onClick={onOpenVoiceStudio}
@@ -347,45 +349,80 @@ export const AudiobookDock: React.FC<AudiobookDockProps> = ({
           >
             Neural Voice Studio
           </button>
+
           {dockModules.showSpeed && (
-            <div className="flex items-center gap-1.5 shrink-0">
+            <div className="flex items-center gap-1.5 shrink-0" title="Adjusts reading pace only without changing voice pitch">
               <span className="text-[10px] uppercase tracking-wider text-[#78716C] dark:text-[#B8B0A4] font-medium">
                 Speed
               </span>
               <AmberSlider
-                min={0.7}
+                min={0.75}
                 max={1.3}
                 step={0.05}
-                value={Math.max(0.7, Math.min(1.3, rate))}
+                value={Math.max(0.75, Math.min(1.3, rate))}
                 ariaLabel="Narration speed"
                 widthClass="w-16 sm:w-20"
                 onChange={onChangeRate}
               />
-              <span className="text-[11px] font-mono tabular-nums text-[#1C1917] dark:text-[#F5F2EB] w-9">
-                {Math.max(0.7, Math.min(1.3, rate)).toFixed(2).replace(/0$/, '')}x
-              </span>
+              <button
+                type="button"
+                onClick={() => onChangeRate(1.0)}
+                title="Reset Speed to 1.0x Normal"
+                className={`text-[11px] font-mono tabular-nums w-10 text-left cursor-pointer hover:underline ${
+                  Math.abs(rate - 1.0) >= 0.02
+                    ? 'text-[#9A3412] dark:text-[#FDBA74] font-semibold'
+                    : 'text-[#1C1917] dark:text-[#F5F2EB]'
+                }`}
+              >
+                {Math.max(0.75, Math.min(1.3, rate)).toFixed(2).replace(/0$/, '')}x
+              </button>
             </div>
           )}
 
           {dockModules.showPitch && (
-            <div className="flex items-center gap-1.5 shrink-0">
+            <div className="flex items-center gap-1.5 shrink-0" title="Adjusts voice depth & tone only without changing speed">
               <span className="text-[10px] uppercase tracking-wider text-[#78716C] dark:text-[#B8B0A4] font-medium">
                 Pitch
               </span>
               <AmberSlider
-                min={0.5}
-                max={1.5}
-                step={0.05}
-                value={pitch}
+                min={0.8}
+                max={1.2}
+                step={0.02}
+                value={Math.max(0.8, Math.min(1.2, pitch))}
                 ariaLabel="Voice pitch"
                 widthClass="w-16 sm:w-20"
                 onChange={onChangePitch}
               />
-              <span className="text-[11px] font-mono tabular-nums text-[#1C1917] dark:text-[#F5F2EB] w-8">
-                {pitch.toFixed(1)}x
-              </span>
+              <button
+                type="button"
+                onClick={() => onChangePitch(1.0)}
+                title="Reset Pitch to Normal"
+                className={`text-[11px] font-mono tabular-nums min-w-[46px] text-left cursor-pointer hover:underline ${
+                  Math.abs(pitch - 1.0) >= 0.02
+                    ? 'text-[#9A3412] dark:text-[#FDBA74] font-semibold'
+                    : 'text-[#1C1917] dark:text-[#F5F2EB]'
+                }`}
+              >
+                {formatPitchDisplay(pitch)}
+              </button>
             </div>
           )}
+
+          {(dockModules.showSpeed || dockModules.showPitch) &&
+            (Math.abs(rate - 1.0) >= 0.02 || Math.abs(pitch - 1.0) >= 0.02) && (
+              <button
+                type="button"
+                onClick={() => {
+                  onChangeRate(1.0);
+                  onChangePitch(1.0);
+                }}
+                title="Reset Speed & Pitch to Normal natural voice"
+                className="h-[22px] px-2 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#201D1A] hover:bg-[#EBE6DF] dark:hover:bg-[#2A2622] text-[10px] font-medium text-[#1C1917] dark:text-[#F5F2EB] inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
+              >
+                <RotateCcw className="w-2.5 h-2.5 text-[#9A3412] dark:text-[#EA580C]" />
+                Normal
+              </button>
+            )}
 
           {dockModules.showVolume && (
             <div className="flex items-center gap-1.5 shrink-0">

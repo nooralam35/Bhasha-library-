@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import { findWorldLanguage } from '../data/languages';
 import { speakPhraseOnce, stopPhraseAudio, unlockAudioPlayback } from '../services/audiobookEngine';
+import { formatPitchDisplay } from '../services/pitchShiftProcessor';
 import { resolveVoiceProfileBinding } from '../services/customizationStore';
 import { translateParagraphsAligned } from '../services/translator';
 import type {
@@ -67,8 +68,7 @@ function getPersonaRoleTag(p: VoicePersona): string {
 }
 
 function formatPitchLabel(val: number): string {
-  const rounded2 = Math.round(val * 100) / 100;
-  return Math.round(rounded2 * 10) === rounded2 * 10 ? rounded2.toFixed(1) : rounded2.toFixed(2);
+  return formatPitchDisplay(val);
 }
 
 function buildTestPhrase(persona: VoicePersona, activeLangCode: string): { text: string; lang: string } {
@@ -489,24 +489,24 @@ export const NeuralVoiceStudioModal: React.FC<NeuralVoiceStudioModalProps> = ({
                     : draftCategory === 'energetic'
                     ? `Energetic Story · ${effectivePreviewRate.toFixed(1)}x pace`
                     : `Balanced Narrator · ${effectivePreviewRate.toFixed(1)}x pace`}
-                  {` · Model ${activeBinding.neuralVoiceName} · Pitch ${formatPitchLabel(activeBinding.pitch)}x`}
+                  {` · Model ${activeBinding.neuralVoiceName} · Pitch ${formatPitchLabel(activeBinding.pitch)}`}
                   {draftAutoTone
                     ? ' · Auto-Tone adapts to headings, questions, lists & explanations'
                     : ' · Fixed cadence'}
                 </span>
                 {(draftCategory !== 'teacher' ||
                   draftTone !== 'teacher' ||
-                  Math.abs(effectivePreviewRate - 0.9) > 0.02) && (
+                  Math.abs(effectivePreviewRate - 1.0) > 0.02) && (
                   <button
                     type="button"
                     onClick={() => {
                       setDraftCategory('teacher');
                       setDraftTone('teacher');
-                      setDraftPaceOverride(0.9);
+                      setDraftPaceOverride(1.0);
                     }}
                     className="h-[24px] px-2 rounded border border-[#9A3412]/40 bg-[#9A3412]/10 text-[#9A3412] dark:text-[#FDBA74] font-medium cursor-pointer hover:bg-[#9A3412]/15"
                   >
-                    Patient Teacher (0.9x)
+                    Normal Teacher (1.0x)
                   </button>
                 )}
               </div>
@@ -591,7 +591,7 @@ export const NeuralVoiceStudioModal: React.FC<NeuralVoiceStudioModalProps> = ({
                     )}
 
                     <p className="text-[11px] font-mono tabular-nums text-[#78716C] dark:text-[#9C9488]">
-                      Model {cardBinding.neuralVoiceName} · {toneLabel} · Pitch {formatPitchLabel(cardBinding.pitch)}x · Vol {volPct}%
+                      Model {cardBinding.neuralVoiceName} · {toneLabel} · Pitch {formatPitchLabel(cardBinding.pitch)} · Vol {volPct}%
                     </p>
                   </div>
 
