@@ -335,3 +335,164 @@ test('Speed and Pitch stay decoupled in defaults and SpeechSynthesis utterances'
   }
 });
 
+test('multilingual search normalization, title matching, and suggestion ranking support global scripts and diacritics', async () => {
+  const {
+    classifyTitleMatch,
+    normalizeSearchText,
+  } = await import('../src/services/searchRelevance');
+  const { rankSuggestionCandidates } = await import('../src/services/libraryAdapters/aggregator');
+
+  // Latin diacritic folding + preservation of Cyrillic, Indic, Arabic, CJK, Kana, Hangul
+  assert.equal(normalizeSearchText('Café Français: Édition'), 'cafe francais edition');
+  assert.equal(normalizeSearchText('Война и мир'), 'война и мир');
+  assert.equal(normalizeSearchText('गीतांजलि — रवींद्रनाथ'), 'गीतांजलि रवींद्रनाथ');
+  assert.equal(normalizeSearchText('گیتانجلی اردو'), 'گیتانجلی اردو');
+  assert.equal(normalizeSearchText('গীতাঞ্জলি বাংলা'), 'গীতাঞ্জলি বাংলা');
+  assert.equal(normalizeSearchText('തിരുക്കുറൾ தமிழ்'), 'തിരുക്കുറൾ தமிழ்');
+  assert.equal(normalizeSearchText('吾輩は猫である 한국어 کتاب'), '吾輩は猫である 한국어 کتاب');
+
+  const ruMatch = classifyTitleMatch('Война и мир', 'Лев Толстой', 'война');
+  assert.equal(ruMatch.matchType, 'prefix');
+  assert.ok(ruMatch.score > 50_000);
+
+  const frMatch = classifyTitleMatch('Les Misérables', 'Victor Hugo', 'miserables');
+  assert.ok(frMatch.score > 10_000);
+
+  const ranked = rankSuggestionCandidates(
+    [
+      {
+        id: 'ws-hi-1',
+        title: 'गोदान',
+        author: 'प्रेमचंद',
+        subjects: ['Hindi Literature'],
+        source: 'Wikisource',
+        popularity: 400,
+      },
+      {
+        id: 'ws-hi-2',
+        title: 'गोदान समीक्षा',
+        author: 'Other',
+        subjects: ['Criticism'],
+        source: 'Wikisource',
+        popularity: 200,
+      },
+    ],
+    'गोदान',
+    'All Books'
+  );
+  assert.equal(ranked[0].id, 'ws-hi-1');
+  assert.equal(ranked[0].matchType, 'exact');
+});
+
+test('language normalization, script auto-detection, and offline Devanagari transliteration support all major scripts', async () => {
+  const {
+    detectQueryScriptLanguage,
+    isRtlLanguageOrText,
+    normalizeWorldLanguageCode,
+  } = await import('../src/data/languages');
+  const { transliterateTextLocally } = await import('../src/services/transliterator');
+
+  assert.equal(normalizeWorldLanguageCode('urd'), 'ur');
+  assert.equal(normalizeWorldLanguageCode('HIN'), 'hi');
+  assert.equal(normalizeWorldLanguageCode('fre'), 'fr');
+  assert.equal(normalizeWorldLanguageCode('zh-Hant'), 'zh-TW');
+  assert.equal(normalizeWorldLanguageCode('Russian'), 'ru');
+
+  assert.equal(detectQueryScriptLanguage('गोदान'), 'hi');
+  assert.equal(detectQueryScriptLanguage('اردو کے افسانے'), 'ur');
+  assert.equal(detectQueryScriptLanguage('বাংলা সাহিত্য'), 'bn');
+  assert.equal(detectQueryScriptLanguage('ਪੰਜਾਬੀ ਕਿਤਾਬ'), 'pa');
+  assert.equal(detectQueryScriptLanguage('ગુજરાતી પુસ્તક'), 'gu');
+  assert.equal(detectQueryScriptLanguage('Война и мир'), 'ru');
+  assert.equal(detectQueryScriptLanguage('吾輩は猫である'), 'ja');
+  assert.equal(detectQueryScriptLanguage('한국어 책'), 'ko');
+
+  assert.equal(isRtlLanguageOrText('ur'), true);
+  assert.equal(isRtlLanguageOrText('auto', 'مرحبا بالعالم'), true);
+  assert.equal(isRtlLanguageOrText('hi', 'नमस्ते'), false);
+
+  const urOut = transliterateTextLocally('کتاب', 'ur', 'hi');
+  assert.ok(/[\u0900-\u097F]/.test(urOut), `Expected Devanagari output for Urdu, got: ${urOut}`);
+
+  const bnOut = transliterateTextLocally('কবিতা', 'bn', 'hi');
+  assert.equal(bnOut, 'कबिता');
+
+  const paOut = transliterateTextLocally('ਪੰਜਾਬ', 'pa', 'hi');
+  assert.ok(/[\u0900-\u097F]/.test(paOut), `Expected Devanagari output for Punjabi, got: ${paOut}`);
+
+  const ruOut = transliterateTextLocally('книга', 'ru', 'hi');
+  assert.ok(/[\u0900-\u097F]/.test(ruOut), `Expected Devanagari output for Russian, got: ${ruOut}`);
+
+  const enOut = transliterateTextLocally('namaste', 'en', 'hi');
+  assert.ok(/[\u0900-\u097F]/.test(enOut), `Expected Devanagari output for English, got: ${enOut}`);
+});
+
+test('multilingual adapters forward lang filters and route Wikisource to matching language subdomain', async () => {
+  const { wikisourceAdapter } = await import('../src/services/libraryAdapters/academicAndCuratedAdapters');
+  const capturedUrls: string[] = [];
+  const originalFetch = globalThis.fetch;
+
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    capturedUrls.push(url);
+    return new Response(
+      JSON.stringify({
+        results: [],
+        docs: [],
+        response: { docs: [] },
+        query: { search: [], allpages: [] },
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  }) as typeof fetch;
+
+  try {
+    const ctxFr: LibraryQueryContext = {
+      query: 'Victor Hugo',
+      category: 'All Books',
+      categoryTerm: '',
+      categoryKeywords: [],
+      lang: 'fr',
+      page: 1,
+    };
+    await gutendexAdapter.search(ctxFr);
+    await openLibraryAdapter.search(ctxFr);
+    await internetArchiveAdapter.search(ctxFr);
+    await wikisourceAdapter.search(ctxFr);
+
+    assert.ok(
+      capturedUrls.some((u) => u.includes('gutendex.com/books') && u.includes('languages=fr')),
+      `Expected Gutendex French filter, saw: ${capturedUrls.join(' | ')}`
+    );
+    assert.ok(
+      capturedUrls.some((u) => u.includes('openlibrary.org/search.json') && u.includes('language=fre')),
+      `Expected Open Library French filter, saw: ${capturedUrls.join(' | ')}`
+    );
+    assert.ok(
+      capturedUrls.some((u) => u.includes('archive.org/advancedsearch.php') && u.includes('language')),
+      `Expected Archive language clause, saw: ${capturedUrls.join(' | ')}`
+    );
+    assert.ok(
+      capturedUrls.some((u) => u.includes('https://fr.wikisource.org/w/api.php')),
+      `Expected fr.wikisource.org routing, saw: ${capturedUrls.join(' | ')}`
+    );
+
+    // Auto-detect Hindi query even when explicit language filter is 'all'
+    await wikisourceAdapter.search({
+      query: 'गोदान',
+      category: 'All Books',
+      categoryTerm: '',
+      categoryKeywords: [],
+      lang: 'all',
+      page: 1,
+    });
+    assert.ok(
+      capturedUrls.some((u) => u.includes('https://hi.wikisource.org/w/api.php')),
+      `Expected auto-detected hi.wikisource.org routing, saw: ${capturedUrls.join(' | ')}`
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+

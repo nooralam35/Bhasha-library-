@@ -17,6 +17,7 @@ import {
   exportScanImagesToPdfBlob,
   exportSectionsToPdfBlob,
 } from './pdfExporter';
+import { googleBooksAdapter, wikisourceAdapter } from './libraryAdapters/academicAndCuratedAdapters';
 import {
   aggregateBookTitleSuggestions,
   rankSuggestionCandidates,
@@ -28,6 +29,7 @@ import {
   getCategoryMatchKeywords,
   getCategoryUpstreamTerm,
   isWeakExternalPdfUrl,
+  normalizeSearchText,
   scorePdfEditionQuality,
   scoreWorldBookRelevance,
 } from './searchRelevance';
@@ -42,21 +44,17 @@ import type { BookRecord, TranslationMode, WorldBookResult } from '../types';
 export { prewarmWorldBookFormats, resolveVerifiedFormatsDetailed, type ResolvedWorldFormats };
 
 function normalizeTitleForDedup(title: string): string {
-  return title
-    .toLowerCase()
-    .split(/[:(\[]/)[0]
-    .replace(/^(the|a|an)\s+/i, '')
-    .replace(/[^a-z0-9\u0900-\u097f]+/g, ' ')
+  const beforeSubtitle = (title || '').split(/[:(\[]/)[0];
+  return normalizeSearchText(beforeSubtitle)
+    .replace(/^(the|a|an|al|el|la|le|les)\s+/i, '')
     .trim();
 }
 
 function extractAuthorSurname(author: string): string {
-  const cleaned = author
-    .replace(/,.*$/, '')
-    .replace(/[^a-zA-Z\u0900-\u097f\s-]/g, ' ')
-    .trim();
+  const beforeComma = (author || '').replace(/,.*$/, '').trim();
+  const cleaned = normalizeSearchText(beforeComma);
   const parts = cleaned.split(/\s+/).filter(Boolean);
-  return (parts[parts.length - 1] || 'unknown').toLowerCase();
+  return parts[parts.length - 1] || 'unknown';
 }
 
 function buildDedupKey(title: string, author: string): string {
@@ -67,7 +65,8 @@ function buildClientAdapterContext(
   query: string,
   category: string,
   signal?: AbortSignal,
-  page = 1
+  page = 1,
+  lang = 'all'
 ): LibraryQueryContext {
   const cat = (category || 'All Books').trim() || 'All Books';
   return {
@@ -75,6 +74,7 @@ function buildClientAdapterContext(
     category: cat,
     categoryTerm: getCategoryUpstreamTerm(cat),
     categoryKeywords: getCategoryMatchKeywords(cat),
+    lang: (lang || 'all').trim() || 'all',
     page: Math.max(1, page),
     signal,
   };
@@ -120,12 +120,14 @@ const SUGGEST_CACHE_TTL_MS = 120_000;
 export async function fetchBookTitleSuggestions(
   query: string,
   category = 'All Books',
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  lang = 'all'
 ): Promise<BookTitleSuggestion[]> {
   const trimmed = query.trim();
   if (trimmed.length < 2) return [];
 
-  const cacheKey = `${trimmed.toLowerCase()}::${category.toLowerCase()}`;
+  const normLang = (lang || 'all').trim().toLowerCase() || 'all';
+  const cacheKey = `${trimmed.toLowerCase()}::${category.toLowerCase()}::${normLang}`;
   const cached = suggestCache.get(cacheKey);
   if (cached && Date.now() - cached.timestamp < SUGGEST_CACHE_TTL_MS) {
     return cached.suggestions;
@@ -133,7 +135,9 @@ export async function fetchBookTitleSuggestions(
 
   try {
     const res = await fetch(
-      `/api/world-suggest?q=${encodeURIComponent(trimmed)}&category=${encodeURIComponent(category)}`,
+      `/api/world-suggest?q=${encodeURIComponent(trimmed)}&category=${encodeURIComponent(
+        category
+      )}&lang=${encodeURIComponent(normLang)}`,
       { signal }
     );
     if (res.ok) {
@@ -149,12 +153,15 @@ export async function fetchBookTitleSuggestions(
     if (err instanceof DOMException && err.name === 'AbortError') throw err;
   }
 
-  // Fallback client-side suggestion lookup using modular Open Library & Gutendex adapters
-  const ctx = buildClientAdapterContext(trimmed, category, signal);
-  const suggestions = await aggregateBookTitleSuggestions(trimmed, category, signal, [
-    openLibraryAdapter,
-    gutendexAdapter,
-  ]);
+  // Fallback client-side suggestion lookup using modular CORS-friendly adapters
+  const ctx = buildClientAdapterContext(trimmed, category, signal, 1, normLang);
+  const suggestions = await aggregateBookTitleSuggestions(
+    trimmed,
+    category,
+    signal,
+    [openLibraryAdapter, gutendexAdapter, googleBooksAdapter, wikisourceAdapter],
+    normLang
+  );
   const rankedFallback =
     suggestions.length > 0
       ? suggestions
@@ -262,10 +269,12 @@ export async function searchWorldBooks(
   query: string,
   category: string,
   signal?: AbortSignal,
-  page = 1
+  page = 1,
+  lang = 'all'
 ): Promise<FederatedSearchResponse> {
   const pageNum = Math.max(1, Math.floor(page));
-  const cacheKey = `${query.trim().toLowerCase()}::${category}::p${pageNum}`;
+  const normLang = (lang || 'all').trim().toLowerCase() || 'all';
+  const cacheKey = `${query.trim().toLowerCase()}::${category}::${normLang}::p${pageNum}`;
   const cached = searchCache.get(cacheKey);
   if (cached && Date.now() - cached.timestamp < SEARCH_CACHE_TTL_MS) {
     return cached.data;
@@ -286,7 +295,7 @@ export async function searchWorldBooks(
     const res = await fetch(
       `/api/world-search?q=${encodeURIComponent(query)}&category=${encodeURIComponent(
         category
-      )}&page=${pageNum}`,
+      )}&page=${pageNum}&lang=${encodeURIComponent(normLang)}`,
       { signal }
     );
     if (res.ok) {
@@ -352,14 +361,21 @@ export async function searchWorldBooks(
     if (err instanceof DOMException && err.name === 'AbortError') throw err;
   }
 
-  // Fallback: modular client-side concurrent search via CORS-friendly Open Library & Gutendex adapters
-  const ctx = buildClientAdapterContext(query, category, signal, pageNum);
-  const [gutenRes, olRes] = await Promise.allSettled([
+  // Fallback: modular client-side concurrent search via CORS-friendly adapters
+  const ctx = buildClientAdapterContext(query, category, signal, pageNum, normLang);
+  const [gutenRes, olRes, gbRes, wsRes] = await Promise.allSettled([
     gutendexAdapter.search(ctx),
     openLibraryAdapter.search(ctx),
+    googleBooksAdapter.search(ctx),
+    wikisourceAdapter.search(ctx),
   ]);
 
-  if (gutenRes.status === 'rejected' && olRes.status === 'rejected') {
+  if (
+    gutenRes.status === 'rejected' &&
+    olRes.status === 'rejected' &&
+    gbRes.status === 'rejected' &&
+    wsRes.status === 'rejected'
+  ) {
     throw new Error(
       'Unable to reach Open Library, Gutendex, or Internet Archive. Check your connection and retry.'
     );
@@ -380,6 +396,18 @@ export async function searchWorldBooks(
   } else {
     failedSources.push('Open Library');
   }
+  if (gbRes.status === 'fulfilled') {
+    combined.push(...gbRes.value);
+    activeSources.push('Google Books');
+  } else {
+    failedSources.push('Google Books');
+  }
+  if (wsRes.status === 'fulfilled') {
+    combined.push(...wsRes.value);
+    activeSources.push('Wikisource');
+  } else {
+    failedSources.push('Wikisource');
+  }
 
   const dedupedFallback = deduplicateAndRank(combined, query, category);
   const payload: FederatedSearchResponse = {
@@ -395,8 +423,8 @@ export async function searchWorldBooks(
       arxiv: 0,
       oapen: 0,
       standardEbooks: 0,
-      googleBooks: 0,
-      wikisource: 0,
+      googleBooks: gbRes.status === 'fulfilled' ? gbRes.value.length : 0,
+      wikisource: wsRes.status === 'fulfilled' ? wsRes.value.length : 0,
     },
   };
   searchCache.set(cacheKey, { timestamp: Date.now(), data: payload });

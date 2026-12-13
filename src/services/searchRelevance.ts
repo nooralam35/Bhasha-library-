@@ -674,9 +674,12 @@ export function getCategoryMatchKeywords(category: string): string[] {
 export function normalizeSearchText(text: string): string {
   return (text || '')
     .normalize('NFKC')
+    .replace(/[A-Za-z\u00C0-\u024F\u1E00-\u1EFF]+/g, (latinToken) =>
+      latinToken.normalize('NFD').replace(/\p{M}+/gu, '')
+    )
     .toLowerCase()
-    .replace(/['’`]/g, '')
-    .replace(/[^a-z0-9\u0600-\u06ff\u0900-\u097f\u0980-\u09ff\u0b80-\u0bff\u0c00-\u0c7f\u4e00-\u9fff]+/g, ' ')
+    .replace(/['’`ʻ]/g, '')
+    .replace(/[^\p{L}\p{N}\p{M}]+/gu, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -809,8 +812,9 @@ export function computeCategoryScore(
   for (const rawKw of keywords) {
     const kw = normalizeSearchText(rawKw);
     if (!kw) continue;
+    const escapedKw = kw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const matcher =
-      kw.length <= 4 ? new RegExp(`(?:^|\\s)${kw}(?:\\s|$)`) : null;
+      kw.length <= 4 ? new RegExp(`(?:^|\\s)${escapedKw}(?:\\s|$)`, 'u') : null;
     const inSubj = matcher ? matcher.test(subjectsText) : subjectsText.includes(kw);
     const inTitle = matcher ? matcher.test(titleText) : titleText.includes(kw);
     const inDesc = matcher ? matcher.test(descText) : descText.includes(kw);

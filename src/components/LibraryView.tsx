@@ -1,7 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { BookOpen, Columns2, Download, Headphones, Trash2, Upload } from 'lucide-react';
-import { findWorldLanguage } from '../data/languages';
+import { BookOpen, Columns2, Download, Headphones, Search, Trash2, Upload, X } from 'lucide-react';
+import { findWorldLanguage, normalizeWorldLanguageCode, WORLD_LANGUAGES } from '../data/languages';
 import { generateTypographicCoverSvg } from '../services/coverCropper';
+import { normalizeSearchText } from '../services/searchRelevance';
 import type { BookRecord, ReaderSubTab, ReadingProgress } from '../types';
 import { CatalogPagination } from './CatalogPagination';
 
@@ -80,11 +81,40 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   const bookInputRef = useRef<HTMLInputElement>(null);
   const libraryTopRef = useRef<HTMLDivElement>(null);
   const [isDragging, setIsDragging] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [langFilter, setLangFilter] = useState('all');
   const [currentPage, setCurrentPage] = useState(1);
   const [pageSize, setPageSize] = useState(10);
 
-  const totalPages = Math.max(1, Math.ceil(books.length / Math.max(1, pageSize)));
+  const filteredBooks = useMemo(() => {
+    const nq = normalizeSearchText(searchQuery);
+    const qTokens = nq ? nq.split(/\s+/).filter(Boolean) : [];
+    const normLangFilter =
+      langFilter !== 'all' ? normalizeWorldLanguageCode(langFilter) : 'all';
+
+    return books.filter((book) => {
+      if (normLangFilter !== 'all') {
+        const bLang = normalizeWorldLanguageCode(book.language);
+        const matchesChinese = normLangFilter.startsWith('zh') && bLang.startsWith('zh');
+        if (bLang !== normLangFilter && !matchesChinese) return false;
+      }
+      if (qTokens.length === 0) return true;
+      const haystack = normalizeSearchText(
+        `${book.title} ${book.author} ${book.category} ${book.chapters
+          .slice(0, 12)
+          .map((c) => c.title)
+          .join(' ')}`
+      );
+      return haystack.includes(nq) || qTokens.every((t) => haystack.includes(t));
+    });
+  }, [books, searchQuery, langFilter]);
+
+  const totalPages = Math.max(1, Math.ceil(filteredBooks.length / Math.max(1, pageSize)));
   const safePage = Math.max(1, Math.min(currentPage, totalPages));
+
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [searchQuery, langFilter]);
 
   useEffect(() => {
     if (currentPage > totalPages) {
@@ -94,8 +124,8 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
 
   const paginatedBooks = useMemo(() => {
     const start = (safePage - 1) * pageSize;
-    return books.slice(start, start + pageSize);
-  }, [books, safePage, pageSize]);
+    return filteredBooks.slice(start, start + pageSize);
+  }, [filteredBooks, safePage, pageSize]);
 
   const handlePageChange = (nextPage: number) => {
     const clamped = Math.max(1, Math.min(nextPage, totalPages));
@@ -245,9 +275,64 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
           </p>
         </div>
       ) : (
-        <div ref={libraryTopRef} className="space-y-5 scroll-mt-4">
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            {paginatedBooks.map((book) => {
+        <div ref={libraryTopRef} className="space-y-4 scroll-mt-4">
+          <div className="flex flex-col sm:flex-row gap-2">
+            <div className="relative flex-1 min-w-0">
+              <Search className="w-4 h-4 text-[#78716C] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Search saved books in any language, author, or topic..."
+                aria-label="Search personal library"
+                className="w-full h-[38px] pl-9 pr-8 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] text-xs sm:text-sm text-[#1C1917] dark:text-[#F5F2EB] placeholder:text-[#78716C] focus:outline-none focus:ring-2 focus:ring-[#9A3412]/30"
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  onClick={() => setSearchQuery('')}
+                  aria-label="Clear library search"
+                  className="w-6 h-6 rounded hover:bg-[#EBE6DF] dark:hover:bg-[#2A2622] flex items-center justify-center text-[#78716C] absolute right-2 top-1/2 -translate-y-1/2 cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+            <select
+              aria-label="Filter personal library by language"
+              value={langFilter}
+              onChange={(e) => setLangFilter(e.target.value)}
+              className="h-[38px] sm:max-w-[200px] px-3 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] text-xs font-medium text-[#1C1917] dark:text-[#F5F2EB] focus:outline-none focus:ring-2 focus:ring-[#9A3412]/30 cursor-pointer shrink-0"
+            >
+              <option value="all">All Languages</option>
+              {WORLD_LANGUAGES.map((lang) => (
+                <option key={lang.code} value={lang.code}>
+                  {lang.name}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          {filteredBooks.length === 0 ? (
+            <div className="py-12 text-center border border-[#D6CEBE] dark:border-[#3A342E] rounded-lg bg-[#F3EFE6]/50 dark:bg-[#201D1A] space-y-2.5">
+              <p className="font-serif text-lg text-[#1C1917] dark:text-[#F5F2EB]">
+                No matching books found
+              </p>
+              <button
+                type="button"
+                onClick={() => {
+                  setSearchQuery('');
+                  setLangFilter('all');
+                }}
+                className="h-[34px] px-3.5 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] hover:bg-[#EBE6DF] text-xs font-medium text-[#1C1917] dark:text-[#F5F2EB] cursor-pointer transition-colors"
+              >
+                Clear Filters
+              </button>
+            </div>
+          ) : (
+            <>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                {paginatedBooks.map((book) => {
             const prog = progressMap[book.id];
             const isActive = book.id === activeBookId;
             const hasSavedState = Boolean(
@@ -358,17 +443,19 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
           })}
           </div>
 
-          <CatalogPagination
-            currentPage={safePage}
-            totalItems={books.length}
-            pageSize={pageSize}
-            onPageChange={handlePageChange}
-            onPageSizeChange={(nextSize) => {
-              setPageSize(nextSize);
-              setCurrentPage(1);
-            }}
-            itemLabel={books.length === 1 ? 'volume' : 'volumes'}
-          />
+              <CatalogPagination
+                currentPage={safePage}
+                totalItems={filteredBooks.length}
+                pageSize={pageSize}
+                onPageChange={handlePageChange}
+                onPageSizeChange={(nextSize) => {
+                  setPageSize(nextSize);
+                  setCurrentPage(1);
+                }}
+                itemLabel={filteredBooks.length === 1 ? 'volume' : 'volumes'}
+              />
+            </>
+          )}
         </div>
       )}
     </section>

@@ -8,6 +8,7 @@ import {
 } from './coverCropper';
 import { buildPdfDocumentParams } from './pdfConfig';
 import { createNativeBookPdfWithMapping } from './pdfExporter';
+import { normalizeWorldLanguageCode } from '../data/languages';
 import type { BookChapter, BookRecord } from '../types';
 
 if (typeof window !== 'undefined') {
@@ -22,43 +23,64 @@ export type ParseProgressCallback = (stage: string, percent: number) => void;
 export function detectTextLanguage(sample: string): string {
   const clean = sample.slice(0, 4000);
   if (!clean) return 'en';
-  const devanagari = (clean.match(/[\u0900-\u097F]/g) || []).length;
-  const bengali = (clean.match(/[\u0980-\u09FF]/g) || []).length;
-  const arabicScript = (clean.match(/[\u0600-\u06FF]/g) || []).length;
-  const tamil = (clean.match(/[\u0B80-\u0BFF]/g) || []).length;
-  const telugu = (clean.match(/[\u0C00-\u0C7F]/g) || []).length;
-  const gujarati = (clean.match(/[\u0A80-\u0AFF]/g) || []).length;
-  const gurmukhi = (clean.match(/[\u0A00-\u0A7F]/g) || []).length;
-  const kannada = (clean.match(/[\u0C80-\u0CFF]/g) || []).length;
-  const malayalam = (clean.match(/[\u0D00-\u0D7F]/g) || []).length;
-  const odia = (clean.match(/[\u0B00-\u0B7F]/g) || []).length;
+  const count = (re: RegExp) => (clean.match(re) || []).length;
+  const devanagari = count(/[\u0900-\u097F]/g);
+  const bengali = count(/[\u0980-\u09FF]/g);
+  const arabicScript = count(/[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF]/g);
+  const tamil = count(/[\u0B80-\u0BFF]/g);
+  const telugu = count(/[\u0C00-\u0C7F]/g);
+  const gujarati = count(/[\u0A80-\u0AFF]/g);
+  const gurmukhi = count(/[\u0A00-\u0A7F]/g);
+  const kannada = count(/[\u0C80-\u0CFF]/g);
+  const malayalam = count(/[\u0D00-\u0D7F]/g);
+  const odia = count(/[\u0B00-\u0B7F]/g);
+  const sinhala = count(/[\u0D80-\u0DFF]/g);
+  const cyrillic = count(/[\u0400-\u04FF]/g);
+  const greek = count(/[\u0370-\u03FF]/g);
+  const hebrew = count(/[\u0590-\u05FF]/g);
+  const kana = count(/[\u3040-\u30FF]/g);
+  const hangul = count(/[\uAC00-\uD7AF\u1100-\u11FF]/g);
+  const cjk = count(/[\u4E00-\u9FFF]/g);
+  const thai = count(/[\u0E00-\u0E7F]/g);
+  const khmer = count(/[\u1780-\u17FF]/g);
+  const myanmar = count(/[\u1000-\u109F]/g);
+  const georgian = count(/[\u10A0-\u10FF]/g);
+  const armenian = count(/[\u0530-\u058F]/g);
+  const ethiopic = count(/[\u1200-\u137F]/g);
 
   const total = Math.max(1, clean.replace(/\s+/g, '').length);
-  if (devanagari / total > 0.15) return 'hi';
-  if (bengali / total > 0.15) return 'bn';
-  if (arabicScript / total > 0.15) {
-    const urduMarkers = (
-      clean.match(/[\u0679\u0688\u0691\u06BA\u06C1\u06D2\u06BE\u06AF\u0686\u067E\u0698]/g) || []
-    ).length;
-    const urduWords = (
-      clean.match(/(?:^|\s)(?:کے|کی|کا|کو|میں|ہے|ہیں|نہیں|اور|سے|پر)(?=\s|$)/g) || []
-    ).length;
+  if (devanagari / total > 0.12) return 'hi';
+  if (bengali / total > 0.12) return 'bn';
+  if (arabicScript / total > 0.12) {
+    const urduMarkers = count(/[\u0679\u0688\u0691\u06BA\u06C1\u06D2\u06BE\u06AF\u0686\u067E\u0698]/g);
+    const urduWords = count(/(?:^|\s)(?:کے|کی|کا|کو|میں|ہے|ہیں|نہیں|اور|سے|پر)(?=\s|$)/g);
     if (urduMarkers >= 2 || urduWords >= 2) return 'ur';
 
-    const persianMarkers = (
-      clean.match(/(?:^|\s)(?:است|در|را|به|از|این|می‌|شد|با)(?=\s|$)/g) || []
-    ).length;
+    const persianMarkers = count(/(?:^|\s)(?:است|در|را|به|از|این|می‌|شد|با)(?=\s|$)/g);
     if (persianMarkers >= 2) return 'fa';
 
     return 'ar';
   }
-  if (tamil / total > 0.15) return 'ta';
-  if (telugu / total > 0.15) return 'te';
-  if (gujarati / total > 0.15) return 'gu';
-  if (gurmukhi / total > 0.15) return 'pa';
-  if (kannada / total > 0.15) return 'kn';
-  if (malayalam / total > 0.15) return 'ml';
-  if (odia / total > 0.15) return 'or';
+  if (tamil / total > 0.12) return 'ta';
+  if (telugu / total > 0.12) return 'te';
+  if (gujarati / total > 0.12) return 'gu';
+  if (gurmukhi / total > 0.12) return 'pa';
+  if (kannada / total > 0.12) return 'kn';
+  if (malayalam / total > 0.12) return 'ml';
+  if (odia / total > 0.12) return 'or';
+  if (sinhala / total > 0.12) return 'si';
+  if (cyrillic / total > 0.12) return 'ru';
+  if (greek / total > 0.12) return 'el';
+  if (hebrew / total > 0.12) return 'he';
+  if (kana / total > 0.08) return 'ja';
+  if (hangul / total > 0.12) return 'ko';
+  if (cjk / total > 0.12) return 'zh-CN';
+  if (thai / total > 0.12) return 'th';
+  if (khmer / total > 0.12) return 'km';
+  if (myanmar / total > 0.12) return 'my';
+  if (georgian / total > 0.12) return 'ka';
+  if (armenian / total > 0.12) return 'hy';
+  if (ethiopic / total > 0.12) return 'am';
   return 'en';
 }
 
@@ -641,10 +663,28 @@ export async function parsePdfBookDirectNoOcr(
     // Metadata optional
   }
 
+  let detectedLanguage = metaOverrides?.language
+    ? normalizeWorldLanguageCode(metaOverrides.language)
+    : 'auto';
+
   onProgress?.('Rendering cover preview…', 45);
   let coverBlob: Blob | undefined;
   try {
     const firstPage = await pdf.getPage(1);
+    if (detectedLanguage === 'auto') {
+      try {
+        const textContent = await firstPage.getTextContent();
+        const sample = (textContent.items as Array<{ str?: string }>)
+          .map((it) => it.str || '')
+          .join(' ')
+          .trim();
+        if (sample.length >= 24) {
+          detectedLanguage = detectTextLanguage(sample);
+        }
+      } catch {
+        // Text extraction optional for scanned PDFs
+      }
+    }
     const viewport = firstPage.getViewport({ scale: 1.35 });
     const canvas = document.createElement('canvas');
     canvas.width = Math.max(1, Math.floor(viewport.width));
@@ -741,7 +781,7 @@ export async function parsePdfBookDirectNoOcr(
     id: `book-${crypto.randomUUID()}`,
     title,
     author,
-    language: metaOverrides?.language || 'en',
+    language: detectedLanguage,
     category,
     format: 'pdf',
     coverBlob,
@@ -938,7 +978,11 @@ export async function parseEpubBook(
     // Ignore cleanup errors
   }
 
-  const language = metaOverrides?.language || metadata?.language?.slice(0, 2).toLowerCase() || detectTextLanguage(fullText);
+  const language = metaOverrides?.language
+    ? normalizeWorldLanguageCode(metaOverrides.language)
+    : metadata?.language
+    ? normalizeWorldLanguageCode(metadata.language)
+    : detectTextLanguage(fullText);
   const totalWords = finalChapters.reduce((acc, ch) => acc + ch.wordCount, 0);
 
   onProgress?.('Complete', 100);

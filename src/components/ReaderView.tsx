@@ -31,7 +31,8 @@ import {
   X,
   Zap,
 } from 'lucide-react';
-import { findWorldLanguage } from '../data/languages';
+import { findWorldLanguage, isRtlLanguageOrText } from '../data/languages';
+import { detectTextLanguage } from '../services/parsers';
 import { tokenizeSentenceWords, unlockAudioPlayback } from '../services/audiobookEngine';
 import { useAppCustomization } from '../services/customizationStore';
 import { loadSessionPrefs, saveSessionPrefs } from '../services/sessionStateStore';
@@ -75,44 +76,18 @@ function hasSpeakableSegments(list: string[]): boolean {
   return list.some((s) => /[\p{L}\p{N}]/u.test(s || ''));
 }
 
-const SCRIPT_OPTIONS = [
-  { id: 'auto', label: 'Auto Script' },
-  { id: 'urd', label: 'Urdu (اردو)' },
-  { id: 'ara', label: 'Arabic (العربية)' },
-  { id: 'hin', label: 'Devanagari (हिन्दी / मराठी / संस्कृत)' },
-  { id: 'eng', label: 'Latin (English)' },
-  { id: 'ben', label: 'Bengali / Assamese (বাংলা)' },
-  { id: 'tam', label: 'Tamil (தமிழ்)' },
-  { id: 'tel', label: 'Telugu (తెలుగు)' },
-  { id: 'mar', label: 'Marathi (मराठी)' },
-  { id: 'guj', label: 'Gujarati (ગુજરાતી)' },
-  { id: 'pan', label: 'Punjabi (ਪੰਜਾਬੀ)' },
-  { id: 'kan', label: 'Kannada (ಕನ್ನಡ)' },
-  { id: 'mal', label: 'Malayalam (മലയാളം)' },
-  { id: 'ori', label: 'Odia (ଓଡ଼ିଆ)' },
-  { id: 'san', label: 'Sanskrit (संस्कृतम्)' },
-  { id: 'chi_sim', label: 'Chinese / CJK' },
-  { id: 'rus', label: 'Cyrillic' },
-];
-
 function resolveEffectiveOcrLang(
   scriptFilter: string,
   bookLanguage: string | undefined,
-  mode: TranslationMode,
-  targetOcrLang: string | undefined,
-  isNoEmbeddedText = false
+  _mode: TranslationMode,
+  targetOcrLang: string | undefined
 ): string {
-  if (scriptFilter !== 'auto') return scriptFilter;
-  if (mode === 'transliterate' || bookLanguage === 'ur') return 'urd';
-  if (bookLanguage === 'ar') return 'ara';
-  if (
-    isNoEmbeddedText &&
-    targetOcrLang === 'hin' &&
-    (!bookLanguage || bookLanguage === 'en' || bookLanguage === 'auto')
-  ) {
-    return 'urd+eng';
+  if (scriptFilter && scriptFilter !== 'auto') return scriptFilter;
+  if (bookLanguage && bookLanguage !== 'auto') {
+    const matched = findWorldLanguage(bookLanguage);
+    if (matched?.ocrLang) return matched.ocrLang;
   }
-  return targetOcrLang || 'eng';
+  return targetOcrLang && targetOcrLang !== 'auto' ? targetOcrLang : 'eng';
 }
 
 function restartDirectionalCssAnimation(
@@ -264,7 +239,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const initialReaderPrefs = useMemo(() => loadSessionPrefs(), []);
   const [zoomPercent, setZoomPercent] = useState<number>(initialReaderPrefs.zoomPercent);
   const [textScale, setTextScale] = useState<'normal' | 'large' | 'xlarge'>(initialReaderPrefs.textScale);
-  const [scriptFilter, setScriptFilter] = useState<string>(initialReaderPrefs.scriptFilter);
+  const [scriptFilter] = useState<string>('auto');
   const [localPdfPage, setLocalPdfPage] = useState<number>(
     typeof controlledPdfPage === 'number' ? controlledPdfPage : initialReaderPrefs.pdfPage
   );
@@ -528,6 +503,54 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     }
 
     if (activeSourceParagraphs.length === 0) {
+      if (book.rawPdfBlob && book.rawPdfBlob.size >= 64 && probedNoEmbeddedText) {
+        const controller = new AbortController();
+        transAbortRef.current = controller;
+        setTranslating(true);
+        setTransPct(15);
+        setTransError(null);
+        const effOcrLang = resolveEffectiveOcrLang(
+          scriptFilter,
+          book.language,
+          translationMode,
+          targetMeta.ocrLang
+        );
+        recognizeAndCacheScannedPageOverlay({
+          pdfBlob: book.rawPdfBlob,
+          pageNumber: pdfPage,
+          zoomPercent,
+          sourceLang: book.language || 'auto',
+          ocrLang: effOcrLang,
+          translateToLang: targetLang,
+          translationMode,
+          keepTechTerms,
+          simpleOutput: Boolean(simpleOutput),
+          signal: controller.signal,
+        })
+          .then((ov) => {
+            if (controller.signal.aborted) return;
+            if (ov && ov.translatedParagraphs.length > 0) {
+              if (ov.sourceParagraphs.length > 0) {
+                setDynamicPageParas(ov.sourceParagraphs);
+                setProbedNoEmbeddedText(false);
+                onApplyOcrText(pdfPage, ov.sourceParagraphs.join('\n\n'));
+              }
+              onCacheChapterTranslation(cacheKey, ov.translatedParagraphs);
+              setTranslatedParas(ov.translatedParagraphs);
+              setTransPct(100);
+            } else {
+              setTranslatedParas([]);
+              setTransPct(100);
+            }
+            setTranslating(false);
+          })
+          .catch((err) => {
+            if (err instanceof DOMException && err.name === 'AbortError') return;
+            setTranslating(false);
+            setTransError(err instanceof Error ? err.message : 'Scanned page conversion failed.');
+          });
+        return () => controller.abort();
+      }
       setTranslatedParas([]);
       setTranslating(false);
       setTransPct(100);
@@ -571,6 +594,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     book,
     chapter,
     activeSourceParagraphs,
+    probedNoEmbeddedText,
+    pdfPage,
+    zoomPercent,
+    scriptFilter,
+    targetMeta.ocrLang,
     cacheKey,
     subTab,
     preservePdfLayout,
@@ -580,12 +608,17 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     simpleOutput,
     translatedCache,
     onCacheChapterTranslation,
+    onApplyOcrText,
     transRetryTick,
   ]);
 
   const originalModel = useMemo(() => {
     if (!chapter || !book) return { flatSentences: [], paragraphSentences: [] };
-    return buildChapterSentenceModel(activeSourceParagraphs, book.language);
+    const effectiveSourceLang =
+      !book.language || book.language === 'auto'
+        ? detectTextLanguage(activeSourceParagraphs.slice(0, 3).join(' '))
+        : book.language;
+    return buildChapterSentenceModel(activeSourceParagraphs, effectiveSourceLang);
   }, [chapter, book, activeSourceParagraphs]);
 
   const translatedModel = useMemo(() => {
@@ -822,8 +855,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               ctx.scriptFilter,
               ctx.book.language,
               ctx.translationMode,
-              findWorldLanguage(ctx.targetLang)?.ocrLang,
-              true
+              findWorldLanguage(ctx.targetLang)?.ocrLang
             );
             let fallbackOriginal: { page: number; sourceParas: string[]; origFlat: string[] } | null =
               null;
@@ -1040,8 +1072,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             ctx.scriptFilter,
             ctx.book.language,
             ctx.translationMode,
-            findWorldLanguage(ctx.book.language || 'en')?.ocrLang,
-            true
+            findWorldLanguage(ctx.book.language || 'en')?.ocrLang
           );
           for (let candPage = ctx.pdfPage + 1; candPage <= maxCand; candPage++) {
             if (controller.signal.aborted) return false;
@@ -1179,8 +1210,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           scriptFilter,
           book.language,
           translationMode,
-          targetMeta.ocrLang,
-          true
+          targetMeta.ocrLang
         );
         const ocrCtrl = new AbortController();
         const scannedOv = await recognizeAndCacheScannedPageOverlay({
@@ -1537,47 +1567,33 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     navigateToPdfPage,
   ]);
 
-  const handleRunOcr = async (opts?: { transliterateUrduToDevanagari?: boolean }) => {
+  const handleRunOcr = async (opts?: { convertToTarget?: boolean }) => {
     if (!book) return;
-    const isTransliterateFlow = Boolean(opts?.transliterateUrduToDevanagari);
-    const effectiveMode: TranslationMode = isTransliterateFlow ? 'transliterate' : translationMode;
-    const effectiveTargetLang = isTransliterateFlow ? 'hi' : targetLang;
-
-    if (isTransliterateFlow) {
-      if (translationMode !== 'transliterate') onChangeMode('transliterate');
-      if (targetLang !== 'hi') onChangeTargetLang('hi');
-      setScriptFilter('urd');
-    }
+    const convertToTarget = Boolean(opts?.convertToTarget);
+    const effectiveMode: TranslationMode = translationMode;
+    const effectiveTargetLang = targetLang;
 
     setOcrRunning(true);
     setOcrMessage(
-      isTransliterateFlow
-        ? `Running Urdu OCR & Devanagari transliteration on page ${pdfPage}…`
+      convertToTarget
+        ? `Recognizing & converting page ${pdfPage} to ${targetMeta.shortLabel}…`
         : 'Loading OCR engine…'
     );
 
     try {
       if (book.rawPdfBlob && book.rawPdfBlob.size >= 64) {
-        const ocrLang = isTransliterateFlow
-          ? 'urd'
-          : resolveEffectiveOcrLang(
-              scriptFilter,
-              book.language,
-              effectiveMode,
-              targetMeta.ocrLang
-            );
-        const sourceHint = isTransliterateFlow
-          ? 'ur'
-          : scriptFilter === 'urd'
-          ? 'ur'
-          : scriptFilter === 'ara'
-          ? 'ar'
-          : book.language || 'auto';
+        const ocrLang = resolveEffectiveOcrLang(
+          scriptFilter,
+          book.language,
+          effectiveMode,
+          targetMeta.ocrLang
+        );
+        const sourceHint = book.language || 'auto';
 
         setOcrMessage(
-          isTransliterateFlow
-            ? `Extracting Urdu text & transliterating page ${pdfPage} to Devanagari…`
-            : `Recognizing ${ocrLang.toUpperCase()} text on page ${pdfPage}…`
+          convertToTarget
+            ? `Extracting text & converting page ${pdfPage} to ${targetMeta.shortLabel}…`
+            : `Recognizing text on page ${pdfPage}…`
         );
 
         const ocrCtrl = new AbortController();
@@ -1636,10 +1652,15 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           appliedOcrPagesRef.current.add(`${book.id}::${pdfPage}`);
           await onApplyOcrText(pdfPage, extractedParas.join('\n\n'));
 
-          if (convertedParas.length === 0 && (isTransliterateFlow || subTab === 'translated')) {
+          const detectedSource =
+            !sourceHint || sourceHint === 'auto'
+              ? detectTextLanguage(extractedParas.slice(0, 3).join(' '))
+              : sourceHint;
+
+          if (convertedParas.length === 0 && (convertToTarget || subTab === 'translated')) {
             convertedParas = await translateParagraphsAligned(
               extractedParas,
-              sourceHint,
+              detectedSource,
               effectiveTargetLang,
               () => {},
               undefined,
@@ -1656,13 +1677,13 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           }
 
           const wordCount = extractedParas.join(' ').split(/\s+/).filter(Boolean).length;
-          if (isTransliterateFlow) {
+          if (convertToTarget) {
             if (!overlayResult || overlayResult.overlays.length === 0) {
               setPreservePdfLayout(false);
             }
             setShowTranslatedText(true);
             onChangeSubTab('translated');
-            const msg = `OCR extracted ${wordCount} Urdu words & transliterated page ${pdfPage} into Devanagari.`;
+            const msg = `OCR extracted ${wordCount} words & converted page ${pdfPage} into ${targetMeta.shortLabel}.`;
             setOcrMessage(msg);
             onNotify?.(msg, 'success');
           } else {
@@ -1676,10 +1697,10 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           onNotify?.(msg, 'info');
         }
       } else {
-        if (isTransliterateFlow && activeSourceParagraphs.length > 0) {
+        if (convertToTarget && activeSourceParagraphs.length > 0) {
           setShowTranslatedText(true);
           onChangeSubTab('translated');
-          const msg = 'Switched to Devanagari transliteration view.';
+          const msg = `Switched to ${targetMeta.shortLabel} reader view.`;
           setOcrMessage(msg);
           onNotify?.(msg, 'info');
         } else {
@@ -1687,7 +1708,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         }
       }
     } catch {
-      const msg = 'OCR unavailable — try checking network or switching script.';
+      const msg = 'OCR unavailable — try checking network and retry.';
       setOcrMessage(msg);
       onNotify?.(msg, 'error');
     } finally {
@@ -1873,7 +1894,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               <button
                 type="button"
                 onClick={() => onChangeMode('transliterate')}
-                title="Phonetic script transliteration (e.g. Urdu into Devanagari) without meaning translation"
+                title="Phonetic script transliteration (any script into Devanagari or target script)"
                 className={`h-[28px] px-2.5 rounded text-xs font-medium whitespace-nowrap flex items-center gap-1 cursor-pointer transition-colors ${
                   translationMode === 'transliterate'
                     ? 'bg-[#9A3412] text-[#FBF9F5]'
@@ -2167,21 +2188,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                   </button>
                 </div>
 
-                {/* Script & Theme */}
-                <div className="flex items-center gap-1.5 border-t border-[#E5DEC9] dark:border-[#2E2924] pt-2">
-                  <select
-                    aria-label="Script detection mode"
-                    value={scriptFilter}
-                    onChange={(e) => setScriptFilter(e.target.value)}
-                    className="flex-1 h-[34px] px-2 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] text-xs font-medium text-[#1C1917] dark:text-[#F5F2EB] cursor-pointer"
-                  >
-                    {SCRIPT_OPTIONS.map((opt) => (
-                      <option key={opt.id} value={opt.id}>
-                        {opt.label}
-                      </option>
-                    ))}
-                  </select>
-
+                {/* Theme */}
+                <div className="flex items-center justify-end gap-1.5 border-t border-[#E5DEC9] dark:border-[#2E2924] pt-2">
                   <button
                     type="button"
                     onClick={onToggleDarkMode}
@@ -2189,7 +2197,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                     className="h-[34px] px-2.5 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] hover:bg-[#F3EFE6] flex items-center gap-1.5 text-xs font-medium text-[#1C1917] dark:text-[#F5F2EB] shrink-0 cursor-pointer"
                   >
                     {darkMode ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
-                    {darkMode ? 'Light' : 'Dark'}
+                    {darkMode ? 'Light Theme' : 'Dark Theme'}
                   </button>
                 </div>
               </div>
@@ -2466,20 +2474,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               </button>
             </div>
 
-            {/* Right Layout Mode, Auto Script, OCR (Zoom & Text Scale remain active silently) */}
+            {/* Right Layout Mode & OCR (Auto script detection, Zoom & Text Scale remain active silently) */}
             <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-              <select
-                aria-label="Script detection mode"
-                value={scriptFilter}
-                onChange={(e) => setScriptFilter(e.target.value)}
-                className="hidden md:block h-[28px] px-2 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] text-[11px] cursor-pointer"
-              >
-                {SCRIPT_OPTIONS.map((opt) => (
-                  <option key={opt.id} value={opt.id}>
-                    {opt.label}
-                  </option>
-                ))}
-              </select>
 
               {book.rawPdfBlob && subTab === 'translated' && (
                 <button
@@ -2660,7 +2656,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               {book.rawPdfBlob && pageHasNoEmbeddedText && (
                 <div className="px-3.5 py-2.5 border-b border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF5EA] dark:bg-[#26211B] flex flex-wrap items-center justify-between gap-2 text-xs">
                   <span className="text-[#57534E] dark:text-[#D6CFC4]">
-                    This page has no embedded text. Extract text via OCR or transliterate Urdu directly into Devanagari.
+                    Scanned PDF page (no embedded text). Extract text via OCR or convert directly into {targetMeta.name}.
                   </span>
                   <div className="flex flex-wrap items-center gap-1.5 shrink-0">
                     <button
@@ -2679,11 +2675,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                     <button
                       type="button"
                       disabled={ocrRunning}
-                      onClick={() => handleRunOcr({ transliterateUrduToDevanagari: true })}
+                      onClick={() => handleRunOcr({ convertToTarget: true })}
                       className="h-[28px] px-2.5 rounded bg-[#9A3412] hover:bg-[#7C2D12] disabled:opacity-50 text-[11px] font-medium text-[#FBF9F5] flex items-center gap-1 cursor-pointer"
                     >
                       <Languages className="w-3 h-3" />
-                      OCR &amp; Transliterate (Urdu → Devanagari)
+                      OCR &amp; Convert → {targetMeta.shortLabel}
                     </button>
                   </div>
                 </div>
@@ -2750,10 +2746,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                           onChange={(e) => setOriginalDraft(e.target.value)}
                           style={{ fontSize: `${Math.round(16 * (zoomPercent / 115) * comfortMultiplier)}px` }}
                           dir={
-                            book.language === 'ur' ||
-                            book.language === 'ar' ||
-                            scriptFilter === 'ara' ||
-                            scriptFilter === 'urd'
+                            isRtlLanguageOrText(book.language, activeSourceParagraphs[0])
                               ? 'rtl'
                               : 'ltr'
                           }
@@ -2788,10 +2781,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                       <div
                         style={{ fontSize: `${Math.round(16 * (zoomPercent / 115) * comfortMultiplier)}px` }}
                         dir={
-                          book.language === 'ur' ||
-                          book.language === 'ar' ||
-                          scriptFilter === 'ara' ||
-                          scriptFilter === 'urd'
+                          isRtlLanguageOrText(book.language, activeSourceParagraphs[0])
                             ? 'rtl'
                             : 'ltr'
                         }
@@ -2853,10 +2843,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                           onChange={(e) => setOriginalDraft(e.target.value)}
                           style={{ fontSize: `${Math.round(15 * (zoomPercent / 115) * comfortMultiplier)}px` }}
                           dir={
-                            book.language === 'ur' ||
-                            book.language === 'ar' ||
-                            scriptFilter === 'ara' ||
-                            scriptFilter === 'urd'
+                            isRtlLanguageOrText(book.language, activeSourceParagraphs[0])
                               ? 'rtl'
                               : 'ltr'
                           }
@@ -2897,10 +2884,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                       <div
                         style={{ fontSize: `${Math.round(15 * (zoomPercent / 115) * comfortMultiplier)}px` }}
                         dir={
-                          book.language === 'ur' ||
-                          book.language === 'ar' ||
-                          scriptFilter === 'ara' ||
-                          scriptFilter === 'urd'
+                          isRtlLanguageOrText(book.language, activeSourceParagraphs[0])
                             ? 'rtl'
                             : 'ltr'
                         }
@@ -2913,7 +2897,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                               const sel = window.getSelection()?.toString().trim() || '';
                               if (sel.length >= 2 && sel.length <= 80) {
                                 const rawOrig = activeSourceParagraphs[para.paraIndex] || sel;
-                                onWordLookup(sel, rawOrig, e.clientX, e.clientY, book.language);
+                                const srcLang =
+                                  !book.language || book.language === 'auto'
+                                    ? detectTextLanguage(rawOrig)
+                                    : book.language;
+                                onWordLookup(sel, rawOrig, e.clientX, e.clientY, srcLang);
                               }
                             }}
                             className="whitespace-pre-wrap"
@@ -3145,27 +3133,6 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 </div>
               )}
 
-              {book.rawPdfBlob && pageHasNoEmbeddedText && translationMode !== 'transliterate' && (
-                <div className="px-3.5 py-2.5 border-b border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF5EA] dark:bg-[#26211B] flex flex-wrap items-center justify-between gap-2 text-xs">
-                  <span className="text-[#57534E] dark:text-[#D6CFC4]">
-                    Scanned PDF detected (no embedded text). Switch to phonetic Urdu → Devanagari transliteration via OCR?
-                  </span>
-                  <button
-                    type="button"
-                    disabled={ocrRunning}
-                    onClick={() => handleRunOcr({ transliterateUrduToDevanagari: true })}
-                    className="h-[28px] px-2.5 rounded bg-[#9A3412] hover:bg-[#7C2D12] disabled:opacity-50 text-[11px] font-medium text-[#FBF9F5] flex items-center gap-1 shrink-0 cursor-pointer"
-                  >
-                    {ocrRunning ? (
-                      <Loader2 className="w-3 h-3 animate-spin" />
-                    ) : (
-                      <Languages className="w-3 h-3" />
-                    )}
-                    OCR &amp; Transliterate (Urdu → Devanagari)
-                  </button>
-                </div>
-              )}
-
               <div className="p-3 sm:p-4 space-y-4 bb-page-stage">
                 {book.rawPdfBlob && preservePdfLayout ? (
                   <div ref={transPdfStageRef} className="w-full">
@@ -3179,8 +3146,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                         scriptFilter,
                         book.language,
                         translationMode,
-                        targetMeta.ocrLang,
-                        pageHasNoEmbeddedText
+                        targetMeta.ocrLang
                       )}
                       translateToLang={showTranslationOverlay ? targetLang : undefined}
                       translationMode={translationMode}
@@ -3239,7 +3205,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                       {translatedModel.byParagraph.length === 0 && pageHasNoEmbeddedText && !translating ? (
                         <div className="py-6 text-center space-y-3" dir="ltr">
                           <p className="text-xs text-[#57534E] dark:text-[#B8B0A4]">
-                            This page has no embedded text layer. Extract text with OCR to read or transliterate Urdu into Devanagari.
+                            This page has no embedded text layer. Convert it into {targetMeta.name} using OCR.
                           </p>
                           <div className="flex flex-wrap items-center justify-center gap-2">
                             <button
@@ -3253,10 +3219,10 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                             <button
                               type="button"
                               disabled={ocrRunning}
-                              onClick={() => handleRunOcr({ transliterateUrduToDevanagari: true })}
+                              onClick={() => handleRunOcr({ convertToTarget: true })}
                               className="h-[32px] px-3 rounded bg-[#9A3412] hover:bg-[#7C2D12] text-xs font-medium text-[#FBF9F5] cursor-pointer"
                             >
-                              OCR &amp; Transliterate (Urdu → Devanagari)
+                              OCR &amp; Convert → {targetMeta.shortLabel}
                             </button>
                           </div>
                         </div>

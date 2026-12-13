@@ -1,3 +1,4 @@
+import { normalizeWorldLanguageCode } from '../../data/languages.ts';
 import type { WorldBookResult } from '../../types.ts';
 import { fetchJsonWithTimeout, sanitizeExternalHttpUrl } from './httpClient.ts';
 import type {
@@ -62,7 +63,7 @@ export function mapGutendexBook(item: GutendexRawBook): WorldBookResult {
     sources: ['Gutendex'],
     formats: { epub, txt, pdf },
     coverUrl,
-    language: (item.languages?.[0] || 'en').slice(0, 2).toLowerCase(),
+    language: normalizeWorldLanguageCode(item.languages?.[0]) || 'en',
     downloadCount: item.download_count || 0,
     description: item.summaries?.[0],
     authorDetails: lifespan ? `Lifespan: ${lifespan}` : undefined,
@@ -80,6 +81,12 @@ function buildGutendexSearchUrl(ctx: LibraryQueryContext): string {
     params.set('search', q);
   } else if (catTopic) {
     params.set('topic', catTopic);
+  }
+  if (ctx.lang && ctx.lang !== 'all' && ctx.lang !== 'auto') {
+    const langShort = normalizeWorldLanguageCode(ctx.lang).split('-')[0];
+    if (langShort) {
+      params.set('languages', langShort);
+    }
   }
   if (pageNum > 1) {
     params.set('page', String(pageNum));

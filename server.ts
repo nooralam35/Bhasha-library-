@@ -17,7 +17,7 @@ import { searchGutendex } from './src/services/libraryAdapters/gutendexAdapter.t
 import {
   fetchJsonWithTimeout,
 } from './src/services/libraryAdapters/httpClient.ts';
-import { transliterateUrduToDevanagari } from './src/services/transliterator.ts';
+import { transliterateTextLocally, transliterateUrduToDevanagari } from './src/services/transliterator.ts';
 import {
   detectPartialVolumeMarker,
   isWeakExternalPdfUrl,
@@ -280,19 +280,27 @@ async function createServer() {
   app.get('/api/world-suggest', async (req, res) => {
     const query = typeof req.query.q === 'string' ? req.query.q.trim() : '';
     const rawCat = typeof req.query.category === 'string' ? req.query.category.trim() : 'All Books';
+    const lang =
+      typeof req.query.lang === 'string' && req.query.lang.trim() ? req.query.lang.trim() : 'all';
     if (query.length < 2) {
       res.json({ suggestions: [] });
       return;
     }
 
-    const cacheKey = `${query.toLowerCase()}::${rawCat.toLowerCase()}`;
+    const cacheKey = `${query.toLowerCase()}::${rawCat.toLowerCase()}::${lang.toLowerCase()}`;
     const cached = getCached<{ suggestions: unknown[] }>(worldSuggestCache, cacheKey);
     if (cached) {
       res.json(cached);
       return;
     }
 
-    const suggestions = await aggregateBookTitleSuggestions(query, rawCat);
+    const suggestions = await aggregateBookTitleSuggestions(
+      query,
+      rawCat,
+      undefined,
+      undefined,
+      lang
+    );
     const payload = { suggestions };
     if (suggestions.length > 0) {
       setCached(worldSuggestCache, cacheKey, payload);
@@ -307,9 +315,11 @@ async function createServer() {
   app.get('/api/world-search', async (req, res) => {
     const query = typeof req.query.q === 'string' ? req.query.q.trim() : '';
     const rawCat = typeof req.query.category === 'string' ? req.query.category.trim() : 'All Books';
+    const lang =
+      typeof req.query.lang === 'string' && req.query.lang.trim() ? req.query.lang.trim() : 'all';
     const page = Math.max(1, Math.min(20, Math.floor(Number(req.query.page) || 1)));
 
-    const cacheKey = `${query.toLowerCase()}::${rawCat.toLowerCase()}::p${page}`;
+    const cacheKey = `${query.toLowerCase()}::${rawCat.toLowerCase()}::${lang.toLowerCase()}::p${page}`;
     const cached = getCached(worldSearchCache, cacheKey);
     if (cached) {
       res.setHeader('X-BhashaBook-Search-Cache', 'HIT');
@@ -326,7 +336,8 @@ async function createServer() {
             rawCat,
             undefined,
             undefined,
-            page
+            page,
+            lang
           );
           if (payload.results.length > 0) {
             setCached(worldSearchCache, cacheKey, payload);
@@ -2132,13 +2143,12 @@ async function createServer() {
 
             const systemInstruction = isTransliterate
               ? [
-                  'You are a precision phonetic script transliteration engine.',
+                  'You are a precision universal phonetic script transliteration engine supporting all world languages and scripts.',
                   isHindiTarget
-                    ? 'Phonetically transliterate every Arabic, Urdu, or source word directly into Devanagari script sound-for-sound verbatim — do NOT translate meaning or replace original vocabulary with synonyms.'
-                    : `Phonetically transliterate the source text verbatim into the script of ${targetDesc} without translating meaning.`,
-                  'For Arabic and Urdu into Devanagari: render accurate Devanagari pronunciation with proper nukta consonants (क़, ख़, ग़, ज़, ड़, ढ़, फ़), Arabic sun-letter assimilation for ال (e.g., "الشمس" -> "अश-शम्स", "السلام" -> "अस-सलाम", "الكتاب" -> "अल-किताब"), proper vowel matras, nasalization (ं/ँ for noon ghunna ں), gemination, and Urdu izafat (-ए-).',
-                  'Examples: "خدا حافظ" -> "ख़ुदा हाफ़िज़", "محبت" -> "मोहब्बत", "وقت" -> "वक़्त", "کتاب" -> "किताब", "عشق" -> "इश्क़", "شکریہ" -> "शुक्रिया", "الحمد لله" -> "अल-हम्दु लिल्लाह".',
-                  'Convert Arabic/Urdu punctuation cleanly (۔ -> ।, ؟ -> ?, ، -> ,).',
+                    ? 'Auto-detect the source language and script (Arabic, Urdu, Persian, English/Latin, Bengali, Tamil, Telugu, Gujarati, Punjabi, Kannada, Malayalam, Odia, Russian/Cyrillic, Chinese, Japanese, Korean, French, Spanish, German, etc.) and phonetically transliterate EVERY word sound-for-sound verbatim into Devanagari script — do NOT translate meaning or replace original vocabulary with synonyms.'
+                    : `Auto-detect the source language and script and phonetically transliterate the text verbatim into the script of ${targetDesc} without translating meaning.`,
+                  'When the source uses Arabic/Urdu/Persian script into Devanagari: use proper nukta consonants (क़, ख़, ग़, ज़, ड़, ढ़, फ़), Arabic sun-letter assimilation for ال, proper vowel matras, nasalization (ं/ँ), gemination, and izafat (-ए-). When the source uses English, European, Cyrillic, Indian regional, or East Asian scripts into Devanagari: render crisp, natural phonetic Devanagari pronunciation for every word.',
+                  'Convert punctuation cleanly to match the target script.',
                   'Output ONLY the transliterated text without commentary, labels, parentheses, or markdown.',
                   'Preserve all line breaks, paragraph breaks, and delimiter symbols (§, §L§, [[TT0]]) in their exact positions.',
                 ].join(' ')
@@ -2164,7 +2174,7 @@ async function createServer() {
                   isHindiTarget
                     ? `Output the Hindi translation directly in Devanagari script without any Roman transliteration. Preserve word order and literal meanings closely. ${ISLAMIC_HINDI_LEXICON_RULE}`
                     : `Output directly in the native script of ${targetDesc}.`,
-                  'Translate directly from source (including Arabic, Urdu, English, or Indian languages) without pivoting through another language.',
+                  'Translate directly from any source language without pivoting through another language.',
                   simpleRule,
                   'Output ONLY the translated text without introductory remarks, explanations, summaries, parenthetical notes, brackets, labels, or markdown formatting.',
                   'Preserve all line breaks, paragraph breaks, and delimiter symbols (§, §L§, [[TT0]]) in their exact positions.',
@@ -2188,7 +2198,7 @@ async function createServer() {
 
             const prompt = isTransliterate
               ? `Source language: ${
-                  sl === 'auto' ? (containsArabicScript ? 'ur' : 'auto-detect') : sl
+                  sl === 'auto' ? 'auto-detect any language/script' : sl
                 }\nTarget script language: ${targetDesc}\nTask: Verbatim phonetic script transliteration only (preserve every original word sound-for-sound without meaning translation).\n\n${q}`
               : `Source language: ${
                   sl === 'auto' ? 'auto-detect' : sl
@@ -2242,7 +2252,7 @@ async function createServer() {
                   translated = transliterateUrduToDevanagari(translated);
                 }
                 if (translated) {
-                  const detected = sl === 'auto' ? detectServerArabicScriptLang(q) || 'en' : sl;
+                  const detected = sl === 'auto' ? detectServerArabicScriptLang(q) || 'auto' : sl;
                   return cacheSave([[[translated, q]], null, detected]);
                 }
               } catch {
@@ -2253,8 +2263,8 @@ async function createServer() {
 
           // Deterministic phonetic fallback when transliterate mode is requested without Gemini API
           if (isTransliterate) {
-            const transliterated = transliterateUrduToDevanagari(q);
-            const detected = sl === 'auto' ? detectServerArabicScriptLang(q) || 'ur' : sl;
+            const transliterated = transliterateTextLocally(q, sl, tl);
+            const detected = sl === 'auto' ? detectServerArabicScriptLang(q) || 'auto' : sl;
             return cacheSave([[[transliterated, q]], null, detected]);
           }
 
@@ -3228,21 +3238,21 @@ async function createServer() {
 
       const systemInstruction = isTransliterate
         ? [
-            'You are a precision Urdu Nastaliq/Naskh, Arabic & multilingual document OCR and phonetic script transliteration engine.',
-            'Inspect the scanned document page image carefully (supporting right-to-left Urdu Nastaliq, Naskh, Arabic, Persian, Hindi, Indian regional scripts, and Latin) and identify every readable text block/paragraph in natural reading order.',
+            'You are a universal multilingual document OCR and phonetic script transliteration engine.',
+            'Inspect the scanned document page image carefully (supporting ALL world scripts: Arabic, Urdu Nastaliq/Naskh, Persian, Hindi/Devanagari, Bengali, Tamil, Telugu, Gujarati, Punjabi, Kannada, Malayalam, Odia, Latin/English/European, Cyrillic, Greek, Hebrew, CJK, Japanese, Korean, Southeast Asian) and identify every readable text block/paragraph in natural reading order.',
             'Return bounding boxes normalized to a 0-1000 coordinate grid: ymin, xmin, ymax, xmax. If the image is blank or contains no readable text, return [] without inventing text.',
-            'For each block, extract the exact original text verbatim into "text" (in its original script such as Urdu اردو or Arabic العربية).',
+            'For each block, extract the exact original text verbatim into "text" in whatever script appears on the page.',
             isHindi
-              ? 'For "translatedText", phonetically transliterate the extracted Arabic/Urdu/source text verbatim into Devanagari script sound-for-sound — do NOT translate meaning or swap words for synonyms. Use proper nukta consonants (क़, ख़, ग़, ज़, ड़, ढ़, फ़), Arabic sun-letter ال assimilation, proper vowel matras, nasalization (ं/ँ), and izafat (-ए-).'
+              ? 'For "translatedText", phonetically transliterate EVERY extracted word verbatim into Devanagari script sound-for-sound — do NOT translate meaning or swap words for synonyms. For Arabic/Urdu/Persian words use proper nukta consonants (क़, ख़, ग़, ज़, ड़, ढ़, फ़), sun-letter assimilation, matras, nasalization, and izafat (-ए-). For Latin/European/Indian/Cyrillic/CJK words render crisp phonetic Devanagari.'
               : `For "translatedText", phonetically transliterate the extracted text verbatim into the target script (${targetDesc}) without meaning translation.`,
           ]
             .filter(Boolean)
             .join(' ')
         : [
-            'You are a precision document layout OCR & translation engine.',
-            'Inspect the scanned document page image carefully (supporting Urdu Nastaliq/Naskh, Arabic, Hindi, Indian regional scripts, and Latin scripts) and identify every readable text block/paragraph (headings, body paragraphs, captions, list items).',
+            'You are a universal multilingual document layout OCR & translation engine.',
+            'Inspect the scanned document page image carefully (supporting ALL world scripts including Latin, Devanagari, Arabic, Urdu Nastaliq/Naskh, Persian, Bengali, Tamil, Telugu, Gujarati, Punjabi, Kannada, Malayalam, Odia, Cyrillic, Greek, Hebrew, CJK, Japanese, Korean, etc.) and identify every readable text block/paragraph (headings, body paragraphs, captions, list items).',
             'Return bounding boxes normalized to a 0-1000 coordinate grid: ymin, xmin, ymax, xmax. If the image is blank or contains no readable text, return [] without inventing text.',
-            `Extract exact original text for each block AND translate it cleanly into ${targetDesc}.`,
+            `Auto-detect the page language and extract exact original text for each block AND translate it cleanly into ${targetDesc}.`,
             isLiterary
               ? 'Analyze the original tone, sentence structure, and emotional depth, then render each block in the exact same literary style and author voice so it flows like the original book without changing or simplifying the meaning.'
               : isStrictLiteral
@@ -3280,9 +3290,11 @@ async function createServer() {
                 {
                   text: isTransliterate
                     ? `Source language hint: ${
-                        sourceLang === 'auto' || sourceLang === 'en' ? 'ur / auto-detect Urdu/Arabic' : sourceLang
+                        !sourceLang || sourceLang === 'auto' ? 'auto-detect any language and script on the page' : sourceLang
                       }. Target script language: ${targetDesc}. Extract all text regions in reading order with 0-1000 bounding boxes [ymin, xmin, ymax, xmax], put exact OCR text in "text", and put exact phonetic transliteration in "translatedText".`
-                    : `Source language hint: ${sourceLang}. Target language: ${targetDesc}. Extract all text regions in reading order with 0-1000 bounding boxes [ymin, xmin, ymax, xmax], original text, and translatedText${simple ? ' (in clear simple everyday words for children and elderly readers)' : ''}.`,
+                    : `Source language hint: ${
+                        !sourceLang || sourceLang === 'auto' ? 'auto-detect any language and script on the page' : sourceLang
+                      }. Target language: ${targetDesc}. Extract all text regions in reading order with 0-1000 bounding boxes [ymin, xmin, ymax, xmax], original text, and translatedText${simple ? ' (in clear simple everyday words for children and elderly readers)' : ''}.`,
                 },
               ],
             },
@@ -3328,7 +3340,7 @@ async function createServer() {
                     typeof b.translatedText === 'string' && b.translatedText.trim().length > 0
                       ? b.translatedText
                       : isTransliterate
-                      ? transliterateUrduToDevanagari(b.text)
+                      ? transliterateTextLocally(b.text, sourceLang, targetLang)
                       : b.text;
                   if (
                     isTransliterate &&

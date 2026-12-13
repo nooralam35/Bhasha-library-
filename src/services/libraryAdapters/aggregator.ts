@@ -60,7 +60,8 @@ function buildQueryContext(
   query: string,
   rawCategory: string,
   signal?: AbortSignal,
-  page = 1
+  page = 1,
+  lang = 'all'
 ): LibraryQueryContext {
   const category = (rawCategory || 'All Books').trim() || 'All Books';
   return {
@@ -68,6 +69,7 @@ function buildQueryContext(
     category,
     categoryTerm: getCategoryUpstreamTerm(category),
     categoryKeywords: getCategoryMatchKeywords(category),
+    lang: (lang || 'all').trim() || 'all',
     page: Math.max(1, page),
     signal,
   };
@@ -78,9 +80,10 @@ export async function aggregateWorldBookSearch(
   rawCategory = 'All Books',
   signal?: AbortSignal,
   adapters: readonly DigitalLibraryAdapter[] = defaultLibraryRegistry.list(),
-  page = 1
+  page = 1,
+  lang = 'all'
 ): Promise<AggregatedSearchPayload> {
-  const ctx = buildQueryContext(query, rawCategory, signal, page);
+  const ctx = buildQueryContext(query, rawCategory, signal, page, lang);
 
   const settled = await Promise.allSettled(
     adapters.map((adapter) => adapter.search(ctx))
@@ -207,9 +210,10 @@ export async function aggregateBookTitleSuggestions(
   query: string,
   rawCategory = 'All Books',
   signal?: AbortSignal,
-  adapters: readonly DigitalLibraryAdapter[] = defaultLibraryRegistry.list()
+  adapters: readonly DigitalLibraryAdapter[] = defaultLibraryRegistry.list(),
+  lang = 'all'
 ): Promise<UnifiedBookSuggestionItem[]> {
-  const ctx = buildQueryContext(query, rawCategory, signal);
+  const ctx = buildQueryContext(query, rawCategory, signal, 1, lang);
   if (ctx.query.length < 2) return [];
 
   const suggestAdapters = adapters.filter((a) => typeof a.suggest === 'function');

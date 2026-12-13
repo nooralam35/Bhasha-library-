@@ -19,11 +19,12 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import { findWorldLanguage, WORLD_LANGUAGES } from '../data/languages';
+import { findWorldLanguage, normalizeWorldLanguageCode, WORLD_LANGUAGES } from '../data/languages';
 import { extractWorldResultMetadata } from '../services/documentMetadata';
 import {
   classifyTitleMatch,
   computeCategoryScore,
+  normalizeSearchText,
   scoreWorldBookRelevance,
 } from '../services/searchRelevance';
 import {
@@ -86,7 +87,7 @@ function formatDownloads(count: number): string {
 
 function resolveLanguageDisplay(code: string): string {
   if (!code) return 'English';
-  const norm = code.toLowerCase().slice(0, 2);
+  const norm = normalizeWorldLanguageCode(code);
   const found = findWorldLanguage(norm);
   if (found) return found.name;
   return code;
@@ -118,7 +119,7 @@ function renderHighlightedMatch(text: string, query: string): React.ReactNode {
     .map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
   if (escapedWords.length === 0) return text;
 
-  const regex = new RegExp(`(${escapedWords.join('|')})`, 'ig');
+  const regex = new RegExp(`(${escapedWords.join('|')})`, 'igu');
   const parts = text.split(regex);
   return parts.map((part, idx) =>
     idx % 2 === 1 ? (
@@ -221,7 +222,7 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
     return () => document.removeEventListener('mousedown', handlePointerDown);
   }, []);
 
-  const runSearch = async (searchText: string, category: string) => {
+  const runSearch = async (searchText: string, category: string, lang = languageFilter) => {
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
@@ -234,7 +235,7 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
     setCurrentPage(1);
 
     try {
-      const response = await searchWorldBooks(searchText, category, controller.signal, 1);
+      const response = await searchWorldBooks(searchText, category, controller.signal, 1, lang);
       if (controller.signal.aborted) return;
       setResults(response.results);
       setSourceCounts(response.sourceCounts);
@@ -260,15 +261,21 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
     setLoadingMore(true);
     setLoadMoreError(null);
     try {
-      const response = await searchWorldBooks(query, activeCategory, controller.signal, nextPage);
+      const response = await searchWorldBooks(
+        query,
+        activeCategory,
+        controller.signal,
+        nextPage,
+        languageFilter
+      );
       let addedCount = 0;
       setResults((prev) => {
         const seenIds = new Set(prev.map((b) => b.id));
         const seenTitleAuthor = new Set(
-          prev.map((b) => `${b.title.toLowerCase()}::${b.author.toLowerCase()}`)
+          prev.map((b) => `${normalizeSearchText(b.title)}::${normalizeSearchText(b.author)}`)
         );
         const uniqueAdditions = response.results.filter((item) => {
-          const taKey = `${item.title.toLowerCase()}::${item.author.toLowerCase()}`;
+          const taKey = `${normalizeSearchText(item.title)}::${normalizeSearchText(item.author)}`;
           if (seenIds.has(item.id) || seenTitleAuthor.has(taKey)) return false;
           seenIds.add(item.id);
           seenTitleAuthor.add(taKey);
@@ -299,12 +306,12 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
     }
   };
 
-  // Initial & category change search
+  // Initial, category, and language change search
   useEffect(() => {
-    runSearch(query, activeCategory);
+    runSearch(query, activeCategory, languageFilter);
     return () => abortRef.current?.abort();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeCategory]);
+  }, [activeCategory, languageFilter]);
 
   // Fast real-time title auto-suggestions while typing
   useEffect(() => {
@@ -327,7 +334,12 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
 
     const timer = window.setTimeout(async () => {
       try {
-        const items = await fetchBookTitleSuggestions(trimmed, activeCategory, controller.signal);
+        const items = await fetchBookTitleSuggestions(
+          trimmed,
+          activeCategory,
+          controller.signal,
+          languageFilter
+        );
         if (controller.signal.aborted) return;
         setSuggestions(items);
         setActiveSuggestionIdx(-1);
@@ -348,7 +360,7 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [query, activeCategory]);
+  }, [query, activeCategory, languageFilter]);
 
   // Smart debounced live search as user types (skip initial mount)
   useEffect(() => {
@@ -359,7 +371,7 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
     const trimmed = query.trim();
     if (trimmed.length === 1) return;
     const timer = window.setTimeout(() => {
-      runSearch(trimmed, activeCategory);
+      runSearch(trimmed, activeCategory, languageFilter);
     }, 300);
     return () => window.clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -372,7 +384,7 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
     setSuggestionsOpen(false);
     setActiveSuggestionIdx(-1);
     setSortBy('relevance');
-    runSearch(item.title, activeCategory);
+    runSearch(item.title, activeCategory, languageFilter);
   };
 
   const handleSubmitSearch = (e: React.FormEvent) => {
@@ -380,7 +392,7 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
     setSuggestionsOpen(false);
     setActiveSuggestionIdx(-1);
     setSortBy('relevance');
-    runSearch(query, activeCategory);
+    runSearch(query, activeCategory, languageFilter);
   };
 
   const handlePopularClick = (term: string) => {
@@ -389,7 +401,7 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
     setSuggestionsOpen(false);
     setActiveSuggestionIdx(-1);
     setSortBy('relevance');
-    runSearch(term, activeCategory);
+    runSearch(term, activeCategory, languageFilter);
   };
 
   const handleDirectUrlSubmit = async (e: React.FormEvent) => {
@@ -422,15 +434,20 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
   const hiddenGenreCount = Math.max(0, WORLD_BOOK_CATEGORIES.length - 16);
 
   const displayedResults = useMemo(() => {
+    const normFilterLang =
+      languageFilter !== 'all' ? normalizeWorldLanguageCode(languageFilter) : 'all';
     const baseFiltered = results.filter((book) => {
       if (downloadableOnly) {
         if (!book.formats.pdf && !book.formats.epub && !book.formats.txt && !book.iaIdentifier) {
           return false;
         }
       }
-      if (languageFilter !== 'all') {
-        const bLang = (book.language || 'en').toLowerCase().slice(0, 2);
-        if (bLang !== languageFilter.toLowerCase()) return false;
+      if (normFilterLang !== 'all') {
+        const bLang = normalizeWorldLanguageCode(book.language || 'en');
+        const matchesExact = bLang === normFilterLang;
+        const matchesChinese =
+          normFilterLang.startsWith('zh') && bLang.startsWith('zh');
+        if (!matchesExact && !matchesChinese) return false;
       }
       if (formatFilter === 'pdf') {
         if (!book.formats.pdf && !book.iaIdentifier) return false;
@@ -735,7 +752,7 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
                   setSuggestionsOpen(false);
                   setActiveSuggestionIdx(-1);
                   setSortBy('relevance');
-                  runSearch(query, activeCategory);
+                  runSearch(query, activeCategory, languageFilter);
                 }}
                 className="w-full px-3 py-2 border-t border-[#EBE6DF] dark:border-[#2E2924] bg-[#F8F5EE] dark:bg-[#1B1815] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2622] text-left text-xs font-medium text-[#9A3412] dark:text-[#FDBA74] flex items-center justify-between cursor-pointer"
               >

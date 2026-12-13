@@ -1184,9 +1184,207 @@ export function transliterateDevanagariToUrdu(input: string): string {
 const ARABIC_TARGET_SCRIPTS = new Set(['ar', 'ur', 'fa', 'ks', 'ps', 'sd', 'ug']);
 const DEVANAGARI_TARGET_SCRIPTS = new Set(['hi', 'mr', 'sa', 'ne', 'bho', 'mai', 'doi', 'kok', 'mag', 'hne']);
 
+const INDIC_SCRIPT_BASE_OFFSETS: Array<{ start: number; end: number; offset: number }> = [
+  { start: 0x0980, end: 0x09ff, offset: 0x0980 - 0x0900 }, // Bengali / Assamese -> Devanagari
+  { start: 0x0a00, end: 0x0a7f, offset: 0x0a00 - 0x0900 }, // Gurmukhi (Punjabi) -> Devanagari
+  { start: 0x0a80, end: 0x0aff, offset: 0x0a80 - 0x0900 }, // Gujarati -> Devanagari
+  { start: 0x0b00, end: 0x0b7f, offset: 0x0b00 - 0x0900 }, // Odia -> Devanagari
+  { start: 0x0b80, end: 0x0bff, offset: 0x0b80 - 0x0900 }, // Tamil -> Devanagari
+  { start: 0x0c00, end: 0x0c7f, offset: 0x0c00 - 0x0900 }, // Telugu -> Devanagari
+  { start: 0x0c80, end: 0x0cff, offset: 0x0c80 - 0x0900 }, // Kannada -> Devanagari
+  { start: 0x0d00, end: 0x0d7f, offset: 0x0d00 - 0x0900 }, // Malayalam -> Devanagari
+];
+
+const INDIC_SPECIAL_TO_DEVANAGARI: Record<number, string> = {
+  // Bengali/Assamese special chars
+  0x09ce: 'त्',
+  0x09dc: 'ड़',
+  0x09dd: 'ढ़',
+  0x09df: 'य़',
+  0x09f0: 'र',
+  0x09f1: 'व',
+  // Gurmukhi special chars (Tippi, Addak, Bindi, Nukta letters)
+  0x0a70: 'ं',
+  0x0a71: '', // Addak marks gemination handled in pass
+  0x0a72: 'इ',
+  0x0a73: 'उ',
+  0x0a59: 'ख़',
+  0x0a5a: 'ग़',
+  0x0a5b: 'ज़',
+  0x0a5c: 'ड़',
+  0x0a5e: 'फ़',
+  // Tamil approximations for stops
+  0x0bb1: 'र',
+  0x0bb4: 'ऴ',
+  0x0ba9: 'न',
+};
+
+const VALID_DEVANAGARI_BLOCK_CODEPOINTS = new Set<number>([
+  0x0901, 0x0902, 0x0903, 0x0905, 0x0906, 0x0907, 0x0908, 0x0909, 0x090a, 0x090b, 0x090e, 0x090f,
+  0x0910, 0x0912, 0x0913, 0x0914, 0x0915, 0x0916, 0x0917, 0x0918, 0x0919, 0x091a, 0x091b, 0x091c,
+  0x091d, 0x091e, 0x091f, 0x0920, 0x0921, 0x0922, 0x0923, 0x0924, 0x0925, 0x0926, 0x0927, 0x0928,
+  0x0929, 0x092a, 0x092b, 0x092c, 0x092d, 0x092e, 0x092f, 0x0930, 0x0931, 0x0932, 0x0933, 0x0934,
+  0x0935, 0x0936, 0x0937, 0x0938, 0x0939, 0x093c, 0x093d, 0x093e, 0x093f, 0x0940, 0x0941, 0x0942,
+  0x0943, 0x0946, 0x0947, 0x0948, 0x094a, 0x094b, 0x094c, 0x094d, 0x0958, 0x0959, 0x095a, 0x095b,
+  0x095c, 0x095d, 0x095e, 0x095f, 0x0964, 0x0965, 0x0966, 0x0967, 0x0968, 0x0969, 0x096a, 0x096b,
+  0x096c, 0x096d, 0x096e, 0x096f,
+]);
+
+function hasRegionalIndicScript(text: string): boolean {
+  return /[\u0980-\u0D7F]/.test(text);
+}
+
+function transliterateRegionalIndicToDevanagari(input: string): string {
+  const tokenRe = /(\[\[TT\d+\]\]|\n*\s*§L§\s*\n*|\n*\s*§\s*\n*)/g;
+  const segments = input.split(tokenRe);
+  return segments
+    .map((seg) => {
+      if (!seg || seg.startsWith('[[TT') || seg.includes('§')) return seg;
+      let out = '';
+      const chars = Array.from(seg);
+      for (let i = 0; i < chars.length; i++) {
+        const cp = chars[i].codePointAt(0) ?? 0;
+        if (INDIC_SPECIAL_TO_DEVANAGARI[cp] !== undefined) {
+          if (cp === 0x0a71 && i + 1 < chars.length) {
+            // Gurmukhi addak doubles the following consonant
+            const nextCp = chars[i + 1].codePointAt(0) ?? 0;
+            const mappedNext = nextCp - (0x0a00 - 0x0900);
+            if (VALID_DEVANAGARI_BLOCK_CODEPOINTS.has(mappedNext)) {
+              out += `${String.fromCodePoint(mappedNext)}्`;
+            }
+          } else {
+            out += INDIC_SPECIAL_TO_DEVANAGARI[cp];
+          }
+          continue;
+        }
+        const block = INDIC_SCRIPT_BASE_OFFSETS.find((b) => cp >= b.start && cp <= b.end);
+        if (block) {
+          const mapped = cp - block.offset;
+          if (VALID_DEVANAGARI_BLOCK_CODEPOINTS.has(mapped)) {
+            out += String.fromCodePoint(mapped);
+            continue;
+          }
+        }
+        out += chars[i];
+      }
+      return out;
+    })
+    .join('');
+}
+
+const CYRILLIC_TO_DEV: Record<string, string> = {
+  а: 'अ', б: 'ब', в: 'व', г: 'ग', д: 'द', е: 'ये', ё: 'यो', ж: 'झ़', з: 'ज़',
+  и: 'इ', й: 'य', к: 'क', л: 'ल', м: 'म', н: 'न', о: 'ओ', п: 'प', р: 'र',
+  с: 'स', т: 'त', у: 'उ', ф: 'फ़', х: 'ख़', ц: 'त्स', ч: 'च', ш: 'श', щ: 'श्च',
+  ъ: '', ы: 'इ', ь: '', э: 'ए', ю: 'यु', я: 'या',
+};
+
+const LATIN_PHONETIC_CLUSTERS: Array<[string, string]> = [
+  ['sh', 'श'], ['ch', 'च'], ['th', 'थ'], ['dh', 'ध'], ['ph', 'फ'], ['bh', 'भ'],
+  ['kh', 'ख'], ['gh', 'घ'], ['jh', 'झ'], ['zh', 'झ़'], ['ng', 'ंग'], ['qu', 'क्व'],
+  ['oo', 'ऊ'], ['ee', 'ई'], ['ai', 'ऐ'], ['au', 'औ'], ['ou', 'औ'], ['ea', 'ई'],
+  ['tion', 'शन'], ['sion', 'शन'],
+];
+
+const LATIN_CONSONANTS: Record<string, string> = {
+  b: 'ब', c: 'क', d: 'द', f: 'फ़', g: 'ग', h: 'ह', j: 'ज', k: 'क', l: 'ल',
+  m: 'म', n: 'न', p: 'प', q: 'क़', r: 'र', s: 'स', t: 'त', v: 'व', w: 'व',
+  x: 'क्स', y: 'य', z: 'ज़',
+};
+
+const LATIN_VOWEL_INIT: Record<string, string> = {
+  a: 'अ', e: 'ए', i: 'इ', o: 'ओ', u: 'उ',
+};
+
+const LATIN_VOWEL_MATRA: Record<string, string> = {
+  a: '', e: 'े', i: 'ि', o: 'ो', u: 'ु',
+};
+
+function transliterateLatinWordToDevanagari(word: string): string {
+  const lower = word.normalize('NFD').replace(/\p{M}+/gu, '').toLowerCase();
+  if (!/^[a-z]+$/.test(lower)) return word;
+  let out = '';
+  let i = 0;
+  let prevWasConsonant = false;
+
+  while (i < lower.length) {
+    let matchedCluster = false;
+    for (const [pat, dev] of LATIN_PHONETIC_CLUSTERS) {
+      if (lower.startsWith(pat, i)) {
+        const isVowelPat = ['oo', 'ee', 'ai', 'au', 'ou', 'ea'].includes(pat);
+        if (isVowelPat && prevWasConsonant) {
+          const matraMap: Record<string, string> = { oo: 'ू', ee: 'ी', ai: 'ै', au: 'ौ', ou: 'ौ', ea: 'ी' };
+          out += matraMap[pat] || dev;
+          prevWasConsonant = false;
+        } else {
+          out += dev;
+          prevWasConsonant = !isVowelPat;
+        }
+        i += pat.length;
+        matchedCluster = true;
+        break;
+      }
+    }
+    if (matchedCluster) continue;
+
+    const ch = lower[i];
+    if (LATIN_VOWEL_INIT[ch]) {
+      if (prevWasConsonant) {
+        if (ch === 'a' && i === lower.length - 1) {
+          out += 'ा';
+        } else {
+          out += LATIN_VOWEL_MATRA[ch] ?? '';
+        }
+      } else {
+        out += LATIN_VOWEL_INIT[ch];
+      }
+      prevWasConsonant = false;
+      i++;
+      continue;
+    }
+
+    if (LATIN_CONSONANTS[ch]) {
+      if (prevWasConsonant && lower[i - 1] !== ch) {
+        out += '्';
+      }
+      out += LATIN_CONSONANTS[ch];
+      prevWasConsonant = true;
+      i++;
+      continue;
+    }
+
+    out += ch;
+    prevWasConsonant = false;
+    i++;
+  }
+  return out || word;
+}
+
+function transliterateLatinOrCyrillicToDevanagari(input: string): string {
+  const tokenRe = /(\[\[TT\d+\]\]|\n*\s*§L§\s*\n*|\n*\s*§\s*\n*|[A-Za-z\u00C0-\u024F]+|[\u0400-\u04FF]+)/g;
+  return input
+    .split(tokenRe)
+    .map((part) => {
+      if (!part || part.startsWith('[[TT') || part.includes('§')) return part;
+      if (/^[\u0400-\u04FF]+$/.test(part)) {
+        return Array.from(part.toLowerCase())
+          .map((c) => CYRILLIC_TO_DEV[c] ?? c)
+          .join('');
+      }
+      if (/^[A-Za-z\u00C0-\u024F]+$/.test(part)) {
+        return transliterateLatinWordToDevanagari(part);
+      }
+      return part;
+    })
+    .join('');
+}
+
 /**
- * Bidirectional deterministic local phonetic transliterator supporting
- * Arabic/Urdu <-> Devanagari Hindi with delimiter preservation.
+ * Universal deterministic local phonetic transliterator supporting:
+ * - Arabic / Urdu / Persian <-> Devanagari
+ * - Indian regional scripts (Bengali, Punjabi/Gurmukhi, Gujarati, Odia, Tamil, Telugu, Kannada, Malayalam) -> Devanagari
+ * - Latin & Cyrillic -> Devanagari fallback
+ * Preserves delimiter tokens (§, §L§, [[TT0]]), whitespace, and structure.
  */
 export function transliterateTextLocally(
   input: string,
@@ -1200,14 +1398,21 @@ export function transliterateTextLocally(
   if (ARABIC_TARGET_SCRIPTS.has(tlBase) && (hasDevanagariScript(input) || DEVANAGARI_TARGET_SCRIPTS.has(slBase))) {
     return transliterateDevanagariToUrdu(input);
   }
-  if (DEVANAGARI_TARGET_SCRIPTS.has(tlBase) && hasArabicOrUrduScript(input)) {
-    return transliterateUrduToDevanagari(input);
-  }
   if (hasArabicOrUrduScript(input)) {
     return transliterateUrduToDevanagari(input);
   }
   if (hasDevanagariScript(input) && ARABIC_TARGET_SCRIPTS.has(tlBase)) {
     return transliterateDevanagariToUrdu(input);
+  }
+  if (DEVANAGARI_TARGET_SCRIPTS.has(tlBase) || tlBase === 'auto') {
+    let out = input;
+    if (hasRegionalIndicScript(out)) {
+      out = transliterateRegionalIndicToDevanagari(out);
+    }
+    if (/[A-Za-z\u00C0-\u024F\u0400-\u04FF]/.test(out)) {
+      out = transliterateLatinOrCyrillicToDevanagari(out);
+    }
+    return out;
   }
   return input;
 }

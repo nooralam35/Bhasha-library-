@@ -1,6 +1,6 @@
 import React, { useMemo, useRef, useState } from 'react';
 import { FileDown, Layers, Loader2 } from 'lucide-react';
-import { findWorldLanguage } from '../data/languages';
+import { findWorldLanguage, isRtlLanguageOrText } from '../data/languages';
 import {
   ensureUnicodePdfFontsReady,
   exportLayoutPreservedPdfBlob,
@@ -164,7 +164,7 @@ export const ExportPdfView: React.FC<ExportPdfViewProps> = ({
           sections.push({
             heading: ch.title,
             paragraphs: ch.paragraphs,
-            rtl: book.language === 'ur' || book.language === 'ar',
+            rtl: isRtlLanguageOrText(book.language, ch.paragraphs[0]),
           });
         } else if (contentMode === 'translated') {
           sections.push({

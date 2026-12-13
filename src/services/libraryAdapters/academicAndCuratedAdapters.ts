@@ -1,3 +1,4 @@
+import { detectQueryScriptLanguage, normalizeWorldLanguageCode } from '../../data/languages.ts';
 import type { WorldBookResult } from '../../types.ts';
 import {
   cleanWhitespace,
@@ -77,7 +78,7 @@ function mapOapenRestItem(item: OapenRestItem): WorldBookResult | null {
     subjects: subjects.length ? subjects : ['Academic Open Access'],
     sources: ['OAPEN / DOAB'],
     formats: { pdf: pdfUrl },
-    language: (getMeta('dc.language.iso') || 'en').slice(0, 2).toLowerCase(),
+    language: normalizeWorldLanguageCode(getMeta('dc.language.iso')) || 'en',
     downloadCount: 250,
     description: getMeta('dc.description.abstract'),
     publisher: getMeta('dc.publisher'),
@@ -108,9 +109,14 @@ export const oapenAdapter: DigitalLibraryAdapter = {
     }
 
     const searchParam = ctx.query.trim() || ctx.categoryTerm.trim() || 'history science philosophy';
+    const explicitLang =
+      ctx.lang && ctx.lang !== 'all' && ctx.lang !== 'auto'
+        ? normalizeWorldLanguageCode(ctx.lang).split('-')[0]
+        : '';
+    const langFilter = explicitLang ? `,language:${explicitLang}` : '';
     const oaUrl = `https://api.openalex.org/works?search=${encodeURIComponent(
       searchParam
-    )}&filter=is_oa:true,type:book&per-page=12&page=${pageNum}`;
+    )}&filter=is_oa:true,type:book${langFilter}&per-page=12&page=${pageNum}`;
 
     const oaData = await fetchJsonWithTimeout<OpenAlexBookResponse>(oaUrl, 4000, ctx.signal);
     return (oaData.results || [])
@@ -138,7 +144,7 @@ export const oapenAdapter: DigitalLibraryAdapter = {
           subjects: topics.length ? topics : ['Open Access Book', 'DOAB'],
           sources: ['OAPEN / DOAB'],
           formats: pdfFromOaUrl ? { pdf: pdfFromOaUrl } : {},
-          language: (w.language || 'en').slice(0, 2).toLowerCase(),
+          language: normalizeWorldLanguageCode(w.language) || 'en',
           downloadCount: Math.max(120, w.cited_by_count || 120),
           publishedYear: w.publication_year,
           previewUrl: oaLanding,
@@ -266,12 +272,24 @@ export const googleBooksAdapter: DigitalLibraryAdapter = {
     const pageNum = Math.max(1, ctx.page || 1);
     const q = ctx.query.trim();
     const cat = ctx.categoryTerm.trim();
-    const term = q ? (cat ? `intitle:${q} ${cat}` : q) : cat || 'classics';
+    const hasNonAscii = /[^\x00-\x7F]/.test(q);
+    const term = q
+      ? cat
+        ? hasNonAscii
+          ? `${q} ${cat}`
+          : `intitle:${q} ${cat}`
+        : q
+      : cat || 'classics';
+    const explicitLang =
+      ctx.lang && ctx.lang !== 'all' && ctx.lang !== 'auto'
+        ? normalizeWorldLanguageCode(ctx.lang)
+        : detectQueryScriptLanguage(q);
+    const langParam = explicitLang ? `&langRestrict=${encodeURIComponent(explicitLang)}` : '';
     const apiKey = getServerGoogleBooksKey();
     const keyParam = apiKey ? `&key=${encodeURIComponent(apiKey)}` : '';
     const url = `https://www.googleapis.com/books/v1/volumes?q=${encodeURIComponent(
       term
-    )}&filter=free-ebooks&startIndex=${(pageNum - 1) * 16}&maxResults=16${keyParam}`;
+    )}&filter=free-ebooks&startIndex=${(pageNum - 1) * 16}&maxResults=16${langParam}${keyParam}`;
 
     try {
       const data = await fetchJsonWithTimeout<{ items?: GoogleBooksVolume[] }>(
@@ -300,7 +318,7 @@ export const googleBooksAdapter: DigitalLibraryAdapter = {
               epub: sanitizeExternalHttpUrl(v.accessInfo?.epub?.downloadLink),
             },
             coverUrl: thumb,
-            language: (info.language || 'en').slice(0, 2).toLowerCase(),
+            language: normalizeWorldLanguageCode(info.language) || 'en',
             downloadCount: 450,
             pageCount: info.pageCount,
             pageCountSource: info.pageCount ? 'catalog-estimate' : undefined,
@@ -321,9 +339,18 @@ export const googleBooksAdapter: DigitalLibraryAdapter = {
     const apiKey = getServerGoogleBooksKey();
     const keyParam = apiKey ? `&key=${encodeURIComponent(apiKey)}` : '';
     const cat = ctx.categoryTerm.trim();
+    const explicitLang =
+      ctx.lang && ctx.lang !== 'all' && ctx.lang !== 'auto'
+        ? normalizeWorldLanguageCode(ctx.lang)
+        : detectQueryScriptLanguage(q);
+    const langParam = explicitLang ? `&langRestrict=${encodeURIComponent(explicitLang)}` : '';
+    const hasNonAscii = /[^\x00-\x7F]/.test(q);
+    const gbQuery = hasNonAscii
+      ? `${q}${cat ? ` ${cat}` : ''}`
+      : `intitle:${q}${cat ? ` subject:${cat}` : ''}`;
     const gbUrl = `https://www.googleapis.com/books/v1/volumes?q=${encodeURIComponent(
-      `intitle:${q}${cat ? ` subject:${cat}` : ''}`
-    )}&maxResults=8${keyParam}`;
+      gbQuery
+    )}&maxResults=8${langParam}${keyParam}`;
 
     try {
       const data = await fetchJsonWithTimeout<{ items?: GoogleBooksVolume[] }>(
@@ -371,7 +398,29 @@ interface WikisourceSearchResponse {
       wordcount?: number;
       snippet?: string;
     }>;
+    allpages?: Array<{
+      pageid: number;
+      title: string;
+    }>;
   };
+}
+
+const SUPPORTED_WIKISOURCE_SUBDOMAINS = new Set([
+  'en', 'hi', 'ur', 'ar', 'fa', 'bn', 'ta', 'te', 'mr', 'gu', 'pa', 'kn', 'ml',
+  'or', 'as', 'sa', 'ne', 'fr', 'de', 'es', 'ru', 'pt', 'it', 'zh', 'ja', 'ko',
+  'tr', 'uk', 'he', 'el', 'pl', 'nl', 'sv', 'vi', 'id', 'th', 'la', 'fi', 'da',
+  'no', 'cs', 'ro', 'hu', 'ca', 'eu', 'gl', 'sr', 'hr', 'sk', 'sl', 'bg', 'hy',
+  'ka', 'et', 'lv', 'lt', 'yi', 'eo', 'cy',
+]);
+
+function resolveWikisourceSubdomain(lang?: string, query?: string): string {
+  const raw =
+    lang && lang !== 'all' && lang !== 'auto'
+      ? normalizeWorldLanguageCode(lang)
+      : detectQueryScriptLanguage(query || '') || 'en';
+  const short = raw.split('-')[0].toLowerCase();
+  if (SUPPORTED_WIKISOURCE_SUBDOMAINS.has(short)) return short;
+  return 'en';
 }
 
 function stripSearchHtmlTags(html?: string): string {
@@ -386,10 +435,39 @@ export const wikisourceAdapter: DigitalLibraryAdapter = {
     const pageNum = Math.max(1, ctx.page || 1);
     const q = ctx.query.trim();
     const cat = ctx.categoryTerm.trim();
-    const term = q || cat || 'literature history';
-    const url = `https://en.wikisource.org/w/api.php?action=query&list=search&srnamespace=0&srsearch=${encodeURIComponent(
-      term
-    )}&sroffset=${(pageNum - 1) * 10}&srlimit=10&format=json`;
+    const wikiLang = resolveWikisourceSubdomain(ctx.lang, q);
+    const appLang = wikiLang === 'zh' ? 'zh-CN' : wikiLang;
+    const term = q || cat;
+
+    if (!term && wikiLang !== 'en') {
+      const browseUrl = `https://${wikiLang}.wikisource.org/w/api.php?action=query&list=allpages&apnamespace=0&aplimit=10&format=json&origin=*`;
+      const browseData = await fetchJsonWithTimeout<WikisourceSearchResponse>(
+        browseUrl,
+        3800,
+        ctx.signal
+      );
+      return (browseData.query?.allpages || [])
+        .filter((item) => item.title && !item.title.includes('/'))
+        .map((item) => {
+          const wikiSlug = encodeURIComponent(item.title.replace(/ /g, '_'));
+          return {
+            id: `wikisource-${wikiLang}-${item.pageid}`,
+            title: item.title,
+            author: 'Wikisource Archive',
+            subjects: ['Wikisource', 'Public Domain'],
+            sources: ['Wikisource'],
+            formats: {},
+            language: appLang,
+            downloadCount: 250,
+            previewUrl: `https://${wikiLang}.wikisource.org/wiki/${wikiSlug}`,
+          };
+        });
+    }
+
+    const effectiveTerm = term || 'literature history';
+    const url = `https://${wikiLang}.wikisource.org/w/api.php?action=query&list=search&srnamespace=0&srsearch=${encodeURIComponent(
+      effectiveTerm
+    )}&sroffset=${(pageNum - 1) * 10}&srlimit=10&format=json&origin=*`;
 
     const data = await fetchJsonWithTimeout<WikisourceSearchResponse>(url, 3800, ctx.signal);
     return (data.query?.search || [])
@@ -397,15 +475,15 @@ export const wikisourceAdapter: DigitalLibraryAdapter = {
       .map((item) => {
         const wikiSlug = encodeURIComponent(item.title.replace(/ /g, '_'));
         return {
-          id: `wikisource-${item.pageid}`,
+          id: `wikisource-${wikiLang}-${item.pageid}`,
           title: item.title,
           author: 'Wikisource Archive',
           subjects: ['Wikisource', 'Public Domain'],
           sources: ['Wikisource'],
           formats: {},
-          language: 'en',
+          language: appLang,
           downloadCount: Math.max(120, Math.round((item.wordcount || 500) / 10)),
-          previewUrl: `https://en.wikisource.org/wiki/${wikiSlug}`,
+          previewUrl: `https://${wikiLang}.wikisource.org/wiki/${wikiSlug}`,
           description: stripSearchHtmlTags(item.snippet),
         };
       });
@@ -413,15 +491,18 @@ export const wikisourceAdapter: DigitalLibraryAdapter = {
   suggest: async (ctx: LibraryQueryContext): Promise<UnifiedBookSuggestionCandidate[]> => {
     const q = ctx.query.trim();
     if (q.length < 2) return [];
-    const url = `https://en.wikisource.org/w/api.php?action=query&list=search&srnamespace=0&srsearch=${encodeURIComponent(
-      `intitle:${q}`
-    )}&srlimit=6&format=json`;
+    const wikiLang = resolveWikisourceSubdomain(ctx.lang, q);
+    const hasNonAscii = /[^\x00-\x7F]/.test(q);
+    const srsearch = hasNonAscii ? q : `intitle:${q}`;
+    const url = `https://${wikiLang}.wikisource.org/w/api.php?action=query&list=search&srnamespace=0&srsearch=${encodeURIComponent(
+      srsearch
+    )}&srlimit=6&format=json&origin=*`;
 
     const data = await fetchJsonWithTimeout<WikisourceSearchResponse>(url, 2200, ctx.signal);
     return (data.query?.search || [])
       .filter((item) => item.title && !item.title.includes('/'))
       .map((item) => ({
-        id: `wikisource-${item.pageid}`,
+        id: `wikisource-${wikiLang}-${item.pageid}`,
         title: item.title,
         author: 'Wikisource Archive',
         category: 'Wikisource · Public Domain',

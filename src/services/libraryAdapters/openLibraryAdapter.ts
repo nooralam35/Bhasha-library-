@@ -1,3 +1,4 @@
+import { normalizeWorldLanguageCode } from '../../data/languages.ts';
 import type { WorldBookResult } from '../../types.ts';
 import { fetchJsonWithTimeout, sanitizeExternalHttpUrl } from './httpClient.ts';
 import type {
@@ -5,6 +6,60 @@ import type {
   LibraryQueryContext,
   UnifiedBookSuggestionCandidate,
 } from './types.ts';
+
+const APP_TO_OPEN_LIBRARY_LANG: Record<string, string> = {
+  en: 'eng',
+  hi: 'hin',
+  ur: 'urd',
+  ar: 'ara',
+  fa: 'per',
+  bn: 'ben',
+  ta: 'tam',
+  te: 'tel',
+  mr: 'mar',
+  gu: 'guj',
+  pa: 'pan',
+  kn: 'kan',
+  ml: 'mal',
+  or: 'ori',
+  as: 'asm',
+  ne: 'nep',
+  sa: 'san',
+  fr: 'fre',
+  de: 'ger',
+  es: 'spa',
+  pt: 'por',
+  ru: 'rus',
+  it: 'ita',
+  nl: 'dut',
+  pl: 'pol',
+  uk: 'ukr',
+  he: 'heb',
+  el: 'gre',
+  tr: 'tur',
+  zh: 'chi',
+  ja: 'jpn',
+  ko: 'kor',
+  id: 'ind',
+  ms: 'may',
+  th: 'tha',
+  vi: 'vie',
+  sv: 'swe',
+  no: 'nor',
+  da: 'dan',
+  fi: 'fin',
+  cs: 'cze',
+  ro: 'rum',
+  hu: 'hun',
+  la: 'lat',
+};
+
+function resolveOpenLibraryLangCode(lang?: string): string | undefined {
+  if (!lang || lang === 'all' || lang === 'auto') return undefined;
+  const norm = normalizeWorldLanguageCode(lang);
+  const short = norm.split('-')[0];
+  return APP_TO_OPEN_LIBRARY_LANG[norm] || APP_TO_OPEN_LIBRARY_LANG[short];
+}
 
 interface OpenLibraryRawDoc {
   key: string;
@@ -94,7 +149,7 @@ export function mapOpenLibraryDoc(doc: OpenLibraryRawDoc): WorldBookResult {
           }
         : {},
     coverUrl: sanitizeExternalHttpUrl(resolveOpenLibraryCover(doc, 'M')),
-    language: doc.language?.[0]?.slice(0, 2).toLowerCase() || 'en',
+    language: normalizeWorldLanguageCode(doc.language?.[0]) || 'en',
     downloadCount: (doc.edition_count || 0) * 1200,
     iaIdentifier: iaId,
     pageCount: doc.number_of_pages_median,
@@ -128,12 +183,16 @@ export async function searchOpenLibrary(
   const q = ctx.query.trim();
   const cat = ctx.categoryTerm.trim();
   const pageNum = Math.max(1, ctx.page || 1);
+  const olLang = resolveOpenLibraryLangCode(ctx.lang);
 
   const mainParams = new URLSearchParams();
   mainParams.set('q', q ? (cat ? `${q} ${cat}` : q) : cat || 'world classics');
   mainParams.set('limit', '20');
   mainParams.set('page', String(pageNum));
   mainParams.set('fields', SEARCH_FIELDS);
+  if (olLang) {
+    mainParams.set('language', olLang);
+  }
 
   const batches: Array<Promise<OpenLibraryRawDoc[]>> = [
     fetchOpenLibraryBatch(mainParams, timeoutMs, ctx.signal),
@@ -145,6 +204,9 @@ export async function searchOpenLibrary(
     titleParams.set('limit', '12');
     titleParams.set('page', String(pageNum));
     titleParams.set('fields', SEARCH_FIELDS);
+    if (olLang) {
+      titleParams.set('language', olLang);
+    }
     batches.push(fetchOpenLibraryBatch(titleParams, timeoutMs, ctx.signal));
   }
 
@@ -170,6 +232,7 @@ export const openLibraryAdapter: DigitalLibraryAdapter = {
   suggest: async (ctx): Promise<UnifiedBookSuggestionCandidate[]> => {
     const q = ctx.query.trim();
     const cat = ctx.categoryTerm.trim();
+    const olLang = resolveOpenLibraryLangCode(ctx.lang);
 
     const titleParams = new URLSearchParams({
       title: q,
@@ -181,6 +244,10 @@ export const openLibraryAdapter: DigitalLibraryAdapter = {
       limit: '8',
       fields: SUGGEST_FIELDS,
     });
+    if (olLang) {
+      titleParams.set('language', olLang);
+      generalParams.set('language', olLang);
+    }
 
     const settled = await Promise.allSettled([
       fetchOpenLibraryBatch(titleParams, 2400, ctx.signal),

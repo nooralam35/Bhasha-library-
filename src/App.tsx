@@ -6,6 +6,7 @@ import { ExportPdfView } from './components/ExportPdfView';
 import { LibraryView } from './components/LibraryView';
 import { NeuralVoiceStudioModal } from './components/NeuralVoiceStudioModal';
 import { OfflineIndicator } from './components/PWAInstallButton';
+import { recognizeAndCacheScannedPageOverlay } from './components/PdfPageCanvas';
 import { QuranView } from './components/QuranView';
 import { buildChapterSentenceModel, ReaderView } from './components/ReaderView';
 import {
@@ -1153,9 +1154,12 @@ export default function App() {
   }, [activePersonas, personaId]);
 
   useEffect(() => {
-    const lang = isTranslatedAudio
-      ? resolveSpeechLang(targetLang)
-      : resolveSpeechLang(activeBook?.language || 'en');
+    const rawLang = isTranslatedAudio
+      ? targetLang
+      : activeBook?.language === 'auto'
+      ? detectTextLanguage(activeSentences.slice(0, 3).join(' '))
+      : activeBook?.language || 'en';
+    const lang = resolveSpeechLang(rawLang);
     const persona =
       activePersonas.find((p) => p.id === personaId) ||
       activePersonas.find((p) => p.id === 'meera') ||
@@ -2321,43 +2325,149 @@ export default function App() {
     const controller = new AbortController();
     fullBookAbortRef.current = controller;
 
-    const total = activeBook.chapters.length;
-    setFullBookProgress({ current: 0, total });
+    const isPdf = Boolean(activeBook.rawPdfBlob && activeBook.rawPdfBlob.size >= 64);
+    const totalPages = isPdf
+      ? Math.max(1, activeBook.totalPages || activeBook.chapters.length || 1)
+      : activeBook.chapters.length;
+    setFullBookProgress({ current: 0, total: totalPages });
     setReaderSubTab('translated');
 
+    const batchPersist: Array<{ key: string; bookId: string; paragraphs: string[] }> = [];
+    const targetOcr = findWorldLanguage(targetLang)?.ocrLang || 'eng';
+    const bookOcr =
+      activeBook.language && activeBook.language !== 'auto'
+        ? findWorldLanguage(activeBook.language)?.ocrLang || targetOcr
+        : targetOcr;
+
     try {
-      for (let i = 0; i < total; i++) {
-        if (controller.signal.aborted) break;
-        const ch = activeBook.chapters[i];
-        const key = `${activeBook.id}::${i}::${targetLang}::${translationMode}::${keepTechTerms ? '1' : '0'}::${simpleOutput ? '1' : '0'}`;
-        setFullBookProgress({ current: i + 1, total });
-        if (!translatedCache[key]) {
-          const translated = await translateParagraphsAligned(
-            ch.paragraphs,
-            activeBook.language || 'auto',
-            targetLang,
-            () => {},
-            controller.signal,
-            { mode: translationMode, keepTechTerms, simple: simpleOutput }
-          );
-          if (!controller.signal.aborted) {
-            const fallbackKey = `${activeBook.id}::${i}::${targetLang}`;
-            setTranslatedCache((prev) => ({
-              ...prev,
-              [key]: translated,
-              [fallbackKey]: translated,
-            }));
-            void saveTranslatedCacheBatch([
-              { key, bookId: activeBook.id, paragraphs: translated },
-              { key: fallbackKey, bookId: activeBook.id, paragraphs: translated },
-            ]);
+      let completedCount = 0;
+      const concurrency = 3;
+
+      if (isPdf && activeBook.rawPdfBlob) {
+        const pageIndices = Array.from({ length: totalPages }, (_, idx) => idx + 1);
+        let cursor = 0;
+        const worker = async () => {
+          while (!controller.signal.aborted) {
+            const idx = cursor++;
+            if (idx >= pageIndices.length) return;
+            const pgNum = pageIndices[idx];
+            const key = `${activeBook.id}::page-${pgNum}::${targetLang}::${translationMode}::${keepTechTerms ? '1' : '0'}::${simpleOutput ? '1' : '0'}`;
+            const fallbackKey = `${activeBook.id}::page-${pgNum}::${targetLang}`;
+
+            if (!translatedCache[key]) {
+              let sourceParas = (activeBook.pageParagraphs?.[pgNum - 1] || []).filter(
+                (p) => p.trim().length > 0
+              );
+              if (sourceParas.length === 0) {
+                sourceParas = await extractPdfSinglePageParagraphs(activeBook.rawPdfBlob!, pgNum).catch(
+                  () => []
+                );
+              }
+              let translated: string[] = [];
+              if (sourceParas.length > 0) {
+                translated = await translateParagraphsAligned(
+                  sourceParas,
+                  activeBook.language || 'auto',
+                  targetLang,
+                  () => {},
+                  controller.signal,
+                  { mode: translationMode, keepTechTerms, simple: simpleOutput }
+                );
+              } else {
+                const ov = await recognizeAndCacheScannedPageOverlay({
+                  pdfBlob: activeBook.rawPdfBlob!,
+                  pageNumber: pgNum,
+                  zoomPercent: 115,
+                  sourceLang: activeBook.language || 'auto',
+                  ocrLang: bookOcr,
+                  translateToLang: targetLang,
+                  translationMode,
+                  keepTechTerms,
+                  simpleOutput: Boolean(simpleOutput),
+                  signal: controller.signal,
+                }).catch(() => null);
+                if (ov && ov.translatedParagraphs.length > 0) {
+                  translated = ov.translatedParagraphs;
+                }
+              }
+
+              if (!controller.signal.aborted && translated.length > 0) {
+                setTranslatedCache((prev) => ({
+                  ...prev,
+                  [key]: translated,
+                  [fallbackKey]: translated,
+                }));
+                batchPersist.push(
+                  { key, bookId: activeBook.id, paragraphs: translated },
+                  { key: fallbackKey, bookId: activeBook.id, paragraphs: translated }
+                );
+              }
+            }
+            completedCount++;
+            if (!controller.signal.aborted) {
+              setFullBookProgress({ current: completedCount, total: totalPages });
+            }
           }
-        }
+        };
+        await Promise.all(
+          Array.from({ length: Math.min(concurrency, pageIndices.length) }, () => worker())
+        );
+      } else {
+        const chapIndices = Array.from({ length: totalPages }, (_, idx) => idx);
+        let cursor = 0;
+        const worker = async () => {
+          while (!controller.signal.aborted) {
+            const idx = cursor++;
+            if (idx >= chapIndices.length) return;
+            const i = chapIndices[idx];
+            const ch = activeBook.chapters[i];
+            const key = `${activeBook.id}::${i}::${targetLang}::${translationMode}::${keepTechTerms ? '1' : '0'}::${simpleOutput ? '1' : '0'}`;
+            const fallbackKey = `${activeBook.id}::${i}::${targetLang}`;
+
+            if (!translatedCache[key] && ch?.paragraphs?.length) {
+              const translated = await translateParagraphsAligned(
+                ch.paragraphs,
+                activeBook.language || 'auto',
+                targetLang,
+                () => {},
+                controller.signal,
+                { mode: translationMode, keepTechTerms, simple: simpleOutput }
+              );
+              if (!controller.signal.aborted && translated.length > 0) {
+                setTranslatedCache((prev) => ({
+                  ...prev,
+                  [key]: translated,
+                  [fallbackKey]: translated,
+                }));
+                batchPersist.push(
+                  { key, bookId: activeBook.id, paragraphs: translated },
+                  { key: fallbackKey, bookId: activeBook.id, paragraphs: translated }
+                );
+              }
+            }
+            completedCount++;
+            if (!controller.signal.aborted) {
+              setFullBookProgress({ current: completedCount, total: totalPages });
+            }
+          }
+        };
+        await Promise.all(
+          Array.from({ length: Math.min(concurrency, chapIndices.length) }, () => worker())
+        );
+      }
+
+      if (batchPersist.length > 0) {
+        void saveTranslatedCacheBatch(batchPersist);
       }
       if (!controller.signal.aborted) {
-        showNotice(`Full book translated (${total} chapters) and cached for reading & PDF export.`);
+        showNotice(
+          `Full book converted (${totalPages} ${isPdf ? 'pages' : 'chapters'}) and cached for reading & PDF export.`
+        );
       }
     } catch (err) {
+      if (batchPersist.length > 0) {
+        void saveTranslatedCacheBatch(batchPersist);
+      }
       if (!(err instanceof DOMException && err.name === 'AbortError')) {
         showNotice(err instanceof Error ? err.message : 'Full book translation paused.');
       }
@@ -2845,18 +2955,26 @@ export default function App() {
                 if (customSents && customSents.length > 0) {
                   preserveOriginalPageQueueRef.current = Boolean(activeBook?.rawPdfBlob);
                   setCustomOriginalSentences(customSents);
+                  const origLang =
+                    !activeBook?.language || activeBook.language === 'auto'
+                      ? detectTextLanguage(customSents.slice(0, 3).join(' '))
+                      : activeBook.language;
                   engineRef.current?.setQueue(
                     customSents,
-                    resolveSpeechLang(activeBook?.language || 'en'),
+                    resolveSpeechLang(origLang),
                     idx
                   );
                   engineRef.current?.play(idx);
                 } else if (isTranslatedAudio || customOriginalSentences) {
                   preserveOriginalPageQueueRef.current = false;
                   setCustomOriginalSentences(null);
+                  const origLang =
+                    !activeBook?.language || activeBook.language === 'auto'
+                      ? detectTextLanguage(originalSentenceModel.flatSentences.slice(0, 3).join(' '))
+                      : activeBook.language;
                   engineRef.current?.setQueue(
                     originalSentenceModel.flatSentences,
-                    resolveSpeechLang(activeBook?.language || 'en'),
+                    resolveSpeechLang(origLang),
                     idx
                   );
                   engineRef.current?.play(idx);

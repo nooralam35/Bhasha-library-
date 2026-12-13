@@ -15,13 +15,17 @@ import {
   Trash2,
   Volume2,
 } from 'lucide-react';
-import { findWorldLanguage, isIndianLanguageCode } from '../data/languages';
+import {
+  findWorldLanguage,
+  isIndianLanguageCode,
+  isRtlLanguageOrText,
+} from '../data/languages';
 import { downloadChapterAudioMp3 } from '../services/audioDownloader';
 import { speakPhraseOnce, stopPhraseAudio, unlockAudioPlayback } from '../services/audiobookEngine';
 import { resolveVoiceProfileBinding, useAppCustomization } from '../services/customizationStore';
 import { loadSessionPrefs, saveSessionPrefs } from '../services/sessionStateStore';
 import { exportSectionsToPdfBlob, ensureUnicodePdfFontsReady } from '../services/pdfExporter';
-import { detectArabicOrUrduLang, hasArabicOrUrduScript } from '../services/transliterator';
+import { detectTextLanguage } from '../services/parsers';
 import {
   analyzeAndRewriteLiteraryStyle,
   translateParagraphsAligned,
@@ -246,24 +250,27 @@ export const TextConverterView: React.FC<TextConverterViewProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [autoConvert, inputText, sourceLang, targetLang, translationMode, keepTechTerms, isSimple]);
 
-  const handleArabicUrduToDevanagariPreset = () => {
+  const handleAnyToDevanagariPreset = () => {
     if (onChangeMode) onChangeMode('transliterate');
     if (targetLang !== 'hi') onChangeTargetLang('hi');
-    const inferred = hasArabicOrUrduScript(inputText)
-      ? detectArabicOrUrduLang(inputText) || 'auto'
-      : 'auto';
-    setSourceLang(inferred);
+    setSourceLang('auto');
     if (inputText.trim()) {
-      void runConversion(inputText, inferred, 'hi', 'transliterate');
+      void runConversion(inputText, 'auto', 'hi', 'transliterate');
     }
   };
 
-  const handleDevanagariToUrduPreset = () => {
-    if (onChangeMode) onChangeMode('transliterate');
-    setSourceLang('hi');
-    if (targetLang !== 'ur') onChangeTargetLang('ur');
+  const handleAnyToTargetTranslatePreset = () => {
+    if (onChangeMode && translationMode === 'transliterate') {
+      onChangeMode('free');
+    }
+    setSourceLang('auto');
     if (inputText.trim()) {
-      void runConversion(inputText, 'hi', 'ur', 'transliterate');
+      void runConversion(
+        inputText,
+        'auto',
+        targetLang,
+        translationMode === 'transliterate' ? 'free' : translationMode
+      );
     }
   };
 
@@ -389,8 +396,7 @@ export const TextConverterView: React.FC<TextConverterViewProps> = ({
       ? 'text-[18.5px] leading-[1.85]'
       : 'text-[16px] leading-[1.75]';
 
-  const inputIsRtl =
-    sourceMeta?.rtl || (sourceLang === 'auto' && hasArabicOrUrduScript(inputText));
+  const inputIsRtl = isRtlLanguageOrText(sourceLang, inputText);
 
   return (
     <section className="px-4 sm:px-6 py-6 space-y-4">
@@ -403,7 +409,7 @@ export const TextConverterView: React.FC<TextConverterViewProps> = ({
             Text Converter &amp; Transliterator
           </h1>
           <p className="text-xs text-[#57534E] dark:text-[#B8B0A4] mt-1">
-            Translate or phonetically write Arabic &amp; Urdu into Devanagari Hindi, English, and Indian languages. Edit any result directly below.
+            Convert, translate, or phonetically transliterate any language into Devanagari or any target language. Edit any result directly below.
           </p>
         </div>
 
@@ -415,7 +421,7 @@ export const TextConverterView: React.FC<TextConverterViewProps> = ({
                 { id: 'tutor', label: 'Respectful' },
                 { id: 'literal', label: 'Word-for-Word' },
                 { id: 'literary', label: 'Author Voice' },
-                { id: 'transliterate', label: 'Arabic/Urdu → Dev.' },
+                { id: 'transliterate', label: 'Transliterate' },
               ] as const
             ).map((m) => (
               <button
@@ -506,20 +512,20 @@ export const TextConverterView: React.FC<TextConverterViewProps> = ({
 
           <button
             type="button"
-            onClick={handleArabicUrduToDevanagariPreset}
+            onClick={handleAnyToDevanagariPreset}
             className="h-[34px] px-3 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] hover:bg-[#EDE7DA] dark:hover:bg-[#2A2622] text-xs font-medium text-[#1C1917] dark:text-[#F5F2EB] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
           >
             <Languages className="w-3.5 h-3.5 text-[#9A3412] dark:text-[#FDBA74]" />
-            Arabic / Urdu → Devanagari
+            Any → Devanagari
           </button>
 
           <button
             type="button"
-            onClick={handleDevanagariToUrduPreset}
+            onClick={handleAnyToTargetTranslatePreset}
             className="h-[34px] px-3 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] hover:bg-[#EDE7DA] dark:hover:bg-[#2A2622] text-xs font-medium text-[#1C1917] dark:text-[#F5F2EB] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
           >
             <Languages className="w-3.5 h-3.5 text-[#9A3412] dark:text-[#FDBA74]" />
-            Hindi Dev. → Urdu
+            Any → {targetMeta.shortLabel}
           </button>
         </div>
 
@@ -721,7 +727,12 @@ export const TextConverterView: React.FC<TextConverterViewProps> = ({
               <button
                 type="button"
                 disabled={!inputText.trim()}
-                onClick={() => handleSpeakText(inputText, sourceLang === 'auto' ? 'auto' : sourceLang)}
+                onClick={() =>
+                  handleSpeakText(
+                    inputText,
+                    sourceLang === 'auto' ? detectTextLanguage(inputText) : sourceLang
+                  )
+                }
                 aria-label="Listen to source text"
                 className="p-1.5 rounded hover:bg-[#EBE6DF] dark:hover:bg-[#3A342E] text-[#1C1917] dark:text-[#F5F2EB] disabled:opacity-40 cursor-pointer"
               >
@@ -753,7 +764,7 @@ export const TextConverterView: React.FC<TextConverterViewProps> = ({
             dir={inputIsRtl ? 'rtl' : 'ltr'}
             value={inputText}
             onChange={(e) => setInputText(e.target.value)}
-            placeholder="Paste or type Arabic, Urdu, English, Hindi, or any language text here…"
+            placeholder="Paste or type text in any world language here…"
             rows={10}
             className={`w-full p-4 bg-transparent font-serif ${textareaFontClass} text-[#1C1917] dark:text-[#F5F2EB] placeholder:text-[#78716C] focus:outline-none resize-y`}
           />

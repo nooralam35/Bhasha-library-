@@ -891,7 +891,7 @@ export const VoiceTranslatorModal: React.FC<VoiceTranslatorModalProps> = ({
 
         {/* Scrollable Content */}
         <div className="flex-1 overflow-y-auto p-4 space-y-3.5">
-          {/* Quick Controls Bar: All vs Indian, Simple & Clear, Auto AI vs Manual, Arabic/Urdu → Devanagari */}
+          {/* Quick Controls Bar: All vs Indian, Simple & Clear, Auto AI vs Manual, Any → Devanagari */}
           <div className="flex flex-wrap items-center gap-2">
             <div className="inline-flex rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#161412] p-0.5 text-xs">
               <button
@@ -967,18 +967,17 @@ export const VoiceTranslatorModal: React.FC<VoiceTranslatorModalProps> = ({
             <button
               type="button"
               onClick={() => {
-                const nextSrc = sourceLang === 'ar' ? 'ar' : 'ur';
-                setSourceLang(nextSrc);
+                setSourceLang('auto');
                 setTargetLang('hi');
                 onChangeTranslationMode?.('transliterate');
                 if (sourceText.trim()) {
-                  void runTranslateAndSpeak(sourceText, false, true, 'transliterate', nextSrc, 'hi');
+                  void runTranslateAndSpeak(sourceText, false, true, 'transliterate', 'auto', 'hi');
                 }
               }}
               className="h-[34px] px-3 rounded-md border border-[#9A3412]/40 bg-[#9A3412]/10 hover:bg-[#9A3412]/20 text-[#9A3412] dark:text-[#FDBA74] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
             >
               <Languages className="w-3.5 h-3.5" />
-              Arabic/Urdu → Devanagari
+              Any → Devanagari
             </button>
           </div>
 

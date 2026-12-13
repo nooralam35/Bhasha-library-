@@ -1,3 +1,4 @@
+import { findWorldLanguage, normalizeWorldLanguageCode } from '../../data/languages.ts';
 import type { WorldBookResult } from '../../types.ts';
 import { detectPartialVolumeMarker } from '../searchRelevance.ts';
 import {
@@ -72,7 +73,7 @@ export function mapInternetArchiveDoc(doc: InternetArchiveRawDoc): WorldBookResu
     coverUrl: sanitizeExternalHttpUrl(
       `https://archive.org/services/img/${encodeURIComponent(id)}`
     ),
-    language: (langRaw || 'en').slice(0, 2).toLowerCase(),
+    language: normalizeWorldLanguageCode(langRaw) || 'en',
     downloadCount: doc.downloads || 0,
     iaIdentifier: id,
     pageCount: hasImageCount ? doc.imagecount : undefined,
@@ -92,6 +93,22 @@ function sanitizeLuceneTerm(raw: string): string {
   return (raw || '').replace(/[()":^{}[\]~*?\\]/g, ' ').replace(/\s+/g, ' ').trim();
 }
 
+function buildArchiveLanguageClause(lang?: string): string {
+  if (!lang || lang === 'all' || lang === 'auto') return '';
+  const norm = normalizeWorldLanguageCode(lang);
+  const short = norm.split('-')[0];
+  const meta = findWorldLanguage(norm);
+  const tokens = Array.from(
+    new Set(
+      [meta?.ocrLang, meta?.name?.replace(/\s*\(.*\)$/, ''), short, norm].filter(
+        (t): t is string => Boolean(t && !/\s/.test(t))
+      )
+    )
+  );
+  if (tokens.length === 0) return '';
+  return `language:(${tokens.join(' OR ')})`;
+}
+
 export const internetArchiveAdapter: DigitalLibraryAdapter = {
   id: 'internetArchive',
   sourceName: 'Internet Archive',
@@ -99,16 +116,21 @@ export const internetArchiveAdapter: DigitalLibraryAdapter = {
   search: async (ctx: LibraryQueryContext): Promise<WorldBookResult[]> => {
     const cleanQuery = sanitizeLuceneTerm(ctx.query);
     const cleanCat = sanitizeLuceneTerm(ctx.categoryTerm);
+    const langClause = buildArchiveLanguageClause(ctx.lang);
     const fmtClause = `NOT access-restricted-item:true AND (format:(PDF) OR format:("Text PDF") OR format:("Image Container PDF") OR format:(EPUB) OR format:(DjVuTXT))`;
 
-    let qClause = `mediatype:(texts) AND ${fmtClause}`;
-    if (cleanQuery && cleanCat) {
-      qClause = `mediatype:(texts) AND (title:(${cleanQuery})^4 OR ${cleanQuery}) AND (${cleanCat}) AND ${fmtClause}`;
-    } else if (cleanQuery) {
-      qClause = `mediatype:(texts) AND (title:(${cleanQuery})^4 OR ${cleanQuery}) AND ${fmtClause}`;
-    } else if (cleanCat) {
-      qClause = `mediatype:(texts) AND (${cleanCat}) AND ${fmtClause}`;
+    const parts = [`mediatype:(texts)`];
+    if (cleanQuery) {
+      parts.push(`(title:(${cleanQuery})^4 OR ${cleanQuery})`);
     }
+    if (cleanCat) {
+      parts.push(`(${cleanCat})`);
+    }
+    if (langClause) {
+      parts.push(langClause);
+    }
+    parts.push(fmtClause);
+    const qClause = parts.join(' AND ');
 
     const pageNum = Math.max(1, ctx.page || 1);
     const sortPart = cleanQuery ? '' : '&sort[]=downloads+desc';
@@ -125,9 +147,11 @@ export const internetArchiveAdapter: DigitalLibraryAdapter = {
     const cleanQ = sanitizeLuceneTerm(ctx.query);
     if (!cleanQ) return [];
     const cleanCat = sanitizeLuceneTerm(ctx.categoryTerm);
-    const iaQ = cleanCat
-      ? `mediatype:(texts) AND title:(${cleanQ}) AND (${cleanCat})`
-      : `mediatype:(texts) AND title:(${cleanQ})`;
+    const langClause = buildArchiveLanguageClause(ctx.lang);
+    const parts = [`mediatype:(texts)`, `title:(${cleanQ})`];
+    if (cleanCat) parts.push(`(${cleanCat})`);
+    if (langClause) parts.push(langClause);
+    const iaQ = parts.join(' AND ');
 
     const url = `https://archive.org/advancedsearch.php?q=${encodeURIComponent(
       iaQ

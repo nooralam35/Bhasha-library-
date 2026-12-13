@@ -96,10 +96,7 @@ export async function recognizeAndCacheScannedPageOverlay(params: {
     signal,
   } = params;
 
-  const effectiveSourceLang =
-    translationMode === 'transliterate' && (!sourceLang || sourceLang === 'auto' || sourceLang === 'en')
-      ? 'ur'
-      : sourceLang;
+  const effectiveSourceLang = sourceLang || 'auto';
 
   const ovKey = makeOverlayCacheKey(
     pdfBlob,
@@ -200,10 +197,7 @@ async function recognizeScannedLayoutWithFallback(
   signal: AbortSignal,
   simpleOutput = false
 ): Promise<ScannedOcrItem[]> {
-  const effectiveSourceLang =
-    translationMode === 'transliterate' && (!sourceLang || sourceLang === 'auto' || sourceLang === 'en')
-      ? 'ur'
-      : sourceLang;
+  const effectiveSourceLang = sourceLang || 'auto';
 
   try {
     const imageBase64 = canvas.toDataURL('image/jpeg', 0.85);
@@ -251,21 +245,14 @@ async function recognizeScannedLayoutWithFallback(
         };
       }>;
     };
-    const isUnidentifiedScanForHindi =
-      ocrLang === 'hin' &&
-      (effectiveSourceLang === 'en' || effectiveSourceLang === 'auto' || !effectiveSourceLang);
+    const detectedMetaOcr =
+      effectiveSourceLang && effectiveSourceLang !== 'auto'
+        ? findWorldLanguage(effectiveSourceLang)?.ocrLang
+        : undefined;
     const fallbackTessLang =
-      translationMode === 'transliterate' || effectiveSourceLang === 'ur'
-        ? ocrLang && ocrLang !== 'auto' && ocrLang !== 'hin' && ocrLang !== 'eng'
-          ? ocrLang
-          : 'urd'
-        : isUnidentifiedScanForHindi
-        ? 'urd+eng'
-        : ocrLang && ocrLang !== 'auto'
+      ocrLang && ocrLang !== 'auto'
         ? ocrLang
-        : effectiveSourceLang === 'ar'
-        ? 'ara'
-        : 'eng';
+        : detectedMetaOcr || 'eng';
     const result = await tesseractMod.recognize(canvas, fallbackTessLang);
     if (signal.aborted) return [];
 

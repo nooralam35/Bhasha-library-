@@ -142,12 +142,160 @@ export const WORLD_LANGUAGES: LanguageOption[] = [
   { code: 'hmn', name: 'Hmong', label: 'Hmong', shortLabel: 'Hmong', speechLang: 'hmn', ocrLang: 'eng' },
 ];
 
+const ISO_639_TO_APP_CODE: Record<string, string> = {
+  hi: 'hi', hin: 'hi', hindi: 'hi',
+  en: 'en', eng: 'en', english: 'en',
+  ur: 'ur', urd: 'ur', urdu: 'ur',
+  ar: 'ar', ara: 'ar', arb: 'ar', arabic: 'ar',
+  bn: 'bn', ben: 'bn', bng: 'bn', bengali: 'bn', bangla: 'bn',
+  ta: 'ta', tam: 'ta', tamil: 'ta',
+  te: 'te', tel: 'te', telugu: 'te',
+  mr: 'mr', mar: 'mr', marathi: 'mr',
+  gu: 'gu', guj: 'gu', gujarati: 'gu',
+  pa: 'pa', pan: 'pa', punjabi: 'pa', panjabi: 'pa',
+  kn: 'kn', kan: 'kn', kannada: 'kn',
+  ml: 'ml', mal: 'ml', malayalam: 'ml',
+  or: 'or', ori: 'or', ory: 'or', odia: 'or', oriya: 'or',
+  as: 'as', asm: 'as', assamese: 'as',
+  ne: 'ne', nep: 'ne', npi: 'ne', nepali: 'ne',
+  sa: 'sa', san: 'sa', sanskrit: 'sa',
+  ks: 'ks', kas: 'ks', kashmiri: 'ks',
+  sd: 'sd', snd: 'sd', sindhi: 'sd',
+  bho: 'bho', mai: 'mai', doi: 'doi', kok: 'kok', sat: 'sat', brx: 'brx', tcy: 'tcy', mag: 'mag', hne: 'hne', lus: 'lus',
+  mni: 'mni-Mtei', 'mni-mtei': 'mni-Mtei',
+  es: 'es', spa: 'es', spanish: 'es',
+  fr: 'fr', fre: 'fr', fra: 'fr', french: 'fr',
+  de: 'de', ger: 'de', deu: 'de', german: 'de',
+  pt: 'pt', por: 'pt', portuguese: 'pt',
+  ru: 'ru', rus: 'ru', russian: 'ru',
+  zh: 'zh-CN', chi: 'zh-CN', zho: 'zh-CN', cmn: 'zh-CN', 'zh-cn': 'zh-CN', 'zh-hans': 'zh-CN',
+  'zh-tw': 'zh-TW', 'zh-hant': 'zh-TW', 'zh-hk': 'zh-TW',
+  ja: 'ja', jpn: 'ja', japanese: 'ja',
+  ko: 'ko', kor: 'ko', korean: 'ko',
+  tr: 'tr', tur: 'tr', turkish: 'tr',
+  fa: 'fa', per: 'fa', fas: 'fa', persian: 'fa', farsi: 'fa',
+  ps: 'ps', pus: 'ps', pashto: 'ps',
+  id: 'id', ind: 'id', indonesian: 'id',
+  ms: 'ms', may: 'ms', msa: 'ms', zsm: 'ms', malay: 'ms',
+  th: 'th', tha: 'th', thai: 'th',
+  vi: 'vi', vie: 'vi', vietnamese: 'vi',
+  it: 'it', ita: 'it', italian: 'it',
+  nl: 'nl', dut: 'nl', nld: 'nl', dutch: 'nl',
+  pl: 'pl', pol: 'pl', polish: 'pl',
+  uk: 'uk', ukr: 'uk', ukrainian: 'uk',
+  he: 'he', heb: 'he', iw: 'he', hebrew: 'he',
+  el: 'el', gre: 'el', ell: 'el', greek: 'el',
+  sv: 'sv', swe: 'sv', swedish: 'sv',
+  no: 'no', nor: 'no', nob: 'no', nno: 'no', norwegian: 'no',
+  da: 'da', dan: 'da', danish: 'da',
+  fi: 'fi', fin: 'fi', finnish: 'fi',
+  cs: 'cs', cze: 'cs', ces: 'cs', czech: 'cs',
+  ro: 'ro', rum: 'ro', ron: 'ro', romanian: 'ro',
+  hu: 'hu', hun: 'hu', hungarian: 'hu',
+  bg: 'bg', bul: 'bg', bulgarian: 'bg',
+  sr: 'sr', srp: 'sr', scc: 'sr', serbian: 'sr',
+  hr: 'hr', hrv: 'hr', scr: 'hr', croatian: 'hr',
+  sk: 'sk', slo: 'sk', slk: 'sk', slovak: 'sk',
+  sl: 'sl', slv: 'sl', slovenian: 'sl',
+  sw: 'sw', swa: 'sw', swh: 'sw', swahili: 'sw',
+  am: 'am', amh: 'am', amharic: 'am',
+  af: 'af', afr: 'af',
+  tl: 'tl', tgl: 'tl', fil: 'tl',
+  si: 'si', sin: 'si', sinhala: 'si',
+  km: 'km', khm: 'km',
+  lo: 'lo', lao: 'lo',
+  my: 'my', bur: 'my', mya: 'my',
+  hy: 'hy', arm: 'hy', hye: 'hy',
+  ka: 'ka', geo: 'ka', kat: 'ka',
+  be: 'be', bel: 'be',
+  lt: 'lt', lit: 'lt',
+  lv: 'lv', lav: 'lv',
+  et: 'et', est: 'et',
+  is: 'is', ice: 'is', isl: 'is',
+  ga: 'ga', gle: 'ga',
+  cy: 'cy', wel: 'cy', cym: 'cy',
+  ca: 'ca', cat: 'ca',
+  eu: 'eu', baq: 'eu', eus: 'eu',
+  gl: 'gl', glg: 'gl',
+  la: 'la', lat: 'la', latin: 'la',
+  yi: 'yi', yid: 'yi', ji: 'yi',
+  dv: 'dv', div: 'dv',
+  mn: 'mn', mon: 'mn',
+  kk: 'kk', kaz: 'kk',
+  uz: 'uz', uzb: 'uz',
+  ky: 'ky', kir: 'ky',
+  tg: 'tg', tgk: 'tg',
+  tk: 'tk', tuk: 'tk',
+  az: 'az', aze: 'az',
+  ug: 'ug', uig: 'ug',
+  tt: 'tt', tat: 'tt',
+  sq: 'sq', alb: 'sq', sqi: 'sq',
+  mk: 'mk', mac: 'mk', mkd: 'mk',
+  bs: 'bs', bos: 'bs',
+  mnm: 'mni-Mtei',
+};
+
+export function normalizeWorldLanguageCode(raw?: string | null): string {
+  const clean = (raw || '').trim().toLowerCase().replace(/_/g, '-');
+  if (!clean) return 'en';
+  if (clean === 'auto' || clean === 'all') return clean;
+  if (ISO_639_TO_APP_CODE[clean]) return ISO_639_TO_APP_CODE[clean];
+  const base = clean.split('-')[0];
+  if (ISO_639_TO_APP_CODE[base]) return ISO_639_TO_APP_CODE[base];
+  return base || 'en';
+}
+
+export function detectQueryScriptLanguage(text: string): string | undefined {
+  const clean = (text || '').trim();
+  if (!clean) return undefined;
+  if (/[\u0900-\u097F]/.test(clean)) return 'hi';
+  if (/[\u0980-\u09FF]/.test(clean)) return 'bn';
+  if (/[\u0A00-\u0A7F]/.test(clean)) return 'pa';
+  if (/[\u0A80-\u0AFF]/.test(clean)) return 'gu';
+  if (/[\u0B00-\u0B7F]/.test(clean)) return 'or';
+  if (/[\u0B80-\u0BFF]/.test(clean)) return 'ta';
+  if (/[\u0C00-\u0C7F]/.test(clean)) return 'te';
+  if (/[\u0C80-\u0CFF]/.test(clean)) return 'kn';
+  if (/[\u0D00-\u0D7F]/.test(clean)) return 'ml';
+  if (/[\u0D80-\u0DFF]/.test(clean)) return 'si';
+  if (/[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]/.test(clean)) {
+    const urduMarkers = (
+      clean.match(/[\u0679\u0688\u0691\u06BA\u06C1\u06D2\u06BE\u06AF\u0686\u067E\u0698]/g) || []
+    ).length;
+    const urduWords = (
+      clean.match(/(?:^|\s)(?:کے|کی|کا|کو|میں|ہے|ہیں|نہیں|اور|سے|پر)(?=\s|$)/g) || []
+    ).length;
+    if (urduMarkers >= 1 || urduWords >= 1) return 'ur';
+    const persianMarkers = (
+      clean.match(/(?:^|\s)(?:است|در|را|به|از|این|می‌|شد|با)(?=\s|$)/g) || []
+    ).length;
+    if (persianMarkers >= 1) return 'fa';
+    return 'ar';
+  }
+  if (/[\u0590-\u05FF]/.test(clean)) return 'he';
+  if (/[\u0400-\u04FF]/.test(clean)) return 'ru';
+  if (/[\u0370-\u03FF]/.test(clean)) return 'el';
+  if (/[\u3040-\u30FF]/.test(clean)) return 'ja';
+  if (/[\uAC00-\uD7AF\u1100-\u11FF]/.test(clean)) return 'ko';
+  if (/[\u4E00-\u9FFF]/.test(clean)) return 'zh-CN';
+  if (/[\u0E00-\u0E7F]/.test(clean)) return 'th';
+  if (/[\u10A0-\u10FF]/.test(clean)) return 'ka';
+  if (/[\u0530-\u058F]/.test(clean)) return 'hy';
+  if (/[\u1200-\u137F]/.test(clean)) return 'am';
+  return undefined;
+}
+
 export const INDIAN_LANGUAGE_CODES = new Set(
   WORLD_LANGUAGES.filter((l) => l.isIndian).map((l) => l.code)
 );
 
 export function isIndianLanguageCode(code: string): boolean {
-  return INDIAN_LANGUAGE_CODES.has(code) || INDIAN_LANGUAGE_CODES.has(code.split(/[-_]/)[0]);
+  const normalized = normalizeWorldLanguageCode(code);
+  return (
+    INDIAN_LANGUAGE_CODES.has(code) ||
+    INDIAN_LANGUAGE_CODES.has(normalized) ||
+    INDIAN_LANGUAGE_CODES.has(code.split(/[-_]/)[0])
+  );
 }
 
 let extraCustomLanguages: LanguageOption[] = [];
@@ -162,6 +310,20 @@ export function findWorldLanguage(code: string): LanguageOption {
     : WORLD_LANGUAGES;
   const exact = pool.find((l) => l.code === code);
   if (exact) return exact;
-  const short = code.slice(0, 2).toLowerCase();
+  const normalized = normalizeWorldLanguageCode(code);
+  const byNorm = pool.find((l) => l.code.toLowerCase() === normalized.toLowerCase());
+  if (byNorm) return byNorm;
+  const short = normalized.slice(0, 2).toLowerCase();
   return pool.find((l) => l.code.toLowerCase() === short) || WORLD_LANGUAGES[1];
+}
+
+export function isRtlLanguageOrText(langCode?: string, sampleText?: string): boolean {
+  if (langCode && langCode !== 'auto') {
+    const meta = findWorldLanguage(langCode);
+    if (meta?.rtl) return true;
+  }
+  if (sampleText) {
+    return /[\u0600-\u06FF\u0590-\u05FF\u0750-\u077F\u08A0-\u08FF\u0780-\u07BF]/.test(sampleText);
+  }
+  return false;
 }
