@@ -10,6 +10,7 @@ import { buildPdfDocumentParams } from './pdfConfig';
 import { createNativeBookPdfWithMapping } from './pdfExporter';
 import { hasReadablePdfParagraphs, isReadablePdfText } from './pdfLayoutEngine';
 import { normalizeWorldLanguageCode } from '../data/languages';
+import { createSafeId } from '../utils/id';
 import type { BookChapter, BookRecord } from '../types';
 
 if (typeof window !== 'undefined') {
@@ -357,7 +358,7 @@ export async function parseTxtBook(
 
   onProgress?.('Finalizing PDF book...', 100);
   return ensureBookHasOriginalPdf({
-    id: `book-${crypto.randomUUID()}`,
+    id: createSafeId('book'),
     title,
     author,
     language,
@@ -607,7 +608,7 @@ export async function parsePdfBook(
 
   onProgress?.('Complete', 100);
   return {
-    id: `book-${crypto.randomUUID()}`,
+    id: createSafeId('book'),
     title,
     author,
     language,
@@ -785,7 +786,7 @@ export async function parsePdfBookDirectNoOcr(
   }
   onProgress?.('Ready (Without OCR)', 100);
   return {
-    id: `book-${crypto.randomUUID()}`,
+    id: createSafeId('book'),
     title,
     author,
     language: detectedLanguage,
@@ -994,7 +995,7 @@ export async function parseEpubBook(
 
   onProgress?.('Complete', 100);
   return ensureBookHasOriginalPdf({
-    id: `book-${crypto.randomUUID()}`,
+    id: createSafeId('book'),
     title,
     author,
     language,

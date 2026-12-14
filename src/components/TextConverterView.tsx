@@ -301,8 +301,8 @@ export const TextConverterView: React.FC<TextConverterViewProps> = ({
   const handleDownloadPdf = async () => {
     const content = outputText || inputText;
     if (!content.trim()) return;
-    await ensureUnicodePdfFontsReady(content);
-    const blob = exportSectionsToPdfBlob(
+    await ensureUnicodePdfFontsReady(content, effectiveOutputLang);
+    const blob = await exportSectionsToPdfBlob(
       `Manual Translation (${outputMeta.label})`,
       `Converted via BhashaBook · Mode: ${translationMode}${
         translationMode !== 'literary' && isSimple ? ' · Simple Language' : ''

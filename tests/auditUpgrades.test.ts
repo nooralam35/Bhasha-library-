@@ -131,10 +131,10 @@ test('pdfExporter Unicode script detectors and canvas font builders select Devan
   assert.ok(hiFont.startsWith('600 20px "Noto Sans Devanagari"'));
 
   const urFont = buildUnicodeCanvasFont('normal', 18, 'اردو کتاب کا ترجمہ', true);
-  assert.ok(urFont.startsWith('italic normal 18px "Noto Naskh Arabic"'));
+  assert.ok(urFont.startsWith('italic normal 18px "Noto Nastaliq Urdu", "Noto Naskh Arabic"'));
 
   const enFont = buildUnicodeCanvasFont(700, 24, 'Classic English Literature');
-  assert.ok(enFont.startsWith('700 24px "Source Serif 4"'));
+  assert.ok(enFont.startsWith('700 24px "Noto Sans"'));
 
   // Should resolve cleanly in headless/Node environments without throwing
   await ensureUnicodePdfFontsReady('नमस्ते اردو English');

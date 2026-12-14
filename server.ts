@@ -232,7 +232,14 @@ async function createServer() {
   app.use(express.json({ limit: '16mb' }));
   const { PORT, HOST, isProd } = resolveListenConfig();
 
-  const pdfWorkerFile = path.join(__dirname, 'node_modules/pdfjs-dist/build/pdf.worker.min.mjs');
+  const legacyPdfWorkerFile = path.join(
+    __dirname,
+    'node_modules/pdfjs-dist/legacy/build/pdf.worker.min.mjs'
+  );
+  const modernPdfWorkerFile = path.join(__dirname, 'node_modules/pdfjs-dist/build/pdf.worker.min.mjs');
+  const pdfWorkerFile = fs.existsSync(legacyPdfWorkerFile)
+    ? legacyPdfWorkerFile
+    : modernPdfWorkerFile;
   const pdfStandardFontsDir = path.join(__dirname, 'node_modules/pdfjs-dist/standard_fonts');
   const pdfCmapsDir = path.join(__dirname, 'node_modules/pdfjs-dist/cmaps');
   const pdfWasmDir = path.join(__dirname, 'node_modules/pdfjs-dist/wasm');
@@ -2536,6 +2543,127 @@ async function createServer() {
     await handleTranslateRequest(sl, tl, q, mode, res, simple);
   });
 
+  const ALLOWED_FONT_FAMILIES = new Set([
+    'Noto Sans',
+    'Noto Sans Devanagari',
+    'Noto Naskh Arabic',
+    'Noto Nastaliq Urdu',
+    'Noto Sans Bengali',
+    'Noto Sans Tamil',
+    'Noto Sans Telugu',
+    'Noto Sans Gujarati',
+    'Noto Sans Gurmukhi',
+    'Noto Sans Kannada',
+    'Noto Sans Malayalam',
+    'Noto Sans Oriya',
+    'Noto Sans Sinhala',
+    'Source Serif 4',
+  ]);
+
+  const VERIFIED_STATIC_TTF_FALLBACKS: Record<string, string> = {
+    'Noto Sans:400':
+      'https://fonts.gstatic.com/s/notosans/v42/o-0mIpQlx3QUlC5A4PNB6Ryti20_6n1iPHjcz6L1SoM-jCpoiyD9A99d.ttf',
+    'Noto Sans:700':
+      'https://fonts.gstatic.com/s/notosans/v42/o-0mIpQlx3QUlC5A4PNB6Ryti20_6n1iPHjcz6L1SoM-jCpoiyAaBN9d.ttf',
+    'Noto Sans Devanagari:400':
+      'https://fonts.gstatic.com/s/notosansdevanagari/v33/TuGoUUFzXI5FBtUq5a8bjKYTZjtRU6Sgv3NaV_SNmI0b8QQCQmHn6B2OHjbL_08AlXQly-A.ttf',
+    'Noto Sans Devanagari:700':
+      'https://fonts.gstatic.com/s/notosansdevanagari/v33/TuGoUUFzXI5FBtUq5a8bjKYTZjtRU6Sgv3NaV_SNmI0b8QQCQmHn6B2OHjbL_08AlZMiy-A.ttf',
+    'Noto Naskh Arabic:400':
+      'https://fonts.gstatic.com/s/notonaskharabic/v44/RrQ5bpV-9Dd1b1OAGA6M9PkyDuVBePeKNaxcsss0Y7bwvc5krA.ttf',
+    'Noto Naskh Arabic:700':
+      'https://fonts.gstatic.com/s/notonaskharabic/v44/RrQ5bpV-9Dd1b1OAGA6M9PkyDuVBePeKNaxcsss0Y7bwWslkrA.ttf',
+    'Noto Nastaliq Urdu:400':
+      'https://fonts.gstatic.com/s/notonastaliqurdu/v23/LhWNMUPbN-oZdNFcBy1-DJYsEoTq5pudQ9L940pGPkB3Qt_-DK0.ttf',
+    'Noto Nastaliq Urdu:700':
+      'https://fonts.gstatic.com/s/notonastaliqurdu/v23/LhWNMUPbN-oZdNFcBy1-DJYsEoTq5pudQ9L940pGPkB3Qjj5DK0.ttf',
+  };
+
+  const fontTtfMemoryCache = new Map<string, Buffer>();
+  const inFlightFontTtfFetches = new Map<string, Promise<Buffer>>();
+
+  app.get('/api/font-ttf', async (req, res) => {
+    const family = typeof req.query.family === 'string' ? req.query.family.trim() : 'Noto Sans';
+    const rawWeight = Number(req.query.weight);
+    const weight = rawWeight === 700 || rawWeight === 600 ? 700 : 400;
+
+    if (!ALLOWED_FONT_FAMILIES.has(family)) {
+      res.status(400).json({ error: 'Unsupported font family requested.' });
+      return;
+    }
+
+    const cacheKey = `${family}:${weight}`;
+    const memHit = fontTtfMemoryCache.get(cacheKey);
+    if (memHit) {
+      res.setHeader('Content-Type', 'font/ttf');
+      res.setHeader('Cache-Control', 'public, max-age=2592000, immutable');
+      res.setHeader('X-BhashaBook-Font-Cache', 'HIT');
+      res.send(memHit);
+      return;
+    }
+
+    let pending = inFlightFontTtfFetches.get(cacheKey);
+    if (!pending) {
+      pending = (async () => {
+        let ttfUrl: string | undefined;
+        try {
+          const cssUrl = `https://fonts.googleapis.com/css2?family=${encodeURIComponent(
+            family
+          ).replace(/%20/g, '+')}:wght@${weight}`;
+          const cssRes = await fetch(cssUrl, {
+            headers: {
+              'User-Agent': 'Java/1.8.0',
+              Accept: 'text/css,*/*;q=0.1',
+            },
+            signal: AbortSignal.timeout(8000),
+          });
+          if (cssRes.ok) {
+            const cssText = await cssRes.text();
+            const match = cssText.match(/url\((https:\/\/fonts\.gstatic\.com\/[^)]+\.ttf)\)/i);
+            if (match?.[1]) {
+              ttfUrl = match[1];
+            }
+          }
+        } catch {
+          // Fall through to verified static URL if available
+        }
+
+        if (!ttfUrl) {
+          ttfUrl = VERIFIED_STATIC_TTF_FALLBACKS[cacheKey];
+        }
+        if (!ttfUrl) {
+          throw new Error(`Font URL unavailable for ${cacheKey}`);
+        }
+
+        const fontRes = await fetch(ttfUrl, { signal: AbortSignal.timeout(15000) });
+        if (!fontRes.ok) {
+          throw new Error(`Upstream font download failed (${fontRes.status})`);
+        }
+        const buf = Buffer.from(await fontRes.arrayBuffer());
+        if (buf.byteLength < 1024) {
+          throw new Error('Downloaded font binary is too small or corrupt.');
+        }
+        fontTtfMemoryCache.set(cacheKey, buf);
+        return buf;
+      })().finally(() => {
+        inFlightFontTtfFetches.delete(cacheKey);
+      });
+      inFlightFontTtfFetches.set(cacheKey, pending);
+    }
+
+    try {
+      const buf = await pending;
+      res.setHeader('Content-Type', 'font/ttf');
+      res.setHeader('Cache-Control', 'public, max-age=2592000, immutable');
+      res.setHeader('X-BhashaBook-Font-Cache', 'MISS');
+      res.send(buf);
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Failed to load font binary',
+      });
+    }
+  });
+
   interface LiteraryRewriteResponsePayload {
     analysis: {
       tone: string;
@@ -3643,7 +3771,16 @@ async function createServer() {
   if (isProd) {
     const distPath = path.resolve(__dirname, 'dist');
     app.use(express.static(distPath));
-    app.get('*', (_req, res) => {
+    app.get('*', (req, res) => {
+      if (
+        req.path.startsWith('/assets/') ||
+        req.path.startsWith('/pdfjs/') ||
+        /\.(?:js|mjs|css|map|png|jpe?g|svg|ico|woff2?|wasm|bcmap|json)$/i.test(req.path)
+      ) {
+        res.status(404).end();
+        return;
+      }
+      res.setHeader('Cache-Control', 'no-cache');
       res.sendFile(path.join(distPath, 'index.html'));
     });
 
@@ -3652,6 +3789,25 @@ async function createServer() {
     });
     return;
   }
+
+  const cleanupServiceWorkerJs = [
+    'self.addEventListener("install", () => self.skipWaiting());',
+    'self.addEventListener("activate", (event) => {',
+    '  event.waitUntil((async () => {',
+    '    try {',
+    '      const keys = await caches.keys();',
+    '      await Promise.all(keys.map((k) => caches.delete(k)));',
+    '    } catch {}',
+    '    await self.registration.unregister();',
+    '  })());',
+    '});',
+  ].join('\n');
+
+  app.get(['/dev-sw.js', '/sw.js'], (_req, res) => {
+    res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store, max-age=0');
+    res.send(cleanupServiceWorkerJs);
+  });
 
   const hmrEnabled = process.env.ENABLE_HMR === 'true' && process.env.DISABLE_HMR !== 'true';
 

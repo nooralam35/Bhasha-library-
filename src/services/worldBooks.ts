@@ -1,5 +1,6 @@
 import * as pdfjsLib from 'pdfjs-dist';
 import { findWorldLanguage } from '../data/languages';
+import { createSafeId } from '../utils/id';
 import { generateTypographicCoverSvg, imageBlobToCroppedWebp } from './coverCropper';
 import {
   detectTextLanguage,
@@ -1174,7 +1175,7 @@ export async function loadScanCopyForWorldBook(
   onProgress?.('Generating complete scan PDF copy…', 85);
   const recordPdf =
     extraParagraphs.length > 0 || imageBlobs.length === 0
-      ? exportSectionsToPdfBlob(
+      ? await exportSectionsToPdfBlob(
           item.title,
           `${item.author} · ${sourceLabel}`,
           buildFallbackCatalogSections(item, extraParagraphs)
@@ -1306,7 +1307,7 @@ export async function importWorldBook(
             const text = new TextDecoder('utf-8').decode(buffer);
             const chapters = extractChaptersFromPlainText(text);
             book = ensureBookHasOriginalPdf({
-              id: `book-${crypto.randomUUID()}`,
+              id: createSafeId('book'),
               title: meta.title,
               author: meta.author,
               language: detectTextLanguage(text) || meta.language,
@@ -1584,7 +1585,7 @@ export async function downloadFullPdfForWorldBook(
 
   const parsed = await importWorldBook(item, 'World Books', onProgress);
   onProgress?.(`Rendering full PDF (${parsed.chapters.length} chapters)…`, 78);
-  const pdfBlob = exportSectionsToPdfBlob(
+  const pdfBlob = await exportSectionsToPdfBlob(
     parsed.title,
     `${parsed.author} · ${parsed.chapters.length} chapters`,
     parsed.chapters.map((ch) => ({
@@ -1748,7 +1749,7 @@ export async function importBookFromDirectUrl(
   onProgress?.('Complete', 100);
 
   return ensureBookHasOriginalPdf({
-    id: `book-${crypto.randomUUID()}`,
+    id: createSafeId('book'),
     title,
     author: new URL(url).hostname.replace(/^www\./, ''),
     language: lang,
@@ -1863,7 +1864,7 @@ export async function downloadTranslatedWorldBookFile(
       } else {
         const fallbackSec = buildFallbackCatalogSections(item);
         parsedBook = {
-          id: `book-${crypto.randomUUID()}`,
+          id: createSafeId('book'),
           title: item.title,
           author: item.author,
           language: item.language || 'en',
@@ -2060,9 +2061,10 @@ export async function downloadTranslatedWorldBookFile(
 
   onProgress?.(`Building ${langLabel} PDF (${totalChapters} chapters)…`, 88);
   await ensureUnicodePdfFontsReady(
-    `${translatedTitle} ${translatedChapters[0]?.slice(0, 3).join(' ') || ''}`
+    `${translatedTitle} ${translatedChapters[0]?.slice(0, 3).join(' ') || ''}`,
+    targetLang
   );
-  const pdfBlob = exportSectionsToPdfBlob(
+  const pdfBlob = await exportSectionsToPdfBlob(
     translatedTitle,
     `${parsedBook.author} · ${langLabel} Edition`,
     parsedBook.chapters.map((_ch, i) => ({

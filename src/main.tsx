@@ -1,18 +1,59 @@
+import './polyfills';
 import {createRoot} from 'react-dom/client';
 import {registerSW} from 'virtual:pwa-register';
 import App from './App.tsx';
+import {ErrorBoundary} from './components/ErrorBoundary.tsx';
 import './index.css';
 
 if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
-  registerSW({
-    immediate: true,
-    onOfflineReady() {
-      // Pre-warm PDF.js worker into runtime cache for offline PDF reading
-      if (navigator.onLine) {
-        fetch('/pdfjs/pdf.worker.min.mjs', {cache: 'force-cache'}).catch(() => {});
+  if (import.meta.env.PROD) {
+    try {
+      registerSW({
+        immediate: true,
+        onOfflineReady() {
+          if (navigator.onLine) {
+            fetch('/pdfjs/pdf.worker.min.mjs', {cache: 'force-cache'}).catch(() => {});
+          }
+        },
+        onRegisterError() {
+          // Non-fatal in sandboxed cross-origin preview iframes
+        },
+      });
+    } catch {
+      // Ignore Service Worker restriction inside preview iframes
+    }
+  } else {
+    // Dev/AI Studio preview: remove any stale SW & Workbox caches that could serve mismatched HTML/chunks
+    try {
+      navigator.serviceWorker
+        .getRegistrations()
+        .then((registrations) => Promise.all(registrations.map((reg) => reg.unregister().catch(() => false))))
+        .catch(() => {});
+      if (typeof caches !== 'undefined') {
+        caches
+          .keys()
+          .then((keys) =>
+            Promise.all(
+              keys
+                .filter((k) => /workbox|bhashabook|vite-pwa|precache/i.test(k))
+                .map((k) => caches.delete(k).catch(() => false))
+            )
+          )
+          .catch(() => {});
       }
-    },
-  });
+    } catch {
+      // Ignore storage/serviceWorker security restrictions
+    }
+  }
 }
 
-createRoot(document.getElementById('root')!).render(<App />);
+const rootEl = document.getElementById('root') || document.body.appendChild(document.createElement('div'));
+if (!rootEl.id) {
+  rootEl.id = 'root';
+}
+
+createRoot(rootEl).render(
+  <ErrorBoundary scope="Bhasha Library">
+    <App />
+  </ErrorBoundary>
+);

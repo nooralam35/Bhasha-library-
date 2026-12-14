@@ -56,7 +56,9 @@ import {
 } from '../services/translator';
 import {
   getSinglePageViewportPages,
+  normalizeLocalizedDigits,
   reconcilePageCountMonotonic,
+  resolvePageJumpTarget,
 } from '../services/documentMetadata';
 import {
   PdfPageCanvas,
@@ -251,7 +253,14 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     [onChangePdfPage]
   );
   const [pdfTotalPages, setPdfTotalPages] = useState<number>(book?.totalPages || 1);
-  const [pageInput, setPageInput] = useState<string>(String(pdfPage));
+  const effectivePdfTotalPages = Math.max(1, pdfTotalPages, book?.totalPages || 1);
+  const [pageInput, setPageInput] = useState<string>(
+    String(book?.rawPdfBlob ? pdfPage : chapterIndex + 1)
+  );
+  const pageInputRef = useRef<HTMLInputElement | null>(null);
+  const isEditingPageRef = useRef<boolean>(false);
+  const justFocusedPageInputRef = useRef<boolean>(false);
+  const pageJumpTimerRef = useRef<number | null>(null);
   const [savedFlag, setSavedFlag] = useState<boolean>(false);
   const [preservePdfLayout, setPreservePdfLayout] = useState<boolean>(initialReaderPrefs.preservePdfLayout);
   const [showTranslationOverlay, setShowTranslationOverlay] = useState<boolean>(initialReaderPrefs.showTranslationOverlay);
@@ -438,23 +447,49 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const activeSentRef = useRef<HTMLSpanElement | null>(null);
   const activeTransSentRef = useRef<HTMLSpanElement | null>(null);
 
-  useEffect(() => {
-    if (book?.totalPages) setPdfTotalPages(book.totalPages);
-  }, [book?.id, book?.totalPages]);
+  const cancelPageJumpTimer = useCallback(() => {
+    if (pageJumpTimerRef.current !== null) {
+      window.clearTimeout(pageJumpTimerRef.current);
+      pageJumpTimerRef.current = null;
+    }
+  }, []);
 
   useEffect(() => {
-    setPageInput(String(pdfPage));
-  }, [pdfPage]);
+    setPdfTotalPages(book?.totalPages || 1);
+    cancelPageJumpTimer();
+    isEditingPageRef.current = false;
+  }, [book?.id, book?.totalPages, cancelPageJumpTimer]);
+
+  useEffect(() => () => cancelPageJumpTimer(), [cancelPageJumpTimer]);
+
+  const activePageInputDisplay = book?.rawPdfBlob ? pdfPage : chapterIndex + 1;
+  useEffect(() => {
+    if (!isEditingPageRef.current) {
+      setPageInput(String(activePageInputDisplay));
+    }
+  }, [activePageInputDisplay]);
 
   const navigateToPdfPage = useCallback(
     (nextPage: number, preserveAudio = false) => {
-      const clamped = Math.max(1, Math.min(pdfTotalPages, nextPage));
+      const targetNum = Math.round(nextPage);
+      const clamped = Math.max(1, Math.min(effectivePdfTotalPages, targetNum));
       if (!preserveAudio) {
         cancelContinuation();
       }
       setPdfPage(clamped);
-      setPageInput(String(clamped));
+      if (!isEditingPageRef.current) {
+        setPageInput(String(clamped));
+      }
       if (book) {
+        if (!preserveAudio && book.rawPdfBlob && book.rawPdfBlob.size >= 64) {
+          scheduleAdjacentPdfPrefetch({
+            pdfBlob: book.rawPdfBlob,
+            anchorPage: clamped,
+            zoomPercent,
+            stepSize: 1,
+            includeAnchor: true,
+          });
+        }
         const matchedIdx = book.chapters.findIndex(
           (c) =>
             typeof c.startPage === 'number' &&
@@ -466,7 +501,78 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         }
       }
     },
-    [pdfTotalPages, cancelContinuation, setPdfPage, book, chapterIndex, onSelectChapter]
+    [
+      effectivePdfTotalPages,
+      cancelContinuation,
+      setPdfPage,
+      book,
+      zoomPercent,
+      chapterIndex,
+      onSelectChapter,
+    ]
+  );
+
+  const commitPageJump = useCallback(
+    (
+      rawValue: string,
+      options: { blur?: boolean; restoreIfEmpty?: boolean; allowZeroClamp?: boolean } = {}
+    ) => {
+      cancelPageJumpTimer();
+      if (!book) return;
+      const chaptersLen = book.chapters.length;
+      const maxPages = book.rawPdfBlob
+        ? effectivePdfTotalPages
+        : Math.max(1, chaptersLen, book.totalPages || chaptersLen || 1);
+      const resolved = resolvePageJumpTarget(rawValue, maxPages, book.chapters, {
+        allowZeroClamp: options.allowZeroClamp !== false,
+      });
+
+      if (!resolved) {
+        if (options.restoreIfEmpty) {
+          const fallback = book.rawPdfBlob ? pdfPage : chapterIndex + 1;
+          setPageInput(String(fallback));
+        }
+        if (options.blur) {
+          isEditingPageRef.current = false;
+          pageInputRef.current?.blur();
+        }
+        return;
+      }
+
+      if (book.rawPdfBlob) {
+        if (resolved.targetPage !== pdfPage) {
+          navigateToPdfPage(resolved.targetPage);
+          document.querySelector('main')?.scrollTo({ top: 0, behavior: 'smooth' });
+        }
+        if (options.blur || options.restoreIfEmpty) {
+          setPageInput(String(resolved.targetPage));
+        }
+      } else {
+        const safeLastChapter = Math.max(0, chaptersLen - 1);
+        const nextChap = Math.max(0, Math.min(safeLastChapter, resolved.chapterIndex));
+        if (nextChap !== chapterIndex) {
+          onSelectChapter(nextChap);
+          document.querySelector('main')?.scrollTo({ top: 0, behavior: 'smooth' });
+        }
+        if (options.blur || options.restoreIfEmpty) {
+          setPageInput(String(nextChap + 1));
+        }
+      }
+
+      if (options.blur) {
+        isEditingPageRef.current = false;
+        pageInputRef.current?.blur();
+      }
+    },
+    [
+      book,
+      cancelPageJumpTimer,
+      effectivePdfTotalPages,
+      pdfPage,
+      chapterIndex,
+      navigateToPdfPage,
+      onSelectChapter,
+    ]
   );
 
   // Update WPM estimate cleanly as sentences/chapters advance
@@ -1497,7 +1603,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       } else if (e.key === 'ArrowRight' || e.key === 'PageDown') {
         e.preventDefault();
         if (book.rawPdfBlob) {
-          navigateToPdfPage(Math.min(pdfTotalPages, pdfPage + pdfStepSize));
+          navigateToPdfPage(Math.min(effectivePdfTotalPages, pdfPage + pdfStepSize));
         } else {
           onSelectChapter(Math.min(totalChapters - 1, chapterIndex + 1));
         }
@@ -1507,7 +1613,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         else onSelectChapter(0);
       } else if (e.key === 'End') {
         e.preventDefault();
-        if (book.rawPdfBlob) navigateToPdfPage(pdfTotalPages);
+        if (book.rawPdfBlob) navigateToPdfPage(effectivePdfTotalPages);
         else onSelectChapter(Math.max(0, totalChapters - 1));
       } else if (e.key === '+' || e.key === '=') {
         e.preventDefault();
@@ -1737,11 +1843,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   }
 
   const totalPagesDisplay = book.rawPdfBlob
-    ? Math.max(1, pdfTotalPages)
+    ? Math.max(1, effectivePdfTotalPages)
     : Math.max(totalChapters, book.totalPages || totalChapters || 1);
   const currentPageDisplay = book.rawPdfBlob ? pdfPage : chapterIndex + 1;
   const visibleOriginalPdfPages = book.rawPdfBlob
-    ? getSinglePageViewportPages(pdfPage, pdfTotalPages)
+    ? getSinglePageViewportPages(pdfPage, effectivePdfTotalPages)
     : [1];
 
   const pctRead = book.rawPdfBlob
@@ -1751,7 +1857,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           ((pdfPage -
             1 +
             (activeSentenceIndex + 1) / Math.max(1, originalModel.flatSentences.length)) /
-            Math.max(1, pdfTotalPages)) *
+            Math.max(1, effectivePdfTotalPages)) *
             100
         )
       )
@@ -2425,26 +2531,87 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 <ChevronLeft className="w-3.5 h-3.5" />
               </button>
 
-              <input
-                type="text"
-                inputMode="numeric"
-                aria-label="Current page number"
-                value={pageInput}
-                onChange={(e) => setPageInput(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
-                    const n = Number(pageInput);
-                    if (!Number.isNaN(n) && n >= 1) {
-                      if (book.rawPdfBlob) {
-                        navigateToPdfPage(n);
-                      } else {
-                        onSelectChapter(Math.min(totalChapters - 1, n - 1));
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  commitPageJump(pageInput, { blur: true, restoreIfEmpty: true });
+                }}
+                className="inline-flex items-center m-0"
+              >
+                <input
+                  ref={pageInputRef}
+                  type="text"
+                  inputMode="numeric"
+                  pattern="[0-9\u0966-\u096F\u0660-\u0669\u06F0-\u06F9]*"
+                  enterKeyHint="go"
+                  aria-label="Current page number"
+                  value={pageInput}
+                  onFocus={(e) => {
+                    isEditingPageRef.current = true;
+                    justFocusedPageInputRef.current = true;
+                    const el = e.currentTarget;
+                    el.select();
+                    window.requestAnimationFrame(() => {
+                      if (document.activeElement === el) {
+                        try {
+                          el.select();
+                        } catch {
+                          // ignore mobile WebView selection quirks
+                        }
+                      }
+                    });
+                  }}
+                  onMouseUp={(e) => {
+                    if (justFocusedPageInputRef.current) {
+                      e.preventDefault();
+                      justFocusedPageInputRef.current = false;
+                      try {
+                        e.currentTarget.select();
+                      } catch {
+                        // ignore
                       }
                     }
-                  }
-                }}
-                className="w-11 h-[28px] text-center rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] text-xs"
-              />
+                  }}
+                  onChange={(e) => {
+                    justFocusedPageInputRef.current = false;
+                    const nextVal = e.target.value;
+                    setPageInput(nextVal);
+                    cancelPageJumpTimer();
+                    const normalized = normalizeLocalizedDigits(nextVal).trim();
+                    if (normalized.length > 0) {
+                      pageJumpTimerRef.current = window.setTimeout(() => {
+                        pageJumpTimerRef.current = null;
+                        commitPageJump(nextVal, {
+                          blur: false,
+                          restoreIfEmpty: false,
+                          allowZeroClamp: false,
+                        });
+                      }, 550);
+                    }
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.code === 'NumpadEnter' || e.keyCode === 13) {
+                      e.preventDefault();
+                      commitPageJump(e.currentTarget.value, { blur: true, restoreIfEmpty: true });
+                    } else if (e.key === 'Escape') {
+                      e.preventDefault();
+                      cancelPageJumpTimer();
+                      isEditingPageRef.current = false;
+                      setPageInput(String(currentPageDisplay));
+                      e.currentTarget.blur();
+                    }
+                  }}
+                  onBlur={(e) => {
+                    justFocusedPageInputRef.current = false;
+                    isEditingPageRef.current = false;
+                    commitPageJump(e.currentTarget.value, { blur: false, restoreIfEmpty: true });
+                  }}
+                  className="w-11 h-[28px] text-center rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] text-xs"
+                />
+                <button type="submit" tabIndex={-1} aria-hidden="true" className="sr-only">
+                  Go
+                </button>
+              </form>
               <span className="text-[#57534E] dark:text-[#B8B0A4]">/ {totalPagesDisplay}</span>
 
               <button
@@ -2452,7 +2619,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 disabled={currentPageDisplay >= totalPagesDisplay}
                 onClick={() => {
                   if (book.rawPdfBlob) {
-                    navigateToPdfPage(Math.min(pdfTotalPages, pdfPage + pdfStepSize));
+                    navigateToPdfPage(Math.min(effectivePdfTotalPages, pdfPage + pdfStepSize));
                   } else {
                     onSelectChapter(Math.min(totalChapters - 1, chapterIndex + 1));
                   }

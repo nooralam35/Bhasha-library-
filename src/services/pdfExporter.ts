@@ -1,5 +1,11 @@
+import * as fontkitNs from '@pdf-lib/fontkit';
 import * as pdfjsLib from 'pdfjs-dist';
+import { PDFDocument, rgb, type PDFFont, type PDFPage } from 'pdf-lib';
 import { findWorldLanguage } from '../data/languages';
+import {
+  ensurePdfFontsLoaded,
+  type LoadedPdfFontBundle,
+} from './fontManager';
 import { detectTextLanguage } from './parsers';
 import { buildPdfDocumentParams } from './pdfConfig';
 import {
@@ -12,12 +18,107 @@ import { recognizeScannedLayoutWithFallback } from './scannedOcr';
 import { translateParagraphsAligned } from './translator';
 import type { TranslationMode } from '../types';
 
+const fontkitInstance =
+  (fontkitNs as unknown as { default?: unknown }).default || fontkitNs;
+
+export interface PdfExportSection {
+  heading: string;
+  paragraphs: string[];
+  rtl?: boolean;
+}
+
+export function hasRtlScript(text: string): boolean {
+  return /[\u0590-\u05FF\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]/.test(
+    text
+  );
+}
+
+export function hasArabicOrUrduRange(text: string): boolean {
+  return /[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]/.test(
+    text
+  );
+}
+
+export function hasUrduSpecificScript(text: string, lang?: string): boolean {
+  if (lang && /^(ur|fa|ps|ks)$/i.test(lang.trim())) return true;
+  return /[\u0679\u067E\u0686\u0688\u0691\u0698\u06A9\u06AF\u06BA\u06BE\u06C1\u06C3\u06CC\u06D2]/.test(
+    text
+  );
+}
+
+export function hasDevanagariScript(text: string): boolean {
+  return /[\u0900-\u097F]/.test(text);
+}
+
+export function hasComplexShapingScript(text: string): boolean {
+  // Complex scripts requiring HarfBuzz GSUB/GPOS shaping or BiDi layout:
+  // Devanagari/Indic (\u0900-\u0DFF), Arabic/Urdu/RTL (\u0590-\u08FF, \uFB50-\uFEFF),
+  // SE Asian (\u0E00-\u109F, \u1780-\u17FF), CJK/Hangul (\u3000-\u9FFF, \uAC00-\uD7AF)
+  return /[\u0590-\u109F\u1780-\u17FF\u3000-\u9FFF\uAC00-\uD7AF\uFB50-\uFEFF]/.test(text);
+}
+
+export function buildUnicodeCanvasFont(
+  weight: string | number,
+  sizePx: number,
+  sampleText: string,
+  italic = false,
+  explicitLang?: string
+): string {
+  const prefix = `${italic ? 'italic ' : ''}${weight} ${sizePx}px`;
+  if (hasDevanagariScript(sampleText)) {
+    return `${prefix} "Noto Sans Devanagari", "Noto Serif Devanagari", "Kohinoor Devanagari", "Nirmala UI", "Mangal", "Noto Sans", system-ui, sans-serif`;
+  }
+  if (/[\u0980-\u09FF]/.test(sampleText)) {
+    return `${prefix} "Noto Sans Bengali", "Kohinoor Bangla", "Nirmala UI", "Vrinda", "Noto Sans", system-ui, sans-serif`;
+  }
+  if (/[\u0B80-\u0BFF]/.test(sampleText)) {
+    return `${prefix} "Noto Sans Tamil", "Tamil MN", "Nirmala UI", "Latha", "Noto Sans", system-ui, sans-serif`;
+  }
+  if (/[\u0C00-\u0C7F]/.test(sampleText)) {
+    return `${prefix} "Noto Sans Telugu", "Kohinoor Telugu", "Nirmala UI", "Gautami", "Noto Sans", system-ui, sans-serif`;
+  }
+  if (/[\u0A80-\u0AFF]/.test(sampleText)) {
+    return `${prefix} "Noto Sans Gujarati", "Kohinoor Gujarati", "Nirmala UI", "Shruti", "Noto Sans", system-ui, sans-serif`;
+  }
+  if (/[\u0A00-\u0A7F]/.test(sampleText)) {
+    return `${prefix} "Noto Sans Gurmukhi", "Gurmukhi MN", "Nirmala UI", "Raavi", "Noto Sans", system-ui, sans-serif`;
+  }
+  if (/[\u0C80-\u0CFF]/.test(sampleText)) {
+    return `${prefix} "Noto Sans Kannada", "Kannada MN", "Nirmala UI", "Tunga", "Noto Sans", system-ui, sans-serif`;
+  }
+  if (/[\u0D00-\u0D7F]/.test(sampleText)) {
+    return `${prefix} "Noto Sans Malayalam", "Malayalam MN", "Nirmala UI", "Kartika", "Noto Sans", system-ui, sans-serif`;
+  }
+  if (/[\u0B00-\u0B7F]/.test(sampleText)) {
+    return `${prefix} "Noto Sans Oriya", "Oriya MN", "Nirmala UI", "Kalinga", "Noto Sans", system-ui, sans-serif`;
+  }
+  if (/[\u0D80-\u0DFF]/.test(sampleText)) {
+    return `${prefix} "Noto Sans Sinhala", "Nirmala UI", "Iskoola Pota", "Noto Sans", system-ui, sans-serif`;
+  }
+  if (hasArabicOrUrduRange(sampleText)) {
+    if (hasUrduSpecificScript(sampleText, explicitLang)) {
+      return `${prefix} "Noto Nastaliq Urdu", "Noto Naskh Arabic", "Jameel Noori Nastaleeq", "Noto Sans", system-ui, sans-serif`;
+    }
+    return `${prefix} "Noto Naskh Arabic", "Noto Nastaliq Urdu", "Geeza Pro", "Tahoma", "Noto Sans", system-ui, sans-serif`;
+  }
+  if (hasRtlScript(sampleText)) {
+    return `${prefix} "Noto Naskh Arabic", "Noto Sans", system-ui, sans-serif`;
+  }
+  return `${prefix} "Noto Sans", "Source Serif 4", "Noto Sans Devanagari", "Noto Naskh Arabic", "Nirmala UI", system-ui, sans-serif`;
+}
+
+export async function ensureUnicodePdfFontsReady(
+  sampleText = '',
+  targetLang?: string
+): Promise<LoadedPdfFontBundle> {
+  return ensurePdfFontsLoaded(sampleText, targetLang);
+}
+
 function wrapCanvasLines(
   ctx: CanvasRenderingContext2D,
   text: string,
   maxWidth: number
 ): string[] {
-  // Preserve intentional single line breaks (\n) inside structured paragraphs (lists, verses, addresses)
   const hardLines = text.split('\n');
   const lines: string[] = [];
 
@@ -39,6 +140,21 @@ function wrapCanvasLines(
       } else {
         line = test;
       }
+
+      // Break single oversized token gracefully so it never clips margins
+      if (ctx.measureText(line).width > maxWidth && !line.includes(' ')) {
+        let slice = '';
+        for (const ch of Array.from(line)) {
+          const nextSlice = slice + ch;
+          if (ctx.measureText(nextSlice).width > maxWidth && slice.length > 0) {
+            lines.push(slice);
+            slice = ch;
+          } else {
+            slice = nextSlice;
+          }
+        }
+        line = slice;
+      }
     }
     if (line.trim().length > 0) lines.push(line);
   }
@@ -56,10 +172,12 @@ function dataUrlToUint8Array(dataUrl: string): Uint8Array {
   return bytes;
 }
 
-/**
- * Builds a valid multi-page PDF 1.4 Blob directly from rendered Unicode Canvas JPEG pages
- * preserving exact aspect ratio per page across Latin, Devanagari, Arabic/RTL, and CJK scripts.
- */
+function uint8ToBlob(bytes: Uint8Array): Blob {
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  return new Blob([copy.buffer], { type: 'application/pdf' });
+}
+
 function assemblePdfFromJpegs(
   pages: Array<{ bytes: Uint8Array; width: number; height: number }>
 ): Blob {
@@ -141,212 +259,552 @@ function assemblePdfFromJpegs(
   return new Blob(blobParts, { type: 'application/pdf' });
 }
 
-export interface PdfExportSection {
-  heading: string;
-  paragraphs: string[];
-  rtl?: boolean;
+async function assemblePdfFromJpegsWithPdfLib(
+  pages: Array<{ bytes: Uint8Array; width: number; height: number }>,
+  title = 'Bhasha Library Document',
+  author = 'Bhasha Library'
+): Promise<Blob> {
+  const pdfDoc = await PDFDocument.create();
+  pdfDoc.setTitle(title);
+  pdfDoc.setAuthor(author);
+  pdfDoc.setCreator('Bhasha Library Unicode Publisher');
+
+  for (const p of pages) {
+    const jpgImage = await pdfDoc.embedJpg(p.bytes);
+    const ptW = 595.28;
+    const ptH = Math.max(120, Math.round(ptW * (p.height / Math.max(1, p.width))));
+    const page = pdfDoc.addPage([ptW, ptH]);
+    page.drawImage(jpgImage, {
+      x: 0,
+      y: 0,
+      width: ptW,
+      height: ptH,
+    });
+  }
+
+  const saved = await pdfDoc.save();
+  return uint8ToBlob(saved);
 }
 
-export function hasRtlScript(text: string): boolean {
-  return /[\u0590-\u05FF\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]/.test(
-    text
-  );
+function sanitizeForSingleByteVectorFont(text: string): string {
+  // Replace non-NotoSans control chars or rare symbols cleanly while preserving punctuation
+  return text.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '');
 }
 
-export function hasDevanagariScript(text: string): boolean {
-  return /[\u0900-\u097F]/.test(text);
+function wrapVectorLines(text: string, font: PDFFont, fontSizePt: number, maxWidthPt: number): string[] {
+  const hardLines = sanitizeForSingleByteVectorFont(text).split('\n');
+  const lines: string[] = [];
+
+  for (const hardLine of hardLines) {
+    const trimmed = hardLine.trim();
+    if (!trimmed) {
+      lines.push('');
+      continue;
+    }
+    const words = trimmed.split(/\s+/).filter(Boolean);
+    let current = '';
+
+    for (const word of words) {
+      const candidate = current ? `${current} ${word}` : word;
+      let width = 0;
+      try {
+        width = font.widthOfTextAtSize(candidate, fontSizePt);
+      } catch {
+        width = candidate.length * fontSizePt * 0.55;
+      }
+
+      if (width > maxWidthPt && current) {
+        lines.push(current);
+        current = word;
+      } else {
+        current = candidate;
+      }
+    }
+    if (current) lines.push(current);
+  }
+  return lines;
 }
 
-export function buildUnicodeCanvasFont(
-  weight: string | number,
-  sizePx: number,
-  sampleText: string,
+interface CanvasBlockMetrics {
+  lines: string[];
+  fontString: string;
+  fontSizePx: number;
+  lineHeightPx: number;
+  rtl: boolean;
+  alignRight: boolean;
+  dpr: number;
+}
+
+function measureCanvasTextBlock(
+  text: string,
+  contentWidthPt: number,
+  fontSizePt: number,
+  weight: 400 | 600 | 700,
+  forceRtl: boolean,
   italic = false
-): string {
-  const prefix = `${italic ? 'italic ' : ''}${weight} ${sizePx}px`;
-  if (hasDevanagariScript(sampleText)) {
-    return `${prefix} "Noto Sans Devanagari", "Noto Serif Devanagari", "Kohinoor Devanagari", "Nirmala UI", "Mangal", "Noto Sans", system-ui, sans-serif`;
-  }
-  if (/[\u0980-\u09FF]/.test(sampleText)) {
-    return `${prefix} "Noto Sans Bengali", "Kohinoor Bangla", "Nirmala UI", "Vrinda", system-ui, sans-serif`;
-  }
-  if (/[\u0B80-\u0BFF]/.test(sampleText)) {
-    return `${prefix} "Noto Sans Tamil", "Tamil MN", "Nirmala UI", "Latha", system-ui, sans-serif`;
-  }
-  if (/[\u0C00-\u0C7F]/.test(sampleText)) {
-    return `${prefix} "Noto Sans Telugu", "Kohinoor Telugu", "Nirmala UI", "Gautami", system-ui, sans-serif`;
-  }
-  if (/[\u0A80-\u0AFF]/.test(sampleText)) {
-    return `${prefix} "Noto Sans Gujarati", "Kohinoor Gujarati", "Nirmala UI", "Shruti", system-ui, sans-serif`;
-  }
-  if (/[\u0A00-\u0A7F]/.test(sampleText)) {
-    return `${prefix} "Noto Sans Gurmukhi", "Gurmukhi MN", "Nirmala UI", "Raavi", system-ui, sans-serif`;
-  }
-  if (/[\u0C80-\u0CFF]/.test(sampleText)) {
-    return `${prefix} "Noto Sans Kannada", "Kannada MN", "Nirmala UI", "Tunga", system-ui, sans-serif`;
-  }
-  if (/[\u0D00-\u0D7F]/.test(sampleText)) {
-    return `${prefix} "Noto Sans Malayalam", "Malayalam MN", "Nirmala UI", "Kartika", system-ui, sans-serif`;
-  }
-  if (/[\u0B00-\u0B7F]/.test(sampleText)) {
-    return `${prefix} "Noto Sans Oriya", "Oriya MN", "Nirmala UI", "Kalinga", system-ui, sans-serif`;
-  }
-  if (hasRtlScript(sampleText)) {
-    return `${prefix} "Noto Naskh Arabic", "Noto Sans Arabic", "Geeza Pro", "Tahoma", system-ui, sans-serif`;
-  }
-  return `${prefix} "Source Serif 4", "Noto Serif", "Noto Sans Devanagari", "Noto Naskh Arabic", "Nirmala UI", "Noto Sans", Georgia, serif`;
+): CanvasBlockMetrics {
+  const dpr = 2.5;
+  const fontSizePx = fontSizePt * dpr;
+  const rtl = forceRtl || hasArabicOrUrduRange(text) || hasRtlScript(text);
+  const isUrduNastaliq = hasUrduSpecificScript(text);
+  const lineHeightFactor = isUrduNastaliq
+    ? 2.1
+    : hasDevanagariScript(text) || hasArabicOrUrduRange(text)
+    ? 1.56
+    : 1.44;
+  const lineHeightPx = fontSizePx * lineHeightFactor;
+
+  const measureCanvas = document.createElement('canvas');
+  const ctx = measureCanvas.getContext('2d')!;
+  const fontString = buildUnicodeCanvasFont(weight, fontSizePx, text, italic);
+  ctx.direction = rtl ? 'rtl' : 'ltr';
+  ctx.textAlign = rtl ? 'right' : 'left';
+  ctx.font = fontString;
+
+  const maxWidthPx = Math.max(40, contentWidthPt * dpr - 8);
+  const lines = wrapCanvasLines(ctx, text, maxWidthPx);
+
+  return {
+    lines,
+    fontString,
+    fontSizePx,
+    lineHeightPx,
+    rtl,
+    alignRight: rtl,
+    dpr,
+  };
 }
 
-export async function ensureUnicodePdfFontsReady(sampleText = ''): Promise<void> {
-  if (typeof document === 'undefined' || !('fonts' in document)) return;
-  try {
-    const loaders: Array<Promise<unknown>> = [document.fonts.ready];
-    if (hasDevanagariScript(sampleText)) {
-      loaders.push(document.fonts.load('400 18px "Noto Sans Devanagari"'));
-      loaders.push(document.fonts.load('700 24px "Noto Sans Devanagari"'));
+function renderCanvasLinesChunkToPngBytes(
+  lines: string[],
+  metrics: CanvasBlockMetrics,
+  contentWidthPt: number,
+  colorHex: string,
+  centerAlign = false
+): { bytes: Uint8Array; widthPt: number; heightPt: number } {
+  const { dpr, fontString, fontSizePx, lineHeightPx, rtl } = metrics;
+  const topPadPx = Math.ceil(fontSizePx * 0.45);
+  const bottomPadPx = Math.ceil(fontSizePx * 0.52);
+  const canvasW = Math.max(10, Math.round(contentWidthPt * dpr));
+  const canvasH = Math.max(
+    Math.ceil(lineHeightPx + topPadPx),
+    Math.ceil(topPadPx + lines.length * lineHeightPx + bottomPadPx)
+  );
+
+  const canvas = document.createElement('canvas');
+  canvas.width = canvasW;
+  canvas.height = canvasH;
+  const ctx = canvas.getContext('2d')!;
+
+  ctx.clearRect(0, 0, canvasW, canvasH);
+  ctx.direction = centerAlign ? 'ltr' : rtl ? 'rtl' : 'ltr';
+  ctx.textAlign = centerAlign ? 'center' : rtl ? 'right' : 'left';
+  ctx.font = fontString;
+  ctx.fillStyle = colorHex;
+  ctx.textBaseline = 'alphabetic';
+
+  const drawX = centerAlign ? canvasW / 2 : rtl ? canvasW - 2 : 2;
+  let drawY = topPadPx + fontSizePx * 0.92;
+
+  for (const line of lines) {
+    if (line.trim()) {
+      ctx.fillText(line, drawX, drawY);
     }
-    if (hasRtlScript(sampleText)) {
-      loaders.push(document.fonts.load('400 18px "Noto Naskh Arabic"'));
-      loaders.push(document.fonts.load('700 24px "Noto Naskh Arabic"'));
-    }
-    await Promise.race([
-      Promise.allSettled(loaders),
-      new Promise((resolve) => setTimeout(resolve, 1800)),
-    ]);
-  } catch {
-    // Continue with system fallback fonts if font loading fails offline
+    drawY += lineHeightPx;
   }
+
+  const pngUrl = canvas.toDataURL('image/png');
+  return {
+    bytes: dataUrlToUint8Array(pngUrl),
+    widthPt: contentWidthPt,
+    heightPt: canvasH / dpr,
+  };
 }
 
-export function exportSectionsToPdfBlob(
+/**
+ * Generates a real, properly formatted, multilingual PDF using pdf-lib + @pdf-lib/fontkit
+ * with dynamically fetched & IndexedDB-cached Google Fonts (.ttf).
+ * Uses embedded Noto Sans TTF vector typography for pure Latin text & page chrome,
+ * and HarfBuzz high-DPI shaped Canvas blocks for Devanagari (conjuncts/matras),
+ * Arabic/Urdu (automatic \u0600-\u06FF RTL alignment), and Indic/CJK scripts.
+ */
+export async function exportSectionsToPdfBlob(
   title: string,
   subtitle: string,
   sections: PdfExportSection[],
   onProgress?: (pct: number) => void
-): Blob {
-  const PAGE_W = 1190;
-  const PAGE_H = 1684;
-  const MARGIN_X = 96;
-  const MARGIN_Y = 104;
+): Promise<Blob> {
+  const sampleBufferParts: string[] = [title, subtitle];
+  for (const sec of sections.slice(0, 6)) {
+    sampleBufferParts.push(sec.heading);
+    sampleBufferParts.push(...sec.paragraphs.slice(0, 5));
+  }
+  const fontSample = sampleBufferParts.join(' ');
+  const loadedFonts = await ensureUnicodePdfFontsReady(fontSample);
+
+  const pdfDoc = await PDFDocument.create();
+  pdfDoc.registerFontkit(fontkitInstance as Parameters<PDFDocument['registerFontkit']>[0]);
+  pdfDoc.setTitle(title);
+  pdfDoc.setSubject(subtitle);
+  pdfDoc.setCreator('Bhasha Library Unicode Publisher');
+
+  let notoRegular: PDFFont | null = null;
+  let notoBold: PDFFont | null = null;
+
+  if (loadedFonts.notoSansRegular) {
+    try {
+      notoRegular = await pdfDoc.embedFont(loadedFonts.notoSansRegular, { subset: true });
+    } catch {
+      notoRegular = null;
+    }
+  }
+  if (loadedFonts.notoSansBold) {
+    try {
+      notoBold = await pdfDoc.embedFont(loadedFonts.notoSansBold, { subset: true });
+    } catch {
+      notoBold = notoRegular;
+    }
+  } else {
+    notoBold = notoRegular;
+  }
+
+  const PAGE_W = 595.28;
+  const PAGE_H = 841.89;
+  const MARGIN_X = 48;
   const CONTENT_W = PAGE_W - MARGIN_X * 2;
+  const TOP_Y = 768;
+  const BOTTOM_Y = 66;
 
-  const pages: Array<{ bytes: Uint8Array; width: number; height: number }> = [];
+  const COLOR_PAPER = rgb(0.984, 0.976, 0.961);
+  const COLOR_BORDER = rgb(0.839, 0.808, 0.745);
+  const COLOR_INK = rgb(0.11, 0.098, 0.09);
+  const COLOR_MUTED = rgb(0.341, 0.325, 0.306);
+  const COLOR_ACCENT = rgb(0.604, 0.204, 0.071);
 
-  const createPageCanvas = () => {
-    const canvas = document.createElement('canvas');
-    canvas.width = PAGE_W;
-    canvas.height = PAGE_H;
-    const ctx = canvas.getContext('2d')!;
-    ctx.fillStyle = '#FBF9F5';
-    ctx.fillRect(0, 0, PAGE_W, PAGE_H);
-    return { canvas, ctx };
+  const pages: PDFPage[] = [];
+  let page: PDFPage;
+  let y = TOP_Y;
+
+  const canUseCanvas = typeof document !== 'undefined';
+
+  const drawTextOrShapedBlock = async (
+    text: string,
+    opts: {
+      fontSizePt: number;
+      weight: 400 | 600 | 700;
+      colorHex: string;
+      colorRgb: ReturnType<typeof rgb>;
+      lineHeightPt: number;
+      forceRtl?: boolean;
+      italic?: boolean;
+      gapAfterPt?: number;
+      minKeepLines?: number;
+    }
+  ) => {
+    const cleanText = text.trim();
+    if (!cleanText) return;
+
+    const needsShaping =
+      hasComplexShapingScript(cleanText) ||
+      Boolean(opts.forceRtl) ||
+      hasRtlScript(cleanText);
+
+    const fontToUse = opts.weight >= 600 ? notoBold || notoRegular : notoRegular;
+
+    // Pure Latin/ASCII path using embedded Noto Sans TTF vector glyphs (selectable text)
+    if (!needsShaping && fontToUse) {
+      const lines = wrapVectorLines(cleanText, fontToUse, opts.fontSizePt, CONTENT_W);
+      if (
+        opts.minKeepLines &&
+        y - opts.minKeepLines * opts.lineHeightPt < BOTTOM_Y &&
+        y < TOP_Y - 10
+      ) {
+        startNewPage(true);
+      }
+
+      for (const ln of lines) {
+        if (y - opts.lineHeightPt < BOTTOM_Y) {
+          startNewPage(true);
+        }
+        if (ln.trim()) {
+          page.drawText(ln, {
+            x: MARGIN_X,
+            y: y - opts.fontSizePt,
+            size: opts.fontSizePt,
+            font: fontToUse,
+            color: opts.colorRgb,
+          });
+        }
+        y -= opts.lineHeightPt;
+      }
+      y -= opts.gapAfterPt ?? 8;
+      return;
+    }
+
+    // Complex Script (Devanagari/Hindi conjuncts & matras, Urdu/Arabic RTL, Indic) path:
+    // High-DPI HarfBuzz Canvas text-to-image block with loaded Google FontFaces
+    if (canUseCanvas) {
+      const metrics = measureCanvasTextBlock(
+        cleanText,
+        CONTENT_W,
+        opts.fontSizePt,
+        opts.weight,
+        Boolean(opts.forceRtl),
+        Boolean(opts.italic)
+      );
+      const linePt = metrics.lineHeightPx / metrics.dpr;
+      const topBottomPadPt = (metrics.fontSizePx * 0.97) / metrics.dpr;
+
+      if (
+        opts.minKeepLines &&
+        y - (opts.minKeepLines * linePt + topBottomPadPt) < BOTTOM_Y &&
+        y < TOP_Y - 10
+      ) {
+        startNewPage(true);
+      }
+
+      let cursor = 0;
+      while (cursor < metrics.lines.length) {
+        const availablePt = y - BOTTOM_Y;
+        const maxLinesHere = Math.floor((availablePt - topBottomPadPt) / Math.max(8, linePt));
+        if (maxLinesHere < 1) {
+          startNewPage(true);
+          continue;
+        }
+        const chunk = metrics.lines.slice(cursor, cursor + maxLinesHere);
+        cursor += chunk.length;
+
+        const rendered = renderCanvasLinesChunkToPngBytes(
+          chunk,
+          metrics,
+          CONTENT_W,
+          opts.colorHex
+        );
+        const pngImg = await pdfDoc.embedPng(rendered.bytes);
+        page.drawImage(pngImg, {
+          x: MARGIN_X,
+          y: y - rendered.heightPt,
+          width: rendered.widthPt,
+          height: rendered.heightPt,
+        });
+        y -= rendered.heightPt;
+      }
+      y -= opts.gapAfterPt ?? 8;
+      return;
+    }
+
+    // Node headless fallback (only reached outside browsers when DOM Canvas doesn't exist)
+    if (fontToUse) {
+      const safe = cleanText.replace(/[^\x20-\x7E]/g, '?');
+      const lines = wrapVectorLines(safe, fontToUse, opts.fontSizePt, CONTENT_W);
+      for (const ln of lines) {
+        if (y - opts.lineHeightPt < BOTTOM_Y) {
+          startNewPage(true);
+        }
+        page.drawText(ln, {
+          x: MARGIN_X,
+          y: y - opts.fontSizePt,
+          size: opts.fontSizePt,
+          font: fontToUse,
+          color: opts.colorRgb,
+        });
+        y -= opts.lineHeightPt;
+      }
+      y -= opts.gapAfterPt ?? 8;
+    }
   };
 
-  let { canvas, ctx } = createPageCanvas();
-  let y = MARGIN_Y;
+  const drawRunningHeaderSync = async (targetPage: PDFPage) => {
+    const headerTitle = title.length > 68 ? `${title.slice(0, 65).trimEnd()}...` : title;
+    const headerComplex = hasComplexShapingScript(headerTitle) || hasRtlScript(headerTitle);
 
-  const commitPage = () => {
-    ctx.font = '400 20px "Plus Jakarta Sans", system-ui, sans-serif';
-    ctx.fillStyle = '#78716C';
-    ctx.textAlign = 'center';
-    ctx.direction = 'ltr';
-    ctx.fillText(`BhashaBook · Page ${pages.length + 1}`, PAGE_W / 2, PAGE_H - 46);
-    ctx.textAlign = 'left';
+    if (!headerComplex && notoRegular) {
+      try {
+        targetPage.drawText(sanitizeForSingleByteVectorFont(headerTitle), {
+          x: MARGIN_X,
+          y: PAGE_H - 38,
+          size: 9.5,
+          font: notoRegular,
+          color: COLOR_MUTED,
+        });
+      } catch {
+        // ignore glyph edge cases
+      }
+    } else if (canUseCanvas) {
+      const m = measureCanvasTextBlock(
+        headerTitle,
+        CONTENT_W,
+        9.5,
+        400,
+        hasRtlScript(headerTitle),
+        true
+      );
+      const rendered = renderCanvasLinesChunkToPngBytes([m.lines[0] || headerTitle], m, CONTENT_W, '#57534E');
+      const img = await pdfDoc.embedPng(rendered.bytes);
+      targetPage.drawImage(img, {
+        x: MARGIN_X,
+        y: PAGE_H - 38 - rendered.heightPt * 0.35,
+        width: rendered.widthPt,
+        height: rendered.heightPt,
+      });
+    }
 
-    const jpgUrl = canvas.toDataURL('image/jpeg', 0.88);
-    pages.push({
-      bytes: dataUrlToUint8Array(jpgUrl),
-      width: PAGE_W,
-      height: PAGE_H,
+    targetPage.drawLine({
+      start: { x: MARGIN_X, y: PAGE_H - 48 },
+      end: { x: PAGE_W - MARGIN_X, y: PAGE_H - 48 },
+      thickness: 0.6,
+      color: COLOR_BORDER,
     });
   };
 
-  const ensureSpace = (needed: number) => {
-    if (y + needed > PAGE_H - MARGIN_Y) {
-      commitPage();
-      const next = createPageCanvas();
-      canvas = next.canvas;
-      ctx = next.ctx;
-      y = MARGIN_Y;
+  const pendingHeaderPromises: Array<Promise<void>> = [];
+
+  const startNewPage = (withRunningHeader: boolean) => {
+    page = pdfDoc.addPage([PAGE_W, PAGE_H]);
+    pages.push(page);
+
+    page.drawRectangle({
+      x: 0,
+      y: 0,
+      width: PAGE_W,
+      height: PAGE_H,
+      color: COLOR_PAPER,
+    });
+    page.drawRectangle({
+      x: 24,
+      y: 24,
+      width: PAGE_W - 48,
+      height: PAGE_H - 48,
+      borderColor: COLOR_BORDER,
+      borderWidth: 0.75,
+    });
+
+    if (withRunningHeader) {
+      pendingHeaderPromises.push(drawRunningHeaderSync(page));
+      y = PAGE_H - 64;
+    } else {
+      y = TOP_Y;
     }
   };
 
-  const titleRtl = hasRtlScript(title);
-  ctx.direction = titleRtl ? 'rtl' : 'ltr';
-  ctx.textAlign = titleRtl ? 'right' : 'left';
-  ctx.fillStyle = '#1C1917';
-  ctx.font = buildUnicodeCanvasFont(700, 42, title);
-  const titleLines = wrapCanvasLines(ctx, title, CONTENT_W);
-  for (const line of titleLines) {
-    ensureSpace(54);
-    ctx.direction = titleRtl ? 'rtl' : 'ltr';
-    ctx.textAlign = titleRtl ? 'right' : 'left';
-    ctx.fillStyle = '#1C1917';
-    ctx.font = buildUnicodeCanvasFont(700, 42, title);
-    ctx.fillText(line, titleRtl ? PAGE_W - MARGIN_X : MARGIN_X, y);
-    y += 52;
-  }
+  startNewPage(false);
 
-  ctx.direction = 'ltr';
-  ctx.textAlign = 'left';
-  ctx.fillStyle = '#57534E';
-  ctx.font = buildUnicodeCanvasFont(400, 24, subtitle);
-  ctx.fillText(subtitle, MARGIN_X, y + 6);
-  y += 38;
-
-  ctx.strokeStyle = '#D6CEBE';
-  ctx.lineWidth = 2;
-  ctx.beginPath();
-  ctx.moveTo(MARGIN_X, y);
-  ctx.lineTo(PAGE_W - MARGIN_X, y);
-  ctx.stroke();
-  y += 46;
-
-  sections.forEach((sec, sIdx) => {
-    ensureSpace(90);
-    const secHeadRtl = Boolean(sec.rtl || hasRtlScript(sec.heading));
-    const headFont = buildUnicodeCanvasFont(600, 30, sec.heading);
-    ctx.font = headFont;
-    const headLines = wrapCanvasLines(ctx, sec.heading, CONTENT_W);
-    for (const hLine of headLines) {
-      ensureSpace(44);
-      ctx.direction = secHeadRtl ? 'rtl' : 'ltr';
-      ctx.textAlign = secHeadRtl ? 'right' : 'left';
-      ctx.fillStyle = '#9A3412';
-      ctx.font = headFont;
-      ctx.fillText(hLine, secHeadRtl ? PAGE_W - MARGIN_X : MARGIN_X, y);
-      y += 40;
-    }
-    y += 14;
-
-    for (const para of sec.paragraphs) {
-      const paraRtl = Boolean(sec.rtl || hasRtlScript(para));
-      const paraFont = buildUnicodeCanvasFont(400, 24, para);
-      ctx.font = paraFont;
-      const pLines = wrapCanvasLines(ctx, para, CONTENT_W);
-      for (const pLine of pLines) {
-        ensureSpace(38);
-        ctx.direction = paraRtl ? 'rtl' : 'ltr';
-        ctx.textAlign = paraRtl ? 'right' : 'left';
-        ctx.fillStyle = '#1C1917';
-        ctx.font = paraFont;
-        ctx.fillText(pLine, paraRtl ? PAGE_W - MARGIN_X : MARGIN_X, y);
-        y += 36;
-      }
-      y += 18;
-    }
-    y += 22;
-    onProgress?.(Math.round(((sIdx + 1) / Math.max(1, sections.length)) * 90));
+  // Document Title Banner
+  await drawTextOrShapedBlock(title, {
+    fontSizePt: 21,
+    weight: 700,
+    colorHex: '#1C1917',
+    colorRgb: COLOR_INK,
+    lineHeightPt: 27,
+    forceRtl: hasRtlScript(title),
+    gapAfterPt: 4,
   });
 
-  commitPage();
+  if (subtitle.trim()) {
+    await drawTextOrShapedBlock(subtitle, {
+      fontSizePt: 11.5,
+      weight: 400,
+      colorHex: '#57534E',
+      colorRgb: COLOR_MUTED,
+      lineHeightPt: 16,
+      forceRtl: hasRtlScript(subtitle),
+      gapAfterPt: 10,
+    });
+  }
+
+  page!.drawLine({
+    start: { x: MARGIN_X, y },
+    end: { x: PAGE_W - MARGIN_X, y },
+    thickness: 1,
+    color: COLOR_BORDER,
+  });
+  y -= 20;
+
+  for (let sIdx = 0; sIdx < sections.length; sIdx++) {
+    const sec = sections[sIdx];
+    const secRtl = Boolean(sec.rtl || hasRtlScript(sec.heading));
+
+    if (sec.heading.trim()) {
+      await drawTextOrShapedBlock(sec.heading, {
+        fontSizePt: 15,
+        weight: 600,
+        colorHex: '#9A3412',
+        colorRgb: COLOR_ACCENT,
+        lineHeightPt: 21,
+        forceRtl: secRtl,
+        gapAfterPt: 6,
+        minKeepLines: 2,
+      });
+    }
+
+    for (const para of sec.paragraphs) {
+      if (!para.trim()) continue;
+      const paraRtl = Boolean(
+        hasArabicOrUrduRange(para) || hasRtlScript(para) || sec.rtl
+      );
+      await drawTextOrShapedBlock(para, {
+        fontSizePt: 12,
+        weight: 400,
+        colorHex: '#1C1917',
+        colorRgb: COLOR_INK,
+        lineHeightPt: 18,
+        forceRtl: paraRtl,
+        gapAfterPt: 8,
+      });
+    }
+
+    y -= 10;
+    onProgress?.(Math.round(((sIdx + 1) / Math.max(1, sections.length)) * 90));
+  }
+
+  await Promise.all(pendingHeaderPromises);
+
+  // Page numbers & footer on every page using embedded Noto Sans (or Canvas fallback)
+  const totalPages = pages.length;
+  for (let i = 0; i < totalPages; i++) {
+    const pg = pages[i];
+    pg.drawLine({
+      start: { x: MARGIN_X, y: 54 },
+      end: { x: PAGE_W - MARGIN_X, y: 54 },
+      thickness: 0.5,
+      color: COLOR_BORDER,
+    });
+
+    const footerLabel = `Bhasha Library · Page ${i + 1} of ${totalPages}`;
+    if (notoRegular) {
+      let labelW = 140;
+      try {
+        labelW = notoRegular.widthOfTextAtSize(footerLabel, 9.5);
+      } catch {
+        labelW = footerLabel.length * 5;
+      }
+      pg.drawText(footerLabel, {
+        x: (PAGE_W - labelW) / 2,
+        y: 38,
+        size: 9.5,
+        font: notoRegular,
+        color: COLOR_MUTED,
+      });
+    } else if (canUseCanvas) {
+      const m = measureCanvasTextBlock(footerLabel, CONTENT_W, 9.5, 400, false);
+      const rendered = renderCanvasLinesChunkToPngBytes([footerLabel], m, CONTENT_W, '#78716C', true);
+      const img = await pdfDoc.embedPng(rendered.bytes);
+      pg.drawImage(img, {
+        x: MARGIN_X,
+        y: 32,
+        width: rendered.widthPt,
+        height: rendered.heightPt,
+      });
+    }
+  }
+
+  const savedBytes = await pdfDoc.save();
   onProgress?.(100);
-  return assemblePdfFromJpegs(pages);
+  return uint8ToBlob(savedBytes);
 }
 
 /**
- * Compiles one or more scanned page images into a crisp, multi-page PDF Blob.
- * If only metadata/cover exists, produces a clean archival record PDF.
+ * Compiles one or more scanned page images into a crisp, multi-page PDF Blob via pdf-lib.
  */
 export async function exportScanImagesToPdfBlob(
   title: string,
@@ -410,7 +868,7 @@ export async function exportScanImagesToPdfBlob(
     );
   }
 
-  return assemblePdfFromJpegs(pages);
+  return assemblePdfFromJpegsWithPdfLib(pages, title, author);
 }
 
 /**
@@ -449,9 +907,11 @@ export async function exportLayoutPreservedPdfBlob(
     targetLang === 'hi' || targetLang === 'mr' || targetLang === 'ne' || targetLang === 'sa'
       ? '\u0905'
       : isRtl
-      ? '\u0627'
+      ? targetLang === 'ur' || targetLang === 'fa'
+        ? '\u067E\u06CC\u06D2'
+        : '\u0627'
       : '';
-  await ensureUnicodePdfFontsReady(sampleHint);
+  await ensureUnicodePdfFontsReady(sampleHint, targetLang);
 
   const pagesOut: Array<{ bytes: Uint8Array; width: number; height: number }> = [];
 
@@ -579,6 +1039,10 @@ export async function exportLayoutPreservedPdfBlob(
       }
 
       if (blocksToDraw.length > 0) {
+        // Ensure every script encountered on this page has FontFaces ready
+        const pageSample = blocksToDraw.map((b) => b.translatedText).slice(0, 6).join(' ');
+        await ensureUnicodePdfFontsReady(pageSample, targetLang);
+
         const bgSamples = blocksToDraw.map(({ block: b }) =>
           sampleBlockBackgroundRgb(ctx, b.x, b.y, b.width, b.height)
         );
@@ -596,23 +1060,33 @@ export async function exportLayoutPreservedPdfBlob(
           );
 
           // Fit font size so translated lines fit neatly inside the original box without overlap
+          const blockRtl = isRtl || hasArabicOrUrduRange(tText) || hasRtlScript(tText);
+          const isUrduBlock = hasUrduSpecificScript(tText, targetLang);
+          const lineFactor = isUrduBlock ? 1.48 : 1.2;
+
           let fontSize = b.fontSize;
           let wrapped: string[] = [];
           const maxBoxWidth = Math.max(24, b.width);
-          const maxAllowedHeight = Math.max(b.height * 1.25, b.fontSize * 1.4);
+          const maxAllowedHeight = Math.max(b.height * 1.25, b.fontSize * 1.45);
+
+          ctx.direction = blockRtl ? 'rtl' : 'ltr';
+          ctx.textAlign = b.textAlign === 'center' ? 'center' : blockRtl ? 'right' : 'left';
 
           while (fontSize >= 7) {
-            ctx.font = buildUnicodeCanvasFont(400, Number(fontSize.toFixed(1)), tText);
+            ctx.font = buildUnicodeCanvasFont(
+              400,
+              Number(fontSize.toFixed(1)),
+              tText,
+              false,
+              targetLang
+            );
             wrapped = wrapCanvasLines(ctx, tText, maxBoxWidth);
-            const neededH = wrapped.length * fontSize * 1.18;
+            const neededH = wrapped.length * fontSize * lineFactor;
             if (neededH <= maxAllowedHeight || fontSize <= 7.5) break;
             fontSize -= 0.75;
           }
 
-          const blockRtl = isRtl || hasRtlScript(tText);
           ctx.fillStyle = isDarkBg ? '#FBF9F5' : '#1C1917';
-          ctx.direction = blockRtl ? 'rtl' : 'ltr';
-          ctx.textAlign = b.textAlign === 'center' ? 'center' : blockRtl ? 'right' : 'left';
           const drawX =
             b.textAlign === 'center'
               ? b.x + maxBoxWidth / 2
@@ -620,7 +1094,7 @@ export async function exportLayoutPreservedPdfBlob(
               ? b.x + maxBoxWidth
               : b.x;
           let drawY = b.y + fontSize * 0.92;
-          const lineStep = fontSize * 1.16;
+          const lineStep = fontSize * lineFactor;
 
           for (const ln of wrapped) {
             if (drawY > b.y + maxAllowedHeight + fontSize * 0.3) break;
@@ -644,7 +1118,11 @@ export async function exportLayoutPreservedPdfBlob(
   }
 
   onProgress?.(98, 'Assembling layout-preserved PDF…');
-  const blob = assemblePdfFromJpegs(pagesOut);
+  const blob = await assemblePdfFromJpegsWithPdfLib(
+    pagesOut,
+    `Translated (${targetMeta?.shortLabel || targetLang})`,
+    'Bhasha Library'
+  );
   onProgress?.(100, 'Complete');
   return blob;
 }
@@ -660,221 +1138,15 @@ function escapePdfString(text: string): string {
   return ascii.replace(/\\/g, '\\\\').replace(/\(/g, '\\(').replace(/\)/g, '\\)');
 }
 
-function wrapMonoOrSerifWords(text: string, maxChars: number): string[] {
-  const hardLines = text.split('\n');
-  const out: string[] = [];
-  for (const rawLine of hardLines) {
-    const words = rawLine.trim().split(/\s+/).filter(Boolean);
-    if (words.length === 0) {
-      out.push('');
-      continue;
-    }
-    let cur = '';
-    for (const w of words) {
-      const candidate = cur ? `${cur} ${w}` : w;
-      if (candidate.length > maxChars && cur) {
-        out.push(cur);
-        cur = w;
-      } else {
-        cur = candidate;
-      }
-    }
-    if (cur) out.push(cur);
-  }
-  return out;
-}
-
-export interface NativeBookPdfPackage {
-  pdfBlob: Blob;
-  totalPages: number;
-  pageParagraphs: string[][];
-  chapterRanges: Array<{ startPage: number; endPage: number }>;
-}
-
-function isPredominantlyNonLatin(
-  bookTitle: string,
-  chapters: Array<{ title: string; paragraphs: string[] }>
-): boolean {
-  const sample = `${bookTitle} ${chapters
-    .slice(0, 4)
-    .map((c) => `${c.title} ${c.paragraphs.slice(0, 4).join(' ')}`)
-    .join(' ')}`.slice(0, 2000);
-  const cleaned = sample.replace(/\s+/g, '');
-  if (!cleaned) return false;
-  const nonWinAnsi = (cleaned.match(/[^\x20-\x7E\u2013\u2014\u2018\u2019\u201C\u201D\u2026]/g) || []).length;
-  return nonWinAnsi / cleaned.length > 0.12;
-}
-
-function createUnicodeBookPdfWithMapping(
-  bookTitle: string,
-  author: string,
-  chapters: Array<{ title: string; paragraphs: string[] }>
-): NativeBookPdfPackage {
-  const PAGE_W = 892;
-  const PAGE_H = 1262;
-  const MARGIN_X = 78;
-  const CONTENT_W = PAGE_W - MARGIN_X * 2;
-
-  const renderedPages: Array<{ canvas: HTMLCanvasElement; ctx: CanvasRenderingContext2D; paragraphs: string[] }> = [];
-  const chapterRanges: Array<{ startPage: number; endPage: number }> = [];
-
-  const startNewPage = () => {
-    const canvas = document.createElement('canvas');
-    canvas.width = PAGE_W;
-    canvas.height = PAGE_H;
-    const ctx = canvas.getContext('2d')!;
-    ctx.fillStyle = '#FBF9F5';
-    ctx.fillRect(0, 0, PAGE_W, PAGE_H);
-    ctx.strokeStyle = '#D6CEBE';
-    ctx.lineWidth = 1.5;
-    ctx.strokeRect(42, 42, PAGE_W - 84, PAGE_H - 84);
-
-    const headerStr = `${bookTitle}  —  ${author}`.slice(0, 72);
-    const headerRtl = hasRtlScript(headerStr);
-    ctx.direction = headerRtl ? 'rtl' : 'ltr';
-    ctx.textAlign = headerRtl ? 'right' : 'left';
-    ctx.font = buildUnicodeCanvasFont(400, 15, headerStr, true);
-    ctx.fillStyle = '#57534E';
-    ctx.fillText(headerStr, headerRtl ? PAGE_W - MARGIN_X : MARGIN_X, 82);
-    ctx.beginPath();
-    ctx.moveTo(MARGIN_X, 94);
-    ctx.lineTo(PAGE_W - MARGIN_X, 94);
-    ctx.stroke();
-
-    return { canvas, ctx, paragraphs: [] as string[], y: 128 };
-  };
-
-  let cur = startNewPage();
-  let isFirstPage = true;
-  const MAX_CANVAS_PAGES = 600;
-
-  for (let cIdx = 0; cIdx < chapters.length; cIdx++) {
-    if (renderedPages.length >= MAX_CANVAS_PAGES) {
-      const lastPage = Math.max(1, renderedPages.length);
-      chapterRanges.push({ startPage: lastPage, endPage: lastPage });
-      continue;
-    }
-
-    if (cIdx > 0 && cur.paragraphs.length > 0) {
-      renderedPages.push({ canvas: cur.canvas, ctx: cur.ctx, paragraphs: cur.paragraphs });
-      cur = startNewPage();
-      isFirstPage = false;
-    }
-
-    const startPage = renderedPages.length + 1;
-
-    if (isFirstPage) {
-      const titleRtl = hasRtlScript(bookTitle);
-      cur.ctx.direction = titleRtl ? 'rtl' : 'ltr';
-      cur.ctx.textAlign = titleRtl ? 'right' : 'left';
-      cur.ctx.font = buildUnicodeCanvasFont(700, 28, bookTitle);
-      cur.ctx.fillStyle = '#9A3412';
-      for (const ln of wrapCanvasLines(cur.ctx, bookTitle, CONTENT_W)) {
-        cur.ctx.fillText(ln, titleRtl ? PAGE_W - MARGIN_X : MARGIN_X, cur.y);
-        cur.y += 34;
-      }
-      const authorLine = `by ${author}`;
-      const authorRtl = hasRtlScript(authorLine);
-      cur.ctx.direction = authorRtl ? 'rtl' : 'ltr';
-      cur.ctx.textAlign = authorRtl ? 'right' : 'left';
-      cur.ctx.font = buildUnicodeCanvasFont(400, 17, authorLine, true);
-      cur.ctx.fillStyle = '#57534E';
-      cur.ctx.fillText(authorLine, authorRtl ? PAGE_W - MARGIN_X : MARGIN_X, cur.y);
-      cur.y += 28;
-      isFirstPage = false;
-    }
-
-    const chTitleRtl = hasRtlScript(chapters[cIdx].title);
-    cur.ctx.direction = chTitleRtl ? 'rtl' : 'ltr';
-    cur.ctx.textAlign = chTitleRtl ? 'right' : 'left';
-    cur.ctx.font = buildUnicodeCanvasFont(700, 21, chapters[cIdx].title);
-    cur.ctx.fillStyle = '#1C1917';
-    for (const ln of wrapCanvasLines(cur.ctx, chapters[cIdx].title, CONTENT_W)) {
-      cur.ctx.fillText(ln, chTitleRtl ? PAGE_W - MARGIN_X : MARGIN_X, cur.y);
-      cur.y += 28;
-    }
-    cur.y += 10;
-
-    for (const para of chapters[cIdx].paragraphs) {
-      const paraRtl = hasRtlScript(para);
-      const paraFont = buildUnicodeCanvasFont(400, 18, para);
-      cur.ctx.font = paraFont;
-      const lines = wrapCanvasLines(cur.ctx, para, CONTENT_W);
-      let pushedPara = false;
-      for (const ln of lines) {
-        if (cur.y > PAGE_H - 110) {
-          if (renderedPages.length + 1 >= MAX_CANVAS_PAGES) break;
-          renderedPages.push({ canvas: cur.canvas, ctx: cur.ctx, paragraphs: cur.paragraphs });
-          cur = startNewPage();
-          pushedPara = false;
-        }
-        if (ln.trim()) {
-          cur.ctx.direction = paraRtl ? 'rtl' : 'ltr';
-          cur.ctx.textAlign = paraRtl ? 'right' : 'left';
-          cur.ctx.font = paraFont;
-          cur.ctx.fillStyle = '#292524';
-          cur.ctx.fillText(ln, paraRtl ? PAGE_W - MARGIN_X : MARGIN_X, cur.y);
-          if (!pushedPara) {
-            cur.paragraphs.push(para);
-            pushedPara = true;
-          }
-        }
-        cur.y += 27;
-      }
-      cur.y += 12;
-      if (renderedPages.length >= MAX_CANVAS_PAGES) break;
-    }
-
-    const endPage = renderedPages.length + 1;
-    chapterRanges.push({ startPage, endPage });
-  }
-
-  if (cur.paragraphs.length > 0 || renderedPages.length === 0) {
-    renderedPages.push({ canvas: cur.canvas, ctx: cur.ctx, paragraphs: cur.paragraphs });
-  }
-
-  const totalPages = renderedPages.length;
-  const jpegPages = renderedPages.map((pg, idx) => {
-    pg.ctx.strokeStyle = '#D6CEBE';
-    pg.ctx.lineWidth = 1;
-    pg.ctx.beginPath();
-    pg.ctx.moveTo(MARGIN_X, PAGE_H - 86);
-    pg.ctx.lineTo(PAGE_W - MARGIN_X, PAGE_H - 86);
-    pg.ctx.stroke();
-
-    pg.ctx.direction = 'ltr';
-    pg.ctx.font = '400 14px "Plus Jakarta Sans", system-ui, sans-serif';
-    pg.ctx.fillStyle = '#57534E';
-    pg.ctx.textAlign = 'center';
-    pg.ctx.fillText(`Page ${idx + 1} of ${totalPages}`, PAGE_W / 2, PAGE_H - 58);
-    pg.ctx.textAlign = 'left';
-
-    const jpgUrl = pg.canvas.toDataURL('image/jpeg', 0.85);
-    return {
-      bytes: dataUrlToUint8Array(jpgUrl),
-      width: PAGE_W,
-      height: PAGE_H,
-    };
-  });
-
-  return {
-    pdfBlob: assemblePdfFromJpegs(jpegPages),
-    totalPages,
-    pageParagraphs: renderedPages.map((p) => (p.paragraphs.length > 0 ? p.paragraphs : [''])),
-    chapterRanges,
-  };
-}
-
-// Compact Adobe Times-Roman / Times-Bold / Times-Italic glyph width estimator (in 1000ths of an em)
 function charWidthTimes(ch: string, bold = false): number {
   const code = ch.charCodeAt(0);
   if (ch === ' ') return 250;
   if ('iIljtf!|.,;:\'`"'.includes(ch)) return bold ? 315 : 280;
   if ('r-()[]/\\'.includes(ch)) return bold ? 380 : 340;
   if ('mwMWGOQ@#%&'.includes(ch)) return bold ? 860 : 790;
-  if (code >= 65 && code <= 90) return bold ? 730 : 680; // Uppercase A-Z
-  if (code >= 48 && code <= 57) return 510; // Digits 0-9
-  return bold ? 530 : 495; // Lowercase & general Latin
+  if (code >= 65 && code <= 90) return bold ? 730 : 680;
+  if (code >= 48 && code <= 57) return 510;
+  return bold ? 530 : 495;
 }
 
 function measureTimesWidthPt(text: string, fontSize: number, bold = false): number {
@@ -953,10 +1225,191 @@ export async function isLegacySyntheticBookPdf(blob: Blob): Promise<boolean> {
   }
 }
 
+export interface NativeBookPdfPackage {
+  pdfBlob: Blob;
+  totalPages: number;
+  pageParagraphs: string[][];
+  chapterRanges: Array<{ startPage: number; endPage: number }>;
+}
+
+function hasAnyNonWinAnsiText(
+  bookTitle: string,
+  author: string,
+  chapters: Array<{ title: string; paragraphs: string[] }>
+): boolean {
+  const sample = `${bookTitle} ${author} ${chapters
+    .slice(0, 8)
+    .map((c) => `${c.title} ${c.paragraphs.slice(0, 10).join(' ')}`)
+    .join(' ')}`;
+  return /[^\x09\x0A\x0D\x20-\x7E\u2013\u2014\u2018\u2019\u201C\u201D\u2026]/.test(sample);
+}
+
+function createUnicodeBookPdfWithMapping(
+  bookTitle: string,
+  author: string,
+  chapters: Array<{ title: string; paragraphs: string[] }>
+): NativeBookPdfPackage {
+  const PAGE_W = 892;
+  const PAGE_H = 1262;
+  const MARGIN_X = 78;
+  const CONTENT_W = PAGE_W - MARGIN_X * 2;
+
+  const renderedPages: Array<{ canvas: HTMLCanvasElement; ctx: CanvasRenderingContext2D; paragraphs: string[] }> = [];
+  const chapterRanges: Array<{ startPage: number; endPage: number }> = [];
+
+  const startNewPage = () => {
+    const canvas = document.createElement('canvas');
+    canvas.width = PAGE_W;
+    canvas.height = PAGE_H;
+    const ctx = canvas.getContext('2d')!;
+    ctx.fillStyle = '#FBF9F5';
+    ctx.fillRect(0, 0, PAGE_W, PAGE_H);
+    ctx.strokeStyle = '#D6CEBE';
+    ctx.lineWidth = 1.5;
+    ctx.strokeRect(42, 42, PAGE_W - 84, PAGE_H - 84);
+
+    const headerStr = `${bookTitle}  —  ${author}`.slice(0, 72);
+    const headerRtl = hasRtlScript(headerStr);
+    ctx.direction = headerRtl ? 'rtl' : 'ltr';
+    ctx.textAlign = headerRtl ? 'right' : 'left';
+    ctx.font = buildUnicodeCanvasFont(400, 15, headerStr, true);
+    ctx.fillStyle = '#57534E';
+    ctx.fillText(headerStr, headerRtl ? PAGE_W - MARGIN_X : MARGIN_X, 82);
+    ctx.beginPath();
+    ctx.moveTo(MARGIN_X, 94);
+    ctx.lineTo(PAGE_W - MARGIN_X, 94);
+    ctx.stroke();
+
+    return { canvas, ctx, paragraphs: [] as string[], y: 128 };
+  };
+
+  let cur = startNewPage();
+  let isFirstPage = true;
+  const MAX_CANVAS_PAGES = 600;
+
+  for (let cIdx = 0; cIdx < chapters.length; cIdx++) {
+    if (renderedPages.length >= MAX_CANVAS_PAGES) {
+      const lastPage = Math.max(1, renderedPages.length);
+      chapterRanges.push({ startPage: lastPage, endPage: lastPage });
+      continue;
+    }
+
+    if (cIdx > 0 && cur.paragraphs.length > 0) {
+      renderedPages.push({ canvas: cur.canvas, ctx: cur.ctx, paragraphs: cur.paragraphs });
+      cur = startNewPage();
+      isFirstPage = false;
+    }
+
+    const startPage = renderedPages.length + 1;
+
+    if (isFirstPage) {
+      const titleRtl = hasRtlScript(bookTitle);
+      cur.ctx.direction = titleRtl ? 'rtl' : 'ltr';
+      cur.ctx.textAlign = titleRtl ? 'right' : 'left';
+      cur.ctx.font = buildUnicodeCanvasFont(700, 28, bookTitle);
+      cur.ctx.fillStyle = '#9A3412';
+      for (const ln of wrapCanvasLines(cur.ctx, bookTitle, CONTENT_W)) {
+        cur.ctx.fillText(ln, titleRtl ? PAGE_W - MARGIN_X : MARGIN_X, cur.y);
+        cur.y += hasUrduSpecificScript(bookTitle) ? 46 : 36;
+      }
+      const authorLine = `by ${author}`;
+      const authorRtl = hasRtlScript(authorLine);
+      cur.ctx.direction = authorRtl ? 'rtl' : 'ltr';
+      cur.ctx.textAlign = authorRtl ? 'right' : 'left';
+      cur.ctx.font = buildUnicodeCanvasFont(400, 17, authorLine, true);
+      cur.ctx.fillStyle = '#57534E';
+      cur.ctx.fillText(authorLine, authorRtl ? PAGE_W - MARGIN_X : MARGIN_X, cur.y);
+      cur.y += 28;
+      isFirstPage = false;
+    }
+
+    const chTitleRtl = hasRtlScript(chapters[cIdx].title);
+    cur.ctx.direction = chTitleRtl ? 'rtl' : 'ltr';
+    cur.ctx.textAlign = chTitleRtl ? 'right' : 'left';
+    cur.ctx.font = buildUnicodeCanvasFont(700, 21, chapters[cIdx].title);
+    cur.ctx.fillStyle = '#1C1917';
+    for (const ln of wrapCanvasLines(cur.ctx, chapters[cIdx].title, CONTENT_W)) {
+      cur.ctx.fillText(ln, chTitleRtl ? PAGE_W - MARGIN_X : MARGIN_X, cur.y);
+      cur.y += hasUrduSpecificScript(chapters[cIdx].title) ? 38 : 28;
+    }
+    cur.y += 10;
+
+    for (const para of chapters[cIdx].paragraphs) {
+      const paraRtl = hasArabicOrUrduRange(para) || hasRtlScript(para);
+      const paraFont = buildUnicodeCanvasFont(400, 18, para);
+      const stepY = hasUrduSpecificScript(para) ? 38 : 28;
+      cur.ctx.direction = paraRtl ? 'rtl' : 'ltr';
+      cur.ctx.textAlign = paraRtl ? 'right' : 'left';
+      cur.ctx.font = paraFont;
+      const lines = wrapCanvasLines(cur.ctx, para, CONTENT_W);
+      let pushedPara = false;
+      for (const ln of lines) {
+        if (cur.y > PAGE_H - 110) {
+          if (renderedPages.length + 1 >= MAX_CANVAS_PAGES) break;
+          renderedPages.push({ canvas: cur.canvas, ctx: cur.ctx, paragraphs: cur.paragraphs });
+          cur = startNewPage();
+          pushedPara = false;
+        }
+        if (ln.trim()) {
+          cur.ctx.direction = paraRtl ? 'rtl' : 'ltr';
+          cur.ctx.textAlign = paraRtl ? 'right' : 'left';
+          cur.ctx.font = paraFont;
+          cur.ctx.fillStyle = '#292524';
+          cur.ctx.fillText(ln, paraRtl ? PAGE_W - MARGIN_X : MARGIN_X, cur.y);
+          if (!pushedPara) {
+            cur.paragraphs.push(para);
+            pushedPara = true;
+          }
+        }
+        cur.y += stepY;
+      }
+      cur.y += 12;
+      if (renderedPages.length >= MAX_CANVAS_PAGES) break;
+    }
+
+    const endPage = renderedPages.length + 1;
+    chapterRanges.push({ startPage, endPage });
+  }
+
+  if (cur.paragraphs.length > 0 || renderedPages.length === 0) {
+    renderedPages.push({ canvas: cur.canvas, ctx: cur.ctx, paragraphs: cur.paragraphs });
+  }
+
+  const totalPages = renderedPages.length;
+  const jpegPages = renderedPages.map((pg, idx) => {
+    pg.ctx.strokeStyle = '#D6CEBE';
+    pg.ctx.lineWidth = 1;
+    pg.ctx.beginPath();
+    pg.ctx.moveTo(MARGIN_X, PAGE_H - 86);
+    pg.ctx.lineTo(PAGE_W - MARGIN_X, PAGE_H - 86);
+    pg.ctx.stroke();
+
+    pg.ctx.direction = 'ltr';
+    pg.ctx.font = '400 14px "Noto Sans", "Plus Jakarta Sans", system-ui, sans-serif';
+    pg.ctx.fillStyle = '#57534E';
+    pg.ctx.textAlign = 'center';
+    pg.ctx.fillText(`Page ${idx + 1} of ${totalPages}`, PAGE_W / 2, PAGE_H - 58);
+    pg.ctx.textAlign = 'left';
+
+    const jpgUrl = pg.canvas.toDataURL('image/jpeg', 0.85);
+    return {
+      bytes: dataUrlToUint8Array(jpgUrl),
+      width: PAGE_W,
+      height: PAGE_H,
+    };
+  });
+
+  return {
+    pdfBlob: assemblePdfFromJpegs(jpegPages),
+    totalPages,
+    pageParagraphs: renderedPages.map((p) => (p.paragraphs.length > 0 ? p.paragraphs : [''])),
+    chapterRanges,
+  };
+}
+
 /**
- * Generates a professionally typeset, fully paginated vector Type1 PDF 1.4 book document
- * with authentic book margins, wrapped title/author metadata, full-width justified paragraphs,
- * running headers, decorative rules, page numbers, and exact per-page paragraph mapping.
+ * Generates a synchronous internal paginated PDF with exact per-page paragraph mapping
+ * for imported TXT/EPUB books stored in IndexedDB.
  */
 export function createNativeBookPdfWithMapping(
   bookTitle: string,
@@ -968,7 +1421,7 @@ export function createNativeBookPdfWithMapping(
       ? chapters
       : [{ title: bookTitle || 'Document', paragraphs: [''] }];
 
-  if (typeof document !== 'undefined' && isPredominantlyNonLatin(bookTitle, safeChapters)) {
+  if (typeof document !== 'undefined' && hasAnyNonWinAnsiText(bookTitle, author, safeChapters)) {
     return createUnicodeBookPdfWithMapping(bookTitle, author, safeChapters);
   }
 
@@ -978,7 +1431,7 @@ export function createNativeBookPdfWithMapping(
   const PAGE_W = 595;
   const PAGE_H = 842;
   const MARGIN_X = 64;
-  const CONTENT_W = PAGE_W - MARGIN_X * 2; // 467pt
+  const CONTENT_W = PAGE_W - MARGIN_X * 2;
   const MIN_Y = 92;
 
   interface PageAccum {
@@ -991,9 +1444,7 @@ export function createNativeBookPdfWithMapping(
 
   const beginPage = (pageNum: number, omitHeader = false): { page: PageAccum; y: number } => {
     const ops: string[] = [];
-    // Warm archival cream paper background
     ops.push(`0.984 0.976 0.961 rg 0 0 ${PAGE_W} ${PAGE_H} re f`);
-    // Subtle book border frame
     ops.push(`0.839 0.808 0.745 RG 0.7 w 36 36 ${PAGE_W - 72} ${PAGE_H - 72} re S`);
 
     if (!omitHeader) {
@@ -1037,7 +1488,6 @@ export function createNativeBookPdfWithMapping(
       y -= 28;
     }
 
-    // Chapter Title (only print generic Part N if not redundant, or render cleanly wrapped)
     page.ops.push(`0.110 0.098 0.090 rg`);
     const headingLines = wrapByPdfWidth(ch.title, CONTENT_W, 14.5, true);
     for (const hLine of headingLines) {
@@ -1051,7 +1501,6 @@ export function createNativeBookPdfWithMapping(
     }
     y -= 10;
 
-    // Body prose with exact measured widths, full-width book justification, and per-page paragraph tracking
     const BODY_SIZE = 11.2;
     const BODY_LEADING = 16.8;
     page.ops.push(`0.161 0.145 0.141 rg`);

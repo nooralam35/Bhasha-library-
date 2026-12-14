@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AudiobookDock } from './components/AudiobookDock';
 import { CustomizeManagerModal } from './components/CustomizeManagerModal';
 import { DrawerPanel } from './components/DrawerPanel';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { ExportPdfView } from './components/ExportPdfView';
 import { LibraryView } from './components/LibraryView';
 import { NeuralVoiceStudioModal } from './components/NeuralVoiceStudioModal';
@@ -21,6 +22,7 @@ import { WordPopover } from './components/WordPopover';
 import { WorldBooksView, type WorldBookActionMode } from './components/WorldBooksView';
 import { findWorldLanguage } from './data/languages';
 import { useOnlineStatus } from './hooks/usePWA';
+import { createSafeId } from './utils/id';
 import {
   ambientSoundEngine,
   DEFAULT_AMBIENT_SETTINGS,
@@ -304,7 +306,9 @@ export default function App() {
     : customOriginalSentences || originalSentenceModel.flatSentences;
 
   useEffect(() => {
-    document.documentElement.classList.toggle('dark', darkMode);
+    if (typeof document !== 'undefined') {
+      document.documentElement.classList.toggle('dark', darkMode);
+    }
   }, [darkMode]);
 
   useEffect(() => {
@@ -2213,7 +2217,7 @@ export default function App() {
         const firstChap = parsedBook.chapters[0];
         if (firstChap) {
           const bmRecord: BookmarkRecord = {
-            id: `bm-${crypto.randomUUID()}`,
+            id: createSafeId('bm'),
             bookId: parsedBook.id,
             bookTitle: parsedBook.title,
             chapterIndex: 0,
@@ -2710,7 +2714,7 @@ export default function App() {
     async (pageNumber: number, sentIdx: number, excerpt: string) => {
       if (!activeBook || !activeChapter) return;
       const record: BookmarkRecord = {
-        id: `bm-${crypto.randomUUID()}`,
+        id: createSafeId('bm'),
         bookId: activeBook.id,
         bookTitle: activeBook.title,
         chapterIndex,
@@ -2807,7 +2811,7 @@ export default function App() {
     ) => {
       const origParas = sourceText.split(/\n{2,}/).map((p) => p.trim()).filter(Boolean);
       const transParas = translatedText.split(/\n{2,}/).map((p) => p.trim()).filter(Boolean);
-      const bookId = `book-${crypto.randomUUID()}`;
+      const bookId = createSafeId('book');
       const newBook: BookRecord = ensureBookHasOriginalPdf({
         id: bookId,
         title,
@@ -2905,7 +2909,7 @@ export default function App() {
   const handleSaveToVocabulary = useCallback(
     async (lookup: WordLookupState) => {
       const record: VocabularyRecord = {
-        id: `vocab-${crypto.randomUUID()}`,
+        id: createSafeId('vocab'),
         bookId: activeBook?.id || 'general',
         bookTitle: activeBook?.title || 'BhashaBook',
         word: lookup.word,
@@ -3033,207 +3037,217 @@ export default function App() {
       <main className="flex-1 overflow-y-auto bb-main-scroll w-full">
         <div className="max-w-[1040px] mx-auto w-full min-h-full">
           {activeTab === 'world' && (
-            <WorldBooksView
-              onImportWorldBook={handleImportWorldBook}
-              onOpenScanCopy={handleOpenScanCopy}
-              onDownloadWorldBookFile={handleDownloadWorldBookFile}
-              onOpenSaveFileMenu={(item, category) => setSaveModalTarget({ item, category })}
-              onBookmarkWorldBook={handleBookmarkWorldBook}
-              onImportFromUrl={handleImportFromUrl}
-              onImportLocalFiles={handleImportFiles}
-              savedBookUrls={savedBookUrls}
-              targetLangLabel={targetLangName}
-              importingBookId={importingWorldId}
-              importingActionMode={importingActionMode}
-              downloadingFileId={downloadingWorldFileId}
-              downloadingOriginalId={downloadingOriginalId}
-              scanLoadingBookId={
-                scanModalState?.loading || scanModalState?.previewLoading
-                  ? scanModalState.book.id
-                  : null
-              }
-              importProgress={
-                importingWorldId || downloadingWorldFileId || downloadingOriginalId
-                  ? importProgress
-                  : null
-              }
-            />
+            <ErrorBoundary key="world" scope="World Books">
+              <WorldBooksView
+                onImportWorldBook={handleImportWorldBook}
+                onOpenScanCopy={handleOpenScanCopy}
+                onDownloadWorldBookFile={handleDownloadWorldBookFile}
+                onOpenSaveFileMenu={(item, category) => setSaveModalTarget({ item, category })}
+                onBookmarkWorldBook={handleBookmarkWorldBook}
+                onImportFromUrl={handleImportFromUrl}
+                onImportLocalFiles={handleImportFiles}
+                savedBookUrls={savedBookUrls}
+                targetLangLabel={targetLangName}
+                importingBookId={importingWorldId}
+                importingActionMode={importingActionMode}
+                downloadingFileId={downloadingWorldFileId}
+                downloadingOriginalId={downloadingOriginalId}
+                scanLoadingBookId={
+                  scanModalState?.loading || scanModalState?.previewLoading
+                    ? scanModalState.book.id
+                    : null
+                }
+                importProgress={
+                  importingWorldId || downloadingWorldFileId || downloadingOriginalId
+                    ? importProgress
+                    : null
+                }
+              />
+            </ErrorBoundary>
           )}
 
           {activeTab === 'reader' && (
-            <ReaderView
-              book={activeBook}
-              chapterIndex={chapterIndex}
-              targetLang={targetLang}
-              translationMode={translationMode}
-              keepTechTerms={keepTechTerms}
-              simpleOutput={simpleOutput}
-              darkMode={darkMode}
-              isDualPane={isDualPane}
-              subTab={readerSubTab}
-              activeSentenceIndex={sentenceIndex}
-              activeWordTokenIndex={activeWordTokenIndex}
-              isPlaying={isPlaying}
-              isTranslatedAudio={isTranslatedAudio}
-              translatedCache={translatedCache}
-              fullBookProgress={fullBookProgress}
-              pdfPage={pdfPage}
-              onChangePdfPage={setPdfPage}
-              lastReadingSubTab={lastReadingSubTab}
-              pendingAutoListenTranslated={pendingAutoListenTranslated}
-              onConsumePendingAutoListenTranslated={() => setPendingAutoListenTranslated(false)}
-              voicePersona={
-                activePersonas.find((p) => p.id === personaId) ||
-                activePersonas.find((p) => p.id === 'meera') ||
-                activePersonas[0]
-              }
-              studioCategory={studioCategory}
-              studioTone={studioTone}
-              autoTone={autoTone}
-              voiceRate={rate}
-              voicePitch={pitch}
-              voiceVolume={volume}
-              onChangeTargetLang={setTargetLang}
-              onChangeMode={setTranslationMode}
-              onToggleKeepTechTerms={() => setKeepTechTerms((k) => !k)}
-              onToggleSimpleOutput={() => setSimpleOutput((s) => !s)}
-              onToggleDualPane={() => {
-                setIsDualPane((d) => {
-                  const next = !d;
-                  if (
-                    next &&
-                    (readerSubTab === 'chapters' || readerSubTab === 'converter')
-                  ) {
-                    setReaderSubTab('original');
+            <ErrorBoundary key="reader" scope="Reader">
+              <ReaderView
+                book={activeBook}
+                chapterIndex={chapterIndex}
+                targetLang={targetLang}
+                translationMode={translationMode}
+                keepTechTerms={keepTechTerms}
+                simpleOutput={simpleOutput}
+                darkMode={darkMode}
+                isDualPane={isDualPane}
+                subTab={readerSubTab}
+                activeSentenceIndex={sentenceIndex}
+                activeWordTokenIndex={activeWordTokenIndex}
+                isPlaying={isPlaying}
+                isTranslatedAudio={isTranslatedAudio}
+                translatedCache={translatedCache}
+                fullBookProgress={fullBookProgress}
+                pdfPage={pdfPage}
+                onChangePdfPage={setPdfPage}
+                lastReadingSubTab={lastReadingSubTab}
+                pendingAutoListenTranslated={pendingAutoListenTranslated}
+                onConsumePendingAutoListenTranslated={() => setPendingAutoListenTranslated(false)}
+                voicePersona={
+                  activePersonas.find((p) => p.id === personaId) ||
+                  activePersonas.find((p) => p.id === 'meera') ||
+                  activePersonas[0]
+                }
+                studioCategory={studioCategory}
+                studioTone={studioTone}
+                autoTone={autoTone}
+                voiceRate={rate}
+                voicePitch={pitch}
+                voiceVolume={volume}
+                onChangeTargetLang={setTargetLang}
+                onChangeMode={setTranslationMode}
+                onToggleKeepTechTerms={() => setKeepTechTerms((k) => !k)}
+                onToggleSimpleOutput={() => setSimpleOutput((s) => !s)}
+                onToggleDualPane={() => {
+                  setIsDualPane((d) => {
+                    const next = !d;
+                    if (
+                      next &&
+                      (readerSubTab === 'chapters' || readerSubTab === 'converter')
+                    ) {
+                      setReaderSubTab('original');
+                    }
+                    showNotice(next ? 'Dual-pane view enabled.' : 'Dual-pane view closed.', 'info');
+                    return next;
+                  });
+                }}
+                onToggleDarkMode={() => {
+                  setDarkMode((d) => {
+                    const next = !d;
+                    showNotice(next ? 'Dark theme enabled.' : 'Warm paper theme enabled.', 'info');
+                    return next;
+                  });
+                }}
+                onChangeSubTab={(t) => {
+                  setIsDualPane(false);
+                  setReaderSubTab(t);
+                }}
+                onOpenDrawer={() => setDrawerOpen(true)}
+                onSaveBookToDb={async () => {
+                  if (activeBook) {
+                    await saveBook(activeBook);
+                    showNotice(`Saved “${activeBook.title}” offline.`);
                   }
-                  showNotice(next ? 'Dual-pane view enabled.' : 'Dual-pane view closed.', 'info');
-                  return next;
-                });
-              }}
-              onToggleDarkMode={() => {
-                setDarkMode((d) => {
-                  const next = !d;
-                  showNotice(next ? 'Dark theme enabled.' : 'Warm paper theme enabled.', 'info');
-                  return next;
-                });
-              }}
-              onChangeSubTab={(t) => {
-                setIsDualPane(false);
-                setReaderSubTab(t);
-              }}
-              onOpenDrawer={() => setDrawerOpen(true)}
-              onSaveBookToDb={async () => {
-                if (activeBook) {
-                  await saveBook(activeBook);
-                  showNotice(`Saved “${activeBook.title}” offline.`);
-                }
-              }}
-              onBookmarkPageOrSentence={handleBookmarkPageOrSentence}
-              onTranslateFullBook={handleTranslateFullBook}
-              onCacheChapterTranslation={handleCacheChapterTranslation}
-              onSelectChapter={handleSelectChapter}
-              onClickOriginalSentence={(idx, customSents) => {
-                unlockAudioPlayback();
-                setIsTranslatedAudio(false);
-                if (customSents && customSents.length > 0) {
-                  preserveOriginalPageQueueRef.current = Boolean(activeBook?.rawPdfBlob);
-                  setCustomOriginalSentences(customSents);
-                  const origLang =
-                    !activeBook?.language || activeBook.language === 'auto'
-                      ? detectTextLanguage(customSents.slice(0, 3).join(' '))
-                      : activeBook.language;
-                  engineRef.current?.setQueue(
-                    customSents,
-                    resolveSpeechLang(origLang),
-                    idx
-                  );
-                  engineRef.current?.play(idx);
-                } else if (isTranslatedAudio || customOriginalSentences) {
-                  preserveOriginalPageQueueRef.current = false;
-                  setCustomOriginalSentences(null);
-                  const origLang =
-                    !activeBook?.language || activeBook.language === 'auto'
-                      ? detectTextLanguage(originalSentenceModel.flatSentences.slice(0, 3).join(' '))
-                      : activeBook.language;
-                  engineRef.current?.setQueue(
-                    originalSentenceModel.flatSentences,
-                    resolveSpeechLang(origLang),
-                    idx
-                  );
-                  engineRef.current?.play(idx);
-                } else {
-                  engineRef.current?.seekSentence(idx);
-                  if (!isPlaying) engineRef.current?.play(idx);
-                }
-              }}
-              onListenChapter={handleListenChapter}
-              onListenTranslated={(sents, idx) => handleListenTranslated(sents, idx)}
-              onSyncTranslatedView={handleSyncTranslatedView}
-              onSyncOriginalView={handleSyncOriginalView}
-              onRegisterContinueHandler={(fn) => {
-                continuePlaybackHandlerRef.current = fn;
-              }}
-              onRegisterCancelContinuation={(fn) => {
-                cancelContinuationRef.current = fn;
-              }}
-              onWordLookup={handleWordLookup}
-              onApplyOcrText={handleApplyOcrText}
-              onSyncBookTotalPages={handleSyncBookTotalPages}
-              onSaveConvertedAsBook={handleSaveConvertedAsBook}
-              onGoToLibrary={() => setActiveTab('library')}
-              onNotify={showNotice}
-            />
+                }}
+                onBookmarkPageOrSentence={handleBookmarkPageOrSentence}
+                onTranslateFullBook={handleTranslateFullBook}
+                onCacheChapterTranslation={handleCacheChapterTranslation}
+                onSelectChapter={handleSelectChapter}
+                onClickOriginalSentence={(idx, customSents) => {
+                  unlockAudioPlayback();
+                  setIsTranslatedAudio(false);
+                  if (customSents && customSents.length > 0) {
+                    preserveOriginalPageQueueRef.current = Boolean(activeBook?.rawPdfBlob);
+                    setCustomOriginalSentences(customSents);
+                    const origLang =
+                      !activeBook?.language || activeBook.language === 'auto'
+                        ? detectTextLanguage(customSents.slice(0, 3).join(' '))
+                        : activeBook.language;
+                    engineRef.current?.setQueue(
+                      customSents,
+                      resolveSpeechLang(origLang),
+                      idx
+                    );
+                    engineRef.current?.play(idx);
+                  } else if (isTranslatedAudio || customOriginalSentences) {
+                    preserveOriginalPageQueueRef.current = false;
+                    setCustomOriginalSentences(null);
+                    const origLang =
+                      !activeBook?.language || activeBook.language === 'auto'
+                        ? detectTextLanguage(originalSentenceModel.flatSentences.slice(0, 3).join(' '))
+                        : activeBook.language;
+                    engineRef.current?.setQueue(
+                      originalSentenceModel.flatSentences,
+                      resolveSpeechLang(origLang),
+                      idx
+                    );
+                    engineRef.current?.play(idx);
+                  } else {
+                    engineRef.current?.seekSentence(idx);
+                    if (!isPlaying) engineRef.current?.play(idx);
+                  }
+                }}
+                onListenChapter={handleListenChapter}
+                onListenTranslated={(sents, idx) => handleListenTranslated(sents, idx)}
+                onSyncTranslatedView={handleSyncTranslatedView}
+                onSyncOriginalView={handleSyncOriginalView}
+                onRegisterContinueHandler={(fn) => {
+                  continuePlaybackHandlerRef.current = fn;
+                }}
+                onRegisterCancelContinuation={(fn) => {
+                  cancelContinuationRef.current = fn;
+                }}
+                onWordLookup={handleWordLookup}
+                onApplyOcrText={handleApplyOcrText}
+                onSyncBookTotalPages={handleSyncBookTotalPages}
+                onSaveConvertedAsBook={handleSaveConvertedAsBook}
+                onGoToLibrary={() => setActiveTab('library')}
+                onNotify={showNotice}
+              />
+            </ErrorBoundary>
           )}
 
           {activeTab === 'library' && (
-            <LibraryView
-              books={books}
-              activeBookId={activeBookId}
-              progressMap={progressMap}
-              targetLangLabel={targetLangName}
-              readerSubTab={readerSubTab}
-              isDualPane={isDualPane}
-              importProgress={!importingWorldId ? importProgress : null}
-              onOpenBook={handleOpenBook}
-              onResumeBook={(bookId) => handleResumeBook(bookId)}
-              onListenBook={handleListenBook}
-              onDeleteBook={handleDeleteBook}
-              onImportFiles={handleImportFiles}
-              onExportJson={handleExportJson}
-              onImportJson={handleImportJson}
-              onOpenWorldBooks={() => setActiveTab('world')}
-              onOpenConverter={() => {
-                setActiveTab('reader');
-                setReaderSubTab('converter');
-              }}
-            />
+            <ErrorBoundary key="library" scope="Library">
+              <LibraryView
+                books={books}
+                activeBookId={activeBookId}
+                progressMap={progressMap}
+                targetLangLabel={targetLangName}
+                readerSubTab={readerSubTab}
+                isDualPane={isDualPane}
+                importProgress={!importingWorldId ? importProgress : null}
+                onOpenBook={handleOpenBook}
+                onResumeBook={(bookId) => handleResumeBook(bookId)}
+                onListenBook={handleListenBook}
+                onDeleteBook={handleDeleteBook}
+                onImportFiles={handleImportFiles}
+                onExportJson={handleExportJson}
+                onImportJson={handleImportJson}
+                onOpenWorldBooks={() => setActiveTab('world')}
+                onOpenConverter={() => {
+                  setActiveTab('reader');
+                  setReaderSubTab('converter');
+                }}
+              />
+            </ErrorBoundary>
           )}
 
           {activeTab === 'export' && (
-            <ExportPdfView
-              book={activeBook}
-              activeChapterIndex={chapterIndex}
-              targetLang={targetLang}
-              translationMode={translationMode}
-              keepTechTerms={keepTechTerms}
-              simpleOutput={simpleOutput}
-              translatedCache={translatedCache}
-              onGoToLibrary={() => setActiveTab('library')}
-              onNotify={showNotice}
-            />
+            <ErrorBoundary key="export" scope="PDF Export">
+              <ExportPdfView
+                book={activeBook}
+                activeChapterIndex={chapterIndex}
+                targetLang={targetLang}
+                translationMode={translationMode}
+                keepTechTerms={keepTechTerms}
+                simpleOutput={simpleOutput}
+                translatedCache={translatedCache}
+                onGoToLibrary={() => setActiveTab('library')}
+                onNotify={showNotice}
+              />
+            </ErrorBoundary>
           )}
 
           {activeTab === 'quran' && (
-            <QuranView
-              targetLang={targetLang}
-              translationMode={translationMode}
-              onChangeMode={setTranslationMode}
-              keepTechTerms={keepTechTerms}
-              onListenTranslated={(sents, langCode, title) =>
-                handleListenTranslated(sents, 0, langCode, title)
-              }
-              onWordLookup={handleWordLookup}
-            />
+            <ErrorBoundary key="quran" scope="Al-Quran">
+              <QuranView
+                targetLang={targetLang}
+                translationMode={translationMode}
+                onChangeMode={setTranslationMode}
+                keepTechTerms={keepTechTerms}
+                onListenTranslated={(sents, langCode, title) =>
+                  handleListenTranslated(sents, 0, langCode, title)
+                }
+                onWordLookup={handleWordLookup}
+              />
+            </ErrorBoundary>
           )}
         </div>
       </main>

@@ -1,3 +1,4 @@
+import { findWorldLanguage, normalizeWorldLanguageCode } from '../data/languages';
 import type { WorldBookResult } from '../types';
 
 export interface CategorySearchSpec {
@@ -963,4 +964,73 @@ export function scoreWorldBookRelevance(
   const sourceCountBonus = Math.min(400, (book.sources?.length || 1) * 120);
 
   return titleScore + categoryScore + formatScore + partialPenalty + sourceCountBonus + popularityScore;
+}
+
+export type BookSearchScope = 'all' | 'title' | 'author' | 'language';
+
+export interface FilterableBookFields {
+  title?: string;
+  author?: string;
+  language?: string;
+  category?: string;
+  subjects?: string[];
+  chapterTitles?: string[];
+}
+
+export function buildLanguageSearchTerms(languageCode?: string | null): string {
+  const raw = (languageCode || '').trim();
+  if (!raw) return 'en english';
+  const normalized = normalizeWorldLanguageCode(raw);
+  const meta = findWorldLanguage(normalized);
+  const parts = new Set<string>([raw, normalized]);
+  if (meta) {
+    parts.add(meta.code);
+    parts.add(meta.name);
+    parts.add(meta.label);
+    parts.add(meta.shortLabel);
+  }
+  return Array.from(parts).filter(Boolean).join(' ');
+}
+
+function textMatchesNormalizedTokens(haystack: string, nq: string, qTokens: string[]): boolean {
+  if (!haystack) return false;
+  if (haystack.includes(nq)) return true;
+  return qTokens.length > 0 && qTokens.every((t) => haystack.includes(t));
+}
+
+export function matchesBookFilterQuery(
+  item: FilterableBookFields,
+  query: string,
+  scope: BookSearchScope = 'all'
+): boolean {
+  const nq = normalizeSearchText(query);
+  if (!nq) return true;
+  const qTokens = nq.split(/\s+/).filter(Boolean);
+  if (qTokens.length === 0) return true;
+
+  if (scope === 'title') {
+    return textMatchesNormalizedTokens(normalizeSearchText(item.title || ''), nq, qTokens);
+  }
+  if (scope === 'author') {
+    return textMatchesNormalizedTokens(normalizeSearchText(item.author || ''), nq, qTokens);
+  }
+  if (scope === 'language') {
+    return textMatchesNormalizedTokens(
+      normalizeSearchText(buildLanguageSearchTerms(item.language)),
+      nq,
+      qTokens
+    );
+  }
+
+  const combined = normalizeSearchText(
+    [
+      item.title || '',
+      item.author || '',
+      buildLanguageSearchTerms(item.language),
+      item.category || '',
+      ...(item.subjects || []),
+      ...(item.chapterTitles || []),
+    ].join(' ')
+  );
+  return textMatchesNormalizedTokens(combined, nq, qTokens);
 }

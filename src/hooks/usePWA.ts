@@ -7,24 +7,40 @@ interface BeforeInstallPromptEvent extends Event {
 
 function detectIos(): boolean {
   if (typeof navigator === 'undefined') return false;
-  return (
-    /iPad|iPhone|iPod/.test(navigator.userAgent) &&
-    !(window as unknown as { MSStream?: unknown }).MSStream
-  );
+  try {
+    return (
+      /iPad|iPhone|iPod/.test(navigator.userAgent) &&
+      !(window as unknown as { MSStream?: unknown }).MSStream
+    );
+  } catch {
+    return false;
+  }
 }
 
 function detectStandalone(): boolean {
   if (typeof window === 'undefined') return false;
-  return (
-    window.matchMedia('(display-mode: standalone)').matches ||
-    (window.navigator as unknown as { standalone?: boolean }).standalone === true
-  );
+  try {
+    const mqStandalone =
+      typeof window.matchMedia === 'function'
+        ? window.matchMedia('(display-mode: standalone)').matches
+        : false;
+    return (
+      mqStandalone ||
+      (window.navigator as unknown as { standalone?: boolean }).standalone === true
+    );
+  } catch {
+    return false;
+  }
 }
 
 export function useOnlineStatus(): boolean {
-  const [isOnline, setIsOnline] = useState<boolean>(() =>
-    typeof navigator !== 'undefined' ? navigator.onLine !== false : true
-  );
+  const [isOnline, setIsOnline] = useState<boolean>(() => {
+    try {
+      return typeof navigator !== 'undefined' ? navigator.onLine !== false : true;
+    } catch {
+      return true;
+    }
+  });
 
   useEffect(() => {
     const handleOnline = () => setIsOnline(true);
@@ -48,14 +64,21 @@ export function usePWAInstall() {
   const [isIOS] = useState<boolean>(detectIos);
 
   useEffect(() => {
-    const mq = window.matchMedia('(display-mode: standalone)');
+    let mq: MediaQueryList | null = null;
     const onMqChange = (e: MediaQueryListEvent) => {
       if (e.matches) {
         setIsInstalled(true);
         setDeferredPrompt(null);
       }
     };
-    mq.addEventListener?.('change', onMqChange);
+    try {
+      if (typeof window.matchMedia === 'function') {
+        mq = window.matchMedia('(display-mode: standalone)');
+        mq.addEventListener?.('change', onMqChange);
+      }
+    } catch {
+      mq = null;
+    }
 
     const handleBeforeInstallPrompt = (e: Event) => {
       e.preventDefault();
@@ -71,7 +94,11 @@ export function usePWAInstall() {
     window.addEventListener('appinstalled', handleAppInstalled);
 
     return () => {
-      mq.removeEventListener?.('change', onMqChange);
+      try {
+        mq?.removeEventListener?.('change', onMqChange);
+      } catch {
+        // ignore listener cleanup errors
+      }
       window.removeEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
       window.removeEventListener('appinstalled', handleAppInstalled);
     };
@@ -79,10 +106,15 @@ export function usePWAInstall() {
 
   const promptInstall = async (): Promise<boolean> => {
     if (!deferredPrompt) return false;
-    await deferredPrompt.prompt();
-    const { outcome } = await deferredPrompt.userChoice;
-    setDeferredPrompt(null);
-    return outcome === 'accepted';
+    try {
+      await deferredPrompt.prompt();
+      const { outcome } = await deferredPrompt.userChoice;
+      setDeferredPrompt(null);
+      return outcome === 'accepted';
+    } catch {
+      setDeferredPrompt(null);
+      return false;
+    }
   };
 
   return {

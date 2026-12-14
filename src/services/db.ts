@@ -14,7 +14,7 @@ import type {
 } from '../types';
 
 const DB_NAME = 'BhashaBook_Master_DB';
-const DB_VERSION = 3;
+const DB_VERSION = 4;
 
 const STORES = {
   BOOKS: 'books',
@@ -23,7 +23,16 @@ const STORES = {
   VOCABULARY: 'vocabulary',
   TRANSLATIONS: 'translations',
   AUDIO_CACHE: 'audio_cache',
+  FONTS: 'fonts',
 } as const;
+
+export interface PersistedFontCacheEntry {
+  key: string;
+  family: string;
+  weight: number;
+  bytes: ArrayBuffer;
+  updatedAt: number;
+}
 
 export interface PersistedTranslationEntry {
   key: string;
@@ -40,45 +49,108 @@ export interface PersistedAudioCacheEntry {
   updatedAt: number;
 }
 
+// In-memory resilient fallback stores used automatically when IndexedDB is blocked
+// (e.g. strict cross-origin preview iframes, Safari private browsing, or restricted WebViews).
+const memBooks = new Map<string, BookRecord>();
+const memProgress = new Map<string, ReadingProgress>();
+const memBookmarks = new Map<string, BookmarkRecord>();
+const memVocab = new Map<string, VocabularyRecord>();
+const memTranslations = new Map<string, PersistedTranslationEntry>();
+const memAudioCache = new Map<string, PersistedAudioCacheEntry>();
+const memFonts = new Map<string, PersistedFontCacheEntry>();
+const memFlags = new Map<string, string>();
+
+let indexedDbBlocked = false;
 let dbPromise: Promise<IDBDatabase> | null = null;
 
+function safeStorageGet(key: string): string | null {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      return window.localStorage.getItem(key);
+    }
+  } catch {
+    // Fallback to in-memory flag store if localStorage is blocked by iframe sandbox
+  }
+  return memFlags.get(key) ?? null;
+}
+
+function safeStorageSet(key: string, value: string): void {
+  memFlags.set(key, value);
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.setItem(key, value);
+    }
+  } catch {
+    // Ignore SecurityError / QuotaExceededError in restricted iframes
+  }
+}
+
+function isIndexedDbUsable(): boolean {
+  if (indexedDbBlocked) return false;
+  try {
+    return typeof indexedDB !== 'undefined' && typeof indexedDB.open === 'function';
+  } catch {
+    indexedDbBlocked = true;
+    return false;
+  }
+}
+
 function openMasterDb(): Promise<IDBDatabase> {
+  if (!isIndexedDbUsable()) {
+    return Promise.reject(new Error('IndexedDB unavailable'));
+  }
   if (dbPromise) return dbPromise;
 
   dbPromise = new Promise((resolve, reject) => {
-    const req = indexedDB.open(DB_NAME, DB_VERSION);
+    try {
+      const req = indexedDB.open(DB_NAME, DB_VERSION);
 
-    req.onupgradeneeded = () => {
-      const db = req.result;
-      if (!db.objectStoreNames.contains(STORES.BOOKS)) {
-        db.createObjectStore(STORES.BOOKS, { keyPath: 'id' });
-      }
-      if (!db.objectStoreNames.contains(STORES.PROGRESS)) {
-        db.createObjectStore(STORES.PROGRESS, { keyPath: 'bookId' });
-      }
-      if (!db.objectStoreNames.contains(STORES.BOOKMARKS)) {
-        const bmStore = db.createObjectStore(STORES.BOOKMARKS, { keyPath: 'id' });
-        bmStore.createIndex('bookId', 'bookId', { unique: false });
-      }
-      if (!db.objectStoreNames.contains(STORES.VOCABULARY)) {
-        const vocabStore = db.createObjectStore(STORES.VOCABULARY, { keyPath: 'id' });
-        vocabStore.createIndex('bookId', 'bookId', { unique: false });
-      }
-      if (!db.objectStoreNames.contains(STORES.TRANSLATIONS)) {
-        const transStore = db.createObjectStore(STORES.TRANSLATIONS, { keyPath: 'key' });
-        transStore.createIndex('bookId', 'bookId', { unique: false });
-      }
-      if (!db.objectStoreNames.contains(STORES.AUDIO_CACHE)) {
-        const audioStore = db.createObjectStore(STORES.AUDIO_CACHE, { keyPath: 'key' });
-        audioStore.createIndex('updatedAt', 'updatedAt', { unique: false });
-      }
-    };
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(STORES.BOOKS)) {
+          db.createObjectStore(STORES.BOOKS, { keyPath: 'id' });
+        }
+        if (!db.objectStoreNames.contains(STORES.PROGRESS)) {
+          db.createObjectStore(STORES.PROGRESS, { keyPath: 'bookId' });
+        }
+        if (!db.objectStoreNames.contains(STORES.BOOKMARKS)) {
+          const bmStore = db.createObjectStore(STORES.BOOKMARKS, { keyPath: 'id' });
+          bmStore.createIndex('bookId', 'bookId', { unique: false });
+        }
+        if (!db.objectStoreNames.contains(STORES.VOCABULARY)) {
+          const vocabStore = db.createObjectStore(STORES.VOCABULARY, { keyPath: 'id' });
+          vocabStore.createIndex('bookId', 'bookId', { unique: false });
+        }
+        if (!db.objectStoreNames.contains(STORES.TRANSLATIONS)) {
+          const transStore = db.createObjectStore(STORES.TRANSLATIONS, { keyPath: 'key' });
+          transStore.createIndex('bookId', 'bookId', { unique: false });
+        }
+        if (!db.objectStoreNames.contains(STORES.AUDIO_CACHE)) {
+          const audioStore = db.createObjectStore(STORES.AUDIO_CACHE, { keyPath: 'key' });
+          audioStore.createIndex('updatedAt', 'updatedAt', { unique: false });
+        }
+        if (!db.objectStoreNames.contains(STORES.FONTS)) {
+          const fontStore = db.createObjectStore(STORES.FONTS, { keyPath: 'key' });
+          fontStore.createIndex('updatedAt', 'updatedAt', { unique: false });
+        }
+      };
 
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => {
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => {
+        dbPromise = null;
+        if (req.error && /SecurityError|UnknownError|InvalidStateError/i.test(req.error.name)) {
+          indexedDbBlocked = true;
+        }
+        reject(req.error || new Error('Failed to open BhashaBook_Master_DB'));
+      };
+      req.onblocked = () => {
+        dbPromise = null;
+      };
+    } catch (err) {
       dbPromise = null;
-      reject(req.error || new Error('Failed to open BhashaBook_Master_DB'));
-    };
+      indexedDbBlocked = true;
+      reject(err instanceof Error ? err : new Error('IndexedDB open threw'));
+    }
   });
 
   return dbPromise;
@@ -92,22 +164,37 @@ function runTx<T>(
   return openMasterDb().then(
     (db) =>
       new Promise<T>((resolve, reject) => {
-        const tx = db.transaction(storeName, mode);
-        const store = tx.objectStore(storeName);
-        const req = operation(store);
-        req.onsuccess = () => resolve(req.result);
-        req.onerror = () => reject(req.error);
+        try {
+          const tx = db.transaction(storeName, mode);
+          const store = tx.objectStore(storeName);
+          const req = operation(store);
+          req.onsuccess = () => resolve(req.result);
+          req.onerror = () => reject(req.error);
+        } catch (err) {
+          reject(err);
+        }
       })
   );
 }
 
 export async function getAllBooks(): Promise<BookRecord[]> {
-  const books = await runTx<BookRecord[]>(STORES.BOOKS, 'readonly', (s) => s.getAll());
-  return books.sort((a, b) => b.createdAt - a.createdAt);
+  try {
+    const books = await runTx<BookRecord[]>(STORES.BOOKS, 'readonly', (s) => s.getAll());
+    books.forEach((b) => memBooks.set(b.id, b));
+    return books.sort((a, b) => b.createdAt - a.createdAt);
+  } catch {
+    return Array.from(memBooks.values()).sort((a, b) => b.createdAt - a.createdAt);
+  }
 }
 
 export async function getBookById(id: string): Promise<BookRecord | undefined> {
-  return runTx<BookRecord | undefined>(STORES.BOOKS, 'readonly', (s) => s.get(id));
+  try {
+    const found = await runTx<BookRecord | undefined>(STORES.BOOKS, 'readonly', (s) => s.get(id));
+    if (found) memBooks.set(found.id, found);
+    return found ?? memBooks.get(id);
+  } catch {
+    return memBooks.get(id);
+  }
 }
 
 export async function saveBook(book: BookRecord): Promise<void> {
@@ -115,6 +202,7 @@ export async function saveBook(book: BookRecord): Promise<void> {
     book.rawPdfBlob && book.rawPdfBlob.size < 64
       ? { ...book, rawPdfBlob: undefined }
       : book;
+  memBooks.set(sanitizedBook.id, sanitizedBook);
   try {
     await runTx(STORES.BOOKS, 'readwrite', (s) => s.put(sanitizedBook));
   } catch (err) {
@@ -124,88 +212,156 @@ export async function saveBook(book: BookRecord): Promise<void> {
       (err.name === 'QuotaExceededError' || err.name === 'NS_ERROR_DOM_QUOTA_REACHED')
     ) {
       const compact: BookRecord = { ...sanitizedBook, rawPdfBlob: undefined };
-      await runTx(STORES.BOOKS, 'readwrite', (s) => s.put(compact));
+      try {
+        await runTx(STORES.BOOKS, 'readwrite', (s) => s.put(compact));
+      } catch {
+        // Already preserved in memBooks
+      }
       return;
     }
-    throw err;
+    if (!isIndexedDbUsable() || (err instanceof DOMException && err.name === 'SecurityError')) {
+      return;
+    }
+    // Non-fatal fallback in restricted iframe storage contexts
+    if (indexedDbBlocked) return;
   }
 }
 
 export async function deleteBook(bookId: string): Promise<void> {
-  const db = await openMasterDb();
-  const stores: string[] = [STORES.BOOKS, STORES.PROGRESS, STORES.BOOKMARKS];
-  if (db.objectStoreNames.contains(STORES.TRANSLATIONS)) {
-    stores.push(STORES.TRANSLATIONS);
+  memBooks.delete(bookId);
+  memProgress.delete(bookId);
+  for (const [bmId, bm] of memBookmarks.entries()) {
+    if (bm.bookId === bookId) memBookmarks.delete(bmId);
   }
-  await new Promise<void>((resolve, reject) => {
-    const tx = db.transaction(stores, 'readwrite');
-    tx.objectStore(STORES.BOOKS).delete(bookId);
-    tx.objectStore(STORES.PROGRESS).delete(bookId);
+  for (const [key, entry] of memTranslations.entries()) {
+    if (entry.bookId === bookId) memTranslations.delete(key);
+  }
 
-    const bmStore = tx.objectStore(STORES.BOOKMARKS);
-    const bmReq = bmStore.index('bookId').openCursor(IDBKeyRange.only(bookId));
-    bmReq.onsuccess = () => {
-      const cursor = bmReq.result;
-      if (cursor) {
-        cursor.delete();
-        cursor.continue();
-      }
-    };
+  try {
+    const db = await openMasterDb();
+    const stores: string[] = [STORES.BOOKS, STORES.PROGRESS, STORES.BOOKMARKS];
+    if (db.objectStoreNames.contains(STORES.TRANSLATIONS)) {
+      stores.push(STORES.TRANSLATIONS);
+    }
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(stores, 'readwrite');
+      tx.objectStore(STORES.BOOKS).delete(bookId);
+      tx.objectStore(STORES.PROGRESS).delete(bookId);
 
-    if (stores.includes(STORES.TRANSLATIONS)) {
-      const transStore = tx.objectStore(STORES.TRANSLATIONS);
-      const transReq = transStore.index('bookId').openCursor(IDBKeyRange.only(bookId));
-      transReq.onsuccess = () => {
-        const cursor = transReq.result;
+      const bmStore = tx.objectStore(STORES.BOOKMARKS);
+      const bmReq = bmStore.index('bookId').openCursor(IDBKeyRange.only(bookId));
+      bmReq.onsuccess = () => {
+        const cursor = bmReq.result;
         if (cursor) {
           cursor.delete();
           cursor.continue();
         }
       };
-    }
 
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-  });
+      if (stores.includes(STORES.TRANSLATIONS)) {
+        const transStore = tx.objectStore(STORES.TRANSLATIONS);
+        const transReq = transStore.index('bookId').openCursor(IDBKeyRange.only(bookId));
+        transReq.onsuccess = () => {
+          const cursor = transReq.result;
+          if (cursor) {
+            cursor.delete();
+            cursor.continue();
+          }
+        };
+      }
+
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch {
+    // Fallback memory stores already updated
+  }
 }
 
 export async function getAllProgress(): Promise<Record<string, ReadingProgress>> {
-  const list = await runTx<ReadingProgress[]>(STORES.PROGRESS, 'readonly', (s) => s.getAll());
-  const map: Record<string, ReadingProgress> = {};
-  for (const item of list) {
-    map[item.bookId] = item;
+  try {
+    const list = await runTx<ReadingProgress[]>(STORES.PROGRESS, 'readonly', (s) => s.getAll());
+    const map: Record<string, ReadingProgress> = {};
+    for (const item of list) {
+      map[item.bookId] = item;
+      memProgress.set(item.bookId, item);
+    }
+    return map;
+  } catch {
+    const map: Record<string, ReadingProgress> = {};
+    for (const [k, v] of memProgress.entries()) {
+      map[k] = v;
+    }
+    return map;
   }
-  return map;
 }
 
 export async function saveProgress(progress: ReadingProgress): Promise<void> {
-  await runTx(STORES.PROGRESS, 'readwrite', (s) => s.put(progress));
+  memProgress.set(progress.bookId, progress);
+  try {
+    await runTx(STORES.PROGRESS, 'readwrite', (s) => s.put(progress));
+  } catch {
+    // Fallback already stored in memProgress
+  }
 }
 
 export async function getAllBookmarks(): Promise<BookmarkRecord[]> {
-  const list = await runTx<BookmarkRecord[]>(STORES.BOOKMARKS, 'readonly', (s) => s.getAll());
-  return list.sort((a, b) => b.createdAt - a.createdAt);
+  try {
+    const list = await runTx<BookmarkRecord[]>(STORES.BOOKMARKS, 'readonly', (s) => s.getAll());
+    list.forEach((b) => memBookmarks.set(b.id, b));
+    return list.sort((a, b) => b.createdAt - a.createdAt);
+  } catch {
+    return Array.from(memBookmarks.values()).sort((a, b) => b.createdAt - a.createdAt);
+  }
 }
 
 export async function saveBookmark(bookmark: BookmarkRecord): Promise<void> {
-  await runTx(STORES.BOOKMARKS, 'readwrite', (s) => s.put(bookmark));
+  memBookmarks.set(bookmark.id, bookmark);
+  try {
+    await runTx(STORES.BOOKMARKS, 'readwrite', (s) => s.put(bookmark));
+  } catch {
+    // Fallback already stored in memBookmarks
+  }
 }
 
 export async function deleteBookmark(id: string): Promise<void> {
-  await runTx(STORES.BOOKMARKS, 'readwrite', (s) => s.delete(id));
+  memBookmarks.delete(id);
+  try {
+    await runTx(STORES.BOOKMARKS, 'readwrite', (s) => s.delete(id));
+  } catch {
+    // Fallback already updated
+  }
 }
 
 export async function getAllVocabulary(): Promise<VocabularyRecord[]> {
-  const list = await runTx<VocabularyRecord[]>(STORES.VOCABULARY, 'readonly', (s) => s.getAll());
-  return list.sort((a, b) => b.createdAt - a.createdAt);
+  try {
+    const list = await runTx<VocabularyRecord[]>(STORES.VOCABULARY, 'readonly', (s) => s.getAll());
+    list.forEach((v) => memVocab.set(v.id, v));
+    return list.sort((a, b) => b.createdAt - a.createdAt);
+  } catch {
+    return Array.from(memVocab.values()).sort((a, b) => b.createdAt - a.createdAt);
+  }
 }
 
 export async function saveVocabulary(item: VocabularyRecord): Promise<void> {
-  await runTx(STORES.VOCABULARY, 'readwrite', (s) => s.put(item));
+  memVocab.set(item.id, item);
+  try {
+    await runTx(STORES.VOCABULARY, 'readwrite', (s) => s.put(item));
+  } catch {
+    // Fallback already stored in memVocab
+  }
 }
 
 export async function toggleVocabularyMastered(id: string): Promise<VocabularyRecord | undefined> {
-  const existing = await runTx<VocabularyRecord | undefined>(STORES.VOCABULARY, 'readonly', (s) => s.get(id));
+  let existing: VocabularyRecord | undefined;
+  try {
+    existing = await runTx<VocabularyRecord | undefined>(STORES.VOCABULARY, 'readonly', (s) =>
+      s.get(id)
+    );
+  } catch {
+    existing = memVocab.get(id);
+  }
+  if (!existing) existing = memVocab.get(id);
   if (!existing) return undefined;
   const updated: VocabularyRecord = { ...existing, mastered: !existing.mastered };
   await saveVocabulary(updated);
@@ -213,7 +369,12 @@ export async function toggleVocabularyMastered(id: string): Promise<VocabularyRe
 }
 
 export async function deleteVocabulary(id: string): Promise<void> {
-  await runTx(STORES.VOCABULARY, 'readwrite', (s) => s.delete(id));
+  memVocab.delete(id);
+  try {
+    await runTx(STORES.VOCABULARY, 'readwrite', (s) => s.delete(id));
+  } catch {
+    // Fallback already updated
+  }
 }
 
 export async function getAllTranslatedCache(): Promise<Record<string, string[]>> {
@@ -227,11 +388,16 @@ export async function getAllTranslatedCache(): Promise<Record<string, string[]>>
     for (const item of list) {
       if (item && typeof item.key === 'string' && Array.isArray(item.paragraphs)) {
         map[item.key] = item.paragraphs;
+        memTranslations.set(item.key, item);
       }
     }
     return map;
   } catch {
-    return {};
+    const map: Record<string, string[]> = {};
+    for (const [k, item] of memTranslations.entries()) {
+      map[k] = item.paragraphs;
+    }
+    return map;
   }
 }
 
@@ -241,17 +407,17 @@ export async function saveTranslatedCacheEntry(
   paragraphs: string[]
 ): Promise<void> {
   if (!key || !Array.isArray(paragraphs) || paragraphs.length === 0) return;
+  const entry: PersistedTranslationEntry = {
+    key,
+    bookId,
+    paragraphs,
+    updatedAt: Date.now(),
+  };
+  memTranslations.set(key, entry);
   try {
     const db = await openMasterDb();
     if (!db.objectStoreNames.contains(STORES.TRANSLATIONS)) return;
-    await runTx(STORES.TRANSLATIONS, 'readwrite', (s) =>
-      s.put({
-        key,
-        bookId,
-        paragraphs,
-        updatedAt: Date.now(),
-      } satisfies PersistedTranslationEntry)
-    );
+    await runTx(STORES.TRANSLATIONS, 'readwrite', (s) => s.put(entry));
   } catch {
     // Non-fatal quota or transient IndexedDB write failure
   }
@@ -261,13 +427,23 @@ export async function saveTranslatedCacheBatch(
   entries: Array<{ key: string; bookId: string; paragraphs: string[] }>
 ): Promise<void> {
   if (!entries || entries.length === 0) return;
+  const now = Date.now();
+  for (const entry of entries) {
+    if (entry.key && Array.isArray(entry.paragraphs) && entry.paragraphs.length > 0) {
+      memTranslations.set(entry.key, {
+        key: entry.key,
+        bookId: entry.bookId,
+        paragraphs: entry.paragraphs,
+        updatedAt: now,
+      });
+    }
+  }
   try {
     const db = await openMasterDb();
     if (!db.objectStoreNames.contains(STORES.TRANSLATIONS)) return;
     await new Promise<void>((resolve) => {
       const tx = db.transaction(STORES.TRANSLATIONS, 'readwrite');
       const store = tx.objectStore(STORES.TRANSLATIONS);
-      const now = Date.now();
       for (const entry of entries) {
         if (!entry.key || !Array.isArray(entry.paragraphs) || entry.paragraphs.length === 0) {
           continue;
@@ -292,7 +468,17 @@ const MAX_INDEXEDDB_AUDIO_ENTRIES = 450;
 export async function getCachedNeuralAudioEntry(
   key: string
 ): Promise<{ bytes: ArrayBuffer; contentType: string; engine: 'gemini' | 'fallback' } | null> {
-  if (!key || typeof indexedDB === 'undefined') return null;
+  if (!key) return null;
+  const memHit = memAudioCache.get(key);
+  if (!isIndexedDbUsable()) {
+    return memHit
+      ? {
+          bytes: memHit.bytes,
+          contentType: memHit.contentType,
+          engine: memHit.engine,
+        }
+      : null;
+  }
   try {
     const db = await openMasterDb();
     if (!db.objectStoreNames.contains(STORES.AUDIO_CACHE)) return null;
@@ -302,7 +488,13 @@ export async function getCachedNeuralAudioEntry(
       (s) => s.get(key)
     );
     if (!entry || !(entry.bytes instanceof ArrayBuffer) || entry.bytes.byteLength < 64) {
-      return null;
+      return memHit
+        ? {
+            bytes: memHit.bytes,
+            contentType: memHit.contentType,
+            engine: memHit.engine,
+          }
+        : null;
     }
     return {
       bytes: entry.bytes,
@@ -310,7 +502,13 @@ export async function getCachedNeuralAudioEntry(
       engine: entry.engine === 'gemini' ? 'gemini' : 'fallback',
     };
   } catch {
-    return null;
+    return memHit
+      ? {
+          bytes: memHit.bytes,
+          contentType: memHit.contentType,
+          engine: memHit.engine,
+        }
+      : null;
   }
 }
 
@@ -320,16 +518,26 @@ export async function saveCachedNeuralAudioEntry(
   contentType: string,
   engine: 'gemini' | 'fallback'
 ): Promise<void> {
-  if (!key || !(bytes instanceof ArrayBuffer) || bytes.byteLength < 64 || typeof indexedDB === 'undefined') {
+  if (!key || !(bytes instanceof ArrayBuffer) || bytes.byteLength < 64) {
     return;
   }
+  const cloned = bytes.slice(0);
+  memAudioCache.set(key, {
+    key,
+    bytes: cloned,
+    contentType: contentType || 'audio/mpeg',
+    engine,
+    updatedAt: Date.now(),
+  });
+  if (!isIndexedDbUsable()) return;
+
   try {
     const db = await openMasterDb();
     if (!db.objectStoreNames.contains(STORES.AUDIO_CACHE)) return;
     await runTx(STORES.AUDIO_CACHE, 'readwrite', (s) =>
       s.put({
         key,
-        bytes: bytes.slice(0),
+        bytes: cloned,
         contentType: contentType || 'audio/mpeg',
         engine,
         updatedAt: Date.now(),
@@ -362,13 +570,65 @@ export async function saveCachedNeuralAudioEntry(
 }
 
 export async function getOfflineAudioCacheCount(): Promise<number> {
-  if (typeof indexedDB === 'undefined') return 0;
+  if (!isIndexedDbUsable()) return memAudioCache.size;
   try {
     const db = await openMasterDb();
-    if (!db.objectStoreNames.contains(STORES.AUDIO_CACHE)) return 0;
+    if (!db.objectStoreNames.contains(STORES.AUDIO_CACHE)) return memAudioCache.size;
     return await runTx<number>(STORES.AUDIO_CACHE, 'readonly', (s) => s.count());
   } catch {
-    return 0;
+    return memAudioCache.size;
+  }
+}
+
+export async function getCachedFontTtf(key: string): Promise<ArrayBuffer | null> {
+  if (!key) return null;
+  const memHit = memFonts.get(key);
+  if (!isIndexedDbUsable()) {
+    return memHit ? memHit.bytes.slice(0) : null;
+  }
+  try {
+    const db = await openMasterDb();
+    if (!db.objectStoreNames.contains(STORES.FONTS)) {
+      return memHit ? memHit.bytes.slice(0) : null;
+    }
+    const entry = await runTx<PersistedFontCacheEntry | undefined>(
+      STORES.FONTS,
+      'readonly',
+      (s) => s.get(key)
+    );
+    if (!entry || !(entry.bytes instanceof ArrayBuffer) || entry.bytes.byteLength < 1024) {
+      return memHit ? memHit.bytes.slice(0) : null;
+    }
+    memFonts.set(key, entry);
+    return entry.bytes.slice(0);
+  } catch {
+    return memHit ? memHit.bytes.slice(0) : null;
+  }
+}
+
+export async function saveCachedFontTtf(
+  key: string,
+  bytes: ArrayBuffer,
+  family: string,
+  weight: number
+): Promise<void> {
+  if (!key || !(bytes instanceof ArrayBuffer) || bytes.byteLength < 1024) return;
+  const cloned = bytes.slice(0);
+  const entry: PersistedFontCacheEntry = {
+    key,
+    family,
+    weight,
+    bytes: cloned,
+    updatedAt: Date.now(),
+  };
+  memFonts.set(key, entry);
+  if (!isIndexedDbUsable()) return;
+  try {
+    const db = await openMasterDb();
+    if (!db.objectStoreNames.contains(STORES.FONTS)) return;
+    await runTx(STORES.FONTS, 'readwrite', (s) => s.put(entry));
+  } catch {
+    // Non-fatal IndexedDB quota or transient error; kept in memFonts
   }
 }
 
@@ -414,26 +674,40 @@ export async function importBackupJson(jsonText: string): Promise<{
   const bookmarks = Array.isArray(parsed.bookmarks) ? parsed.bookmarks : [];
   const vocabulary = Array.isArray(parsed.vocabulary) ? parsed.vocabulary : [];
 
-  const db = await openMasterDb();
-  await new Promise<void>((resolve, reject) => {
-    const tx = db.transaction([STORES.PROGRESS, STORES.BOOKMARKS, STORES.VOCABULARY], 'readwrite');
-    const progStore = tx.objectStore(STORES.PROGRESS);
-    const bmStore = tx.objectStore(STORES.BOOKMARKS);
-    const vocabStore = tx.objectStore(STORES.VOCABULARY);
+  for (const p of progress) {
+    if (p && typeof p.bookId === 'string') memProgress.set(p.bookId, p);
+  }
+  for (const b of bookmarks) {
+    if (b && typeof b.id === 'string') memBookmarks.set(b.id, b);
+  }
+  for (const v of vocabulary) {
+    if (v && typeof v.id === 'string') memVocab.set(v.id, v);
+  }
 
-    for (const p of progress) {
-      if (p && typeof p.bookId === 'string') progStore.put(p);
-    }
-    for (const b of bookmarks) {
-      if (b && typeof b.id === 'string') bmStore.put(b);
-    }
-    for (const v of vocabulary) {
-      if (v && typeof v.id === 'string') vocabStore.put(v);
-    }
+  try {
+    const db = await openMasterDb();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction([STORES.PROGRESS, STORES.BOOKMARKS, STORES.VOCABULARY], 'readwrite');
+      const progStore = tx.objectStore(STORES.PROGRESS);
+      const bmStore = tx.objectStore(STORES.BOOKMARKS);
+      const vocabStore = tx.objectStore(STORES.VOCABULARY);
 
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-  });
+      for (const p of progress) {
+        if (p && typeof p.bookId === 'string') progStore.put(p);
+      }
+      for (const b of bookmarks) {
+        if (b && typeof b.id === 'string') bmStore.put(b);
+      }
+      for (const v of vocabulary) {
+        if (v && typeof v.id === 'string') vocabStore.put(v);
+      }
+
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch {
+    // Memory backup still succeeded
+  }
 
   return {
     progressCount: progress.length,
@@ -477,7 +751,7 @@ export async function seedInitialBooksIfEmpty(): Promise<void> {
     }
   }
 
-  if (existing.length > 0 || localStorage.getItem(SEED_FLAG_KEY) === '1') {
+  if (existing.length > 0 || safeStorageGet(SEED_FLAG_KEY) === '1') {
     return;
   }
 
@@ -580,5 +854,5 @@ export async function seedInitialBooksIfEmpty(): Promise<void> {
 
   await saveBook(gitanjali);
   await saveBook(meditations);
-  localStorage.setItem(SEED_FLAG_KEY, '1');
+  safeStorageSet(SEED_FLAG_KEY, '1');
 }

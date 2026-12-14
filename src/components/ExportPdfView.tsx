@@ -173,14 +173,16 @@ export const ExportPdfView: React.FC<ExportPdfViewProps> = ({
               transParas && transParas.some(Boolean)
                 ? transParas.map((p, idx) => p || ch.paragraphs[idx])
                 : ch.paragraphs,
-            rtl: targetMeta.rtl,
+            rtl: targetMeta.rtl || isRtlLanguageOrText(targetLang, transParas?.[0]),
           });
         } else {
           const interleaved: string[] = [];
           ch.paragraphs.forEach((orig, idx) => {
             interleaved.push(orig);
-            if (transParas?.[idx]) {
-              interleaved.push(`→ ${transParas[idx]}`);
+            const tr = transParas?.[idx];
+            if (tr) {
+              const trRtl = targetMeta.rtl || isRtlLanguageOrText(targetLang, tr);
+              interleaved.push(trRtl ? tr : `→ ${tr}`);
             }
           });
           sections.push({
@@ -196,9 +198,9 @@ export const ExportPdfView: React.FC<ExportPdfViewProps> = ({
         .slice(0, 2)
         .map((s) => `${s.heading} ${s.paragraphs.slice(0, 3).join(' ')}`)
         .join(' ');
-      await ensureUnicodePdfFontsReady(fontSample);
+      await ensureUnicodePdfFontsReady(fontSample, targetLang);
 
-      const blob = exportSectionsToPdfBlob(
+      const blob = await exportSectionsToPdfBlob(
         book.title,
         `${book.author} · ${contentMode.toUpperCase()} (${targetMeta.label})`,
         sections,

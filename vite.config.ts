@@ -47,8 +47,23 @@ export default defineConfig(() => {
         workbox: {
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
           maximumFileSizeToCacheInBytes: 12 * 1024 * 1024,
+          navigateFallback: null,
+          skipWaiting: true,
+          clientsClaim: true,
+          cleanupOutdatedCaches: true,
           navigateFallbackDenylist: [/^\/api\//, /^\/pdfjs\//],
           runtimeCaching: [
+            {
+              urlPattern: ({request}) => request.mode === 'navigate',
+              handler: 'NetworkFirst',
+              options: {
+                cacheName: 'bhashabook-pages-v1',
+                networkTimeoutSeconds: 3,
+                cacheableResponse: {
+                  statuses: [0, 200],
+                },
+              },
+            },
             {
               urlPattern: /^\/pdfjs\/.*/i,
               handler: 'CacheFirst',
@@ -108,8 +123,7 @@ export default defineConfig(() => {
           ],
         },
         devOptions: {
-          enabled: true,
-          type: 'module',
+          enabled: false,
         },
       }),
       // Copies src/assets into dist/ so root-relative URLs like
@@ -133,7 +147,9 @@ export default defineConfig(() => {
           const distPdfjsDir = path.resolve(distDir, 'pdfjs');
           if (fs.existsSync(distDir) && fs.existsSync(pdfjsDistRoot)) {
             fs.mkdirSync(distPdfjsDir, {recursive: true});
-            const workerSrc = path.join(pdfjsDistRoot, 'build/pdf.worker.min.mjs');
+            const legacyWorkerSrc = path.join(pdfjsDistRoot, 'legacy/build/pdf.worker.min.mjs');
+            const modernWorkerSrc = path.join(pdfjsDistRoot, 'build/pdf.worker.min.mjs');
+            const workerSrc = fs.existsSync(legacyWorkerSrc) ? legacyWorkerSrc : modernWorkerSrc;
             if (fs.existsSync(workerSrc)) {
               fs.copyFileSync(workerSrc, path.join(distPdfjsDir, 'pdf.worker.min.mjs'));
             }
@@ -148,9 +164,13 @@ export default defineConfig(() => {
       },
     ],
     resolve: {
-      alias: {
-        '@': path.resolve(__dirname, '.'),
-      },
+      alias: [
+        {find: '@', replacement: path.resolve(__dirname, '.')},
+        {
+          find: /^pdfjs-dist$/,
+          replacement: path.resolve(__dirname, 'node_modules/pdfjs-dist/legacy/build/pdf.mjs'),
+        },
+      ],
     },
     server: {
       // HMR is disabled in AI Studio via DISABLE_HMR env var.

@@ -1,3 +1,4 @@
+import '../polyfills';
 import * as pdfjsLib from 'pdfjs-dist';
 
 export function resolvePdfJsAssetUrl(assetPath: string): string {

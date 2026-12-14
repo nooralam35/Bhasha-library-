@@ -32,8 +32,8 @@ test('buildUnicodeCanvasFont covers all Indic, Arabic/Urdu RTL, and Latin font s
   assert.ok(buildUnicodeCanvasFont(400, 18, 'ಕನ್ನಡ ಸಾಹಿತ್ಯ').includes('"Noto Sans Kannada"'));
   assert.ok(buildUnicodeCanvasFont(400, 18, 'മലയാളം സാഹിത്യം').includes('"Noto Sans Malayalam"'));
   assert.ok(buildUnicodeCanvasFont(400, 18, 'ଓଡ଼ିଆ ସାହିତ୍ୟ').includes('"Noto Sans Oriya"'));
-  assert.ok(buildUnicodeCanvasFont(400, 18, 'اردو کتاب').includes('"Noto Naskh Arabic"'));
-  assert.ok(buildUnicodeCanvasFont(600, 20, 'Archival History', true).startsWith('italic 600 20px "Source Serif 4"'));
+  assert.ok(buildUnicodeCanvasFont(400, 18, 'اردو کتاب').includes('"Noto Nastaliq Urdu"') && buildUnicodeCanvasFont(400, 18, 'اردو کتاب').includes('"Noto Naskh Arabic"'));
+  assert.ok(buildUnicodeCanvasFont(600, 20, 'Archival History', true).startsWith('italic 600 20px "Noto Sans"'));
 });
 
 test('triggerBlobDownload initiates anchor download and defers URL revocation for 60s', () => {

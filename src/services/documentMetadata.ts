@@ -356,3 +356,85 @@ export async function extractWorldResultMetadata(
   worldMetadataInFlight.set(cacheKey, promise);
   return promise;
 }
+
+const DIGIT_BLOCK_BASES: Array<[number, number]> = [
+  [0x0966, 0x096f], // Devanagari (०-९)
+  [0x0660, 0x0669], // Arabic-Indic (٠-٩)
+  [0x06f0, 0x06f9], // Extended Arabic-Urdu (۰-۹)
+  [0x09e6, 0x09ef], // Bengali
+  [0x0a66, 0x0a6f], // Gurmukhi
+  [0x0ae6, 0x0aef], // Gujarati
+  [0x0be6, 0x0bef], // Tamil
+  [0x0c66, 0x0c6f], // Telugu
+  [0x0ce6, 0x0cef], // Kannada
+  [0x0d66, 0x0d6f], // Malayalam
+  [0xff10, 0xff19], // Fullwidth (０-９)
+];
+
+/**
+ * Convert localized numeric numerals (Devanagari, Urdu/Arabic, Indic scripts, Fullwidth)
+ * into ASCII 0-9 digits so page-number parsing works across all keyboard layouts.
+ */
+export function normalizeLocalizedDigits(raw: string): string {
+  if (!raw) return '';
+  let out = '';
+  for (let i = 0; i < raw.length; i++) {
+    const code = raw.charCodeAt(i);
+    let mapped = raw[i];
+    for (let b = 0; b < DIGIT_BLOCK_BASES.length; b++) {
+      const [start, end] = DIGIT_BLOCK_BASES[b];
+      if (code >= start && code <= end) {
+        mapped = String.fromCharCode(48 + (code - start));
+        break;
+      }
+    }
+    out += mapped;
+  }
+  return out;
+}
+
+export interface PageJumpResolution {
+  targetPage: number;
+  chapterIndex: number;
+}
+
+/**
+ * Resolve user page-number input into a valid clamped page and matching chapter index.
+ */
+export function resolvePageJumpTarget(
+  rawInput: string,
+  totalPages: number,
+  chapters?: Array<Pick<BookChapter, 'index' | 'startPage' | 'endPage'>>,
+  options: { allowZeroClamp?: boolean } = {}
+): PageJumpResolution | null {
+  const normalized = normalizeLocalizedDigits(rawInput || '').trim();
+  if (!normalized) return null;
+
+  const match = normalized.match(/^[#\s\-.,]*(\d+)[\s\-.,/]*$/);
+  if (!match) return null;
+
+  const parsed = Number.parseInt(match[1], 10);
+  if (!Number.isFinite(parsed)) return null;
+  if (parsed < 1 && options.allowZeroClamp === false) return null;
+
+  const safeTotal = Math.max(1, Math.round(totalPages || 1));
+  const targetPage = Math.max(1, Math.min(safeTotal, parsed));
+
+  let chapterIndex = Math.max(0, targetPage - 1);
+  if (chapters && chapters.length > 0) {
+    const matchedChapter = chapters.find(
+      (c) =>
+        typeof c.startPage === 'number' &&
+        targetPage >= c.startPage &&
+        (typeof c.endPage !== 'number' || targetPage <= c.endPage)
+    );
+    if (matchedChapter) {
+      chapterIndex = Math.max(0, Math.min(chapters.length - 1, matchedChapter.index));
+    } else {
+      chapterIndex = Math.max(0, Math.min(chapters.length - 1, targetPage - 1));
+    }
+  }
+
+  return { targetPage, chapterIndex };
+}
+

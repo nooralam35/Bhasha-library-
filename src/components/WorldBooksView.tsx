@@ -24,8 +24,10 @@ import { extractWorldResultMetadata } from '../services/documentMetadata';
 import {
   classifyTitleMatch,
   computeCategoryScore,
+  matchesBookFilterQuery,
   normalizeSearchText,
   scoreWorldBookRelevance,
+  type BookSearchScope,
 } from '../services/searchRelevance';
 import {
   fetchBookTitleSuggestions,
@@ -162,6 +164,8 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
   const [formatFilter, setFormatFilter] = useState<FormatFilter>('all');
   const [downloadableOnly, setDownloadableOnly] = useState(false);
   const [sortBy, setSortBy] = useState<SortOption>('relevance');
+  const [instantFilterQuery, setInstantFilterQuery] = useState('');
+  const [instantFilterScope, setInstantFilterScope] = useState<BookSearchScope>('all');
 
   const [directUrl, setDirectUrl] = useState('');
 
@@ -454,6 +458,20 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
       } else if (formatFilter === 'epub_txt') {
         if (!book.formats.epub && !book.formats.txt) return false;
       }
+      if (
+        !matchesBookFilterQuery(
+          {
+            title: book.title,
+            author: book.author,
+            language: book.language,
+            subjects: book.subjects,
+          },
+          instantFilterQuery,
+          instantFilterScope
+        )
+      ) {
+        return false;
+      }
       return true;
     });
 
@@ -463,11 +481,12 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
         ? baseFiltered.filter((book) => computeCategoryScore(book, activeCategory).matches)
         : baseFiltered;
 
+    const effectiveRelevanceQuery = instantFilterQuery.trim() || query;
     return [...filtered].sort((a, b) => {
       if (sortBy === 'relevance') {
         const relDiff =
-          scoreWorldBookRelevance(b, query, activeCategory) -
-          scoreWorldBookRelevance(a, query, activeCategory);
+          scoreWorldBookRelevance(b, effectiveRelevanceQuery, activeCategory) -
+          scoreWorldBookRelevance(a, effectiveRelevanceQuery, activeCategory);
         if (relDiff !== 0) return relDiff;
         return b.downloadCount - a.downloadCount;
       }
@@ -477,11 +496,30 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
       if (sortBy === 'title') return a.title.localeCompare(b.title);
       return b.downloadCount - a.downloadCount;
     });
-  }, [results, downloadableOnly, languageFilter, formatFilter, sortBy, query, activeCategory]);
+  }, [
+    results,
+    downloadableOnly,
+    languageFilter,
+    formatFilter,
+    sortBy,
+    query,
+    activeCategory,
+    instantFilterQuery,
+    instantFilterScope,
+  ]);
 
   useEffect(() => {
     setCurrentPage(1);
-  }, [query, activeCategory, languageFilter, formatFilter, downloadableOnly, sortBy]);
+  }, [
+    query,
+    activeCategory,
+    languageFilter,
+    formatFilter,
+    downloadableOnly,
+    sortBy,
+    instantFilterQuery,
+    instantFilterScope,
+  ]);
 
   const totalPages = Math.max(1, Math.ceil(displayedResults.length / Math.max(1, pageSize)));
   const safePage = Math.max(1, Math.min(currentPage, totalPages));
@@ -966,8 +1004,68 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
         </div>
       </div>
 
-      {/* Language, Format, Sort Controls + Telemetry Row matching screenshot */}
+      {/* Instant Real-Time Filter Bar + Language, Format, Sort Controls */}
       <div className="space-y-2.5">
+        <div className="p-2.5 rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6]/60 dark:bg-[#201D1A] flex flex-col lg:flex-row gap-2">
+          <div className="relative flex-1 min-w-0">
+            <Search className="w-4 h-4 text-[#78716C] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="search"
+              value={instantFilterQuery}
+              onChange={(e) => setInstantFilterQuery(e.target.value)}
+              placeholder={
+                instantFilterScope === 'title'
+                  ? 'Instant filter visible books by title...'
+                  : instantFilterScope === 'author'
+                  ? 'Instant filter visible books by author...'
+                  : instantFilterScope === 'language'
+                  ? 'Instant filter visible books by language (e.g. Hindi, Urdu, French)...'
+                  : 'Instant filter results by title, author, or language...'
+              }
+              aria-label="Instant filter world books by title, author, or language"
+              className="w-full h-[38px] pl-9 pr-8 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] text-xs sm:text-sm text-[#1C1917] dark:text-[#F5F2EB] placeholder:text-[#78716C] focus:outline-none focus:ring-2 focus:ring-[#B45309]/30"
+            />
+            {instantFilterQuery && (
+              <button
+                type="button"
+                aria-label="Clear instant book filter"
+                onClick={() => setInstantFilterQuery('')}
+                className="w-6 h-6 rounded hover:bg-[#EBE6DF] dark:hover:bg-[#2A2622] flex items-center justify-center text-[#78716C] absolute right-2 top-1/2 -translate-y-1/2 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+
+          <div
+            role="group"
+            aria-label="Instant filter field"
+            className="inline-flex items-center rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] overflow-hidden shrink-0 self-start lg:self-auto"
+          >
+            {(
+              [
+                { id: 'all', label: 'All' },
+                { id: 'title', label: 'Title' },
+                { id: 'author', label: 'Author' },
+                { id: 'language', label: 'Language' },
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => setInstantFilterScope(opt.id)}
+                className={`h-[36px] px-2.5 text-xs font-medium whitespace-nowrap cursor-pointer transition-colors ${
+                  instantFilterScope === opt.id
+                    ? 'bg-[#B45309] text-[#FBF9F5]'
+                    : 'text-[#57534E] dark:text-[#B8B0A4] hover:text-[#1C1917] dark:hover:text-[#F5F2EB]'
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
         <div className="flex flex-wrap items-center gap-2.5">
           <select
             aria-label="Filter by book language"
@@ -1042,21 +1140,44 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
 
         <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#78716C] dark:text-[#A8A095] font-mono tabular-nums">
           <p>
-            {displayedResults.length} results · Archive {sourceCounts.archive} · Open Library{' '}
-            {sourceCounts.openLibrary} · Gutenberg {sourceCounts.gutenberg} · OAPEN{' '}
-            {sourceCounts.oapen} · arXiv {sourceCounts.arxiv} · Standard Ebooks{' '}
-            {sourceCounts.standardEbooks} · Google Books {sourceCounts.googleBooks} · Wikisource{' '}
-            {sourceCounts.wikisource}
+            {instantFilterQuery.trim() && results.length > 0
+              ? `${displayedResults.length} of ${results.length} filtered results`
+              : `${displayedResults.length} results`}{' '}
+            · Archive {sourceCounts.archive} · Open Library {sourceCounts.openLibrary} · Gutenberg{' '}
+            {sourceCounts.gutenberg} · OAPEN {sourceCounts.oapen} · arXiv {sourceCounts.arxiv} ·
+            Standard Ebooks {sourceCounts.standardEbooks} · Google Books{' '}
+            {sourceCounts.googleBooks} · Wikisource {sourceCounts.wikisource}
           </p>
-          {activeCategory !== 'All Books' && (
-            <button
-              type="button"
-              onClick={() => setActiveCategory('All Books')}
-              className="font-sans text-xs font-medium text-[#9A3412] dark:text-[#FDBA74] hover:underline cursor-pointer shrink-0"
-            >
-              Category: {activeCategory} ×
-            </button>
-          )}
+          <div className="flex items-center gap-3 shrink-0 font-sans">
+            {(instantFilterQuery ||
+              instantFilterScope !== 'all' ||
+              languageFilter !== 'all' ||
+              formatFilter !== 'all' ||
+              downloadableOnly) && (
+              <button
+                type="button"
+                onClick={() => {
+                  setInstantFilterQuery('');
+                  setInstantFilterScope('all');
+                  setLanguageFilter('all');
+                  setFormatFilter('all');
+                  setDownloadableOnly(false);
+                }}
+                className="text-xs font-medium text-[#9A3412] dark:text-[#FDBA74] hover:underline cursor-pointer"
+              >
+                Reset instant filters
+              </button>
+            )}
+            {activeCategory !== 'All Books' && (
+              <button
+                type="button"
+                onClick={() => setActiveCategory('All Books')}
+                className="text-xs font-medium text-[#9A3412] dark:text-[#FDBA74] hover:underline cursor-pointer shrink-0"
+              >
+                Category: {activeCategory} ×
+              </button>
+            )}
+          </div>
         </div>
       </div>
 
@@ -1143,6 +1264,25 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
             Switch language/format/category filter back to All, try another search keyword, or paste a book URL above.
           </p>
           <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+            {(instantFilterQuery ||
+              instantFilterScope !== 'all' ||
+              languageFilter !== 'all' ||
+              formatFilter !== 'all' ||
+              downloadableOnly) && (
+              <button
+                type="button"
+                onClick={() => {
+                  setInstantFilterQuery('');
+                  setInstantFilterScope('all');
+                  setLanguageFilter('all');
+                  setFormatFilter('all');
+                  setDownloadableOnly(false);
+                }}
+                className="h-[34px] px-3.5 rounded-md bg-[#1C1917] dark:bg-[#F5F2EB] text-[#FBF9F5] dark:text-[#161412] text-xs font-medium cursor-pointer transition-colors"
+              >
+                Clear Instant Filters
+              </button>
+            )}
             {activeCategory !== 'All Books' && (
               <button
                 type="button"
@@ -1247,17 +1387,28 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
                       </div>
 
                       <h2 className="font-serif text-[15px] font-bold text-[#1C1917] dark:text-[#F5F2EB] leading-snug line-clamp-2 mt-0.5">
-                        {book.title}
+                        {instantFilterScope === 'all' || instantFilterScope === 'title'
+                          ? renderHighlightedMatch(book.title, instantFilterQuery || query)
+                          : book.title}
                       </h2>
 
                       <p className="text-xs text-[#57534E] dark:text-[#B8B0A4] truncate mt-0.5">
-                        {book.author}
+                        {instantFilterScope === 'all' || instantFilterScope === 'author'
+                          ? renderHighlightedMatch(book.author, instantFilterQuery || query)
+                          : book.author}
                       </p>
                     </div>
 
                     {/* Metadata Line: Language · Pages · Year · DL · Star Rating */}
                     <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] text-[#57534E] dark:text-[#B8B0A4] tabular-nums pt-2">
-                      <span>{resolveLanguageDisplay(book.language)}</span>
+                      <span>
+                        {instantFilterScope === 'all' || instantFilterScope === 'language'
+                          ? renderHighlightedMatch(
+                              resolveLanguageDisplay(book.language),
+                              instantFilterQuery
+                            )
+                          : resolveLanguageDisplay(book.language)}
+                      </span>
                       {(enrichedPageCounts[book.id] ?? book.pageCount) ? (
                         <>
                           <span aria-hidden="true">·</span>

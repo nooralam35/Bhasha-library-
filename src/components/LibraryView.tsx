@@ -2,9 +2,36 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { BookOpen, Columns2, Download, Headphones, Search, Trash2, Upload, X } from 'lucide-react';
 import { findWorldLanguage, normalizeWorldLanguageCode, WORLD_LANGUAGES } from '../data/languages';
 import { generateTypographicCoverSvg } from '../services/coverCropper';
-import { normalizeSearchText } from '../services/searchRelevance';
+import { matchesBookFilterQuery, type BookSearchScope } from '../services/searchRelevance';
 import type { BookRecord, ReaderSubTab, ReadingProgress } from '../types';
 import { CatalogPagination } from './CatalogPagination';
+
+function renderMatchedText(text: string, query: string): React.ReactNode {
+  const cleanQ = query.trim();
+  if (!cleanQ) return text;
+  const escapedWords = cleanQ
+    .split(/\s+/)
+    .map((w) => w.trim())
+    .filter((w) => w.length >= 2)
+    .sort((a, b) => b.length - a.length)
+    .map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  if (escapedWords.length === 0) return text;
+
+  const regex = new RegExp(`(${escapedWords.join('|')})`, 'igu');
+  const parts = text.split(regex);
+  return parts.map((part, idx) =>
+    idx % 2 === 1 ? (
+      <mark
+        key={idx}
+        className="bg-[#FEF3C7] dark:bg-[#9A3412]/40 text-[#1C1917] dark:text-[#F5F2EB] rounded-[2px] px-0.5 font-semibold"
+      >
+        {part}
+      </mark>
+    ) : (
+      <React.Fragment key={idx}>{part}</React.Fragment>
+    )
+  );
+}
 
 interface LibraryViewProps {
   books: BookRecord[];
@@ -82,13 +109,12 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   const libraryTopRef = useRef<HTMLDivElement>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
+  const [searchScope, setSearchScope] = useState<BookSearchScope>('all');
   const [langFilter, setLangFilter] = useState('all');
   const [currentPage, setCurrentPage] = useState(1);
   const [pageSize, setPageSize] = useState(10);
 
   const filteredBooks = useMemo(() => {
-    const nq = normalizeSearchText(searchQuery);
-    const qTokens = nq ? nq.split(/\s+/).filter(Boolean) : [];
     const normLangFilter =
       langFilter !== 'all' ? normalizeWorldLanguageCode(langFilter) : 'all';
 
@@ -98,23 +124,26 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
         const matchesChinese = normLangFilter.startsWith('zh') && bLang.startsWith('zh');
         if (bLang !== normLangFilter && !matchesChinese) return false;
       }
-      if (qTokens.length === 0) return true;
-      const haystack = normalizeSearchText(
-        `${book.title} ${book.author} ${book.category} ${book.chapters
-          .slice(0, 12)
-          .map((c) => c.title)
-          .join(' ')}`
+      return matchesBookFilterQuery(
+        {
+          title: book.title,
+          author: book.author,
+          language: book.language,
+          category: book.category,
+          chapterTitles: book.chapters.slice(0, 12).map((c) => c.title),
+        },
+        searchQuery,
+        searchScope
       );
-      return haystack.includes(nq) || qTokens.every((t) => haystack.includes(t));
     });
-  }, [books, searchQuery, langFilter]);
+  }, [books, searchQuery, searchScope, langFilter]);
 
   const totalPages = Math.max(1, Math.ceil(filteredBooks.length / Math.max(1, pageSize)));
   const safePage = Math.max(1, Math.min(currentPage, totalPages));
 
   useEffect(() => {
     setCurrentPage(1);
-  }, [searchQuery, langFilter]);
+  }, [searchQuery, searchScope, langFilter]);
 
   useEffect(() => {
     if (currentPage > totalPages) {
@@ -276,41 +305,102 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
         </div>
       ) : (
         <div ref={libraryTopRef} className="space-y-4 scroll-mt-4">
-          <div className="flex flex-col sm:flex-row gap-2">
-            <div className="relative flex-1 min-w-0">
-              <Search className="w-4 h-4 text-[#78716C] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-              <input
-                type="text"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Search saved books in any language, author, or topic..."
-                aria-label="Search personal library"
-                className="w-full h-[38px] pl-9 pr-8 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] text-xs sm:text-sm text-[#1C1917] dark:text-[#F5F2EB] placeholder:text-[#78716C] focus:outline-none focus:ring-2 focus:ring-[#9A3412]/30"
-              />
-              {searchQuery && (
+          <div className="p-3 rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6]/60 dark:bg-[#201D1A] space-y-2.5">
+            <div className="flex flex-col lg:flex-row gap-2">
+              <div className="relative flex-1 min-w-0">
+                <Search className="w-4 h-4 text-[#78716C] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="search"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder={
+                    searchScope === 'title'
+                      ? 'Filter saved books by title...'
+                      : searchScope === 'author'
+                      ? 'Filter saved books by author...'
+                      : searchScope === 'language'
+                      ? 'Filter saved books by language (e.g. Hindi, Urdu, Arabic, English)...'
+                      : 'Instant filter by title, author, or language...'
+                  }
+                  aria-label="Search personal library by title, author, or language"
+                  className="w-full h-[38px] pl-9 pr-8 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] text-xs sm:text-sm text-[#1C1917] dark:text-[#F5F2EB] placeholder:text-[#78716C] focus:outline-none focus:ring-2 focus:ring-[#9A3412]/30"
+                />
+                {searchQuery && (
+                  <button
+                    type="button"
+                    onClick={() => setSearchQuery('')}
+                    aria-label="Clear library search"
+                    className="w-6 h-6 rounded hover:bg-[#EBE6DF] dark:hover:bg-[#2A2622] flex items-center justify-center text-[#78716C] absolute right-2 top-1/2 -translate-y-1/2 cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <div
+                  role="group"
+                  aria-label="Library search filter field"
+                  className="inline-flex items-center rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] overflow-hidden"
+                >
+                  {(
+                    [
+                      { id: 'all', label: 'All' },
+                      { id: 'title', label: 'Title' },
+                      { id: 'author', label: 'Author' },
+                      { id: 'language', label: 'Language' },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => setSearchScope(opt.id)}
+                      className={`h-[36px] px-2.5 text-xs font-medium whitespace-nowrap cursor-pointer transition-colors ${
+                        searchScope === opt.id
+                          ? 'bg-[#1C1917] text-[#FBF9F5] dark:bg-[#F5F2EB] dark:text-[#161412]'
+                          : 'text-[#57534E] dark:text-[#B8B0A4] hover:text-[#1C1917] dark:hover:text-[#F5F2EB]'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+
+                <select
+                  aria-label="Filter personal library by language"
+                  value={langFilter}
+                  onChange={(e) => setLangFilter(e.target.value)}
+                  className="h-[38px] sm:max-w-[190px] px-3 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] text-xs font-medium text-[#1C1917] dark:text-[#F5F2EB] focus:outline-none focus:ring-2 focus:ring-[#9A3412]/30 cursor-pointer shrink-0"
+                >
+                  <option value="all">All Languages</option>
+                  {WORLD_LANGUAGES.map((lang) => (
+                    <option key={lang.code} value={lang.code}>
+                      {lang.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#57534E] dark:text-[#B8B0A4]">
+              <span className="font-mono tabular-nums">
+                Showing {filteredBooks.length} of {books.length}{' '}
+                {books.length === 1 ? 'volume' : 'volumes'}
+              </span>
+              {(searchQuery || langFilter !== 'all' || searchScope !== 'all') && (
                 <button
                   type="button"
-                  onClick={() => setSearchQuery('')}
-                  aria-label="Clear library search"
-                  className="w-6 h-6 rounded hover:bg-[#EBE6DF] dark:hover:bg-[#2A2622] flex items-center justify-center text-[#78716C] absolute right-2 top-1/2 -translate-y-1/2 cursor-pointer"
+                  onClick={() => {
+                    setSearchQuery('');
+                    setSearchScope('all');
+                    setLangFilter('all');
+                  }}
+                  className="font-medium text-[#9A3412] dark:text-[#FDBA74] hover:underline cursor-pointer"
                 >
-                  <X className="w-3.5 h-3.5" />
+                  Reset filters
                 </button>
               )}
             </div>
-            <select
-              aria-label="Filter personal library by language"
-              value={langFilter}
-              onChange={(e) => setLangFilter(e.target.value)}
-              className="h-[38px] sm:max-w-[200px] px-3 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] text-xs font-medium text-[#1C1917] dark:text-[#F5F2EB] focus:outline-none focus:ring-2 focus:ring-[#9A3412]/30 cursor-pointer shrink-0"
-            >
-              <option value="all">All Languages</option>
-              {WORLD_LANGUAGES.map((lang) => (
-                <option key={lang.code} value={lang.code}>
-                  {lang.name}
-                </option>
-              ))}
-            </select>
           </div>
 
           {filteredBooks.length === 0 ? (
@@ -322,6 +412,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                 type="button"
                 onClick={() => {
                   setSearchQuery('');
+                  setSearchScope('all');
                   setLangFilter('all');
                 }}
                 className="h-[34px] px-3.5 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] hover:bg-[#EBE6DF] text-xs font-medium text-[#1C1917] dark:text-[#F5F2EB] cursor-pointer transition-colors"
@@ -353,6 +444,11 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
               ? findWorldLanguage(prog.targetLang)?.shortLabel
               : undefined;
 
+            const bookLangName =
+              findWorldLanguage(normalizeWorldLanguageCode(book.language))?.name ||
+              book.language ||
+              'English';
+
             return (
               <article
                 key={book.id}
@@ -368,7 +464,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                   <div>
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-[11px] uppercase tracking-wider text-[#57534E] dark:text-[#B8B0A4] truncate">
-                        {book.format.toUpperCase()} · {book.totalPages || book.chapters.length}{' '}
+                        {book.format.toUpperCase()} · {bookLangName} · {book.totalPages || book.chapters.length}{' '}
                         {(book.totalPages || book.chapters.length) === 1 ? 'page' : 'pages'} ·{' '}
                         {book.chapters.length} {book.chapters.length === 1 ? 'Ch' : 'Chs'} ·{' '}
                         {book.totalWords.toLocaleString()} words
@@ -387,9 +483,15 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                       onClick={() => (hasSavedState ? onResumeBook(book.id) : onOpenBook(book.id, 'reader'))}
                       className="font-serif text-base font-semibold text-[#1C1917] dark:text-[#F5F2EB] leading-snug line-clamp-2 mt-1 cursor-pointer hover:text-[#9A3412]"
                     >
-                      {book.title}
+                      {searchScope === 'all' || searchScope === 'title'
+                        ? renderMatchedText(book.title, searchQuery)
+                        : book.title}
                     </h2>
-                    <p className="text-xs text-[#57534E] dark:text-[#B8B0A4] truncate mt-0.5">{book.author}</p>
+                    <p className="text-xs text-[#57534E] dark:text-[#B8B0A4] truncate mt-0.5">
+                      {searchScope === 'all' || searchScope === 'author'
+                        ? renderMatchedText(book.author, searchQuery)
+                        : book.author}
+                    </p>
 
                     {prog && (prog.percentage > 0 || savedTranslated || (prog.pageNumber ?? 1) > 1) && (
                       <div className="mt-2.5">
