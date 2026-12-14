@@ -1,3 +1,4 @@
+import * as pdfjsLib from 'pdfjs-dist';
 import { findWorldLanguage } from '../data/languages';
 import { generateTypographicCoverSvg, imageBlobToCroppedWebp } from './coverCropper';
 import {
@@ -11,6 +12,7 @@ import {
   type ParseProgressCallback,
   type VerifiedPdfResult,
 } from './parsers';
+import { buildPdfRangeUrlParams } from './pdfConfig';
 import {
   ensureUnicodePdfFontsReady,
   exportLayoutPreservedPdfBlob,
@@ -559,9 +561,24 @@ async function downloadOriginalPdfBuffer(
   signal?: AbortSignal
 ): Promise<ArrayBuffer> {
   let lastError: unknown = null;
+  const backoffMs = [0, 450, 950];
 
-  for (let attempt = 0; attempt < 2; attempt++) {
+  for (let attempt = 0; attempt < backoffMs.length; attempt++) {
     if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+    if (backoffMs[attempt] > 0) {
+      onProgress?.(`Retrying download (${attempt + 1}/${backoffMs.length})…`, 10);
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(resolve, backoffMs[attempt]);
+        signal?.addEventListener(
+          'abort',
+          () => {
+            clearTimeout(timer);
+            reject(new DOMException('Aborted', 'AbortError'));
+          },
+          { once: true }
+        );
+      });
+    }
     try {
       const response =
         attempt === 0
@@ -625,6 +642,11 @@ export interface ScanCopyPayload {
   resolvedFormats: ResolvedWorldFormats;
 }
 
+export interface QuickViewTocEntry {
+  title: string;
+  page?: number;
+}
+
 export interface QuickViewPreviewData {
   summary: string;
   authorName: string;
@@ -635,6 +657,7 @@ export interface QuickViewPreviewData {
   pageCount?: number;
   language?: string;
   subjects: string[];
+  tableOfContents?: QuickViewTocEntry[];
   initialPageImages: string[];
   initialPageExcerpts: Array<{ pageNumber: number; label: string; text: string }>;
 }
@@ -646,6 +669,159 @@ export function getCachedScanCopy(bookId: string): ScanCopyPayload | null {
   return scanCopyCache.get(bookId) || null;
 }
 
+/**
+ * Lazily opens a remote PDF via HTTP Range requests (64KB chunks) to extract total pages,
+ * PDF outline/TOC, and render/extract the first 3-5 pages without downloading the full heavy file.
+ */
+export async function loadPdfQuickPreviewViaRange(
+  pdfUrl: string,
+  signal?: AbortSignal,
+  maxPreviewPages = 5
+): Promise<{
+  pageCount?: number;
+  tableOfContents: QuickViewTocEntry[];
+  initialPageImages: string[];
+  initialPageExcerpts: Array<{ pageNumber: number; label: string; text: string }>;
+}> {
+  if (!pdfUrl || typeof document === 'undefined') {
+    return { tableOfContents: [], initialPageImages: [], initialPageExcerpts: [] };
+  }
+
+  const proxiedUrl = pdfUrl.startsWith('/api/')
+    ? pdfUrl
+    : `/api/proxy-book?url=${encodeURIComponent(pdfUrl)}&expect=pdf`;
+
+  const timeoutCtrl = new AbortController();
+  const timer = setTimeout(() => timeoutCtrl.abort(), 5500);
+  const onParentAbort = () => timeoutCtrl.abort();
+  signal?.addEventListener('abort', onParentAbort, { once: true });
+
+  let loadingTask: pdfjsLib.PDFDocumentLoadingTask | null = null;
+  let pdfDoc: pdfjsLib.PDFDocumentProxy | null = null;
+
+  try {
+    loadingTask = pdfjsLib.getDocument(buildPdfRangeUrlParams(proxiedUrl));
+    const docPromise = loadingTask.promise;
+    const raceTimeout = new Promise<never>((_resolve, reject) => {
+      timeoutCtrl.signal.addEventListener('abort', () => {
+        void loadingTask?.destroy().catch(() => {});
+        reject(new DOMException('Aborted', 'AbortError'));
+      });
+    });
+
+    pdfDoc = await Promise.race([docPromise, raceTimeout]);
+    if (timeoutCtrl.signal.aborted) {
+      return { tableOfContents: [], initialPageImages: [], initialPageExcerpts: [] };
+    }
+
+    const pageCount = pdfDoc.numPages || undefined;
+    const tableOfContents: QuickViewTocEntry[] = [];
+
+    try {
+      const outline = await pdfDoc.getOutline();
+      if (Array.isArray(outline)) {
+        const collectOutline = async (
+          nodes: typeof outline,
+          depth = 0
+        ): Promise<void> => {
+          for (const node of nodes) {
+            if (tableOfContents.length >= 14) break;
+            const title = (node.title || '').replace(/\s+/g, ' ').trim();
+            if (title) {
+              let pageNum: number | undefined;
+              try {
+                if (Array.isArray(node.dest) && node.dest[0]) {
+                  const idx = await pdfDoc!.getPageIndex(node.dest[0] as never);
+                  pageNum = idx + 1;
+                } else if (typeof node.dest === 'string') {
+                  const resolved = await pdfDoc!.getDestination(node.dest);
+                  if (Array.isArray(resolved) && resolved[0]) {
+                    const idx = await pdfDoc!.getPageIndex(resolved[0] as never);
+                    pageNum = idx + 1;
+                  }
+                }
+              } catch {
+                // Keep outline entry without resolved page number
+              }
+              tableOfContents.push({
+                title: depth > 0 ? `  ${title}` : title,
+                page: pageNum,
+              });
+            }
+            if (Array.isArray(node.items) && node.items.length > 0 && depth < 1) {
+              await collectOutline(node.items, depth + 1);
+            }
+          }
+        };
+        await collectOutline(outline, 0);
+      }
+    } catch {
+      // PDF outline unavailable
+    }
+
+    const pagesToRender = Math.min(maxPreviewPages, Math.max(1, pdfDoc.numPages || 1));
+    const initialPageImages: string[] = [];
+    const initialPageExcerpts: Array<{ pageNumber: number; label: string; text: string }> = [];
+
+    for (let p = 1; p <= pagesToRender; p++) {
+      if (timeoutCtrl.signal.aborted) break;
+      try {
+        const page = await pdfDoc.getPage(p);
+        const vp = page.getViewport({ scale: 0.72 });
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, Math.round(vp.width));
+        canvas.height = Math.max(1, Math.round(vp.height));
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          ctx.fillStyle = '#FFFFFF';
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+          await page.render({ canvasContext: ctx, viewport: vp, canvas }).promise;
+          initialPageImages.push(canvas.toDataURL('image/jpeg', 0.82));
+        }
+        canvas.width = 0;
+        canvas.height = 0;
+
+        try {
+          const textContent = await page.getTextContent();
+          const txt = (textContent.items as Array<{ str?: string }>)
+            .map((it) => it.str || '')
+            .join(' ')
+            .replace(/\s+/g, ' ')
+            .trim();
+          if (txt.length >= 25) {
+            initialPageExcerpts.push({
+              pageNumber: p,
+              label: `Page ${p}`,
+              text: txt.slice(0, 900),
+            });
+          }
+        } catch {
+          // Scanned PDF page without text layer
+        }
+      } catch {
+        break;
+      }
+    }
+
+    return { pageCount, tableOfContents, initialPageImages, initialPageExcerpts };
+  } catch {
+    return { tableOfContents: [], initialPageImages: [], initialPageExcerpts: [] };
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', onParentAbort);
+    try {
+      await (pdfDoc as unknown as { destroy?: () => Promise<void> })?.destroy?.();
+    } catch {
+      // ignore
+    }
+    try {
+      await loadingTask?.destroy();
+    } catch {
+      // ignore
+    }
+  }
+}
+
 export async function fetchQuickViewPreview(
   item: WorldBookResult,
   signal?: AbortSignal
@@ -653,6 +829,7 @@ export async function fetchQuickViewPreview(
   const cached = quickPreviewClientCache.get(item.id);
   if (cached) return cached;
 
+  let data: QuickViewPreviewData | null = null;
   try {
     const params = new URLSearchParams();
     params.set('id', item.id);
@@ -671,15 +848,13 @@ export async function fetchQuickViewPreview(
 
     const res = await fetch(`/api/quick-preview?${params.toString()}`, { signal });
     if (res.ok) {
-      const data = (await res.json()) as QuickViewPreviewData;
-      quickPreviewClientCache.set(item.id, data);
-      return data;
+      data = (await res.json()) as QuickViewPreviewData;
     }
   } catch (err) {
     if (err instanceof DOMException && err.name === 'AbortError') throw err;
   }
 
-  const fallback: QuickViewPreviewData = {
+  const basePreview: QuickViewPreviewData = data || {
     summary:
       item.description ||
       `“${item.title}” by ${item.author}${
@@ -698,10 +873,36 @@ export async function fetchQuickViewPreview(
     pageCount: item.pageCount,
     language: item.language,
     subjects: item.subjects.slice(0, 6),
+    tableOfContents: [],
     initialPageImages: [],
     initialPageExcerpts: [],
   };
-  return fallback;
+
+  if (
+    item.formats.pdf &&
+    basePreview.initialPageImages.length === 0 &&
+    basePreview.initialPageExcerpts.length === 0
+  ) {
+    const pdfRangePreview = await loadPdfQuickPreviewViaRange(item.formats.pdf, signal, 5);
+    if (pdfRangePreview.pageCount && !basePreview.pageCount) {
+      basePreview.pageCount = pdfRangePreview.pageCount;
+    }
+    if (
+      pdfRangePreview.tableOfContents.length > 0 &&
+      (!basePreview.tableOfContents || basePreview.tableOfContents.length === 0)
+    ) {
+      basePreview.tableOfContents = pdfRangePreview.tableOfContents;
+    }
+    if (pdfRangePreview.initialPageImages.length > 0) {
+      basePreview.initialPageImages = pdfRangePreview.initialPageImages;
+    }
+    if (pdfRangePreview.initialPageExcerpts.length > 0) {
+      basePreview.initialPageExcerpts = pdfRangePreview.initialPageExcerpts;
+    }
+  }
+
+  quickPreviewClientCache.set(item.id, basePreview);
+  return basePreview;
 }
 
 function isValidPdfBuffer(buffer: ArrayBuffer): boolean {
@@ -759,15 +960,22 @@ export async function compileScanImageUrlsToPdfBlob(
         const fetchUrl = rawUrl.startsWith('/api/')
           ? rawUrl
           : `/api/proxy-book?url=${encodeURIComponent(rawUrl)}`;
-        try {
-          const res = await fetch(fetchUrl, { signal });
-          if (!res.ok) return null;
-          const b = await res.blob();
-          return b.size > 400 ? b : null;
-        } catch (err) {
-          if (err instanceof DOMException && err.name === 'AbortError') throw err;
-          return null;
+        for (let attempt = 0; attempt < 2; attempt++) {
+          if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+          try {
+            const res = await fetch(fetchUrl, { signal });
+            if (res.ok) {
+              const b = await res.blob();
+              if (b.size > 400) return b;
+            }
+          } catch (err) {
+            if (err instanceof DOMException && err.name === 'AbortError') throw err;
+          }
+          if (attempt === 0) {
+            await new Promise((r) => setTimeout(r, 240));
+          }
         }
+        return null;
       })
     );
 
@@ -1306,34 +1514,52 @@ export async function importDirectPrintFromUrl(
   );
 }
 
-function triggerBlobDownload(blob: Blob, filename: string) {
+export function triggerBlobDownload(blob: Blob, filename: string) {
   const blobUrl = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = blobUrl;
   a.download = filename;
+  a.style.display = 'none';
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);
-  URL.revokeObjectURL(blobUrl);
+  // Defer revocation so Safari, iOS, Firefox & mobile WebViews finish reading the blob stream
+  setTimeout(() => {
+    URL.revokeObjectURL(blobUrl);
+  }, 60_000);
+}
+
+function buildSafeFilenameSlug(title: string): string {
+  return (
+    title
+      .replace(/[^a-z0-9\u0900-\u097f]+/gi, '-')
+      .replace(/^-+|-+$/g, '')
+      .toLowerCase()
+      .slice(0, 60) || 'book'
+  );
 }
 
 /**
  * 1-Click Full PDF Download:
- * - Downloads native PDF directly when available (all pages intact, up to 150MB).
+ * - Reuses offline IndexedDB / Scan Copy PDF instantaneously when cached.
+ * - Downloads native PDF directly when available (all pages intact, up to 150MB, with 3-attempt retries).
  * - Otherwise compiles ALL scan pages or EPUB/TXT chapters so 1-click PDF saves the complete book.
  */
 export async function downloadFullPdfForWorldBook(
   item: WorldBookResult,
   onProgress?: ParseProgressCallback,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  existingBook?: BookRecord
 ): Promise<string> {
   onProgress?.(`Resolving full PDF for ${item.title}…`, 5);
-  const safeName =
-    item.title
-      .replace(/[^a-z0-9\u0900-\u097f]+/gi, '-')
-      .replace(/^-+|-+$/g, '')
-      .toLowerCase()
-      .slice(0, 60) || 'book';
+  const safeName = buildSafeFilenameSlug(item.title);
+
+  if (existingBook?.rawPdfBlob && existingBook.rawPdfBlob.size >= 64) {
+    onProgress?.('Preparing cached offline PDF…', 70);
+    triggerBlobDownload(existingBook.rawPdfBlob, `${safeName}.pdf`);
+    onProgress?.('PDF Saved', 100);
+    return 'PDF';
+  }
 
   const scanPayload = await loadScanCopyForWorldBook(item, 'World Books', onProgress, signal);
 
@@ -1376,14 +1602,24 @@ export async function downloadFullPdfForWorldBook(
 
 /**
  * 1-Click Original File Download (.pdf, .epub, or .txt) straight to user's Downloads folder (up to 150MB).
- * Always falls back cleanly to compiling a PDF if an entry only has scan images or metadata.
+ * Reuses cached offline PDF when available and falls back cleanly to compiling a PDF if an entry only has scan images or metadata.
  */
 export async function downloadOriginalWorldBookFile(
   item: WorldBookResult,
   onProgress?: ParseProgressCallback,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  existingBook?: BookRecord
 ): Promise<string> {
   onProgress?.(`Resolving original file for ${item.title}…`, 5);
+  const safeName = buildSafeFilenameSlug(item.title);
+
+  if (existingBook?.rawPdfBlob && existingBook.rawPdfBlob.size >= 64) {
+    onProgress?.('Saving offline cached PDF…', 75);
+    triggerBlobDownload(existingBook.rawPdfBlob, `${safeName}.pdf`);
+    onProgress?.('File Saved', 100);
+    return 'PDF';
+  }
+
   const formats = await resolveVerifiedFormats(item, signal);
   const chosen = formats.pdf
     ? { ext: 'pdf', url: formats.pdf }
@@ -1392,13 +1628,6 @@ export async function downloadOriginalWorldBookFile(
     : formats.txt
     ? { ext: 'txt', url: formats.txt }
     : null;
-
-  const safeName =
-    item.title
-      .replace(/[^a-z0-9\u0900-\u097f]+/gi, '-')
-      .replace(/^-+|-+$/g, '')
-      .toLowerCase()
-      .slice(0, 60) || 'book';
 
   if (chosen) {
     try {
@@ -1434,7 +1663,7 @@ export async function downloadOriginalWorldBookFile(
     }
   }
 
-  return downloadFullPdfForWorldBook(item, onProgress, signal);
+  return downloadFullPdfForWorldBook(item, onProgress, signal, existingBook);
 }
 
 /**
@@ -1586,8 +1815,38 @@ export async function downloadTranslatedWorldBookFile(
   } = opts;
 
   if (targetLang === 'original') {
-    const ext = await downloadOriginalWorldBookFile(item, onProgress, signal);
-    return { ext };
+    const ext = await downloadOriginalWorldBookFile(item, onProgress, signal, existingBook);
+    let savedCopy = existingBook;
+    if (!savedCopy) {
+      const cachedScan = scanCopyCache.get(item.id);
+      if (cachedScan?.parsedBook) {
+        savedCopy = cachedScan.parsedBook;
+      } else if (cachedScan?.pdfBlob && cachedScan.pdfBlob.size >= 64) {
+        try {
+          const buf = await cachedScan.pdfBlob.arrayBuffer();
+          savedCopy = await parsePdfBookDirectNoOcr(
+            buf,
+            `${item.title}.pdf`,
+            {
+              title: item.title,
+              author: item.author,
+              category: category || item.subjects[0] || 'World Books',
+              language: item.language || 'en',
+              sourceUrl: cachedScan.resolvedFormats?.pdf || item.previewUrl || item.id,
+            }
+          );
+        } catch {
+          // Non-fatal offline library copy
+        }
+      } else {
+        try {
+          savedCopy = await importWorldBook(item, category);
+        } catch {
+          // Download already succeeded; non-fatal if secondary library parse failed
+        }
+      }
+    }
+    return { ext, parsedBook: savedCopy };
   }
 
   let parsedBook = existingBook;
@@ -1633,15 +1892,11 @@ export async function downloadTranslatedWorldBookFile(
   const isRtl = Boolean(langMeta?.rtl);
   const sourceLang = parsedBook.language || 'auto';
 
-  const safeName =
-    parsedBook.title
-      .replace(/[^a-z0-9\u0900-\u097f]+/gi, '-')
-      .replace(/^-+|-+$/g, '')
-      .toLowerCase()
-      .slice(0, 55) || 'book';
+  const safeName = buildSafeFilenameSlug(parsedBook.title).slice(0, 55) || 'book';
 
   if (outputFormat === 'pdf' && parsedBook.rawPdfBlob && parsedBook.rawPdfBlob.size >= 64 && preserveVisualLayout) {
     onProgress?.(`Translating PDF with original layout to ${langLabel}…`, 24);
+    const collectedPages: string[][] = parsedBook.chapters.map((ch) => [...ch.paragraphs]);
     const pdfBlob = await exportLayoutPreservedPdfBlob(
       parsedBook.rawPdfBlob,
       sourceLang,
@@ -1656,11 +1911,20 @@ export async function downloadTranslatedWorldBookFile(
       },
       signal,
       undefined,
-      simpleOutput
+      simpleOutput,
+      (pageNum, _srcParas, transParas) => {
+        if (transParas.length > 0 && pageNum >= 1) {
+          collectedPages[pageNum - 1] = transParas;
+        }
+      }
     );
     triggerBlobDownload(pdfBlob, `${safeName}-${targetLang}-layout.pdf`);
     onProgress?.('Complete', 100);
-    return { ext: 'PDF', parsedBook };
+    return {
+      ext: 'PDF',
+      parsedBook,
+      translatedChapters: collectedPages.some((p) => p.length > 0) ? collectedPages : undefined,
+    };
   }
 
   const totalChapters = Math.max(1, parsedBook.chapters.length);

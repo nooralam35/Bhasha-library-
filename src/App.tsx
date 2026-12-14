@@ -82,6 +82,7 @@ import {
   extractPdfSinglePageParagraphs,
   scheduleAdjacentPdfPrefetch,
 } from './services/pdfPageCache';
+import { hasReadablePdfParagraphs } from './services/pdfLayoutEngine';
 import { detectPartialVolumeMarker } from './services/searchRelevance';
 import {
   buildTranslationCacheKey,
@@ -271,6 +272,7 @@ export default function App() {
   const saveModalAbortRef = useRef<AbortController | null>(null);
   const scanCopyAbortRef = useRef<AbortController | null>(null);
   const offlineCacheAbortRef = useRef<AbortController | null>(null);
+  const worldActionLockRef = useRef<boolean>(false);
 
   const savedBookUrls = useMemo(
     () => new Set(books.map((b) => b.sourceUrl || b.id).filter(Boolean)),
@@ -458,6 +460,7 @@ export default function App() {
   const continuePlaybackHandlerRef = useRef<(() => Promise<boolean> | boolean | void) | null>(null);
   const cancelContinuationRef = useRef<(() => void) | null>(null);
   const preserveOriginalPageQueueRef = useRef<boolean>(false);
+  const preserveQueueOnNextBookChangeRef = useRef<string | null>(null);
 
   const stateRef = useRef({
     activeBook,
@@ -584,6 +587,9 @@ export default function App() {
             let sourceParas = (cur.activeBook.pageParagraphs?.[candPage - 1] || []).filter(
               (p) => p.trim().length > 0
             );
+            if (sourceParas.length > 0 && !hasReadablePdfParagraphs(sourceParas)) {
+              sourceParas = [];
+            }
             if (sourceParas.length === 0) {
               try {
                 sourceParas = await extractPdfSinglePageParagraphs(cur.activeBook.rawPdfBlob, candPage);
@@ -1108,13 +1114,18 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    preserveOriginalPageQueueRef.current = false;
+    if (preserveQueueOnNextBookChangeRef.current && preserveQueueOnNextBookChangeRef.current === activeBook?.id) {
+      preserveQueueOnNextBookChangeRef.current = null;
+      preserveOriginalPageQueueRef.current = true;
+    } else {
+      preserveOriginalPageQueueRef.current = false;
+    }
   }, [activeBook?.id]);
 
   useEffect(() => {
     if (isTranslatedAudio) return;
     setCustomAudioTitle(null);
-    if (preserveOriginalPageQueueRef.current && activeBook?.rawPdfBlob) {
+    if (preserveOriginalPageQueueRef.current) {
       return;
     }
     if (!activeBook || !activeChapter) {
@@ -1955,6 +1966,15 @@ export default function App() {
 
   const handleImportWorldBook = useCallback(
     async (item: WorldBookResult, category: string, mode: WorldBookActionMode = 'read') => {
+      if (worldActionLockRef.current) return;
+      worldActionLockRef.current = true;
+
+      if (mode === 'listen') {
+        // Unlock browser speech & audio immediately within the user click gesture
+        unlockAudioPlayback();
+        ambientSoundEngine.unlock();
+      }
+
       setImportingWorldId(item.id);
       setImportingActionMode(mode);
       setImportProgress({ stage: `Opening ${item.title}…`, percent: 8 });
@@ -1975,76 +1995,215 @@ export default function App() {
             zoomPercent: 115,
             stepSize: 1,
             includeAnchor: true,
+            translateOverlayOptions:
+              mode === 'translate'
+                ? {
+                    sourceLang: parsedBook.language || 'auto',
+                    translateToLang: targetLang,
+                    translationMode,
+                    keepTechTerms,
+                    simpleOutput,
+                  }
+                : undefined,
           });
         }
 
-        setActiveBookId(parsedBook.id);
-        setChapterIndex(0);
-        setSentenceIndex(0);
-        setPdfPage(1);
-        setIsDualPane(false);
-        setCustomOriginalSentences(null);
-        setIsTranslatedAudio(false);
-        setActiveTab('reader');
-
         if (mode === 'translate') {
+          setActiveBookId(parsedBook.id);
+          setChapterIndex(0);
+          setSentenceIndex(0);
+          setPdfPage(1);
+          setCustomOriginalSentences(null);
+          setIsTranslatedAudio(false);
+          setActiveTab('reader');
           setReaderSubTab('translated');
-          showNotice(`Opened “${parsedBook.title}” — translating to ${targetLangName}.`);
+          const useWideDualView = typeof window !== 'undefined' ? window.innerWidth >= 1024 : true;
+          setIsDualPane(useWideDualView);
+          showNotice(
+            useWideDualView
+              ? `Opened “${parsedBook.title}” in Synchronized Dual View (${targetLangName}).`
+              : `Opened “${parsedBook.title}” — translating to ${targetLangName}.`
+          );
         } else if (mode === 'listen') {
-          setReaderSubTab('original');
+          let listenPage = 1;
           let listenParagraphs = parsedBook.chapters[0]?.paragraphs || [];
-          if (parsedBook.directPrintNoOcr) {
-            const page1Paras = parsedBook.pageParagraphs?.[0]?.length
-              ? parsedBook.pageParagraphs[0]
-              : parsedBook.rawPdfBlob
-              ? await extractPdfSinglePageParagraphs(parsedBook.rawPdfBlob, 1)
-              : [];
-            if (page1Paras.length > 0) {
-              listenParagraphs = page1Paras;
-            } else {
-              showNotice(
-                `Opened Original PDF “${parsedBook.title}” — click OCR to extract and listen to scanned pages.`
-              );
-              return;
+          let resolvedBook = parsedBook;
+
+          if (parsedBook.rawPdfBlob && parsedBook.rawPdfBlob.size >= 64) {
+            const maxProbePages = Math.min(3, Math.max(1, parsedBook.totalPages || 3));
+            let foundParas: string[] = [];
+            for (let probePg = 1; probePg <= maxProbePages; probePg++) {
+              const cachedPg = parsedBook.pageParagraphs?.[probePg - 1];
+              if (cachedPg && cachedPg.length > 0 && hasReadablePdfParagraphs(cachedPg)) {
+                foundParas = cachedPg;
+                listenPage = probePg;
+                break;
+              }
+              const extracted = await extractPdfSinglePageParagraphs(parsedBook.rawPdfBlob, probePg);
+              if (extracted.length > 0) {
+                foundParas = extracted;
+                listenPage = probePg;
+                break;
+              }
+            }
+
+            if (foundParas.length === 0) {
+              // Scanned or garbled-font PDF: automatically run OCR on first readable page (1..3)
+              setImportProgress({
+                stage: 'Scanned PDF detected — running automatic OCR for voice reading…',
+                percent: 82,
+              });
+              const ocrCtrl = new AbortController();
+              const ocrLangHint = findWorldLanguage(parsedBook.language || 'en')?.ocrLang || 'eng';
+              for (let ocrPg = 1; ocrPg <= maxProbePages; ocrPg++) {
+                try {
+                  const overlay = await recognizeAndCacheScannedPageOverlay({
+                    pdfBlob: parsedBook.rawPdfBlob,
+                    pageNumber: ocrPg,
+                    zoomPercent: 115,
+                    sourceLang: parsedBook.language || 'auto',
+                    ocrLang: ocrLangHint,
+                    translateToLang: parsedBook.language && parsedBook.language !== 'auto' ? parsedBook.language : 'en',
+                    translationMode: 'free',
+                    keepTechTerms: true,
+                    signal: ocrCtrl.signal,
+                  });
+                  if (overlay && overlay.sourceParagraphs.length > 0) {
+                    foundParas = overlay.sourceParagraphs;
+                    listenPage = ocrPg;
+                    const ocrText = foundParas.join('\n\n');
+                    const detectedOcrLang = detectTextLanguage(ocrText);
+                    const nextPageParas = Array.from(
+                      { length: Math.max(parsedBook.totalPages || 1, ocrPg) },
+                      (_, i) => (parsedBook!.pageParagraphs?.[i] ? [...parsedBook!.pageParagraphs[i]] : [])
+                    );
+                    nextPageParas[ocrPg - 1] = foundParas;
+                    const nextChapters = parsedBook.chapters.map((ch, idx) =>
+                      idx === 0
+                        ? {
+                            ...ch,
+                            paragraphs: foundParas,
+                            wordCount: ocrText.split(/\s+/).filter(Boolean).length,
+                          }
+                        : ch
+                    );
+                    resolvedBook = {
+                      ...parsedBook,
+                      language:
+                        (parsedBook.language === 'auto' || parsedBook.language === 'en') &&
+                        detectedOcrLang &&
+                        detectedOcrLang !== 'en'
+                          ? detectedOcrLang
+                          : parsedBook.language,
+                      chapters: nextChapters,
+                      pageParagraphs: nextPageParas,
+                      totalWords: nextChapters.reduce((s, c) => s + c.wordCount, 0),
+                    };
+                    await saveBook(resolvedBook);
+                    setBooks((prev) =>
+                      prev.map((b) => (b.id === resolvedBook.id ? resolvedBook : b))
+                    );
+                    break;
+                  }
+                } catch {
+                  // Try next page
+                }
+              }
+            }
+
+            if (foundParas.length > 0) {
+              listenParagraphs = foundParas;
             }
           }
-          if (listenParagraphs.length > 0) {
-            const sents = buildChapterSentenceModel(
-              listenParagraphs,
-              parsedBook.language
-            ).flatSentences;
-            engineRef.current?.setQueue(sents, resolveSpeechLang(parsedBook.language), 0);
-            engineRef.current?.play(0);
-          }
-          showNotice(`Narrating “${parsedBook.title}”.`);
-        } else {
+
+          const rawLang = resolvedBook.language || 'auto';
+          const spokenLang =
+            rawLang === 'auto'
+              ? detectTextLanguage(listenParagraphs.slice(0, 4).join(' '))
+              : rawLang;
+          const sents =
+            listenParagraphs.length > 0
+              ? buildChapterSentenceModel(listenParagraphs, spokenLang).flatSentences
+              : [];
+
+          preserveQueueOnNextBookChangeRef.current = sents.length > 0 ? resolvedBook.id : null;
+          preserveOriginalPageQueueRef.current = sents.length > 0;
+          setActiveBookId(resolvedBook.id);
+          setChapterIndex(0);
+          setSentenceIndex(0);
+          setPdfPage(listenPage);
+          setIsDualPane(false);
+          setIsTranslatedAudio(false);
+          setActiveTab('reader');
           setReaderSubTab('original');
-          const pageNote = parsedBook.totalPages ? `${parsedBook.totalPages} pages` : `${parsedBook.chapters.length} chapters`;
+
+          if (sents.length > 0) {
+            setCustomOriginalSentences(sents);
+            engineRef.current?.setQueue(sents, resolveSpeechLang(spokenLang), 0);
+            engineRef.current?.play(0);
+            showNotice(
+              listenPage > 1
+                ? `Narrating “${resolvedBook.title}” (Page ${listenPage}).`
+                : `Narrating “${resolvedBook.title}”.`
+            );
+          } else {
+            setCustomOriginalSentences(null);
+            showNotice(
+              `Opened “${resolvedBook.title}” — no readable text found on opening pages; tap OCR Page to extract.`,
+              'info'
+            );
+          }
+        } else {
+          setActiveBookId(parsedBook.id);
+          setChapterIndex(0);
+          setSentenceIndex(0);
+          setPdfPage(1);
+          setIsDualPane(false);
+          setCustomOriginalSentences(null);
+          setIsTranslatedAudio(false);
+          setActiveTab('reader');
+          setReaderSubTab('original');
+          const pageNote = parsedBook.totalPages
+            ? `${parsedBook.totalPages} pages`
+            : `${parsedBook.chapters.length} chapters`;
           showNotice(`Opened “${parsedBook.title}” in Original PDF (${pageNote}).`);
         }
       } catch (err) {
         showNotice(err instanceof Error ? err.message : 'Unable to open this edition.');
       } finally {
+        worldActionLockRef.current = false;
         setImportingWorldId(null);
         setImportingActionMode(null);
         setImportProgress(null);
       }
     },
-    [findValidCachedBookForWorldItem, showNotice, targetLangName]
+    [
+      findValidCachedBookForWorldItem,
+      keepTechTerms,
+      showNotice,
+      simpleOutput,
+      targetLang,
+      targetLangName,
+      translationMode,
+    ]
   );
 
   const handleBookmarkWorldBook = useCallback(
     async (item: WorldBookResult, category: string) => {
-      const existingBook = await findValidCachedBookForWorldItem(item, false);
-      if (existingBook) {
-        showNotice(`“${existingBook.title}” is already saved in your Library.`);
-        return;
-      }
+      if (worldActionLockRef.current) return;
+      worldActionLockRef.current = true;
 
-      setImportingWorldId(item.id);
-      setImportingActionMode('read');
-      setImportProgress({ stage: `Saving ${item.title} to Library…`, percent: 10 });
       try {
+        const existingBook = await findValidCachedBookForWorldItem(item, false);
+        if (existingBook) {
+          showNotice(`“${existingBook.title}” is already saved in your Library.`);
+          return;
+        }
+
+        setImportingWorldId(item.id);
+        setImportingActionMode('read');
+        setImportProgress({ stage: `Saving ${item.title} to Library…`, percent: 10 });
+
         const parsedBook = await importWorldBook(item, category, (stage, percent) => {
           setImportProgress({ stage, percent });
         });
@@ -2071,12 +2230,13 @@ export default function App() {
       } catch (err) {
         showNotice(err instanceof Error ? err.message : 'Unable to bookmark this book.');
       } finally {
+        worldActionLockRef.current = false;
         setImportingWorldId(null);
         setImportingActionMode(null);
         setImportProgress(null);
       }
     },
-    [books, showNotice]
+    [findValidCachedBookForWorldItem, showNotice]
   );
 
   const handleOpenScanCopy = useCallback(
@@ -2186,26 +2346,37 @@ export default function App() {
 
   const handleDownloadWorldBookFile = useCallback(
     async (item: WorldBookResult) => {
+      if (worldActionLockRef.current) return;
+      worldActionLockRef.current = true;
       setDownloadingWorldFileId(item.id);
-      setImportProgress({ stage: `Preparing full PDF for ${item.title}…`, percent: 5 });
+      setImportProgress({ stage: `Downloading “${item.title}”…`, percent: 5 });
+      showNotice(`Downloading “${item.title}”...`, 'info');
       try {
-        const ext = await downloadFullPdfForWorldBook(item, (stage, percent) => {
-          setImportProgress({ stage, percent });
-        });
+        const cachedBook = await findValidCachedBookForWorldItem(item, true);
+        const ext = await downloadFullPdfForWorldBook(
+          item,
+          (stage, percent) => {
+            setImportProgress({ stage, percent });
+          },
+          undefined,
+          cachedBook
+        );
         showNotice(`Downloaded full ${ext} for “${item.title}”.`);
       } catch (err) {
         showNotice(err instanceof Error ? err.message : 'Unable to download PDF.');
       } finally {
+        worldActionLockRef.current = false;
         setDownloadingWorldFileId(null);
         setImportProgress(null);
       }
     },
-    [showNotice]
+    [findValidCachedBookForWorldItem, showNotice]
   );
 
   const handleConfirmSaveModal = useCallback(
     async (payload: SaveFileModalConfirmPayload) => {
-      if (!saveModalTarget) return;
+      if (!saveModalTarget || worldActionLockRef.current) return;
+      worldActionLockRef.current = true;
       const { item, category } = saveModalTarget;
 
       saveModalAbortRef.current?.abort();
@@ -2216,12 +2387,7 @@ export default function App() {
       setImportProgress({ stage: `Starting ${item.title}…`, percent: 5 });
 
       try {
-        const candidateUrls = [item.formats.epub, item.formats.txt, item.formats.pdf].filter(
-          (u): u is string => Boolean(u)
-        );
-        const existingBook = books.find(
-          (b) => b.sourceUrl && candidateUrls.includes(b.sourceUrl)
-        );
+        const existingBook = await findValidCachedBookForWorldItem(item, false);
 
         const result = await downloadTranslatedWorldBookFile({
           item,
@@ -2239,7 +2405,11 @@ export default function App() {
 
         if (result.parsedBook && !existingBook) {
           await saveBook(result.parsedBook);
-          setBooks((prev) => [result.parsedBook!, ...prev]);
+          setBooks((prev) =>
+            prev.some((b) => b.id === result.parsedBook!.id)
+              ? prev
+              : [result.parsedBook!, ...prev]
+          );
         }
 
         if (result.parsedBook && result.translatedChapters) {
@@ -2248,6 +2418,7 @@ export default function App() {
           setTranslatedCache((prev) => {
             const next = { ...prev };
             result.translatedChapters!.forEach((paras, idx) => {
+              if (!paras || paras.length === 0) return;
               const specificKey = buildTranslationCacheKey(
                 bookId,
                 idx,
@@ -2264,25 +2435,28 @@ export default function App() {
             });
             return next;
           });
-          void saveTranslatedCacheBatch(entriesToPersist);
+          if (entriesToPersist.length > 0) {
+            void saveTranslatedCacheBatch(entriesToPersist);
+          }
         }
 
         const langName =
           payload.targetLang === 'original'
             ? 'Original Language'
             : findWorldLanguage(payload.targetLang)?.name || payload.targetLang.toUpperCase();
-        showNotice(`Downloaded “${item.title}” (${langName} · ${result.ext}).`);
+        showNotice(`Saved & downloaded “${item.title}” (${langName} · ${result.ext}).`);
         setSaveModalTarget(null);
       } catch (err) {
         if (!(err instanceof DOMException && err.name === 'AbortError')) {
           showNotice(err instanceof Error ? err.message : 'Unable to translate and save file.');
         }
       } finally {
+        worldActionLockRef.current = false;
         setDownloadingOriginalId(null);
         setImportProgress(null);
       }
     },
-    [saveModalTarget, books, showNotice]
+    [saveModalTarget, findValidCachedBookForWorldItem, showNotice]
   );
 
   const handleImportFromUrl = useCallback(
@@ -2337,7 +2511,9 @@ export default function App() {
     const bookOcr =
       activeBook.language && activeBook.language !== 'auto'
         ? findWorldLanguage(activeBook.language)?.ocrLang || targetOcr
-        : targetOcr;
+        : targetOcr !== 'eng'
+        ? `eng+${targetOcr}`
+        : 'eng';
 
     try {
       let completedCount = 0;
@@ -2358,6 +2534,9 @@ export default function App() {
               let sourceParas = (activeBook.pageParagraphs?.[pgNum - 1] || []).filter(
                 (p) => p.trim().length > 0
               );
+              if (sourceParas.length > 0 && !hasReadablePdfParagraphs(sourceParas)) {
+                sourceParas = [];
+              }
               if (sourceParas.length === 0) {
                 sourceParas = await extractPdfSinglePageParagraphs(activeBook.rawPdfBlob!, pgNum).catch(
                   () => []
@@ -2868,7 +3047,11 @@ export default function App() {
               importingActionMode={importingActionMode}
               downloadingFileId={downloadingWorldFileId}
               downloadingOriginalId={downloadingOriginalId}
-              scanLoadingBookId={scanModalState?.loading ? scanModalState.book.id : null}
+              scanLoadingBookId={
+                scanModalState?.loading || scanModalState?.previewLoading
+                  ? scanModalState.book.id
+                  : null
+              }
               importProgress={
                 importingWorldId || downloadingWorldFileId || downloadingOriginalId
                   ? importProgress

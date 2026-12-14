@@ -1287,139 +1287,159 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
 
                 {/* Bottom Action Grid: 1-Click Scan Copy + Read/Translate/Listen + Working Save File on ALL cards */}
                 <div className="space-y-2 mt-3.5">
-                  <div className="grid grid-cols-2 gap-2">
-                    <button
-                      type="button"
-                      disabled={isAnyTransferActive}
-                      onClick={() =>
-                        onOpenScanCopy(
-                          enrichedPageCounts[book.id]
-                            ? {
-                                ...book,
-                                pageCount: enrichedPageCounts[book.id],
-                                pageCountSource: 'pdf-header',
-                              }
-                            : book,
-                          activeCategory
-                        )
-                      }
-                      title="Quick View: inspect summary, author details & initial pages before initiating a full scan"
-                      className="h-[36px] px-2.5 rounded-md bg-[#1C1917] hover:bg-[#292524] dark:bg-[#F5F2EB] dark:hover:bg-[#E7E1D6] disabled:opacity-50 text-[#FBF9F5] dark:text-[#161412] text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
-                    >
-                      {scanLoadingBookId === book.id ? (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      ) : (
-                        <Eye className="w-3.5 h-3.5" />
-                      )}
-                      Quick View
-                    </button>
-
-                    <button
-                      type="button"
-                      disabled={isAnyTransferActive}
-                      onClick={() => onOpenSaveFileMenu(book, activeCategory)}
-                      title="Save original scan PDF or translate & download in 115+ languages"
-                      className="h-[36px] px-2.5 rounded-md bg-[#B45309] hover:bg-[#9A3412] disabled:opacity-50 text-[#FBF9F5] text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
-                    >
-                      {isSavingOriginalThis ? (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      ) : (
-                        <Download className="w-3.5 h-3.5" />
-                      )}
-                      Save File ({originalExtLabel === 'File' ? 'PDF' : originalExtLabel})
-                    </button>
-
-                    {isStreamable ? (
-                      <>
+                  {(() => {
+                    const activePct =
+                      importProgress &&
+                      importProgress.percent > 0 &&
+                      importProgress.percent < 100
+                        ? ` ${importProgress.percent}%`
+                        : '';
+                    return (
+                      <div className="grid grid-cols-2 gap-2">
                         <button
                           type="button"
                           disabled={isAnyTransferActive}
-                          onClick={() => onImportWorldBook(book, activeCategory, 'read')}
-                          title="Import & Read Offline"
-                          className="h-[34px] px-2.5 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2622] disabled:opacity-50 text-[#1C1917] dark:text-[#F5F2EB] text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
+                          onClick={() =>
+                            onOpenScanCopy(
+                              enrichedPageCounts[book.id]
+                                ? {
+                                    ...book,
+                                    pageCount: enrichedPageCounts[book.id],
+                                    pageCountSource: 'pdf-header',
+                                  }
+                                : book,
+                              activeCategory
+                            )
+                          }
+                          title="Quick View: inspect summary, table of contents & opening pages before initiating a full scan"
+                          className="h-[36px] px-2.5 rounded-md bg-[#1C1917] hover:bg-[#292524] dark:bg-[#F5F2EB] dark:hover:bg-[#E7E1D6] disabled:opacity-50 text-[#FBF9F5] dark:text-[#161412] text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
                         >
-                          {isImportingThis && importingActionMode === 'read' ? (
-                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          {scanLoadingBookId === book.id ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
                           ) : (
-                            <BookOpen className="w-3.5 h-3.5" />
+                            <Eye className="w-3.5 h-3.5 shrink-0" />
                           )}
-                          Read Online
+                          {scanLoadingBookId === book.id ? 'Loading…' : 'Quick View'}
                         </button>
 
                         <button
                           type="button"
                           disabled={isAnyTransferActive}
-                          onClick={() => onImportWorldBook(book, activeCategory, 'translate')}
-                          className="h-[34px] px-2.5 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2622] disabled:opacity-50 text-[#1C1917] dark:text-[#F5F2EB] text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
+                          onClick={() => onOpenSaveFileMenu(book, activeCategory)}
+                          title="Save original scan PDF or translate & download in 115+ languages"
+                          className="h-[36px] px-2.5 rounded-md bg-[#B45309] hover:bg-[#9A3412] disabled:opacity-50 text-[#FBF9F5] text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
                         >
-                          {isImportingThis && importingActionMode === 'translate' ? (
-                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          {isSavingOriginalThis ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
                           ) : (
-                            <Languages className="w-3.5 h-3.5 text-[#B45309]" />
+                            <Download className="w-3.5 h-3.5 shrink-0" />
                           )}
-                          Translate &amp; Read
+                          {isSavingOriginalThis
+                            ? `Saving${activePct || '…'}`
+                            : `Save File (${originalExtLabel === 'File' ? 'PDF' : originalExtLabel})`}
                         </button>
 
-                        <button
-                          type="button"
-                          disabled={isAnyTransferActive}
-                          onClick={() => onImportWorldBook(book, activeCategory, 'listen')}
-                          className="h-[34px] px-2.5 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2622] disabled:opacity-50 text-[#1C1917] dark:text-[#F5F2EB] text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
-                        >
-                          {isImportingThis && importingActionMode === 'listen' ? (
-                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                          ) : (
-                            <Headphones className="w-3.5 h-3.5" />
-                          )}
-                          Listen Now
-                        </button>
+                        {isStreamable ? (
+                          <>
+                            <button
+                              type="button"
+                              disabled={isAnyTransferActive}
+                              onClick={() => onImportWorldBook(book, activeCategory, 'read')}
+                              title="Import & Read Offline"
+                              className="h-[34px] px-2.5 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2622] disabled:opacity-50 text-[#1C1917] dark:text-[#F5F2EB] text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
+                            >
+                              {isImportingThis && importingActionMode === 'read' ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                              ) : (
+                                <BookOpen className="w-3.5 h-3.5 shrink-0" />
+                              )}
+                              {isImportingThis && importingActionMode === 'read'
+                                ? `Opening${activePct || '…'}`
+                                : 'Read Online'}
+                            </button>
 
-                        <button
-                          type="button"
-                          disabled={isAnyTransferActive}
-                          onClick={() => onDownloadWorldBookFile(book)}
-                          className="h-[34px] px-2.5 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6]/70 dark:bg-[#2A2622] hover:bg-[#EBE6DF] dark:hover:bg-[#35302A] disabled:opacity-50 text-[#1C1917] dark:text-[#F5F2EB] text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
-                        >
-                          {isDownloadingThis ? (
-                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                          ) : (
-                            <Download className="w-3.5 h-3.5" />
-                          )}
-                          1-Click PDF
-                        </button>
-                      </>
-                    ) : (
-                      <>
-                        <button
-                          type="button"
-                          disabled={isAnyTransferActive}
-                          onClick={() => onDownloadWorldBookFile(book)}
-                          className="h-[34px] px-2.5 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6]/70 dark:bg-[#2A2622] hover:bg-[#EBE6DF] dark:hover:bg-[#35302A] disabled:opacity-50 text-[#1C1917] dark:text-[#F5F2EB] text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
-                        >
-                          {isDownloadingThis ? (
-                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                          ) : (
-                            <Download className="w-3.5 h-3.5" />
-                          )}
-                          1-Click PDF
-                        </button>
+                            <button
+                              type="button"
+                              disabled={isAnyTransferActive}
+                              onClick={() => onImportWorldBook(book, activeCategory, 'translate')}
+                              className="h-[34px] px-2.5 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2622] disabled:opacity-50 text-[#1C1917] dark:text-[#F5F2EB] text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
+                            >
+                              {isImportingThis && importingActionMode === 'translate' ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                              ) : (
+                                <Languages className="w-3.5 h-3.5 text-[#B45309] shrink-0" />
+                              )}
+                              {isImportingThis && importingActionMode === 'translate'
+                                ? `Preparing${activePct || '…'}`
+                                : 'Translate & Read'}
+                            </button>
 
-                        <button
-                          type="button"
-                          disabled={isAnyTransferActive}
-                          onClick={() => onImportWorldBook(book, activeCategory, 'read')}
-                          className="h-[34px] px-2.5 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2622] disabled:opacity-50 text-[#1C1917] dark:text-[#F5F2EB] text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
-                        >
-                          {isImportingThis && importingActionMode === 'read' ? (
-                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                          ) : (
-                            <BookOpen className="w-3.5 h-3.5" />
-                          )}
-                          Open Edition
-                        </button>
-                      </>
-                    )}
-                  </div>
+                            <button
+                              type="button"
+                              disabled={isAnyTransferActive}
+                              onClick={() => onImportWorldBook(book, activeCategory, 'listen')}
+                              className="h-[34px] px-2.5 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2622] disabled:opacity-50 text-[#1C1917] dark:text-[#F5F2EB] text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
+                            >
+                              {isImportingThis && importingActionMode === 'listen' ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                              ) : (
+                                <Headphones className="w-3.5 h-3.5 shrink-0" />
+                              )}
+                              {isImportingThis && importingActionMode === 'listen'
+                                ? `Starting${activePct || '…'}`
+                                : 'Listen Now'}
+                            </button>
+
+                            <button
+                              type="button"
+                              disabled={isAnyTransferActive}
+                              onClick={() => onDownloadWorldBookFile(book)}
+                              className="h-[34px] px-2.5 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6]/70 dark:bg-[#2A2622] hover:bg-[#EBE6DF] dark:hover:bg-[#35302A] disabled:opacity-50 text-[#1C1917] dark:text-[#F5F2EB] text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
+                            >
+                              {isDownloadingThis ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                              ) : (
+                                <Download className="w-3.5 h-3.5 shrink-0" />
+                              )}
+                              {isDownloadingThis ? `Downloading${activePct || '…'}` : '1-Click PDF'}
+                            </button>
+                          </>
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              disabled={isAnyTransferActive}
+                              onClick={() => onDownloadWorldBookFile(book)}
+                              className="h-[34px] px-2.5 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6]/70 dark:bg-[#2A2622] hover:bg-[#EBE6DF] dark:hover:bg-[#35302A] disabled:opacity-50 text-[#1C1917] dark:text-[#F5F2EB] text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
+                            >
+                              {isDownloadingThis ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                              ) : (
+                                <Download className="w-3.5 h-3.5 shrink-0" />
+                              )}
+                              {isDownloadingThis ? `Downloading${activePct || '…'}` : '1-Click PDF'}
+                            </button>
+
+                            <button
+                              type="button"
+                              disabled={isAnyTransferActive}
+                              onClick={() => onImportWorldBook(book, activeCategory, 'read')}
+                              className="h-[34px] px-2.5 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2622] disabled:opacity-50 text-[#1C1917] dark:text-[#F5F2EB] text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
+                            >
+                              {isImportingThis && importingActionMode === 'read' ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                              ) : (
+                                <BookOpen className="w-3.5 h-3.5 shrink-0" />
+                              )}
+                              {isImportingThis && importingActionMode === 'read'
+                                ? `Opening${activePct || '…'}`
+                                : 'Open Edition'}
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    );
+                  })()}
                 </div>
               </article>
             );

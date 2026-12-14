@@ -1,4 +1,5 @@
 import type { LiteraryRewriteResult, LiteraryStyleAnalysis, TranslationMode } from '../types';
+import { detectQueryScriptLanguage, normalizeWorldLanguageCode } from '../data/languages';
 import {
   hasArabicOrUrduScript,
   hasDevanagariScript,
@@ -228,42 +229,40 @@ interface ChromeTranslatorInstance {
   destroy?: () => void;
 }
 
-function inferSourceLangForText(text: string, sourceLang: string): string {
-  const sl = (sourceLang || 'auto').trim();
-  const slBase = sl.split('-')[0].toLowerCase();
-  const clean = text.slice(0, 3000);
-  const arabicScript = (clean.match(/[\u0600-\u06FF\uFB50-\uFDFF\uFE70-\uFEFF]/g) || []).length;
-  const nonWs = Math.max(1, clean.replace(/\s+/g, '').length);
+export function inferSourceLangForText(text: string, sourceLang: string): string {
+  const slRaw = (sourceLang || 'auto').trim();
+  const slNorm = slRaw ? normalizeWorldLanguageCode(slRaw) : 'auto';
+  const slBase = slNorm.split('-')[0].toLowerCase();
+  const clean = (text || '').slice(0, 3000);
+  const detectedScript = detectQueryScriptLanguage(clean);
 
-  // Override missing or PDF-defaulted 'en'/'auto' when content is actually Arabic-script
-  if ((slBase === 'auto' || slBase === 'en' || !sl) && arabicScript / nonWs > 0.15) {
-    const urduMarkers = (
-      clean.match(/[\u0679\u0688\u0691\u06BA\u06C1\u06D2\u06BE\u06AF\u0686\u067E\u0698]/g) || []
-    ).length;
-    const urduWords = (
-      clean.match(/(?:^|\s)(?:کے|کی|کا|کو|میں|ہے|ہیں|نہیں|اور|سے|پر)(?=\s|$)/g) || []
-    ).length;
-    if (urduMarkers >= 2 || urduWords >= 2) return 'ur';
-
-    const persianMarkers = (
-      clean.match(/(?:^|\s)(?:است|در|را|به|از|این|می‌|شد|با)(?=\s|$)/g) || []
-    ).length;
-    if (persianMarkers >= 2) return 'fa';
-
-    return 'ar';
+  // Override missing or mismatched source metadata whenever text strongly exhibits another script family
+  if (detectedScript) {
+    const detBase = detectedScript.split('-')[0].toLowerCase();
+    const arabicGroup = new Set(['ar', 'ur', 'fa', 'ps', 'sd', 'ks', 'ug', 'ckb']);
+    const devanagariGroup = new Set(['hi', 'mr', 'sa', 'ne', 'bho', 'mai', 'doi', 'kok', 'mag', 'hne', 'brx']);
+    const sameScriptFamily =
+      slBase === detBase ||
+      (arabicGroup.has(slBase) && arabicGroup.has(detBase)) ||
+      (devanagariGroup.has(slBase) && devanagariGroup.has(detBase));
+    if (slBase === 'auto' || !slRaw || !sameScriptFamily) {
+      return detectedScript;
+    }
+    return slNorm;
   }
 
-  if (sl && slBase !== 'auto') return sl;
+  // If metadata says a non-Latin language (e.g. hi/ur/ar/ru/ja/zh) yet extracted text is predominantly Latin, reset to 'auto'
+  const latinLetters = (clean.match(/[A-Za-z\u00C0-\u024F]/g) || []).length;
+  const nonWs = Math.max(1, clean.replace(/\s+/g, '').length);
+  const nonLatinTagged = new Set([
+    'hi', 'ur', 'ar', 'fa', 'bn', 'ta', 'te', 'mr', 'gu', 'pa', 'kn', 'ml', 'or', 'as', 'ne', 'sa',
+    'ru', 'uk', 'bg', 'sr', 'mk', 'be', 'el', 'he', 'ja', 'ko', 'zh', 'th', 'ka', 'hy', 'am', 'si', 'km', 'lo', 'my',
+  ]);
+  if (slBase !== 'auto' && nonLatinTagged.has(slBase) && latinLetters / nonWs > 0.4) {
+    return 'auto';
+  }
 
-  if ((clean.match(/[\u0900-\u097F]/g) || []).length / nonWs > 0.15) return 'hi';
-  if ((clean.match(/[\u0980-\u09FF]/g) || []).length / nonWs > 0.15) return 'bn';
-  if ((clean.match(/[\u0B80-\u0BFF]/g) || []).length / nonWs > 0.15) return 'ta';
-  if ((clean.match(/[\u0C00-\u0C7F]/g) || []).length / nonWs > 0.15) return 'te';
-  if ((clean.match(/[\u0A80-\u0AFF]/g) || []).length / nonWs > 0.15) return 'gu';
-  if ((clean.match(/[\u0A00-\u0A7F]/g) || []).length / nonWs > 0.15) return 'pa';
-  if ((clean.match(/[\u0C80-\u0CFF]/g) || []).length / nonWs > 0.15) return 'kn';
-  if ((clean.match(/[\u0D00-\u0D7F]/g) || []).length / nonWs > 0.15) return 'ml';
-  if ((clean.match(/[\u0B00-\u0B7F]/g) || []).length / nonWs > 0.15) return 'or';
+  if (slNorm && slBase !== 'auto') return slNorm;
   return 'auto';
 }
 
@@ -552,7 +551,7 @@ async function fetchGoogleGtxWithRetry(
             {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ sl, tl, q: text, mode, simple }),
+              body: JSON.stringify({ sl, tl, q: text, mode, simple: effectiveSimple }),
             },
             9000,
             signal
@@ -728,12 +727,15 @@ export async function translateTextCascaded(
   const keepTech = Boolean(options?.keepTechTerms);
   const simple = Boolean(options?.simple);
   const effectiveSource = inferSourceLangForText(trimmed, sourceLang);
+  const normSource = effectiveSource === 'auto' ? 'auto' : normalizeWorldLanguageCode(effectiveSource);
+  const normTarget = normalizeWorldLanguageCode(targetLang);
 
   if (
     mode !== 'transliterate' &&
     mode !== 'literary' &&
-    effectiveSource !== 'auto' &&
-    effectiveSource.toLowerCase() === targetLang.toLowerCase()
+    !simple &&
+    normSource !== 'auto' &&
+    normSource.toLowerCase() === normTarget.toLowerCase()
   ) {
     return trimmed;
   }
@@ -870,11 +872,17 @@ export async function translateParagraphsAligned(
   options?: TranslationOptions
 ): Promise<string[]> {
   if (paragraphs.length === 0) return [];
+  const sampleText = paragraphs.slice(0, 6).join(' ');
+  const inferredSampleSource = inferSourceLangForText(sampleText, sourceLang);
+  const normSource =
+    inferredSampleSource === 'auto' ? 'auto' : normalizeWorldLanguageCode(inferredSampleSource);
+  const normTarget = normalizeWorldLanguageCode(targetLang);
   if (
     options?.mode !== 'transliterate' &&
     options?.mode !== 'literary' &&
-    sourceLang !== 'auto' &&
-    sourceLang.toLowerCase() === targetLang.toLowerCase()
+    !options?.simple &&
+    normSource !== 'auto' &&
+    normSource.toLowerCase() === normTarget.toLowerCase()
   ) {
     onBatchComplete([...paragraphs], 100);
     return [...paragraphs];

@@ -158,6 +158,7 @@ export const ScanCopyQuickModal: React.FC<ScanCopyQuickModalProps> = ({
     findWorldLanguage(resolvedLangCode)?.name || resolvedLangCode.toUpperCase();
   const resolvedSubjects =
     preview?.subjects && preview.subjects.length > 0 ? preview.subjects : book.subjects.slice(0, 6);
+  const resolvedToc = preview?.tableOfContents || [];
 
   const initialImages = preview?.initialPageImages || [];
   const initialExcerpts = preview?.initialPageExcerpts || [];
@@ -285,61 +286,53 @@ export const ScanCopyQuickModal: React.FC<ScanCopyQuickModalProps> = ({
                 </div>
 
                 <div className="flex-1 min-w-0 flex flex-col justify-between gap-3">
-                  <div className="space-y-2">
-                    <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-                      {book.sources.slice(0, 3).map((src) => (
-                        <span
-                          key={src}
-                          className="px-2 py-0.5 rounded bg-[#F3EFE6] dark:bg-[#2A2622] border border-[#D6CEBE] dark:border-[#3A342E] font-medium text-[#57534E] dark:text-[#D6CFC4]"
-                        >
-                          {src}
-                        </span>
-                      ))}
-                      <span className="px-2 py-0.5 rounded bg-[#F3EFE6] dark:bg-[#2A2622] border border-[#D6CEBE] dark:border-[#3A342E] text-[#57534E] dark:text-[#D6CFC4] inline-flex items-center gap-1">
+                  <div className="space-y-1.5">
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-[#57534E] dark:text-[#D6CFC4]">
+                      <span className="font-medium text-[#1C1917] dark:text-[#F5F2EB]">
+                        {book.sources.slice(0, 3).join(' · ')}
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span className="inline-flex items-center gap-1">
                         <Globe className="w-3 h-3 text-[#B45309]" />
                         {resolvedLangName}
                       </span>
                       {resolvedYear ? (
-                        <span className="px-2 py-0.5 rounded bg-[#F3EFE6] dark:bg-[#2A2622] border border-[#D6CEBE] dark:border-[#3A342E] text-[#57534E] dark:text-[#D6CFC4] inline-flex items-center gap-1">
-                          <Calendar className="w-3 h-3" />
-                          {resolvedYear}
-                        </span>
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="inline-flex items-center gap-1 font-mono tabular-nums">
+                            <Calendar className="w-3 h-3" />
+                            {resolvedYear}
+                          </span>
+                        </>
                       ) : null}
                       {resolvedPageCount ? (
-                        <span className="px-2 py-0.5 rounded bg-[#F3EFE6] dark:bg-[#2A2622] border border-[#D6CEBE] dark:border-[#3A342E] text-[#57534E] dark:text-[#D6CFC4]">
-                          {resolvedPageCount} pages
-                        </span>
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="font-mono tabular-nums">{resolvedPageCount} pages</span>
+                        </>
                       ) : null}
                       {book.rating ? (
-                        <span className="px-2 py-0.5 rounded bg-[#FEF3C7]/70 dark:bg-[#451A03]/40 border border-[#F59E0B]/30 text-[#9A3412] dark:text-[#FDBA74] inline-flex items-center gap-1 font-medium">
-                          <Star className="w-3 h-3 fill-current" />
-                          {book.rating.toFixed(1)}
-                        </span>
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="inline-flex items-center gap-1 text-[#9A3412] dark:text-[#FDBA74] font-medium font-mono tabular-nums">
+                            <Star className="w-3 h-3 fill-current" />
+                            {book.rating.toFixed(1)}
+                          </span>
+                        </>
                       ) : null}
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2 text-xs text-[#57534E] dark:text-[#B8B0A4]">
                       <span>Available editions:</span>
-                      {book.formats.pdf && (
-                        <span className="px-1.5 py-0.5 rounded bg-[#EBE6DF] dark:bg-[#2A2622] font-mono text-[11px]">
-                          PDF
-                        </span>
-                      )}
-                      {book.formats.epub && (
-                        <span className="px-1.5 py-0.5 rounded bg-[#EBE6DF] dark:bg-[#2A2622] font-mono text-[11px]">
-                          EPUB
-                        </span>
-                      )}
-                      {book.formats.txt && (
-                        <span className="px-1.5 py-0.5 rounded bg-[#EBE6DF] dark:bg-[#2A2622] font-mono text-[11px]">
-                          TXT
-                        </span>
-                      )}
-                      {!book.formats.pdf && !book.formats.epub && !book.formats.txt && (
-                        <span className="px-1.5 py-0.5 rounded bg-[#EBE6DF] dark:bg-[#2A2622] font-mono text-[11px]">
-                          Archive Scan / Record
-                        </span>
-                      )}
+                      <span className="font-mono text-[11px] font-medium text-[#1C1917] dark:text-[#F5F2EB]">
+                        {[
+                          book.formats.pdf ? 'PDF' : null,
+                          book.formats.epub ? 'EPUB' : null,
+                          book.formats.txt ? 'TXT' : null,
+                        ]
+                          .filter(Boolean)
+                          .join(' · ') || 'Archive Scan / Record'}
+                      </span>
                     </div>
                   </div>
 
@@ -384,16 +377,12 @@ export const ScanCopyQuickModal: React.FC<ScanCopyQuickModalProps> = ({
                     {resolvedSummary}
                   </p>
                   {resolvedSubjects.length > 0 && (
-                    <div className="pt-2 flex flex-wrap gap-1.5">
-                      {resolvedSubjects.map((subj) => (
-                        <span
-                          key={subj}
-                          className="px-2 py-0.5 rounded bg-[#F3EFE6] dark:bg-[#2A2622] border border-[#E5DEC9] dark:border-[#3A342E] text-[11px] text-[#57534E] dark:text-[#C7BEB2]"
-                        >
-                          {subj}
-                        </span>
-                      ))}
-                    </div>
+                    <p className="pt-2 border-t border-[#EBE6DF] dark:border-[#2E2924] text-xs text-[#57534E] dark:text-[#B8B0A4]">
+                      <strong className="font-medium text-[#1C1917] dark:text-[#F5F2EB]">
+                        Subjects:
+                      </strong>{' '}
+                      {resolvedSubjects.join(' · ')}
+                    </p>
                   )}
                 </section>
 
@@ -428,6 +417,40 @@ export const ScanCopyQuickModal: React.FC<ScanCopyQuickModalProps> = ({
                   )}
                 </section>
               </div>
+
+              {resolvedToc.length > 0 && (
+                <section className="rounded-xl border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#1C1917] p-4 sm:p-5 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-[#9A3412] dark:text-[#FDBA74]">
+                      <BookOpen className="w-3.5 h-3.5" />
+                      <span>Table of Contents</span>
+                    </div>
+                    <span className="text-[11px] font-mono tabular-nums text-[#78716C] dark:text-[#A8A095]">
+                      {resolvedToc.length} entries
+                    </span>
+                  </div>
+                  <ol className="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-1.5 max-h-44 overflow-y-auto pr-1 text-xs">
+                    {resolvedToc.map((entry, idx) => (
+                      <li
+                        key={`${entry.title}-${idx}`}
+                        className="flex items-baseline justify-between gap-2 py-1 border-b border-[#EBE6DF]/70 dark:border-[#2E2924]/70"
+                      >
+                        <span className="truncate text-[#292524] dark:text-[#E7E1D6]">
+                          <span className="font-mono text-[11px] text-[#78716C] dark:text-[#A8A095] mr-1.5">
+                            {idx + 1}.
+                          </span>
+                          {entry.title}
+                        </span>
+                        {entry.page ? (
+                          <span className="font-mono tabular-nums text-[11px] text-[#78716C] dark:text-[#A8A095] shrink-0">
+                            p. {entry.page}
+                          </span>
+                        ) : null}
+                      </li>
+                    ))}
+                  </ol>
+                </section>
+              )}
 
               {/* Initial Pages Preview */}
               <section className="rounded-xl border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#1C1917] p-4 sm:p-5 space-y-4">
@@ -475,7 +498,7 @@ export const ScanCopyQuickModal: React.FC<ScanCopyQuickModalProps> = ({
 
                 {showImagePreview && (
                   <div className="space-y-3">
-                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                    <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
                       {initialImages.map((imgUrl, idx) => (
                         <button
                           key={imgUrl}

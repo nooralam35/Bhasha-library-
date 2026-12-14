@@ -2,6 +2,7 @@ import * as pdfjsLib from 'pdfjs-dist';
 import { buildPdfDocumentParams } from './pdfConfig';
 import {
   extractPageLayoutBlocks,
+  hasReadablePdfParagraphs,
   sampleBlockBackgroundRgb,
   type PdfLayoutBlock,
 } from './pdfLayoutEngine';
@@ -338,6 +339,7 @@ export async function prefetchTextLayerOverlay(
       sampleBlockBackgroundRgb(ctx, b.x, b.y, b.width, b.height)
     );
     const sourceParagraphs = layoutBlocks.map((b) => b.text);
+    if (!hasReadablePdfParagraphs(sourceParagraphs)) return null;
     const translatedTexts = await translateParagraphsAligned(
       sourceParagraphs,
       sourceLang,
@@ -477,11 +479,7 @@ export function scheduleAdjacentPdfPrefetch(opts: PrefetchOptions): void {
       }
 
       // Phase 2: Only when Hindi Reader is explicitly active, pre-warm next 2 text-layer overlays
-      if (
-        translateOverlayOptions &&
-        translateOverlayOptions.translateToLang &&
-        translateOverlayOptions.translateToLang !== translateOverlayOptions.sourceLang
-      ) {
+      if (translateOverlayOptions && translateOverlayOptions.translateToLang) {
         const overlayTargets = [anchorPage + 1, anchorPage + 2, anchorPage - 1].filter(
           (p) => p >= 1 && p <= pdfDoc.numPages
         );
@@ -522,9 +520,10 @@ export async function extractPdfSinglePageParagraphs(
     const page = await pdfDoc.getPage(clampedPage);
     const viewport = page.getViewport({ scale: 1 });
     const blocks = await extractPageLayoutBlocks(page, viewport);
-    return blocks
+    const paras = blocks
       .map((b) => b.text.trim())
       .filter((t) => t.length > 0 && !/^Page\s+\d+\s+of\s+\d+$/i.test(t));
+    return hasReadablePdfParagraphs(paras) ? paras : [];
   } catch {
     return [];
   }

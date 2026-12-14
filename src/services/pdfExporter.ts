@@ -1,7 +1,14 @@
 import * as pdfjsLib from 'pdfjs-dist';
 import { findWorldLanguage } from '../data/languages';
+import { detectTextLanguage } from './parsers';
 import { buildPdfDocumentParams } from './pdfConfig';
-import { extractPageLayoutBlocks, sampleBlockBackgroundRgb } from './pdfLayoutEngine';
+import {
+  extractPageLayoutBlocks,
+  hasReadablePdfParagraphs,
+  sampleBlockBackgroundRgb,
+  type PdfLayoutBlock,
+} from './pdfLayoutEngine';
+import { recognizeScannedLayoutWithFallback } from './scannedOcr';
 import { translateParagraphsAligned } from './translator';
 import type { TranslationMode } from '../types';
 
@@ -158,12 +165,36 @@ export function buildUnicodeCanvasFont(
 ): string {
   const prefix = `${italic ? 'italic ' : ''}${weight} ${sizePx}px`;
   if (hasDevanagariScript(sampleText)) {
-    return `${prefix} "Noto Sans Devanagari", "Noto Serif Devanagari", "Kohinoor Devanagari", "Mangal", "Noto Sans", system-ui, sans-serif`;
+    return `${prefix} "Noto Sans Devanagari", "Noto Serif Devanagari", "Kohinoor Devanagari", "Nirmala UI", "Mangal", "Noto Sans", system-ui, sans-serif`;
+  }
+  if (/[\u0980-\u09FF]/.test(sampleText)) {
+    return `${prefix} "Noto Sans Bengali", "Kohinoor Bangla", "Nirmala UI", "Vrinda", system-ui, sans-serif`;
+  }
+  if (/[\u0B80-\u0BFF]/.test(sampleText)) {
+    return `${prefix} "Noto Sans Tamil", "Tamil MN", "Nirmala UI", "Latha", system-ui, sans-serif`;
+  }
+  if (/[\u0C00-\u0C7F]/.test(sampleText)) {
+    return `${prefix} "Noto Sans Telugu", "Kohinoor Telugu", "Nirmala UI", "Gautami", system-ui, sans-serif`;
+  }
+  if (/[\u0A80-\u0AFF]/.test(sampleText)) {
+    return `${prefix} "Noto Sans Gujarati", "Kohinoor Gujarati", "Nirmala UI", "Shruti", system-ui, sans-serif`;
+  }
+  if (/[\u0A00-\u0A7F]/.test(sampleText)) {
+    return `${prefix} "Noto Sans Gurmukhi", "Gurmukhi MN", "Nirmala UI", "Raavi", system-ui, sans-serif`;
+  }
+  if (/[\u0C80-\u0CFF]/.test(sampleText)) {
+    return `${prefix} "Noto Sans Kannada", "Kannada MN", "Nirmala UI", "Tunga", system-ui, sans-serif`;
+  }
+  if (/[\u0D00-\u0D7F]/.test(sampleText)) {
+    return `${prefix} "Noto Sans Malayalam", "Malayalam MN", "Nirmala UI", "Kartika", system-ui, sans-serif`;
+  }
+  if (/[\u0B00-\u0B7F]/.test(sampleText)) {
+    return `${prefix} "Noto Sans Oriya", "Oriya MN", "Nirmala UI", "Kalinga", system-ui, sans-serif`;
   }
   if (hasRtlScript(sampleText)) {
     return `${prefix} "Noto Naskh Arabic", "Noto Sans Arabic", "Geeza Pro", "Tahoma", system-ui, sans-serif`;
   }
-  return `${prefix} "Source Serif 4", "Noto Serif", "Noto Sans Devanagari", "Noto Naskh Arabic", "Noto Sans", Georgia, serif`;
+  return `${prefix} "Source Serif 4", "Noto Serif", "Noto Sans Devanagari", "Noto Naskh Arabic", "Nirmala UI", "Noto Sans", Georgia, serif`;
 }
 
 export async function ensureUnicodePdfFontsReady(sampleText = ''): Promise<void> {
@@ -395,7 +426,8 @@ export async function exportLayoutPreservedPdfBlob(
   onProgress?: (pct: number, stage?: string) => void,
   signal?: AbortSignal,
   pageRange?: { start: number; end: number },
-  simpleOutput = false
+  simpleOutput = false,
+  onPageTranslated?: (pageNumber: number, sourceParagraphs: string[], translatedParagraphs: string[]) => void
 ): Promise<Blob> {
   if (!pdfBlob || pdfBlob.size < 64) {
     throw new Error('Source PDF file is empty (0 bytes) or incomplete.');
@@ -411,7 +443,8 @@ export async function exportLayoutPreservedPdfBlob(
   const startPage = Math.max(1, pageRange?.start ?? 1);
   const endPage = Math.min(pdfDoc.numPages, pageRange?.end ?? pdfDoc.numPages);
   const totalPages = Math.max(1, endPage - startPage + 1);
-  const isRtl = Boolean(findWorldLanguage(targetLang)?.rtl);
+  const targetMeta = findWorldLanguage(targetLang);
+  const isRtl = Boolean(targetMeta?.rtl);
   const sampleHint =
     targetLang === 'hi' || targetLang === 'mr' || targetLang === 'ne' || targetLang === 'sa'
       ? '\u0905'
@@ -438,25 +471,119 @@ export async function exportLayoutPreservedPdfBlob(
       canvas.height = Math.max(1, Math.floor(viewport.height));
       const ctx = canvas.getContext('2d', { willReadFrequently: true })!;
 
+      // Always paint clean paper backdrop before PDF page render
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+
       await page.render({ canvasContext: ctx, viewport, canvas }).promise;
 
-      const blocks = await extractPageLayoutBlocks(page, viewport);
-      if (blocks.length > 0 && targetLang !== sourceLang) {
-        const bgSamples = blocks.map((b) =>
+      const rawBlocks = await extractPageLayoutBlocks(page, viewport);
+      const embeddedTexts = rawBlocks.map((b) => b.text);
+      const hasReadableEmbedded =
+        rawBlocks.length > 0 && hasReadablePdfParagraphs(embeddedTexts);
+
+      let blocksToDraw: Array<{ block: PdfLayoutBlock; translatedText: string }> = [];
+
+      if (hasReadableEmbedded) {
+        const inferredSource =
+          !sourceLang || sourceLang === 'auto'
+            ? detectTextLanguage(embeddedTexts.slice(0, 6).join(' '))
+            : sourceLang;
+        const detectedSample = detectTextLanguage(embeddedTexts.slice(0, 4).join(' '));
+        const effectiveSource =
+          detectedSample && detectedSample !== inferredSource ? detectedSample : inferredSource;
+
+        if (effectiveSource !== targetLang || translationMode === 'transliterate') {
+          const translated = await translateParagraphsAligned(
+            embeddedTexts,
+            effectiveSource || 'auto',
+            targetLang,
+            () => {},
+            signal,
+            { mode: translationMode, keepTechTerms, simple: simpleOutput }
+          );
+          blocksToDraw = rawBlocks.map((b, idx) => ({
+            block: b,
+            translatedText: (translated[idx] || b.text).trim(),
+          }));
+          onPageTranslated?.(
+            p,
+            embeddedTexts,
+            blocksToDraw.map((item) => item.translatedText)
+          );
+        }
+      } else {
+        // Scanned or garbled-font PDF page -> invoke automatic OCR + translation pipeline
+        onProgress?.(
+          Math.round(((doneCount + 0.35) / totalPages) * 92),
+          `Running OCR & translating scanned page ${p} of ${endPage}…`
+        );
+        const abortSig = signal || new AbortController().signal;
+        const ocrLangHint =
+          (sourceLang && sourceLang !== 'auto'
+            ? findWorldLanguage(sourceLang)?.ocrLang
+            : undefined) ||
+          targetMeta?.ocrLang ||
+          'eng';
+        const ocrOutcome = await recognizeScannedLayoutWithFallback(
+          canvas,
+          sourceLang || 'auto',
+          targetLang,
+          ocrLangHint,
+          translationMode,
+          keepTechTerms,
+          abortSig,
+          simpleOutput
+        );
+        if (ocrOutcome.items.length > 0) {
+          const cw = Math.max(1, canvas.width);
+          const ch = Math.max(1, canvas.height);
+          blocksToDraw = ocrOutcome.items.map((item, idx) => {
+            const x = Math.max(0, (item.xmin / 1000) * cw);
+            const y = Math.max(0, (item.ymin / 1000) * ch);
+            const width = Math.max(24, ((item.xmax - item.xmin) / 1000) * cw);
+            const height = Math.max(14, ((item.ymax - item.ymin) / 1000) * ch);
+            const approxLines = Math.max(
+              1,
+              Math.ceil((item.text.length * 11) / Math.max(40, width))
+            );
+            const estFont = Math.max(11, Math.min(24, (height / approxLines) * 0.68));
+            const isCentered =
+              width < cw * 0.62 &&
+              approxLines <= 3 &&
+              y < ch * 0.8 &&
+              Math.abs(x + width / 2 - cw / 2) <= cw * 0.065;
+            return {
+              block: {
+                index: idx,
+                x,
+                y,
+                width,
+                height,
+                maxHeight: height * 1.25 + 6,
+                fontSize: estFont,
+                fixedFontSize: estFont,
+                text: item.text,
+                lineCount: approxLines,
+                textAlign: isCentered ? 'center' : 'left',
+              },
+              translatedText: (item.translatedText || item.text).trim(),
+            };
+          });
+          onPageTranslated?.(
+            p,
+            ocrOutcome.items.map((it) => it.text),
+            blocksToDraw.map((item) => item.translatedText)
+          );
+        }
+      }
+
+      if (blocksToDraw.length > 0) {
+        const bgSamples = blocksToDraw.map(({ block: b }) =>
           sampleBlockBackgroundRgb(ctx, b.x, b.y, b.width, b.height)
         );
 
-        const translated = await translateParagraphsAligned(
-          blocks.map((b) => b.text),
-          sourceLang,
-          targetLang,
-          () => {},
-          signal,
-          { mode: translationMode, keepTechTerms, simple: simpleOutput }
-        );
-
-        blocks.forEach((b, idx) => {
-          const tText = (translated[idx] || b.text).trim();
+        blocksToDraw.forEach(({ block: b, translatedText: tText }, idx) => {
           const { bg, isDarkBg } = bgSamples[idx];
 
           // Cleanly mask original text box with sampled background color
@@ -485,8 +612,13 @@ export async function exportLayoutPreservedPdfBlob(
           const blockRtl = isRtl || hasRtlScript(tText);
           ctx.fillStyle = isDarkBg ? '#FBF9F5' : '#1C1917';
           ctx.direction = blockRtl ? 'rtl' : 'ltr';
-          ctx.textAlign = blockRtl ? 'right' : 'left';
-          const drawX = blockRtl ? b.x + maxBoxWidth : b.x;
+          ctx.textAlign = b.textAlign === 'center' ? 'center' : blockRtl ? 'right' : 'left';
+          const drawX =
+            b.textAlign === 'center'
+              ? b.x + maxBoxWidth / 2
+              : blockRtl
+              ? b.x + maxBoxWidth
+              : b.x;
           let drawY = b.y + fontSize * 0.92;
           const lineStep = fontSize * 1.16;
 

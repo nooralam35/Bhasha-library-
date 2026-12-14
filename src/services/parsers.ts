@@ -8,6 +8,7 @@ import {
 } from './coverCropper';
 import { buildPdfDocumentParams } from './pdfConfig';
 import { createNativeBookPdfWithMapping } from './pdfExporter';
+import { hasReadablePdfParagraphs, isReadablePdfText } from './pdfLayoutEngine';
 import { normalizeWorldLanguageCode } from '../data/languages';
 import type { BookChapter, BookRecord } from '../types';
 
@@ -587,7 +588,12 @@ export async function parsePdfBook(
     });
   }
 
-  const language = metaOverrides?.language || detectTextLanguage(fullText);
+  const readableFullText = isReadablePdfText(fullText);
+  const language =
+    metaOverrides?.language ||
+    (readableFullText && fullText.replace(/\s+/g, '').length >= 20
+      ? detectTextLanguage(fullText)
+      : 'auto');
   const totalWords = chapters.reduce((acc, ch) => acc + ch.wordCount, 0);
   const rawPdfBlob = new Blob([intactBuffer], { type: 'application/pdf' });
   if (rawPdfBlob.size === 0) {
@@ -595,7 +601,8 @@ export async function parsePdfBook(
   }
   const pageParagraphs = pageTexts.map((pt) => {
     const paras = splitIntoParagraphs(pt.text);
-    return paras.length > 0 ? paras : [''];
+    if (paras.length === 0 || !hasReadablePdfParagraphs(paras)) return [''];
+    return paras;
   });
 
   onProgress?.('Complete', 100);
@@ -678,7 +685,7 @@ export async function parsePdfBookDirectNoOcr(
           .map((it) => it.str || '')
           .join(' ')
           .trim();
-        if (sample.length >= 24) {
+        if (sample.length >= 24 && isReadablePdfText(sample)) {
           detectedLanguage = detectTextLanguage(sample);
         }
       } catch {

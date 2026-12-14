@@ -31,12 +31,16 @@ import {
   X,
   Zap,
 } from 'lucide-react';
-import { findWorldLanguage, isRtlLanguageOrText } from '../data/languages';
+import {
+  findWorldLanguage,
+  isRtlLanguageOrText,
+  resolveEffectiveOcrLang as resolveWorldOcrLang,
+} from '../data/languages';
 import { detectTextLanguage } from '../services/parsers';
 import { tokenizeSentenceWords, unlockAudioPlayback } from '../services/audiobookEngine';
 import { useAppCustomization } from '../services/customizationStore';
 import { loadSessionPrefs, saveSessionPrefs } from '../services/sessionStateStore';
-import { extractPageLayoutBlocks } from '../services/pdfLayoutEngine';
+import { extractPageLayoutBlocks, hasReadablePdfParagraphs } from '../services/pdfLayoutEngine';
 import {
   getCachedPageOverlay,
   getSharedPdfDocument,
@@ -76,18 +80,13 @@ function hasSpeakableSegments(list: string[]): boolean {
   return list.some((s) => /[\p{L}\p{N}]/u.test(s || ''));
 }
 
-function resolveEffectiveOcrLang(
+export function resolveEffectiveOcrLang(
   scriptFilter: string,
   bookLanguage: string | undefined,
   _mode: TranslationMode,
   targetOcrLang: string | undefined
 ): string {
-  if (scriptFilter && scriptFilter !== 'auto') return scriptFilter;
-  if (bookLanguage && bookLanguage !== 'auto') {
-    const matched = findWorldLanguage(bookLanguage);
-    if (matched?.ocrLang) return matched.ocrLang;
-  }
-  return targetOcrLang && targetOcrLang !== 'auto' ? targetOcrLang : 'eng';
+  return resolveWorldOcrLang(scriptFilter, bookLanguage, targetOcrLang);
 }
 
 function restartDirectionalCssAnimation(
@@ -256,7 +255,6 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const [savedFlag, setSavedFlag] = useState<boolean>(false);
   const [preservePdfLayout, setPreservePdfLayout] = useState<boolean>(initialReaderPrefs.preservePdfLayout);
   const [showTranslationOverlay, setShowTranslationOverlay] = useState<boolean>(initialReaderPrefs.showTranslationOverlay);
-  const [showLeftOriginalText, setShowLeftOriginalText] = useState<boolean>(initialReaderPrefs.showLeftOriginalText);
   const [dynamicPageParas, setDynamicPageParas] = useState<string[]>([]);
   const [editingOriginal, setEditingOriginal] = useState<boolean>(false);
   const [originalDraft, setOriginalDraft] = useState<string>('');
@@ -276,11 +274,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const appliedOcrPagesRef = useRef<Set<string>>(new Set());
   const [ocrRunning, setOcrRunning] = useState<boolean>(false);
   const [ocrMessage, setOcrMessage] = useState<string | null>(null);
+  const [ocrRefreshNonce, setOcrRefreshNonce] = useState<number>(0);
   const [probedNoEmbeddedText, setProbedNoEmbeddedText] = useState<boolean>(false);
 
   const [preparingTargetAudio, setPreparingTargetAudio] = useState<boolean>(false);
   const [autoAdvancingPage, setAutoAdvancingPage] = useState<number | null>(null);
-  const [showTranslatedText, setShowTranslatedText] = useState<boolean>(initialReaderPrefs.showTranslatedText);
   const [moreToolsOpen, setMoreToolsOpen] = useState<boolean>(false);
 
   useEffect(() => {
@@ -290,8 +288,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       scriptFilter,
       preservePdfLayout,
       showTranslationOverlay,
-      showLeftOriginalText,
-      showTranslatedText,
+      showLeftOriginalText: false,
+      showTranslatedText: false,
     });
   }, [
     zoomPercent,
@@ -299,8 +297,6 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     scriptFilter,
     preservePdfLayout,
     showTranslationOverlay,
-    showLeftOriginalText,
-    showTranslatedText,
   ]);
   const moreToolsRef = useRef<HTMLDivElement | null>(null);
   const autoAdvanceAbortRef = useRef<AbortController | null>(null);
@@ -312,8 +308,6 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const transPdfStageRef = useRef<HTMLDivElement | null>(null);
   const origPaperRef = useRef<HTMLDivElement | null>(null);
   const transPaperRef = useRef<HTMLDivElement | null>(null);
-  const origSelectableRef = useRef<HTMLDivElement | null>(null);
-  const transSelectableRef = useRef<HTMLDivElement | null>(null);
   const touchSwipeStartRef = useRef<{ x: number; y: number; blocked: boolean } | null>(null);
   const prevNavStateRef = useRef<{
     bookId: string | undefined;
@@ -368,7 +362,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   }, [chapterIndex, pdfPage]);
 
   const isPageSyncedDual = Boolean(
-    book?.rawPdfBlob && (subTab === 'translated' || showLeftOriginalText || isDualPane)
+    book?.rawPdfBlob && (subTab === 'translated' || isDualPane)
   );
 
   // Check whether current PDF page has embedded text (and populate on-demand if needed)
@@ -381,7 +375,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     const precomputed = (book.pageParagraphs?.[pdfPage - 1] || []).filter(
       (p) => p.trim().length > 0
     );
-    if (precomputed.length > 0) return;
+    if (precomputed.length > 0 && hasReadablePdfParagraphs(precomputed)) return;
 
     (async () => {
       try {
@@ -395,7 +389,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           .map((b) => b.text.trim())
           .filter((p) => p.length > 0 && !/^Page\s+\d+\s+of\s+\d+$/i.test(p));
         if (!cancelled) {
-          if (paras.length > 0) {
+          if (paras.length > 0 && hasReadablePdfParagraphs(paras)) {
             setDynamicPageParas(paras);
             setProbedNoEmbeddedText(false);
           } else {
@@ -418,8 +412,10 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       const precomputed = (book.pageParagraphs?.[pdfPage - 1] || []).filter(
         (p) => p.trim().length > 0
       );
-      if (precomputed.length > 0) return precomputed;
-      if (dynamicPageParas.length > 0) return dynamicPageParas;
+      if (precomputed.length > 0 && hasReadablePdfParagraphs(precomputed)) return precomputed;
+      if (dynamicPageParas.length > 0 && hasReadablePdfParagraphs(dynamicPageParas)) {
+        return dynamicPageParas;
+      }
       return [];
     }
     return chapter.paragraphs;
@@ -915,9 +911,10 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                   if (controller.signal.aborted) return false;
                   const page = await pdfDoc.getPage(candPage);
                   const blocks = await extractPageLayoutBlocks(page, page.getViewport({ scale: 1 }));
-                  sourceParas = blocks
+                  const extracted = blocks
                     .map((b) => b.text.trim())
                     .filter((p) => p.length > 0 && !/^Page\s+\d+\s+of\s+\d+$/i.test(p));
+                  sourceParas = hasReadablePdfParagraphs(extracted) ? extracted : [];
                 } catch {
                   sourceParas = [];
                 }
@@ -1086,9 +1083,10 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 if (controller.signal.aborted) return false;
                 const page = await pdfDoc.getPage(candPage);
                 const blocks = await extractPageLayoutBlocks(page, page.getViewport({ scale: 1 }));
-                sourceParas = blocks
+                const extracted = blocks
                   .map((b) => b.text.trim())
                   .filter((p) => p.length > 0 && !/^Page\s+\d+\s+of\s+\d+$/i.test(p));
+                sourceParas = hasReadablePdfParagraphs(extracted) ? extracted : [];
               } catch {
                 sourceParas = [];
               }
@@ -1196,7 +1194,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           const extracted = layoutBlocks
             .map((b) => b.text.trim())
             .filter((p) => p.length > 0 && !/^Page\s+\d+\s+of\s+\d+$/i.test(p));
-          if (extracted.length > 0) {
+          if (extracted.length > 0 && hasReadablePdfParagraphs(extracted)) {
             sourceParas = extracted;
             setDynamicPageParas(extracted);
           }
@@ -1364,18 +1362,6 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         'bb-chapter-slide-prev',
         chapDir
       );
-      restartDirectionalCssAnimation(
-        origSelectableRef.current,
-        'bb-chapter-slide-next',
-        'bb-chapter-slide-prev',
-        chapDir
-      );
-      restartDirectionalCssAnimation(
-        transSelectableRef.current,
-        'bb-chapter-slide-next',
-        'bb-chapter-slide-prev',
-        chapDir
-      );
       if (book?.rawPdfBlob) {
         restartDirectionalCssAnimation(
           origPdfStageRef.current,
@@ -1400,18 +1386,6 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       );
       restartDirectionalCssAnimation(
         transPdfStageRef.current,
-        'bb-page-turn-next',
-        'bb-page-turn-prev',
-        pageDir
-      );
-      restartDirectionalCssAnimation(
-        origSelectableRef.current,
-        'bb-page-turn-next',
-        'bb-page-turn-prev',
-        pageDir
-      );
-      restartDirectionalCssAnimation(
-        transSelectableRef.current,
         'bb-page-turn-next',
         'bb-page-turn-prev',
         pageDir
@@ -1596,6 +1570,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             : `Recognizing text on page ${pdfPage}…`
         );
 
+        setTransError(null);
         const ocrCtrl = new AbortController();
         const overlayResult = await recognizeAndCacheScannedPageOverlay({
           pdfBlob: book.rawPdfBlob,
@@ -1607,6 +1582,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           translationMode: effectiveMode,
           keepTechTerms,
           simpleOutput: Boolean(simpleOutput),
+          forceRescan: true,
           signal: ocrCtrl.signal,
         });
 
@@ -1616,7 +1592,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         // Direct Tesseract fallback if overlay helper returned empty
         if (extractedParas.length === 0) {
           let targetCanvas = pdfCanvasRef.current;
-          if (!targetCanvas) {
+          if (!targetCanvas || targetCanvas.width === 0 || targetCanvas.height === 0) {
             const rendered = await renderAndCachePdfPage(book.rawPdfBlob, pdfPage, zoomPercent);
             targetCanvas = rendered.entry.canvas;
           }
@@ -1630,19 +1606,32 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               options?: { logger?: (m: { status: string; progress: number }) => void }
             ) => Promise<{ data: { text: string } }>;
           };
-          const result = await tesseractMod.recognize(targetCanvas, ocrLang, {
-            logger: (m) => {
+          const recognizeOpts = {
+            logger: (m: { status: string; progress: number }) => {
               if (m.status === 'recognizing text') {
                 setOcrMessage(`OCR ${Math.round(m.progress * 100)}%…`);
               }
             },
-          });
+          };
+          let result: { data: { text: string } };
+          try {
+            result = await tesseractMod.recognize(targetCanvas, ocrLang, recognizeOpts);
+          } catch (firstErr) {
+            if (ocrLang !== 'eng') {
+              result = await tesseractMod.recognize(targetCanvas, 'eng', recognizeOpts);
+            } else {
+              throw firstErr;
+            }
+          }
           const rawText = result?.data?.text?.trim() || '';
           if (rawText) {
-            extractedParas = rawText
+            const candidateParas = rawText
               .split(/\n{2,}/)
               .map((p) => p.replace(/\s+/g, ' ').trim())
               .filter(Boolean);
+            if (hasReadablePdfParagraphs(candidateParas)) {
+              extractedParas = candidateParas;
+            }
           }
         }
 
@@ -1676,12 +1665,14 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             setTranslatedParas(convertedParas);
           }
 
+          setOcrRefreshNonce((n) => n + 1);
           const wordCount = extractedParas.join(' ').split(/\s+/).filter(Boolean).length;
           if (convertToTarget) {
-            if (!overlayResult || overlayResult.overlays.length === 0) {
+            if (overlayResult && overlayResult.overlays.length > 0) {
+              setShowTranslationOverlay(true);
+            } else {
               setPreservePdfLayout(false);
             }
-            setShowTranslatedText(true);
             onChangeSubTab('translated');
             const msg = `OCR extracted ${wordCount} words & converted page ${pdfPage} into ${targetMeta.shortLabel}.`;
             setOcrMessage(msg);
@@ -1698,7 +1689,6 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         }
       } else {
         if (convertToTarget && activeSourceParagraphs.length > 0) {
-          setShowTranslatedText(true);
           onChangeSubTab('translated');
           const msg = `Switched to ${targetMeta.shortLabel} reader view.`;
           setOcrMessage(msg);
@@ -2607,15 +2597,6 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 </div>
 
                 <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                  {book.rawPdfBlob && (
-                    <button
-                      type="button"
-                      onClick={() => setShowLeftOriginalText((v) => !v)}
-                      className="h-[32px] px-2.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] hover:bg-[#EDE7DA] text-[11px] font-medium text-[#44403C] dark:text-[#D6CEBE] whitespace-nowrap cursor-pointer"
-                    >
-                      {showLeftOriginalText ? 'Hide Text' : 'Text View'}
-                    </button>
-                  )}
                   <button
                     type="button"
                     onClick={() => {
@@ -2624,9 +2605,6 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                       } else {
                         setOriginalDraft(activeSourceParagraphs.join('\n\n'));
                         setEditingOriginal(true);
-                        if (book.rawPdfBlob && !showLeftOriginalText) {
-                          setShowLeftOriginalText(true);
-                        }
                       }
                     }}
                     className={`h-[32px] px-2.5 rounded border text-[11px] font-medium inline-flex items-center gap-1 whitespace-nowrap cursor-pointer ${
@@ -2694,6 +2672,56 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                     <span className="font-serif text-[#1C1917] dark:text-[#F5F2EB]">
                       {activeSentenceText}
                     </span>
+                  </div>
+                </div>
+              )}
+
+              {book.rawPdfBlob && editingOriginal && (
+                <div className="px-4 py-3 border-b border-[#E5DEC9] dark:border-[#2E2924] bg-[#FDFBF7] dark:bg-[#191613] space-y-3">
+                  <div className="text-xs font-medium text-[#57534E] dark:text-[#B8B0A4]">
+                    Edit extracted OCR source text directly. Saved changes apply to reading and translation.
+                  </div>
+                  <textarea
+                    rows={8}
+                    value={originalDraft}
+                    onChange={(e) => setOriginalDraft(e.target.value)}
+                    style={{ fontSize: `${Math.round(15 * (zoomPercent / 115) * comfortMultiplier)}px` }}
+                    dir={
+                      isRtlLanguageOrText(book.language, activeSourceParagraphs[0])
+                        ? 'rtl'
+                        : 'ltr'
+                    }
+                    className="w-full p-3.5 rounded-md border border-[#B45309]/50 bg-[#FBF9F5] dark:bg-[#161412] font-serif leading-[1.82] focus:outline-none focus:ring-2 focus:ring-[#B45309]/30"
+                  />
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const clean = originalDraft.trim();
+                        if (!clean) return;
+                        const paras = clean
+                          .split(/\n{2,}/)
+                          .map((p) => p.replace(/\s+/g, ' ').trim())
+                          .filter(Boolean);
+                        setDynamicPageParas(paras);
+                        setProbedNoEmbeddedText(false);
+                        await onApplyOcrText(currentPageDisplay, clean);
+                        setEditingOriginal(false);
+                        setTranslatedParas([]);
+                      }}
+                      className="h-[40px] px-4 rounded-md bg-[#9A3412] hover:bg-[#7C2D12] text-[#FBF9F5] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Check className="w-3.5 h-3.5" />
+                      Save OCR Text
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setEditingOriginal(false)}
+                      className="h-[40px] px-3 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] text-xs font-medium text-[#57534E] dark:text-[#B8B0A4] inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                      Cancel
+                    </button>
                   </div>
                 </div>
               )}
@@ -2824,120 +2852,6 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                     </div>
                   </div>
                 )}
-
-                {book.rawPdfBlob && showLeftOriginalText && (
-                  <div
-                    ref={origSelectableRef}
-                    className="rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FDFBF7] dark:bg-[#191613] p-4 space-y-2.5"
-                  >
-                    <div className="flex items-center justify-between gap-2 text-[10px] uppercase tracking-wider font-semibold text-[#78716C]">
-                      <span>
-                        Selectable Page {currentPageDisplay} Text (Select word to lookup, or Edit to correct OCR)
-                      </span>
-                    </div>
-                    {editingOriginal ? (
-                      <div className="space-y-3">
-                        <textarea
-                          rows={8}
-                          value={originalDraft}
-                          onChange={(e) => setOriginalDraft(e.target.value)}
-                          style={{ fontSize: `${Math.round(15 * (zoomPercent / 115) * comfortMultiplier)}px` }}
-                          dir={
-                            isRtlLanguageOrText(book.language, activeSourceParagraphs[0])
-                              ? 'rtl'
-                              : 'ltr'
-                          }
-                          className="w-full p-3.5 rounded-md border border-[#B45309]/50 bg-[#FBF9F5] dark:bg-[#161412] font-serif leading-[1.82] focus:outline-none focus:ring-2 focus:ring-[#B45309]/30"
-                        />
-                        <div className="flex items-center gap-2">
-                          <button
-                            type="button"
-                            onClick={async () => {
-                              const clean = originalDraft.trim();
-                              if (!clean) return;
-                              const paras = clean
-                                .split(/\n{2,}/)
-                                .map((p) => p.replace(/\s+/g, ' ').trim())
-                                .filter(Boolean);
-                              setDynamicPageParas(paras);
-                              setProbedNoEmbeddedText(false);
-                              await onApplyOcrText(currentPageDisplay, clean);
-                              setEditingOriginal(false);
-                              setTranslatedParas([]);
-                            }}
-                            className="h-[40px] px-4 rounded-md bg-[#9A3412] hover:bg-[#7C2D12] text-[#FBF9F5] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
-                          >
-                            <Check className="w-3.5 h-3.5" />
-                            Save OCR Text
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setEditingOriginal(false)}
-                            className="h-[40px] px-3 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] text-xs font-medium text-[#57534E] dark:text-[#B8B0A4] inline-flex items-center gap-1 cursor-pointer"
-                          >
-                            <X className="w-3.5 h-3.5" />
-                            Cancel
-                          </button>
-                        </div>
-                      </div>
-                    ) : (
-                      <div
-                        style={{ fontSize: `${Math.round(15 * (zoomPercent / 115) * comfortMultiplier)}px` }}
-                        dir={
-                          isRtlLanguageOrText(book.language, activeSourceParagraphs[0])
-                            ? 'rtl'
-                            : 'ltr'
-                        }
-                        className={`font-serif ${textScale === 'normal' ? 'leading-[1.72]' : 'leading-[1.9]'} space-y-2.5 select-text`}
-                      >
-                        {originalModel.paragraphSentences.map((para) => (
-                          <p
-                            key={para.paraIndex}
-                            onMouseUp={(e) => {
-                              const sel = window.getSelection()?.toString().trim() || '';
-                              if (sel.length >= 2 && sel.length <= 80) {
-                                const rawOrig = activeSourceParagraphs[para.paraIndex] || sel;
-                                const srcLang =
-                                  !book.language || book.language === 'auto'
-                                    ? detectTextLanguage(rawOrig)
-                                    : book.language;
-                                onWordLookup(sel, rawOrig, e.clientX, e.clientY, srcLang);
-                              }
-                            }}
-                            className="whitespace-pre-wrap"
-                          >
-                            {para.lines.map((line, lIdx) => (
-                              <React.Fragment key={lIdx}>
-                                {lIdx > 0 && <br />}
-                                {line.indent}
-                                {line.items.map((sent) => {
-                                  const isActive = !isTranslatedAudio && sent.index === activeSentenceIndex;
-                                  return (
-                                    <span
-                                      key={sent.index}
-                                      ref={isActive ? activeSentRef : undefined}
-                                      title="Click to read aloud from this segment"
-                                      onClick={() => {
-                                        if ((window.getSelection()?.toString().trim() || '').length >= 2) {
-                                          return;
-                                        }
-                                        cancelContinuation();
-                                        onClickOriginalSentence(sent.index, originalModel.flatSentences);
-                                      }}
-                                      className={`bb-sentence ${isActive ? 'bb-sentence-active' : ''}`}
-                                    >
-                                      {sent.text}{' '}
-                                    </span>
-                                  );
-                                })}
-                              </React.Fragment>
-                            ))}
-                          </p>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                )}
               </div>
             </div>
 
@@ -3003,29 +2917,36 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 </div>
 
                 <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                  {book.rawPdfBlob && (
+                    <button
+                      type="button"
+                      disabled={ocrRunning}
+                      onClick={() => handleRunOcr({ convertToTarget: true })}
+                      title={`Run OCR & convert this page into ${targetMeta.name}`}
+                      className="h-[32px] px-2.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] hover:bg-[#EDE7DA] disabled:opacity-50 text-[11px] font-medium text-[#1C1917] dark:text-[#F5F2EB] inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
+                    >
+                      {ocrRunning ? (
+                        <Loader2 className="w-3 h-3 animate-spin text-[#9A3412]" />
+                      ) : (
+                        <ScanText className="w-3 h-3 text-[#9A3412]" />
+                      )}
+                      OCR
+                    </button>
+                  )}
                   {book.rawPdfBlob && preservePdfLayout && (
-                    <>
-                      <button
-                        type="button"
-                        onClick={() => setShowTranslationOverlay((v) => !v)}
-                        title="Toggle non-destructive OCR/transliteration overlay on or off to view the raw scan"
-                        className={`h-[32px] px-2.5 rounded border text-[11px] font-medium inline-flex items-center gap-1 whitespace-nowrap cursor-pointer ${
-                          showTranslationOverlay
-                            ? 'border-[#9A3412] bg-[#9A3412]/10 text-[#9A3412] dark:text-[#FDBA74]'
-                            : 'border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] text-[#44403C] dark:text-[#D6CEBE]'
-                        }`}
-                      >
-                        <Eye className="w-3 h-3" />
-                        {showTranslationOverlay ? 'Overlay On' : 'Raw Scan'}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setShowTranslatedText((v) => !v)}
-                        className="h-[32px] px-2.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] hover:bg-[#EDE7DA] text-[11px] font-medium text-[#44403C] dark:text-[#D6CEBE] whitespace-nowrap cursor-pointer"
-                      >
-                        {showTranslatedText ? 'Hide Text' : 'Text View'}
-                      </button>
-                    </>
+                    <button
+                      type="button"
+                      onClick={() => setShowTranslationOverlay((v) => !v)}
+                      title="Toggle non-destructive OCR/transliteration overlay on or off to view the raw scan"
+                      className={`h-[32px] px-2.5 rounded border text-[11px] font-medium inline-flex items-center gap-1 whitespace-nowrap cursor-pointer ${
+                        showTranslationOverlay
+                          ? 'border-[#9A3412] bg-[#9A3412]/10 text-[#9A3412] dark:text-[#FDBA74]'
+                          : 'border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] text-[#44403C] dark:text-[#D6CEBE]'
+                      }`}
+                    >
+                      <Eye className="w-3 h-3" />
+                      {showTranslationOverlay ? 'Overlay On' : 'Raw Scan'}
+                    </button>
                   )}
                   <button
                     type="button"
@@ -3036,9 +2957,6 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                       } else {
                         setTranslatedDraft(translatedParas.join('\n\n'));
                         setEditingTranslated(true);
-                        if (book.rawPdfBlob && preservePdfLayout && !showTranslatedText) {
-                          setShowTranslatedText(true);
-                        }
                       }
                     }}
                     className={`h-[32px] px-2.5 rounded border text-[11px] font-medium inline-flex items-center gap-1 whitespace-nowrap cursor-pointer disabled:opacity-45 ${
@@ -3152,9 +3070,13 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                       translationMode={translationMode}
                       keepTechTerms={keepTechTerms}
                       simpleOutput={Boolean(simpleOutput)}
+                      ocrRefreshNonce={ocrRefreshNonce}
                       activeSegmentIndex={isTranslatedAudio ? activeSentenceIndex : -1}
                       activeWordTokenIndex={activeWordTokenIndex}
                       isPlaying={isPlaying}
+                      onSwitchToTextView={() => {
+                        setPreservePdfLayout(false);
+                      }}
                       onSegmentClick={(flat, startIdx) => {
                         cancelContinuation();
                         unlockAudioPlayback();
@@ -3179,9 +3101,6 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                         if (transParas.length > 0) {
                           setTranslatedParas(transParas);
                           onCacheChapterTranslation(cacheKey, transParas);
-                          if (translationMode === 'transliterate') {
-                            setShowTranslatedText(true);
-                          }
                         }
                       }}
                     />
@@ -3290,82 +3209,6 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
                     <div className="pt-3 border-t border-[#E5DEC9] dark:border-[#2E2924] text-center font-mono text-[11px] text-[#78716C] tabular-nums">
                       Page {currentPageDisplay} of {totalPagesDisplay} · {targetMeta.label}
-                    </div>
-                  </div>
-                )}
-
-                {book.rawPdfBlob && preservePdfLayout && showTranslatedText && (
-                  <div
-                    ref={transSelectableRef}
-                    className="rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FDFBF7] dark:bg-[#191613] p-4 space-y-2.5"
-                  >
-                    <div className="text-[10px] uppercase tracking-wider font-semibold text-[#78716C]">
-                      Selectable Page {currentPageDisplay} {targetMeta.shortLabel} Text (Click sentence to listen or select word to lookup)
-                    </div>
-                    <div
-                      style={{ fontSize: `${Math.round(15 * (zoomPercent / 115) * comfortMultiplier)}px` }}
-                      dir={targetMeta.rtl ? 'rtl' : 'ltr'}
-                      className={`font-serif ${textScale === 'normal' ? 'leading-[1.78]' : 'leading-[1.95]'} space-y-3 select-text`}
-                    >
-                      {translatedModel.byParagraph.map((para, pIdx) => (
-                        <p key={pIdx} className="whitespace-pre-wrap">
-                          {para.items.length > 0 ? (
-                            para.lines.map((line, lIdx) => (
-                              <React.Fragment key={lIdx}>
-                                {lIdx > 0 && <br />}
-                                {line.indent}
-                                {line.items.map((sent) => {
-                                  const isActiveSent = isTranslatedAudio && sent.index === activeSentenceIndex;
-                                  const tokens = tokenizeSentenceWords(sent.text);
-                                  return (
-                                    <span
-                                      key={sent.index}
-                                      ref={isActiveSent ? activeTransSentRef : undefined}
-                                      title="Click to read aloud from this segment"
-                                      onClick={() => {
-                                        if ((window.getSelection()?.toString().trim() || '').length >= 2) {
-                                          return;
-                                        }
-                                        cancelContinuation();
-                                        unlockAudioPlayback();
-                                        onListenTranslated(translatedModel.flatSentences, sent.index);
-                                      }}
-                                      onMouseUp={(e) => {
-                                        const sel = window.getSelection()?.toString().trim() || '';
-                                        if (sel.length >= 2 && sel.length <= 80) {
-                                          onWordLookup(sel, sent.text, e.clientX, e.clientY, targetLang);
-                                        }
-                                      }}
-                                      className={`bb-sentence ${isActiveSent ? 'bb-sentence-active' : ''}`}
-                                    >
-                                      {tokens.map((tok, tIdx) =>
-                                        tok.isWord ? (
-                                          <span
-                                            key={tIdx}
-                                            className={`bb-word ${
-                                              isActiveSent && isPlaying && tIdx === activeWordTokenIndex
-                                                ? 'bb-word-active'
-                                                : ''
-                                            }`}
-                                          >
-                                            {tok.text}
-                                          </span>
-                                        ) : (
-                                          <React.Fragment key={tIdx}>{tok.text}</React.Fragment>
-                                        )
-                                      )}{' '}
-                                    </span>
-                                  );
-                                })}
-                              </React.Fragment>
-                            ))
-                          ) : (
-                            <span className="text-xs text-[#78716C] italic">
-                              {translating ? 'Translating paragraph…' : ''}
-                            </span>
-                          )}
-                        </p>
-                      ))}
                     </div>
                   </div>
                 )}

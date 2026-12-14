@@ -362,3 +362,49 @@ export function sampleBlockBackgroundRgb(
     isDarkBg: lum < 128,
   };
 }
+
+/**
+ * Validates whether text extracted from a PDF ToUnicode/text layer is genuinely readable
+ * versus garbled custom-font glyphs, PUA characters, replacement chars (\uFFFD), or legacy mojibake.
+ * Returns false so the caller seamlessly falls back to Vision/Tesseract OCR.
+ */
+export function isReadablePdfText(text: string): boolean {
+  const clean = (text || '').trim();
+  if (!clean) return false;
+
+  const nonWsChars = clean.replace(/\s+/g, '');
+  const nonWs = nonWsChars.length;
+  if (nonWs === 0) return false;
+
+  const puaCount = (clean.match(/[\uE000-\uF8FF]/g) || []).length;
+  if (puaCount >= 2 || puaCount / nonWs > 0.01) return false;
+
+  const replAndCtrl = (clean.match(/[\uFFFD\u0000-\u0008\u000B\u000C\u000E-\u001F]/g) || []).length;
+  if (replAndCtrl >= 2 || replAndCtrl / nonWs > 0.02) return false;
+
+  const letters = (clean.match(/\p{L}/gu) || []).length;
+  if (letters === 0) return false;
+
+  const latin1Garbage = (clean.match(/[\u00A1-\u00BF\u00D7\u00F7]/g) || []).length;
+  if (latin1Garbage >= 3 && latin1Garbage / Math.max(1, letters) > 0.08) return false;
+
+  const midWordCorrupt = (
+    clean.match(/[A-Za-z][{}\[\]|\\~^`´¨¸°£¥§©®±×÷¼½¾][A-Za-z]/g) || []
+  ).length;
+  const wordCount = Math.max(1, clean.split(/\s+/).filter(Boolean).length);
+  if (midWordCorrupt >= 3 && midWordCorrupt / wordCount > 0.14) return false;
+
+  const symbols = (clean.match(/[\p{S}]/gu) || []).length;
+  if (nonWs >= 16 && letters < 3) return false;
+  if (nonWs >= 20 && letters / nonWs < 0.3 && symbols / nonWs > 0.25) return false;
+
+  return true;
+}
+
+export function hasReadablePdfParagraphs(paragraphs: string[]): boolean {
+  const nonEmpty = (paragraphs || []).map((p) => (p || '').trim()).filter(Boolean);
+  if (nonEmpty.length === 0) return false;
+  const sample = nonEmpty.slice(0, 14).join(' ');
+  return isReadablePdfText(sample);
+}
+

@@ -1,10 +1,11 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { Loader2 } from 'lucide-react';
+import { Loader2, RefreshCw, ScanText } from 'lucide-react';
 import { findWorldLanguage } from '../data/languages';
 import { tokenizeSentenceWords } from '../services/audiobookEngine';
 import { inspectPhysicalLayout } from '../services/documentMetadata';
 import {
   extractPageLayoutBlocks,
+  hasReadablePdfParagraphs,
   sampleBlockBackgroundRgb,
   type PdfLayoutBlock,
 } from '../services/pdfLayoutEngine';
@@ -25,16 +26,11 @@ import {
   translateParagraphsAligned,
   type SegmentedParagraphLine,
 } from '../services/translator';
+import {
+  recognizeScannedLayoutWithFallback,
+  type ScannedOcrItem,
+} from '../services/scannedOcr';
 import type { TranslationMode } from '../types';
-
-interface ScannedOcrItem {
-  ymin: number;
-  xmin: number;
-  ymax: number;
-  xmax: number;
-  text: string;
-  translatedText?: string;
-}
 
 interface PdfPageCanvasProps {
   pdfBlob: Blob;
@@ -49,11 +45,13 @@ interface PdfPageCanvasProps {
   prefetchStepSize?: number;
   enablePrefetch?: boolean;
   showOverlay?: boolean;
+  ocrRefreshNonce?: number;
   customTranslatedParagraphs?: string[];
   activeSegmentIndex?: number;
   activeWordTokenIndex?: number;
   isPlaying?: boolean;
   onSegmentClick?: (flatSentences: string[], startIndex: number) => void;
+  onSwitchToTextView?: () => void;
   onCanvasReady?: (canvas: HTMLCanvasElement) => void;
   onTotalPages?: (total: number) => void;
   onPageGeometry?: (info: {
@@ -81,6 +79,7 @@ export async function recognizeAndCacheScannedPageOverlay(params: {
   translationMode: TranslationMode;
   keepTechTerms: boolean;
   simpleOutput?: boolean;
+  forceRescan?: boolean;
   signal: AbortSignal;
 }): Promise<CachedPageOverlay | null> {
   const {
@@ -93,6 +92,7 @@ export async function recognizeAndCacheScannedPageOverlay(params: {
     translationMode,
     keepTechTerms,
     simpleOutput = false,
+    forceRescan = false,
     signal,
   } = params;
 
@@ -107,8 +107,10 @@ export async function recognizeAndCacheScannedPageOverlay(params: {
     keepTechTerms,
     simpleOutput
   );
-  const existing = getCachedPageOverlay(ovKey);
-  if (existing) return existing;
+  if (!forceRescan) {
+    const existing = getCachedPageOverlay(ovKey);
+    if (existing) return existing;
+  }
 
   const { entry } = await renderAndCachePdfPage(pdfBlob, pageNumber, zoomPercent);
   if (signal.aborted) return null;
@@ -116,9 +118,9 @@ export async function recognizeAndCacheScannedPageOverlay(params: {
   const scanCacheKey = `${getPdfBlobId(pdfBlob)}::scan::${entry.pageNumber}::${translateToLang}::${translationMode}::${
     keepTechTerms ? '1' : '0'
   }::${simpleOutput ? '1' : '0'}`;
-  let scannedItems = scannedOcrLayoutCache.get(scanCacheKey);
+  let scannedItems = forceRescan ? undefined : scannedOcrLayoutCache.get(scanCacheKey);
   if (!scannedItems || scannedItems.length === 0) {
-    scannedItems = await recognizeScannedLayoutWithFallback(
+    const ocrOutcome = await recognizeScannedLayoutWithFallback(
       entry.canvas,
       effectiveSourceLang,
       translateToLang,
@@ -129,6 +131,7 @@ export async function recognizeAndCacheScannedPageOverlay(params: {
       simpleOutput
     );
     if (signal.aborted) return null;
+    scannedItems = ocrOutcome.items;
     if (scannedItems.length > 0) {
       scannedOcrLayoutCache.set(scanCacheKey, scannedItems);
     }
@@ -186,129 +189,6 @@ export async function recognizeAndCacheScannedPageOverlay(params: {
 }
 
 const scannedOcrLayoutCache = new Map<string, ScannedOcrItem[]>();
-
-async function recognizeScannedLayoutWithFallback(
-  canvas: HTMLCanvasElement,
-  sourceLang: string,
-  targetLang: string,
-  ocrLang: string,
-  translationMode: TranslationMode,
-  keepTechTerms: boolean,
-  signal: AbortSignal,
-  simpleOutput = false
-): Promise<ScannedOcrItem[]> {
-  const effectiveSourceLang = sourceLang || 'auto';
-
-  try {
-    const imageBase64 = canvas.toDataURL('image/jpeg', 0.85);
-    const resp = await fetch('/api/ocr-layout', {
-      method: 'POST',
-      signal,
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        imageBase64,
-        mimeType: 'image/jpeg',
-        sourceLang: effectiveSourceLang,
-        targetLang,
-        mode: translationMode,
-        simple: simpleOutput,
-      }),
-    });
-    if (resp.ok) {
-      const data = (await resp.json()) as { blocks?: ScannedOcrItem[] };
-      if (Array.isArray(data.blocks) && data.blocks.length > 0) {
-        return data.blocks;
-      }
-    }
-  } catch (err) {
-    if (err instanceof DOMException && err.name === 'AbortError') throw err;
-  }
-
-  // Fallback: offline client-side Tesseract OCR with paragraph/line bounding boxes
-  try {
-    const tesseractUrl = 'https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.esm.min.js';
-    const tesseractMod = (await import(/* @vite-ignore */ tesseractUrl)) as {
-      recognize: (
-        image: HTMLCanvasElement,
-        langs: string
-      ) => Promise<{
-        data: {
-          paragraphs?: Array<{
-            text: string;
-            bbox: { x0: number; y0: number; x1: number; y1: number };
-          }>;
-          lines?: Array<{
-            text: string;
-            bbox: { x0: number; y0: number; x1: number; y1: number };
-          }>;
-          text?: string;
-        };
-      }>;
-    };
-    const detectedMetaOcr =
-      effectiveSourceLang && effectiveSourceLang !== 'auto'
-        ? findWorldLanguage(effectiveSourceLang)?.ocrLang
-        : undefined;
-    const fallbackTessLang =
-      ocrLang && ocrLang !== 'auto'
-        ? ocrLang
-        : detectedMetaOcr || 'eng';
-    const result = await tesseractMod.recognize(canvas, fallbackTessLang);
-    if (signal.aborted) return [];
-
-    const cw = Math.max(1, canvas.width);
-    const ch = Math.max(1, canvas.height);
-    const rawRegions =
-      result?.data?.paragraphs && result.data.paragraphs.length > 0
-        ? result.data.paragraphs
-        : result?.data?.lines || [];
-
-    let cleaned = rawRegions
-      .map((r) => ({
-        text: (r.text || '').replace(/\s+/g, ' ').trim(),
-        bbox: r.bbox,
-      }))
-      .filter((r) => r.text.length > 0 && r.bbox);
-
-    if (cleaned.length === 0 && result?.data?.text?.trim()) {
-      const rawLines = result.data.text
-        .split(/\n{2,}|\n/)
-        .map((s) => s.replace(/\s+/g, ' ').trim())
-        .filter(Boolean);
-      const count = Math.max(1, rawLines.length);
-      cleaned = rawLines.map((lineText, idx) => {
-        const y0 = Math.round(((idx / count) * 0.84 + 0.06) * ch);
-        const y1 = Math.round((((idx + 1) / count) * 0.84 + 0.06) * ch);
-        return {
-          text: lineText,
-          bbox: { x0: Math.round(cw * 0.06), y0, x1: Math.round(cw * 0.94), y1 },
-        };
-      });
-    }
-
-    if (cleaned.length === 0) return [];
-
-    const translated = await translateParagraphsAligned(
-      cleaned.map((c) => c.text),
-      effectiveSourceLang,
-      targetLang,
-      () => {},
-      signal,
-      { mode: translationMode, keepTechTerms, simple: simpleOutput }
-    );
-
-    return cleaned.map((c, idx) => ({
-      xmin: Math.max(0, Math.round((c.bbox.x0 / cw) * 1000)),
-      ymin: Math.max(0, Math.round((c.bbox.y0 / ch) * 1000)),
-      xmax: Math.min(1000, Math.round((c.bbox.x1 / cw) * 1000)),
-      ymax: Math.min(1000, Math.round((c.bbox.y1 / ch) * 1000)),
-      text: c.text,
-      translatedText: translated[idx] || c.text,
-    }));
-  } catch {
-    return [];
-  }
-}
 
 function clearCanvasBuffer(canvas: HTMLCanvasElement | null): void {
   if (!canvas) return;
@@ -598,11 +478,13 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
   prefetchStepSize = 1,
   enablePrefetch = true,
   showOverlay = true,
+  ocrRefreshNonce = 0,
   customTranslatedParagraphs,
   activeSegmentIndex = -1,
   activeWordTokenIndex = -1,
   isPlaying = false,
   onSegmentClick,
+  onSwitchToTextView,
   onCanvasReady,
   onTotalPages,
   onPageGeometry,
@@ -615,7 +497,9 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
   const [translatingOverlay, setTranslatingOverlay] = useState(false);
   const [overlayStatusLabel, setOverlayStatusLabel] = useState('Aligning layout…');
   const [error, setError] = useState<string | null>(null);
+  const [ocrNotice, setOcrNotice] = useState<string | null>(null);
   const [retryNonce, setRetryNonce] = useState(0);
+  const [forceRescanFlag, setForceRescanFlag] = useState(false);
   const [isBlankScanPage, setIsBlankScanPage] = useState(false);
   const [overlayBlocks, setOverlayBlocks] = useState<CachedOverlayBlock[]>([]);
   const [pageDims, setPageDims] = useState<{
@@ -626,6 +510,8 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
 
   const onSegmentClickRef = useRef(onSegmentClick);
   onSegmentClickRef.current = onSegmentClick;
+  const onSwitchToTextViewRef = useRef(onSwitchToTextView);
+  onSwitchToTextViewRef.current = onSwitchToTextView;
   const onCanvasReadyRef = useRef(onCanvasReady);
   onCanvasReadyRef.current = onCanvasReady;
   const onTotalPagesRef = useRef(onTotalPages);
@@ -721,10 +607,8 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
   }, [pdfBlob, pageNumber, zoomPercent]);
 
   useLayoutEffect(() => {
-    if (
-      translateToLang &&
-      (translateToLang !== sourceLang || translationMode === 'transliterate')
-    ) {
+    setOcrNotice(null);
+    if (translateToLang) {
       const ovKey = makeOverlayCacheKey(
         pdfBlob,
         pageNumber,
@@ -754,14 +638,14 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
     translationMode,
     keepTechTerms,
     simpleOutput,
+    ocrRefreshNonce,
   ]);
 
   useEffect(() => {
     let cancelled = false;
     const controller = new AbortController();
-    const shouldTranslate = Boolean(
-      translateToLang && (translateToLang !== sourceLang || translationMode === 'transliterate')
-    );
+    const shouldTranslate = Boolean(translateToLang);
+    const shouldForceRescan = forceRescanFlag;
 
     const triggerPrefetch = (anchorPage: number) => {
       if (!enablePrefetch) return;
@@ -784,6 +668,7 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
 
     (async () => {
       setError(null);
+      setOcrNotice(null);
       const immediateCached = getCachedPdfPage(pdfBlob, pageNumber, zoomPercent);
       if (!immediateCached) {
         setRendering(true);
@@ -828,7 +713,7 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
           return;
         }
 
-        // Check pre-built overlay cache first (populated by background Hindi Reader prefetch or earlier visit)
+        // Check pre-built overlay cache first (populated by background Reader prefetch or earlier visit)
         const ovKey = makeOverlayCacheKey(
           pdfBlob,
           entry.pageNumber,
@@ -838,7 +723,7 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
           keepTechTerms,
           simpleOutput
         );
-        const cachedOv = getCachedPageOverlay(ovKey);
+        const cachedOv = shouldForceRescan ? null : getCachedPageOverlay(ovKey);
         if (cachedOv) {
           setOverlayBlocks(cachedOv.overlays);
           setTranslatingOverlay(false);
@@ -864,13 +749,13 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
           return;
         }
 
-        if (layoutBlocks.length > 0) {
+        const embeddedParagraphs = layoutBlocks.map((b) => b.text);
+        if (layoutBlocks.length > 0 && hasReadablePdfParagraphs(embeddedParagraphs)) {
           const bgSamples = layoutBlocks.map((b) =>
             sampleBlockBackgroundRgb(ctx, b.x, b.y, b.width, b.height)
           );
-          const sourceParagraphs = layoutBlocks.map((b) => b.text);
           const translatedTexts = await translateParagraphsAligned(
-            sourceParagraphs,
+            embeddedParagraphs,
             sourceLang,
             translateToLang!,
             () => {},
@@ -889,28 +774,35 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
 
           setCachedPageOverlay(ovKey, {
             overlays,
-            sourceParagraphs,
+            sourceParagraphs: embeddedParagraphs,
             translatedParagraphs,
           });
           setOverlayBlocks(overlays);
           setTranslatingOverlay(false);
           onPageTextExtractedRef.current?.(
             entry.pageNumber,
-            sourceParagraphs,
+            embeddedParagraphs,
             translatedParagraphs
           );
           triggerPrefetch(entry.pageNumber);
           return;
         }
 
-        // Scanned image PDF page (no embedded text layer): run OCR layout translation on-demand
-        setOverlayStatusLabel('Scanning & translating page…');
+        // Scanned or custom-font/garbled PDF page: run Vision OCR layout extraction + translation
+        if (entry.isBlankPage && !shouldForceRescan) {
+          setTranslatingOverlay(false);
+          triggerPrefetch(entry.pageNumber);
+          return;
+        }
+
+        setOverlayStatusLabel('Scanning & converting page…');
         const scanCacheKey = `${getPdfBlobId(pdfBlob)}::scan::${entry.pageNumber}::${translateToLang}::${translationMode}::${
           keepTechTerms ? '1' : '0'
         }::${simpleOutput ? '1' : '0'}`;
-        let scannedItems = scannedOcrLayoutCache.get(scanCacheKey);
+        let scannedItems = shouldForceRescan ? undefined : scannedOcrLayoutCache.get(scanCacheKey);
+        let scanErrorMsg: string | undefined;
         if (!scannedItems || scannedItems.length === 0) {
-          scannedItems = await recognizeScannedLayoutWithFallback(
+          const ocrOutcome = await recognizeScannedLayoutWithFallback(
             canvas,
             sourceLang,
             translateToLang!,
@@ -921,13 +813,25 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
             simpleOutput
           );
           if (cancelled) return;
+          scannedItems = ocrOutcome.items;
+          scanErrorMsg = ocrOutcome.error;
           if (scannedItems.length > 0) {
             scannedOcrLayoutCache.set(scanCacheKey, scannedItems);
           }
         }
 
+        if (shouldForceRescan) {
+          setForceRescanFlag(false);
+        }
+
         if (scannedItems.length === 0) {
           setTranslatingOverlay(false);
+          if (!entry.isBlankPage) {
+            setOcrNotice(
+              scanErrorMsg ||
+                'OCR could not read text on this page automatically. Tap Retry OCR or open Text View.'
+            );
+          }
           triggerPrefetch(entry.pageNumber);
           return;
         }
@@ -1019,6 +923,8 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
     prefetchStepSize,
     enablePrefetch,
     retryNonce,
+    ocrRefreshNonce,
+    forceRescanFlag,
   ]);
 
   return (
@@ -1056,6 +962,37 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
               <span>
                 {translatingOverlay ? overlayStatusLabel : 'Rendering PDF…'}
               </span>
+            </div>
+          )}
+
+          {!rendering && !translatingOverlay && ocrNotice && showOverlay && effectiveOverlays.length === 0 && (
+            <div className="px-3 py-2 border-t border-[#E5DEC9] dark:border-[#3A342E] bg-[#FBF5EA] dark:bg-[#26211B] flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#57534E] dark:text-[#D6CFC4]">
+              <span className="flex items-center gap-1.5 min-w-0">
+                <ScanText className="w-3.5 h-3.5 text-[#9A3412] shrink-0" />
+                <span>{ocrNotice}</span>
+              </span>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setForceRescanFlag(true);
+                    setRetryNonce((n) => n + 1);
+                  }}
+                  className="h-[26px] px-2.5 rounded bg-[#9A3412] hover:bg-[#7C2D12] text-[#FBF9F5] font-medium inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <RefreshCw className="w-3 h-3" />
+                  Retry OCR
+                </button>
+                {onSwitchToTextViewRef.current && (
+                  <button
+                    type="button"
+                    onClick={() => onSwitchToTextViewRef.current?.()}
+                    className="h-[26px] px-2.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] text-[#1C1917] dark:text-[#F5F2EB] font-medium cursor-pointer"
+                  >
+                    Text View
+                  </button>
+                )}
+              </div>
             </div>
           )}
 

@@ -495,4 +495,50 @@ test('multilingual adapters forward lang filters and route Wikisource to matchin
   }
 });
 
+test('isReadablePdfText & hasReadablePdfParagraphs filter out garbled CID/PUA mojibake while keeping global scripts intact', async () => {
+  const { hasReadablePdfParagraphs, isReadablePdfText } = await import(
+    '../src/services/pdfLayoutEngine'
+  );
+
+  // Genuine multilingual content passes cleanly
+  assert.equal(isReadablePdfText('Chapter 1: A History of India & Philosophy.'), true);
+  assert.equal(isReadablePdfText('अध्याय १ — हिन्दी साहित्य और दर्शन का परिचय।'), true);
+  assert.equal(isReadablePdfText('اردو ادب کی تاریخ اور شاعری۔'), true);
+  assert.equal(isReadablePdfText('Édition française — Café de Flore.'), true);
+  assert.equal(isReadablePdfText('Война и мир — Лев Толстой.'), true);
+  assert.equal(hasReadablePdfParagraphs(['吾輩は猫である。', '名前はまだ無い。']), true);
+
+  // Broken ToUnicode PUA, replacement characters, and legacy mojibake are rejected so OCR runs
+  assert.equal(isReadablePdfText(''), false);
+  assert.equal(isReadablePdfText('\uE001\uE002\uE003 hello'), false);
+  assert.equal(isReadablePdfText('broken \uFFFD\uFFFD glyphs'), false);
+  assert.equal(isReadablePdfText('¡¤¦§¨© ¼½¾ ÷× text'), false);
+  assert.equal(isReadablePdfText('a{b c}d e[f g~h i|j k\\l'), false);
+  assert.equal(hasReadablePdfParagraphs(['\uE010\uE011\uE012', '\uFFFD\uFFFD']), false);
+});
+
+test('inferSourceLangForText and resolveEffectiveOcrLang adapt cleanly across all scripts and metadata mismatches', async () => {
+  const { inferSourceLangForText } = await import('../src/services/translator');
+  const { resolveEffectiveOcrLang } = await import('../src/data/languages');
+
+  // Wrong 'en' or 'hi' book metadata overridden by actual content script
+  assert.equal(inferSourceLangForText('اردو کے افسانے اور شاعری', 'en'), 'ur');
+  assert.equal(inferSourceLangForText('हिन्दी साहित्य का इतिहास', 'en'), 'hi');
+  assert.equal(inferSourceLangForText('বাংলা সাহিত্যের ইতিহাস', 'hi'), 'bn');
+  assert.equal(inferSourceLangForText('Война и мир роман', 'hi'), 'ru');
+  assert.equal(inferSourceLangForText('吾輩は猫である', 'en'), 'ja');
+  assert.equal(inferSourceLangForText('This is an English paragraph.', 'hi'), 'auto');
+
+  // Same-script family tags preserved intentionally
+  assert.equal(inferSourceLangForText('मराठी साहित्य आणि इतिहास', 'mr'), 'mr');
+  assert.equal(inferSourceLangForText('کتاب فارسی است در اینجا', 'fa'), 'fa');
+
+  // Unknown source ('auto') preserves English + target script OCR pack instead of locking out English scans
+  assert.equal(resolveEffectiveOcrLang('auto', 'auto', 'hin'), 'eng+hin');
+  assert.equal(resolveEffectiveOcrLang('auto', 'en', 'hin'), 'eng');
+  assert.equal(resolveEffectiveOcrLang('auto', 'ur', 'hin'), 'urd');
+  assert.equal(resolveEffectiveOcrLang('ara', 'auto', 'hin'), 'ara');
+});
+
+
 

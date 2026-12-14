@@ -327,3 +327,20 @@ export function isRtlLanguageOrText(langCode?: string, sampleText?: string): boo
   }
   return false;
 }
+
+export function resolveEffectiveOcrLang(
+  scriptFilter: string,
+  bookLanguage: string | undefined,
+  targetOcrLang: string | undefined
+): string {
+  if (scriptFilter && scriptFilter !== 'auto') return scriptFilter;
+  if (bookLanguage && bookLanguage !== 'auto') {
+    const matched = findWorldLanguage(bookLanguage);
+    if (matched?.ocrLang) return matched.ocrLang;
+  }
+  if (targetOcrLang && targetOcrLang !== 'auto' && targetOcrLang !== 'eng') {
+    return `eng+${targetOcrLang}`;
+  }
+  return 'eng';
+}
+

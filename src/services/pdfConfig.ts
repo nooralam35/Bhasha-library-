@@ -33,3 +33,23 @@ export function buildPdfDocumentParams(data: Uint8Array) {
   };
 }
 
+/**
+ * Lazy HTTP Range-request PDF.js options for instant Quick View metadata, outline/TOC,
+ * and opening 3-5 pages without downloading the complete heavy file.
+ */
+export function buildPdfRangeUrlParams(url: string) {
+  return {
+    url,
+    rangeChunkSize: 65536,
+    disableAutoFetch: true,
+    disableStream: true,
+    standardFontDataUrl: resolvePdfJsAssetUrl('/pdfjs/standard_fonts/'),
+    cMapUrl: resolvePdfJsAssetUrl('/pdfjs/cmaps/'),
+    cMapPacked: true,
+    wasmUrl: resolvePdfJsAssetUrl('/pdfjs/wasm/'),
+    iccUrl: resolvePdfJsAssetUrl('/pdfjs/iccs/'),
+    useSystemFonts: false,
+    verbosity: pdfjsLib.VerbosityLevel.ERRORS,
+  };
+}
+

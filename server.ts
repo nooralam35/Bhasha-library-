@@ -1088,6 +1088,42 @@ async function createServer() {
     }
   }
 
+  function extractTocFromSnippet(
+    raw: string
+  ): Array<{ title: string; page?: number }> {
+    if (!raw || !raw.trim()) return [];
+    const lines = raw
+      .replace(/\r\n/g, '\n')
+      .split('\n')
+      .map((l) => l.trim())
+      .filter(Boolean);
+    const toc: Array<{ title: string; page?: number }> = [];
+    const seen = new Set<string>();
+    const headingRe =
+      /^(?:CHAPTER\s+[IVXLCDM0-9]+(?:\s*[:.\-–—]\s*.*)?|Chapter\s+[IVXLCDM0-9]+(?:\s*[:.\-–—]\s*.*)?|PART\s+[IVXLCDM0-9]+(?:\s*[:.\-–—]\s*.*)?|BOOK\s+[IVXLCDM0-9]+(?:\s*[:.\-–—]\s*.*)?|ACT\s+[IVXLCDM]+|PROLOGUE|INTRODUCTION|PREFACE|CONTENTS|अध्याय\s*[\d०-९]+.*|باب\s*[\d۰-۹]+.*)$/i;
+    const romanTitleRe = /^[IVXLCDM]{1,6}\.\s+[A-Z][\w\s,'’\-–—]{2,60}$/;
+
+    for (let i = 0; i < lines.length && toc.length < 14; i++) {
+      const line = lines[i];
+      if (line.length < 4 || line.length > 90) continue;
+      if (headingRe.test(line) || romanTitleRe.test(line)) {
+        const normalized = line.replace(/\s+/g, ' ').trim();
+        const key = normalized.toLowerCase();
+        if (seen.has(key) || key === 'contents' || key === 'table of contents') continue;
+        seen.add(key);
+        const pageMatch = normalized.match(/\s+(\d{1,4})$/);
+        const cleanedTitle = pageMatch
+          ? normalized.slice(0, normalized.length - pageMatch[0].length).trim()
+          : normalized;
+        toc.push({
+          title: cleanedTitle || normalized,
+          page: pageMatch ? Number(pageMatch[1]) : undefined,
+        });
+      }
+    }
+    return toc;
+  }
+
   function splitSnippetIntoInitialPages(
     raw: string
   ): Array<{ pageNumber: number; label: string; text: string }> {
@@ -1113,10 +1149,10 @@ async function createServer() {
 
     const pages: Array<{ pageNumber: number; label: string; text: string }> = [];
     let buffer = '';
-    const PAGE_TARGET = 780;
+    const PAGE_TARGET = 760;
 
     for (const para of paragraphs) {
-      if (pages.length >= 4) break;
+      if (pages.length >= 5) break;
       const candidate = buffer ? `${buffer}\n\n${para}` : para;
       if (buffer && candidate.length > PAGE_TARGET) {
         pages.push({
@@ -1129,7 +1165,7 @@ async function createServer() {
         buffer = candidate;
       }
     }
-    if (buffer && pages.length < 4) {
+    if (buffer && pages.length < 5) {
       pages.push({
         pageNumber: pages.length + 1,
         label: `Opening Page ${pages.length + 1}`,
@@ -1189,22 +1225,37 @@ async function createServer() {
     let resolvedTxtUrl = txtUrl;
     let resolvedIa = ia && /^[a-zA-Z0-9._-]+$/.test(ia) ? ia : '';
     const initialPageImages: string[] = [];
+    const tableOfContents: Array<{ title: string; page?: number }> = [];
+    const tocSeen = new Set<string>();
+    const addTocEntry = (entryTitle: string, page?: number) => {
+      const cleaned = stripHtmlTags(entryTitle || '').replace(/\s+/g, ' ').trim();
+      if (!cleaned || cleaned.length > 120) return;
+      const key = cleaned.toLowerCase();
+      if (tocSeen.has(key)) return;
+      tocSeen.add(key);
+      tableOfContents.push({
+        title: cleaned,
+        page: page && Number.isFinite(page) && page > 0 ? Math.round(page) : undefined,
+      });
+    };
 
     const tasks: Array<Promise<void>> = [];
 
-    // 1. Open Library work & author details
+    // 1. Open Library work, table of contents & author details
     if (previewUrl && previewUrl.includes('openlibrary.org/works/')) {
       tasks.push(
         (async () => {
           try {
             const u = new URL(previewUrl);
+            const workPath = u.pathname.replace(/\/$/, '');
             const workJson = await fetchJsonWithTimeout<{
               description?: string | { value?: string };
               first_publish_date?: string;
               subjects?: string[];
               excerpts?: Array<{ excerpt?: string; pages?: string }>;
+              table_of_contents?: Array<{ title?: string; label?: string; pagenum?: string }>;
               authors?: Array<{ author?: { key?: string } }>;
-            }>(`https://openlibrary.org${u.pathname.replace(/\/$/, '')}.json`, 3600);
+            }>(`https://openlibrary.org${workPath}.json`, 3400);
 
             if (!summary && workJson.description) {
               const rawDesc =
@@ -1216,29 +1267,76 @@ async function createServer() {
             if (subjects.length === 0 && Array.isArray(workJson.subjects)) {
               subjects = workJson.subjects.slice(0, 6);
             }
-            const firstAuthorKey = workJson.authors?.[0]?.author?.key;
-            if (firstAuthorKey && /^\/authors\/OL[A-Z0-9]+$/.test(firstAuthorKey)) {
-              const authorJson = await fetchJsonWithTimeout<{
-                personal_name?: string;
-                name?: string;
-                birth_date?: string;
-                death_date?: string;
-                bio?: string | { value?: string };
-              }>(`https://openlibrary.org${firstAuthorKey}.json`, 3200);
-              if (authorJson.personal_name || authorJson.name) {
-                authorName = authorJson.personal_name || authorJson.name || authorName;
-              }
-              if (authorJson.birth_date || authorJson.death_date) {
-                authorLifespan = `${authorJson.birth_date || '?'} – ${authorJson.death_date || ''}`.trim();
-              }
-              const rawBio =
-                typeof authorJson.bio === 'string'
-                  ? authorJson.bio
-                  : authorJson.bio?.value || '';
-              if (rawBio) {
-                authorDetails = stripHtmlTags(rawBio).slice(0, 460);
+            if (Array.isArray(workJson.table_of_contents)) {
+              for (const row of workJson.table_of_contents.slice(0, 14)) {
+                const label = [row.label, row.title].filter(Boolean).join(': ').trim();
+                const pg = row.pagenum ? Number(String(row.pagenum).replace(/[^\d]/g, '')) : undefined;
+                if (label) addTocEntry(label, pg);
               }
             }
+            const subTasks: Array<Promise<void>> = [];
+            if (tableOfContents.length === 0) {
+              subTasks.push(
+                (async () => {
+                  try {
+                    const edRes = await fetchJsonWithTimeout<{
+                      entries?: Array<{
+                        number_of_pages?: number;
+                        publishers?: string[];
+                        table_of_contents?: Array<{ title?: string; label?: string; pagenum?: string }>;
+                      }>;
+                    }>(`https://openlibrary.org${workPath}/editions.json?limit=3`, 2200);
+                    for (const ed of edRes.entries || []) {
+                      if (!pageCount && ed.number_of_pages) pageCount = ed.number_of_pages;
+                      if (!publisher && ed.publishers?.[0]) publisher = ed.publishers[0];
+                      if (Array.isArray(ed.table_of_contents) && tableOfContents.length === 0) {
+                        for (const row of ed.table_of_contents.slice(0, 14)) {
+                          const label = [row.label, row.title].filter(Boolean).join(': ').trim();
+                          const pg = row.pagenum
+                            ? Number(String(row.pagenum).replace(/[^\d]/g, ''))
+                            : undefined;
+                          if (label) addTocEntry(label, pg);
+                        }
+                      }
+                    }
+                  } catch {
+                    // Non-fatal edition lookup
+                  }
+                })()
+              );
+            }
+            const firstAuthorKey = workJson.authors?.[0]?.author?.key;
+            if (firstAuthorKey && /^\/authors\/OL[A-Z0-9]+$/.test(firstAuthorKey)) {
+              subTasks.push(
+                (async () => {
+                  try {
+                    const authorJson = await fetchJsonWithTimeout<{
+                      personal_name?: string;
+                      name?: string;
+                      birth_date?: string;
+                      death_date?: string;
+                      bio?: string | { value?: string };
+                    }>(`https://openlibrary.org${firstAuthorKey}.json`, 3000);
+                    if (authorJson.personal_name || authorJson.name) {
+                      authorName = authorJson.personal_name || authorJson.name || authorName;
+                    }
+                    if (authorJson.birth_date || authorJson.death_date) {
+                      authorLifespan = `${authorJson.birth_date || '?'} – ${authorJson.death_date || ''}`.trim();
+                    }
+                    const rawBio =
+                      typeof authorJson.bio === 'string'
+                        ? authorJson.bio
+                        : authorJson.bio?.value || '';
+                    if (rawBio) {
+                      authorDetails = stripHtmlTags(rawBio).slice(0, 460);
+                    }
+                  } catch {
+                    // Non-fatal
+                  }
+                })()
+              );
+            }
+            await Promise.allSettled(subTasks);
           } catch {
             // Non-fatal
           }
@@ -1352,7 +1450,7 @@ async function createServer() {
               const restricted =
                 String(m['access-restricted-item'] || '').toLowerCase() === 'true';
               if (!restricted) {
-                const count = Number.isFinite(imgCount) && imgCount > 0 ? Math.min(4, Math.round(imgCount)) : 4;
+                const count = Number.isFinite(imgCount) && imgCount > 0 ? Math.min(5, Math.round(imgCount)) : 5;
                 const probeUrl = `https://archive.org/download/${encodeURIComponent(resolvedIa)}/page/n0_w600.jpg`;
                 try {
                   const pCtrl = new AbortController();
@@ -1391,8 +1489,13 @@ async function createServer() {
 
     let initialPageExcerpts: Array<{ pageNumber: number; label: string; text: string }> = [];
     if (resolvedTxtUrl) {
-      const rawSnippet = await fetchInitialTextSnippet(resolvedTxtUrl, 16000);
+      const rawSnippet = await fetchInitialTextSnippet(resolvedTxtUrl, 24000);
       initialPageExcerpts = splitSnippetIntoInitialPages(rawSnippet);
+      if (tableOfContents.length === 0) {
+        for (const item of extractTocFromSnippet(rawSnippet)) {
+          addTocEntry(item.title, item.page);
+        }
+      }
     }
 
     if (!summary) {
@@ -1422,6 +1525,7 @@ async function createServer() {
             pageCount,
             language,
             subjects: subjects.slice(0, 6),
+            tableOfContents: tableOfContents.slice(0, 14),
             initialPageImages,
             initialPageExcerpts,
           };
@@ -1681,12 +1785,21 @@ async function createServer() {
     };
 
     try {
+      const incomingRange = typeof req.headers.range === 'string' ? req.headers.range.trim() : '';
+      const validRangeHeader = /^bytes=\d+-\d*$/.test(incomingRange) ? incomingRange : '';
+      const isOffsetRange = validRangeHeader ? !validRangeHeader.startsWith('bytes=0-') : false;
+
+      const upstreamHeaders: Record<string, string> = {
+        'User-Agent': 'BhashaBook/2.0 (+public-domain-reader)',
+      };
+      if (validRangeHeader) {
+        upstreamHeaders.Range = validRangeHeader;
+      }
+
       const upstream = await fetch(parsed.toString(), {
         signal: controller.signal,
         redirect: 'follow',
-        headers: {
-          'User-Agent': 'BhashaBook/2.0 (+public-domain-reader)',
-        },
+        headers: upstreamHeaders,
       });
 
       if (!upstream.ok || upstream.status === 204) {
@@ -1698,6 +1811,9 @@ async function createServer() {
 
       await assertSafePublicUrl(upstream.url);
 
+      const isPartial206 = upstream.status === 206;
+      const upstreamContentRange = upstream.headers.get('content-range');
+      const upstreamAcceptRanges = upstream.headers.get('accept-ranges');
       const contentLengthHeader = upstream.headers.get('content-length');
       const contentLength = contentLengthHeader !== null ? Number(contentLengthHeader) : -1;
       if (contentLength === 0) {
@@ -1721,7 +1837,9 @@ async function createServer() {
       }
 
       const shouldCacheOnDisk =
-        contentLength <= 0 || contentLength <= PROXY_CACHE_MAX_FILE_BYTES;
+        !isPartial206 &&
+        !validRangeHeader &&
+        (contentLength <= 0 || contentLength <= PROXY_CACHE_MAX_FILE_BYTES);
       if (shouldCacheOnDisk) {
         try {
           cacheWriteStream = fs.createWriteStream(tmpPartPath);
@@ -1744,18 +1862,27 @@ async function createServer() {
       const writeResponseHeaders = () => {
         if (headersWritten) return;
         headersWritten = true;
+        if (isPartial206) {
+          res.status(206);
+        }
+        if (upstreamContentRange) {
+          res.setHeader('Content-Range', upstreamContentRange);
+        }
+        if (upstreamAcceptRanges || isPartial206) {
+          res.setHeader('Accept-Ranges', upstreamAcceptRanges || 'bytes');
+        }
         res.setHeader('Content-Type', contentType);
         if (contentLength > 0) {
           res.setHeader('Content-Length', String(contentLength));
         }
         res.setHeader('Cache-Control', 'public, max-age=3600');
-        res.setHeader('X-BhashaBook-Cache', 'MISS');
+        res.setHeader('X-BhashaBook-Cache', isPartial206 ? 'RANGE' : 'MISS');
       };
 
       nodeStream.on('data', (chunk: Buffer) => {
         armIdleTimeout(60000);
         if (!headersWritten) {
-          if (expectPdf) {
+          if (expectPdf && !isOffsetRange) {
             const head = chunk.subarray(0, 256).toString('latin1').trimStart();
             if (/^(?:<!doctype|<html|<head|<script)/i.test(head)) {
               nodeStream.destroy();
@@ -1891,7 +2018,7 @@ async function createServer() {
 
   const detectServerArabicScriptLang = (text: string): 'ar' | 'ur' | 'fa' | null => {
     const clean = (text || '').slice(0, 3000);
-    const arabicScript = (clean.match(/[\u0600-\u06FF]/g) || []).length;
+    const arabicScript = (clean.match(/[\u0600-\u06FF\uFB50-\uFDFF\uFE70-\uFEFF]/g) || []).length;
     const nonWs = Math.max(1, clean.replace(/\s+/g, '').length);
     if (arabicScript / nonWs <= 0.15) return null;
     const urduMarkers = (
@@ -1906,6 +2033,74 @@ async function createServer() {
     ).length;
     if (persianMarkers >= 2) return 'fa';
     return 'ar';
+  };
+
+  const detectServerAnyScriptLang = (text: string): string | null => {
+    const arabicRes = detectServerArabicScriptLang(text);
+    if (arabicRes) return arabicRes;
+    const clean = (text || '').slice(0, 3000);
+    const nonWs = Math.max(1, clean.replace(/\s+/g, '').length);
+    const count = (re: RegExp) => (clean.match(re) || []).length;
+    if (count(/[\u0900-\u097F]/g) / nonWs > 0.15) return 'hi';
+    if (count(/[\u0980-\u09FF]/g) / nonWs > 0.15) return 'bn';
+    if (count(/[\u0B80-\u0BFF]/g) / nonWs > 0.15) return 'ta';
+    if (count(/[\u0C00-\u0C7F]/g) / nonWs > 0.15) return 'te';
+    if (count(/[\u0A80-\u0AFF]/g) / nonWs > 0.15) return 'gu';
+    if (count(/[\u0A00-\u0A7F]/g) / nonWs > 0.15) return 'pa';
+    if (count(/[\u0C80-\u0CFF]/g) / nonWs > 0.15) return 'kn';
+    if (count(/[\u0D00-\u0D7F]/g) / nonWs > 0.15) return 'ml';
+    if (count(/[\u0B00-\u0B7F]/g) / nonWs > 0.15) return 'or';
+    if (count(/[\u0D80-\u0DFF]/g) / nonWs > 0.15) return 'si';
+    if (count(/[\u0400-\u04FF]/g) / nonWs > 0.15) return 'ru';
+    if (count(/[\u0370-\u03FF]/g) / nonWs > 0.15) return 'el';
+    if (count(/[\u0590-\u05FF]/g) / nonWs > 0.15) return 'he';
+    if (count(/[\u3040-\u30FF]/g) / nonWs > 0.1) return 'ja';
+    if (count(/[\uAC00-\uD7AF\u1100-\u11FF]/g) / nonWs > 0.15) return 'ko';
+    if (count(/[\u4E00-\u9FFF]/g) / nonWs > 0.15) return 'zh-CN';
+    if (count(/[\u0E00-\u0E7F]/g) / nonWs > 0.15) return 'th';
+    if (count(/[\u10A0-\u10FF]/g) / nonWs > 0.15) return 'ka';
+    if (count(/[\u0530-\u058F]/g) / nonWs > 0.15) return 'hy';
+    if (count(/[\u1200-\u137F]/g) / nonWs > 0.15) return 'am';
+    return null;
+  };
+
+  const resolveServerTargetLabel = (langCode: string): string => {
+    const clean = (langCode || '').trim();
+    if (!clean) return 'Hindi';
+    if (TARGET_LANGUAGE_LABELS[clean]) return TARGET_LANGUAGE_LABELS[clean];
+    const base = normalizeServerLangForGtx(clean, clean);
+    if (TARGET_LANGUAGE_LABELS[base]) return TARGET_LANGUAGE_LABELS[base];
+    try {
+      const display = new Intl.DisplayNames(['en'], { type: 'language' }).of(clean);
+      if (display && display !== clean) return `${display} (${clean})`;
+    } catch {
+      // ignore Intl.DisplayNames errors on uncommon codes
+    }
+    return clean;
+  };
+
+  const parseOcrJsonBlocks = (rawText: string): unknown[] => {
+    let clean = (rawText || '').trim();
+    if (!clean) return [];
+    if (clean.startsWith('```')) {
+      clean = clean.replace(/^```(?:json)?\s*\n?/i, '').replace(/\n?```$/, '').trim();
+    }
+    try {
+      const parsed = JSON.parse(clean);
+      if (Array.isArray(parsed)) return parsed;
+      if (parsed && typeof parsed === 'object' && Array.isArray((parsed as { blocks?: unknown[] }).blocks)) {
+        return (parsed as { blocks: unknown[] }).blocks;
+      }
+      return [];
+    } catch {
+      const start = clean.indexOf('[');
+      const end = clean.lastIndexOf(']');
+      if (start !== -1 && end > start) {
+        const recovered = JSON.parse(clean.slice(start, end + 1));
+        return Array.isArray(recovered) ? recovered : [];
+      }
+      throw new Error('Malformed JSON returned by OCR vision model.');
+    }
   };
 
   const stripOuterTranslationWrappers = (text: string): string => {
@@ -2061,11 +2256,15 @@ async function createServer() {
     simple = false
   ) => {
     const normalizedSl = normalizeServerLangForGtx(rawSl, 'auto');
-    const inferredArabicLang =
-      normalizedSl === 'auto' || normalizedSl === 'en'
-        ? detectServerArabicScriptLang(rawQ)
-        : null;
-    const sl = inferredArabicLang || normalizedSl;
+    const inferredScriptLang = detectServerAnyScriptLang(rawQ);
+    const sl =
+      inferredScriptLang &&
+      (normalizedSl === 'auto' ||
+        normalizedSl === 'en' ||
+        (['hi', 'mr', 'sa', 'ne', 'bho', 'mai', 'doi', 'kok'].includes(normalizedSl) &&
+          inferredScriptLang !== 'hi'))
+        ? inferredScriptLang
+        : normalizedSl;
     const tl = normalizeServerLangForGtx(rawTl === 'auto' ? 'hi' : rawTl, 'hi');
     const mode =
       rawMode === 'literal' ||
@@ -2136,7 +2335,7 @@ async function createServer() {
           if (ai) {
             const isHindiTarget = tl === 'hi';
             const isStrictLiteral = mode === 'literal';
-            const targetDesc = TARGET_LANGUAGE_LABELS[tl] || tl;
+            const targetDesc = resolveServerTargetLabel(tl);
             const simpleRule = effectiveSimple
               ? 'Write in exceptionally clear, simple, everyday plain words with short natural sentences so both children and elderly readers understand immediately. Avoid rare literary words, archaic jargon, or tangled clauses.'
               : '';
@@ -3230,7 +3429,7 @@ async function createServer() {
       const isLiterary = mode === 'literary';
       const isTransliterate = mode === 'transliterate';
       const islamicRule = isHindi && !isTransliterate ? ISLAMIC_HINDI_LEXICON_RULE : '';
-      const targetDesc = TARGET_LANGUAGE_LABELS[targetLang] || targetLang;
+      const targetDesc = resolveServerTargetLabel(targetLang);
       const simpleOcrRule =
         simple && !isTransliterate && !isLiterary
           ? 'Keep "translatedText" exceptionally clear, simple, and easy for children and elderly readers using everyday plain words and short sentences.'
@@ -3270,8 +3469,8 @@ async function createServer() {
         thinkingLevel: ThinkingLevel;
         timeoutMs: number;
       }> = [
-        { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW, timeoutMs: 22000 },
-        { model: 'gemini-3.5-flash-lite', thinkingLevel: ThinkingLevel.MINIMAL, timeoutMs: 16000 },
+        { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW, timeoutMs: 30000 },
+        { model: 'gemini-3.5-flash-lite', thinkingLevel: ThinkingLevel.MINIMAL, timeoutMs: 22000 },
       ];
 
       let lastErr: unknown = null;
@@ -3322,41 +3521,96 @@ async function createServer() {
           });
 
           const rawJson = (response.text ?? '[]').trim();
-          const parsed = JSON.parse(rawJson);
-          const blocks = Array.isArray(parsed)
-            ? parsed
-                .filter(
-                  (b) =>
-                    b &&
-                    typeof b.text === 'string' &&
-                    b.text.trim().length > 0 &&
-                    typeof b.ymin === 'number' &&
-                    typeof b.xmin === 'number' &&
-                    typeof b.ymax === 'number' &&
-                    typeof b.xmax === 'number'
-                )
-                .map((b) => {
-                  let rawOut =
-                    typeof b.translatedText === 'string' && b.translatedText.trim().length > 0
-                      ? b.translatedText
-                      : isTransliterate
-                      ? transliterateTextLocally(b.text, sourceLang, targetLang)
-                      : b.text;
-                  if (
-                    isTransliterate &&
-                    isHindi &&
-                    /[\u0600-\u06FF\uFB50-\uFDFF\uFE70-\uFEFF]/.test(rawOut)
-                  ) {
-                    rawOut = transliterateUrduToDevanagari(rawOut);
+          const parsed = parseOcrJsonBlocks(rawJson);
+          const blocks = parsed
+            .filter(
+              (b): b is {
+                ymin: number;
+                xmin: number;
+                ymax: number;
+                xmax: number;
+                text: string;
+                translatedText?: string;
+              } =>
+                Boolean(b) &&
+                typeof (b as { text?: unknown }).text === 'string' &&
+                (b as { text: string }).text.trim().length > 0 &&
+                typeof (b as { ymin?: unknown }).ymin === 'number' &&
+                typeof (b as { xmin?: unknown }).xmin === 'number' &&
+                typeof (b as { ymax?: unknown }).ymax === 'number' &&
+                typeof (b as { xmax?: unknown }).xmax === 'number'
+            )
+            .map((b) => {
+              const ymin = Math.max(0, Math.min(990, Math.round(b.ymin)));
+              const xmin = Math.max(0, Math.min(990, Math.round(b.xmin)));
+              const ymax = Math.max(ymin + 8, Math.min(1000, Math.round(b.ymax)));
+              const xmax = Math.max(xmin + 12, Math.min(1000, Math.round(b.xmax)));
+              let rawOut =
+                typeof b.translatedText === 'string' && b.translatedText.trim().length > 0
+                  ? b.translatedText
+                  : isTransliterate
+                  ? transliterateTextLocally(b.text, sourceLang, targetLang)
+                  : b.text;
+              if (
+                isTransliterate &&
+                isHindi &&
+                /[\u0600-\u06FF\uFB50-\uFDFF\uFE70-\uFEFF]/.test(rawOut)
+              ) {
+                rawOut = transliterateUrduToDevanagari(rawOut);
+              }
+              return {
+                ymin,
+                xmin,
+                ymax,
+                xmax,
+                text: b.text,
+                translatedText: isTransliterate
+                  ? rawOut
+                  : enforceIslamicHindiLexiconFallback(rawOut, sourceLang, targetLang, b.text),
+              };
+            });
+
+          // Verify translation happened when target language differs from detected source text
+          if (!isTransliterate && blocks.length > 0) {
+            const normTl = normalizeServerLangForGtx(targetLang, 'hi');
+            const needFallbackIdx: number[] = [];
+            blocks.forEach((b, idx) => {
+              const detectedSrc = detectServerAnyScriptLang(b.text) || 'auto';
+              const trimmedIn = b.text.trim();
+              const trimmedOut = (b.translatedText || '').trim();
+              const sameText = trimmedOut === trimmedIn;
+              const letterCount = (trimmedIn.match(/\p{L}/gu) || []).length;
+              if (letterCount >= 6 && sameText && (detectedSrc === 'auto' || detectedSrc !== normTl)) {
+                needFallbackIdx.push(idx);
+              }
+            });
+            if (needFallbackIdx.length > 0 && !GEMINI_ONLY_INDIAN_LANGS.has(normTl.toLowerCase())) {
+              const gtxHosts = [
+                `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${encodeURIComponent(normTl)}&dt=t`,
+                `https://clients5.google.com/translate_a/single?client=dict-chrome-ex&sl=auto&tl=${encodeURIComponent(normTl)}&dt=t`,
+              ];
+              await Promise.all(
+                needFallbackIdx.map(async (idx) => {
+                  const raced = await fetchGtxRace(gtxHosts, blocks[idx].text, 4500);
+                  if (raced.data && Array.isArray(raced.data) && Array.isArray(raced.data[0])) {
+                    const joined = (raced.data[0] as Array<[string, ...unknown[]]>)
+                      .map((seg) => (typeof seg?.[0] === 'string' ? seg[0] : ''))
+                      .join('')
+                      .trim();
+                    if (joined) {
+                      blocks[idx].translatedText = enforceIslamicHindiLexiconFallback(
+                        joined,
+                        'auto',
+                        normTl,
+                        blocks[idx].text
+                      );
+                    }
                   }
-                  return {
-                    ...b,
-                    translatedText: isTransliterate
-                      ? rawOut
-                      : enforceIslamicHindiLexiconFallback(rawOut, sourceLang, targetLang, b.text),
-                  };
                 })
-            : [];
+              );
+            }
+          }
+
           const resultPayload = { blocks };
           setCached(ocrLayoutCache, ocrCacheKey, resultPayload);
           return resultPayload;
