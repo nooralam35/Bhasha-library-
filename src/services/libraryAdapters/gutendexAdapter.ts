@@ -95,25 +95,113 @@ function buildGutendexSearchUrl(ctx: LibraryQueryContext): string {
   return `https://gutendex.com/books/?${params.toString()}`;
 }
 
-export async function searchGutendex(
+function sanitizeGutendexArchiveTerm(raw: string): string {
+  return (raw || '').replace(/[()":^{}[\]~*?\\]/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+export async function searchArchiveGutenbergMirror(
   ctx: LibraryQueryContext,
   timeoutMs = 4500
 ): Promise<WorldBookResult[]> {
-  const data = await fetchJsonWithTimeout<GutendexApiResponse>(
-    buildGutendexSearchUrl(ctx),
-    timeoutMs,
-    ctx.signal
-  );
-  return (data.results || []).slice(0, 24).map(mapGutendexBook);
+  const cleanQ = sanitizeGutendexArchiveTerm(ctx.query);
+  const catKeywords = (ctx.categoryKeywords || [])
+    .map((k) => sanitizeGutendexArchiveTerm(k))
+    .filter(Boolean)
+    .slice(0, 4)
+    .map((k) => (/\s/.test(k) ? `"${k}"` : k));
+  const parts = [`mediatype:(texts)`, `collection:(gutenberg)`, `NOT access-restricted-item:true`];
+  if (cleanQ) {
+    parts.push(`(title:(${cleanQ})^4 OR ${cleanQ})`);
+  } else if (catKeywords.length > 0) {
+    parts.push(`(${catKeywords.join(' OR ')})`);
+  }
+  if (ctx.lang && ctx.lang !== 'all' && ctx.lang !== 'auto') {
+    const shortLang = normalizeWorldLanguageCode(ctx.lang).split('-')[0];
+    if (shortLang) parts.push(`language:(${shortLang})`);
+  }
+
+  const pageNum = Math.max(1, ctx.page || 1);
+  const url = `https://archive.org/advancedsearch.php?q=${encodeURIComponent(
+    parts.join(' AND ')
+  )}&fl[]=identifier&fl[]=title&fl[]=creator&fl[]=subject&fl[]=language&fl[]=downloads&fl[]=format&fl[]=year&sort[]=downloads+desc&rows=20&page=${pageNum}&output=json`;
+
+  const data = await fetchJsonWithTimeout<{
+    response?: {
+      docs?: Array<{
+        identifier?: string;
+        title?: string;
+        creator?: string | string[];
+        subject?: string | string[];
+        language?: string | string[];
+        downloads?: number;
+        format?: string[];
+      }>;
+    };
+  }>(url, timeoutMs, ctx.signal);
+
+  return (data.response?.docs || [])
+    .filter((d): d is Required<Pick<typeof d, 'identifier' | 'title'>> & typeof d =>
+      Boolean(d.identifier && d.title)
+    )
+    .map((d) => {
+      const id = d.identifier;
+      const fmtList = Array.isArray(d.format) ? d.format.map((f) => f.toLowerCase()) : [];
+      const hasEpub = fmtList.some((f) => f.includes('epub'));
+      const hasPdf = fmtList.some((f) => f.includes('pdf'));
+      const hasTxt = fmtList.some((f) => f.includes('txt') || f.includes('text'));
+      const authorRaw = Array.isArray(d.creator) ? d.creator[0] : d.creator;
+      const subjRaw = Array.isArray(d.subject) ? d.subject : d.subject ? [d.subject] : [];
+      const langRaw = Array.isArray(d.language) ? d.language[0] : d.language;
+      return {
+        id: `gutendex-ia-${id}`,
+        title: d.title,
+        author: authorRaw || 'Public Domain Author',
+        subjects: subjRaw.slice(0, 6),
+        sources: ['Gutendex'],
+        formats: {
+          epub: hasEpub
+            ? `https://archive.org/download/${encodeURIComponent(id)}/${encodeURIComponent(id)}.epub`
+            : undefined,
+          pdf: hasPdf
+            ? `https://archive.org/download/${encodeURIComponent(id)}/${encodeURIComponent(id)}.pdf`
+            : undefined,
+          txt: hasTxt
+            ? `https://archive.org/download/${encodeURIComponent(id)}/${encodeURIComponent(id)}_djvu.txt`
+            : undefined,
+        },
+        coverUrl: sanitizeExternalHttpUrl(`https://archive.org/services/img/${encodeURIComponent(id)}`),
+        language: normalizeWorldLanguageCode(langRaw) || 'en',
+        downloadCount: d.downloads || 250,
+        iaIdentifier: id,
+        previewUrl: `https://archive.org/details/${encodeURIComponent(id)}`,
+      };
+    });
+}
+
+export async function searchGutendex(
+  ctx: LibraryQueryContext,
+  timeoutMs = 7000
+): Promise<WorldBookResult[]> {
+  try {
+    const data = await fetchJsonWithTimeout<GutendexApiResponse>(
+      buildGutendexSearchUrl(ctx),
+      timeoutMs,
+      ctx.signal
+    );
+    return (data.results || []).slice(0, 24).map(mapGutendexBook);
+  } catch (err) {
+    if (ctx.signal?.aborted) throw err;
+    return searchArchiveGutenbergMirror(ctx, 4200);
+  }
 }
 
 export const gutendexAdapter: DigitalLibraryAdapter = {
   id: 'gutendex',
   sourceName: 'Gutendex',
   supportsEmptyBrowse: true,
-  search: (ctx) => searchGutendex(ctx, 4500),
+  search: (ctx) => searchGutendex(ctx, 7000),
   suggest: async (ctx): Promise<UnifiedBookSuggestionCandidate[]> => {
-    const books = await searchGutendex(ctx, 2400);
+    const books = await searchGutendex(ctx, 3200);
     return books.slice(0, 8).map((b) => ({
       id: b.id,
       title: b.title,

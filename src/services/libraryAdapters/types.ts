@@ -5,10 +5,16 @@ export type ExternalLibraryId =
   | 'openLibrary'
   | 'internetArchive'
   | 'oapen'
+  | 'openStax'
+  | 'libreTexts'
+  | 'ncert'
   | 'arxiv'
+  | 'ncbi'
+  | 'core'
   | 'standardEbooks'
   | 'googleBooks'
-  | 'wikisource';
+  | 'wikisource'
+  | 'storyWeaver';
 
 export interface LibraryQueryContext {
   query: string;

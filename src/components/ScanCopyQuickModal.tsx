@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   BookOpen,
   Building2,
@@ -12,6 +12,7 @@ import {
   Image as ImageIcon,
   Languages,
   Loader2,
+  RefreshCw,
   ScanLine,
   Star,
   User,
@@ -20,6 +21,7 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import { findWorldLanguage } from '../data/languages';
+import { normalizeLocalizedDigits, resolvePageJumpTarget } from '../services/documentMetadata';
 import type { QuickViewPreviewData, ScanCopyPayload } from '../services/worldBooks';
 import type { WorldBookResult } from '../types';
 import { BookCoverImage } from './BookCoverImage';
@@ -65,18 +67,28 @@ export const ScanCopyQuickModal: React.FC<ScanCopyQuickModalProps> = ({
   const [failedPreviewImgIdx, setFailedPreviewImgIdx] = useState<Record<number, boolean>>({});
 
   const [pageNumber, setPageNumber] = useState(1);
+  const [pageJumpInput, setPageJumpInput] = useState('1');
   const [totalPages, setTotalPages] = useState(1);
   const [zoomPercent, setZoomPercent] = useState(105);
   const [imgLoadError, setImgLoadError] = useState(false);
 
+  const scanViewportRef = useRef<HTMLDivElement | null>(null);
+  const pageJumpInputRef = useRef<HTMLInputElement | null>(null);
+  const pageJumpFocusedRef = useRef(false);
+  const pageJumpDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
   const isScanImages = payload?.mode === 'scan-images' && (payload.scanImageUrls?.length || 0) > 0;
   const maxPages = isScanImages ? payload!.scanImageUrls!.length : Math.max(1, totalPages);
 
-  // Reset modal evaluation state when opening a different book
+  // Reset modal evaluation state only when switching to a different book
   useEffect(() => {
     setActiveTab('overview');
     setPreviewPageIdx(0);
     setFailedPreviewImgIdx({});
+    setPageNumber(1);
+    setPageJumpInput('1');
+    setTotalPages(book?.pageCount || 1);
+    setImgLoadError(false);
   }, [book?.id]);
 
   // Switch automatically into Full Scan Viewer when full scan loading begins
@@ -86,26 +98,90 @@ export const ScanCopyQuickModal: React.FC<ScanCopyQuickModalProps> = ({
     }
   }, [loading]);
 
-  // Select best initial-pages preview mode once preview data arrives
+  // Select best initial-pages preview mode once preview data arrives without resetting scan position
   useEffect(() => {
     if (!preview) return;
-    setPreviewPageIdx(0);
     if (preview.initialPageImages.length > 0) {
       setPreviewSourceTab('images');
+      setPreviewPageIdx((idx) => Math.min(idx, Math.max(0, preview.initialPageImages.length - 1)));
     } else if (preview.initialPageExcerpts.length > 0) {
       setPreviewSourceTab('text');
+      setPreviewPageIdx((idx) => Math.min(idx, Math.max(0, preview.initialPageExcerpts.length - 1)));
     }
   }, [preview]);
 
+  // Automatically switch to text excerpts if every preview thumbnail fails to load
   useEffect(() => {
+    if (!preview) return;
+    const imgs = preview.initialPageImages || [];
+    const exs = preview.initialPageExcerpts || [];
+    if (imgs.length > 0 && exs.length > 0 && previewSourceTab === 'images') {
+      const allFailed = imgs.every((_, idx) => Boolean(failedPreviewImgIdx[idx]));
+      if (allFailed) {
+        setPreviewSourceTab('text');
+        setPreviewPageIdx(0);
+      }
+    }
+  }, [failedPreviewImgIdx, preview, previewSourceTab]);
+
+  // Initialize scan pagination when a new scan payload is loaded
+  useEffect(() => {
+    if (!payload) return;
     setPageNumber(1);
+    setPageJumpInput('1');
     setTotalPages(
-      payload?.mode === 'scan-images' && payload.scanImageUrls
+      payload.mode === 'scan-images' && payload.scanImageUrls
         ? payload.scanImageUrls.length
-        : payload?.totalPages || preview?.pageCount || book?.pageCount || 1
+        : payload.totalPages || preview?.pageCount || book?.pageCount || 1
     );
     setImgLoadError(false);
-  }, [book?.id, payload, preview?.pageCount, book?.pageCount]);
+  }, [payload]);
+
+  // Keep fallback totalPages synced when preview metadata resolves before scan starts
+  useEffect(() => {
+    if (payload) return;
+    const count = preview?.pageCount || book?.pageCount;
+    if (count && count > 0) {
+      setTotalPages((prev) => (prev <= 1 ? count : prev));
+    }
+  }, [payload, preview?.pageCount, book?.pageCount]);
+
+  useEffect(() => {
+    if (!pageJumpFocusedRef.current) {
+      setPageJumpInput(String(pageNumber));
+    }
+    if (activeTab === 'scan' && scanViewportRef.current) {
+      scanViewportRef.current.scrollTo({ top: 0, behavior: 'auto' });
+    }
+  }, [pageNumber, activeTab]);
+
+  useEffect(() => {
+    return () => {
+      if (pageJumpDebounceRef.current) {
+        clearTimeout(pageJumpDebounceRef.current);
+      }
+    };
+  }, []);
+
+  const commitScanPageJump = useCallback(
+    (rawValue: string) => {
+      if (pageJumpDebounceRef.current) {
+        clearTimeout(pageJumpDebounceRef.current);
+        pageJumpDebounceRef.current = null;
+      }
+      const resolved = resolvePageJumpTarget(rawValue, maxPages, undefined, {
+        allowZeroClamp: true,
+      });
+      if (!resolved) {
+        setPageJumpInput(String(pageNumber));
+        return;
+      }
+      setImgLoadError(false);
+      setPageNumber(resolved.targetPage);
+      setPageJumpInput(String(resolved.targetPage));
+    },
+    [maxPages, pageNumber]
+  );
 
   useEffect(() => {
     if (!book) return;
@@ -533,12 +609,34 @@ export const ScanCopyQuickModal: React.FC<ScanCopyQuickModalProps> = ({
                       ))}
                     </div>
 
-                    {initialImages[previewPageIdx] && !failedPreviewImgIdx[previewPageIdx] && (
+                    {initialImages[previewPageIdx] && (
                       <div className="rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#EBE6DF]/60 dark:bg-[#12100E] p-3 flex flex-col items-center gap-2">
-                        <div className="w-full flex items-center justify-between text-xs text-[#57534E] dark:text-[#B8B0A4]">
-                          <span className="font-mono">
-                            Selected Opening Page {previewPageIdx + 1} of {initialImages.length}
-                          </span>
+                        <div className="w-full flex flex-wrap items-center justify-between gap-2 text-xs text-[#57534E] dark:text-[#B8B0A4]">
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              disabled={previewPageIdx <= 0}
+                              onClick={() => setPreviewPageIdx((i) => Math.max(0, i - 1))}
+                              aria-label="Previous preview page"
+                              className="h-6 w-6 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] disabled:opacity-40 inline-flex items-center justify-center cursor-pointer"
+                            >
+                              <ChevronLeft className="w-3.5 h-3.5" />
+                            </button>
+                            <span className="font-mono">
+                              Opening Page {previewPageIdx + 1} of {initialImages.length}
+                            </span>
+                            <button
+                              type="button"
+                              disabled={previewPageIdx >= initialImages.length - 1}
+                              onClick={() =>
+                                setPreviewPageIdx((i) => Math.min(initialImages.length - 1, i + 1))
+                              }
+                              aria-label="Next preview page"
+                              className="h-6 w-6 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] disabled:opacity-40 inline-flex items-center justify-center cursor-pointer"
+                            >
+                              <ChevronRight className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
                           <button
                             type="button"
                             onClick={handleOpenScanTab}
@@ -547,14 +645,63 @@ export const ScanCopyQuickModal: React.FC<ScanCopyQuickModalProps> = ({
                             Load complete book scan →
                           </button>
                         </div>
-                        <img
-                          src={initialImages[previewPageIdx]}
-                          alt={`${book.title} selected initial page ${previewPageIdx + 1}`}
-                          onError={() =>
-                            setFailedPreviewImgIdx((prev) => ({ ...prev, [previewPageIdx]: true }))
-                          }
-                          className="max-h-[460px] w-auto rounded border border-[#D6CEBE] dark:border-[#3A342E] shadow-sm bg-white"
-                        />
+
+                        {failedPreviewImgIdx[previewPageIdx] ? (
+                          <div className="w-full max-w-md py-8 px-4 text-center space-y-2.5">
+                            <p className="text-xs text-[#57534E] dark:text-[#B8B0A4]">
+                              Preview scan image for page {previewPageIdx + 1} could not be fetched.
+                            </p>
+                            <div className="flex flex-wrap items-center justify-center gap-2">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setFailedPreviewImgIdx((prev) => {
+                                    const next = { ...prev };
+                                    delete next[previewPageIdx];
+                                    return next;
+                                  })
+                                }
+                                className="h-7 px-2.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer"
+                              >
+                                <RefreshCw className="w-3 h-3" />
+                                Retry Image
+                              </button>
+                              {initialExcerpts.length > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setPreviewSourceTab('text');
+                                    setPreviewPageIdx(0);
+                                  }}
+                                  className="h-7 px-2.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer"
+                                >
+                                  <FileText className="w-3 h-3" />
+                                  Read Text Excerpts
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={handleOpenScanTab}
+                                className="h-7 px-2.5 rounded bg-[#B45309] text-[#FBF9F5] text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer"
+                              >
+                                <ScanLine className="w-3 h-3" />
+                                Full Scan
+                              </button>
+                            </div>
+                          </div>
+                        ) : (
+                          <img
+                            src={initialImages[previewPageIdx]}
+                            alt={`${book.title} selected initial page ${previewPageIdx + 1}`}
+                            onError={() =>
+                              setFailedPreviewImgIdx((prev) => ({
+                                ...prev,
+                                [previewPageIdx]: true,
+                              }))
+                            }
+                            className="max-h-[460px] w-auto rounded border border-[#D6CEBE] dark:border-[#3A342E] shadow-sm bg-white"
+                          />
+                        )}
                       </div>
                     )}
                   </div>
@@ -565,7 +712,7 @@ export const ScanCopyQuickModal: React.FC<ScanCopyQuickModalProps> = ({
                     <div className="flex flex-wrap items-center gap-1.5">
                       {initialExcerpts.map((ex, idx) => (
                         <button
-                          key={ex.pageNumber}
+                          key={`${ex.pageNumber}-${idx}`}
                           type="button"
                           onClick={() => setPreviewPageIdx(idx)}
                           className={`h-7 px-2.5 rounded border text-xs font-medium cursor-pointer transition-colors ${
@@ -581,11 +728,33 @@ export const ScanCopyQuickModal: React.FC<ScanCopyQuickModalProps> = ({
 
                     {initialExcerpts[previewPageIdx] && (
                       <div className="rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6]/45 dark:bg-[#141210] p-4 sm:p-5">
-                        <div className="flex items-center justify-between text-[11px] font-mono text-[#78716C] dark:text-[#A8A095] mb-2.5 pb-2 border-b border-[#E5DEC9] dark:border-[#2E2924]">
+                        <div className="flex items-center justify-between gap-2 text-[11px] font-mono text-[#78716C] dark:text-[#A8A095] mb-2.5 pb-2 border-b border-[#E5DEC9] dark:border-[#2E2924]">
                           <span>{initialExcerpts[previewPageIdx].label} · Opening Excerpt</span>
-                          <span>
-                            {previewPageIdx + 1} / {initialExcerpts.length}
-                          </span>
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              disabled={previewPageIdx <= 0}
+                              onClick={() => setPreviewPageIdx((i) => Math.max(0, i - 1))}
+                              aria-label="Previous text excerpt"
+                              className="h-6 w-6 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] disabled:opacity-40 inline-flex items-center justify-center cursor-pointer"
+                            >
+                              <ChevronLeft className="w-3 h-3" />
+                            </button>
+                            <span>
+                              {previewPageIdx + 1} / {initialExcerpts.length}
+                            </span>
+                            <button
+                              type="button"
+                              disabled={previewPageIdx >= initialExcerpts.length - 1}
+                              onClick={() =>
+                                setPreviewPageIdx((i) => Math.min(initialExcerpts.length - 1, i + 1))
+                              }
+                              aria-label="Next text excerpt"
+                              className="h-6 w-6 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] disabled:opacity-40 inline-flex items-center justify-center cursor-pointer"
+                            >
+                              <ChevronRight className="w-3 h-3" />
+                            </button>
+                          </div>
                         </div>
                         <p className="font-serif text-sm sm:text-[15px] leading-7 text-[#1C1917] dark:text-[#EFEAE1] whitespace-pre-wrap">
                           {initialExcerpts[previewPageIdx].text}
@@ -638,25 +807,62 @@ export const ScanCopyQuickModal: React.FC<ScanCopyQuickModalProps> = ({
                       Prev
                     </button>
 
-                    <div className="flex items-center gap-1 text-xs font-mono tabular-nums px-1">
+                    <form
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        commitScanPageJump(pageJumpInput);
+                        pageJumpInputRef.current?.blur();
+                      }}
+                      className="flex items-center gap-1 text-xs font-mono tabular-nums px-1"
+                    >
                       <span>Page</span>
                       <input
-                        type="number"
-                        min={1}
-                        max={maxPages}
-                        value={pageNumber}
+                        ref={pageJumpInputRef}
+                        type="text"
+                        inputMode="numeric"
+                        enterKeyHint="go"
+                        autoComplete="off"
+                        value={pageJumpInput}
+                        onFocus={(e) => {
+                          pageJumpFocusedRef.current = true;
+                          e.currentTarget.select();
+                        }}
                         onChange={(e) => {
-                          const v = Number(e.target.value);
-                          if (Number.isFinite(v) && v >= 1) {
-                            setImgLoadError(false);
-                            setPageNumber(Math.min(maxPages, Math.round(v)));
+                          const raw = e.target.value;
+                          setPageJumpInput(raw);
+                          if (pageJumpDebounceRef.current) {
+                            clearTimeout(pageJumpDebounceRef.current);
+                          }
+                          const normalized = normalizeLocalizedDigits(raw).trim();
+                          if (/^\d+$/.test(normalized)) {
+                            const parsed = Number.parseInt(normalized, 10);
+                            if (Number.isFinite(parsed) && parsed >= 1 && parsed <= maxPages) {
+                              pageJumpDebounceRef.current = setTimeout(() => {
+                                setImgLoadError(false);
+                                setPageNumber(parsed);
+                              }, 240);
+                            }
+                          }
+                        }}
+                        onBlur={() => {
+                          pageJumpFocusedRef.current = false;
+                          commitScanPageJump(pageJumpInput);
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Escape') {
+                            if (pageJumpDebounceRef.current) {
+                              clearTimeout(pageJumpDebounceRef.current);
+                              pageJumpDebounceRef.current = null;
+                            }
+                            setPageJumpInput(String(pageNumber));
+                            e.currentTarget.blur();
                           }
                         }}
                         aria-label="Jump to scan page"
-                        className="w-14 h-7 px-1.5 text-center rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] text-xs"
+                        className="w-14 h-7 px-1.5 text-center rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] text-xs focus:outline-none focus:ring-2 focus:ring-[#B45309]/40 focus:border-[#B45309]"
                       />
                       <span>/ {maxPages}</span>
-                    </div>
+                    </form>
 
                     <button
                       type="button"
@@ -715,7 +921,10 @@ export const ScanCopyQuickModal: React.FC<ScanCopyQuickModalProps> = ({
             )}
 
             {/* Scan Page Viewport */}
-            <div className="flex-1 overflow-y-auto bg-[#EBE6DF]/65 dark:bg-[#12100E] p-3 sm:p-5 flex flex-col items-center">
+            <div
+              ref={scanViewportRef}
+              className="flex-1 overflow-y-auto bg-[#EBE6DF]/65 dark:bg-[#12100E] p-3 sm:p-5 flex flex-col items-center"
+            >
               {loading && (
                 <div className="my-auto w-full max-w-md p-5 rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] space-y-3 text-center">
                   <Loader2 className="w-6 h-6 animate-spin text-[#B45309] mx-auto" />
@@ -780,13 +989,15 @@ export const ScanCopyQuickModal: React.FC<ScanCopyQuickModalProps> = ({
               {!loading && !error && payload?.mode === 'pdf' && payload.pdfBlob && (
                 <div className="w-full flex flex-col items-center">
                   {visiblePageNumbers.map((pgNum) => (
-                    <div key={pgNum} className="w-full flex flex-col items-center gap-1">
+                    <div key={`wrap-${book.id}`} className="w-full flex flex-col items-center gap-1">
                       <PdfPageCanvas
-                        key={`scan-${pgNum}-${zoomPercent}`}
+                        key={`scan-${book.id}`}
                         pdfBlob={payload.pdfBlob!}
                         pageNumber={pgNum}
                         zoomPercent={zoomPercent}
-                        onTotalPages={pgNum === pageNumber ? (total) => setTotalPages(total) : undefined}
+                        prefetchStepSize={1}
+                        enablePrefetch={true}
+                        onTotalPages={(total) => setTotalPages(total)}
                       />
                     </div>
                   ))}

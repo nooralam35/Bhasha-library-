@@ -2,7 +2,7 @@ import type { WorldBookResult } from '../../types.ts';
 import {
   cleanWhitespace,
   decodeBasicEntities,
-  fetchTextWithTimeout,
+  fetchTextWithCorsFallback,
   parsePublishedYear,
   sanitizeExternalHttpUrl,
 } from './httpClient.ts';
@@ -94,7 +94,7 @@ export const arxivAdapter: DigitalLibraryAdapter = {
           term
         )}&start=${startOffset}&max_results=10`;
 
-    const xml = await fetchTextWithTimeout(arxivUrl, 4200, ctx.signal);
+    const xml = await fetchTextWithCorsFallback(arxivUrl, 4200, ctx.signal);
     return parseArxivEntries(xml);
   },
   suggest: async (ctx: LibraryQueryContext): Promise<UnifiedBookSuggestionCandidate[]> => {
@@ -103,7 +103,7 @@ export const arxivAdapter: DigitalLibraryAdapter = {
     const url = `https://export.arxiv.org/api/query?search_query=ti:${encodeURIComponent(
       q
     )}&start=0&max_results=5`;
-    const xml = await fetchTextWithTimeout(url, 2200, ctx.signal);
+    const xml = await fetchTextWithCorsFallback(url, 2200, ctx.signal);
     return parseArxivEntries(xml).map((b) => ({
       id: b.id,
       title: b.title,

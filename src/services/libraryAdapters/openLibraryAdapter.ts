@@ -1,6 +1,7 @@
 import { normalizeWorldLanguageCode } from '../../data/languages.ts';
 import type { WorldBookResult } from '../../types.ts';
-import { fetchJsonWithTimeout, sanitizeExternalHttpUrl } from './httpClient.ts';
+import { parseBookSearchQuery } from '../searchRelevance.ts';
+import { fetchJsonWithTimeout, hasWorkingBookLink, sanitizeExternalHttpUrl } from './httpClient.ts';
 import type {
   DigitalLibraryAdapter,
   LibraryQueryContext,
@@ -132,7 +133,11 @@ export function pickPreferredOpenLibraryIaId(iaList?: string[]): string | undefi
 
 export function mapOpenLibraryDoc(doc: OpenLibraryRawDoc): WorldBookResult {
   const iaId = pickPreferredOpenLibraryIaId(doc.ia);
-  const publicStream = Boolean(iaId && (doc.ebook_access === 'public' || doc.has_fulltext));
+  const accessRestricted =
+    doc.ebook_access === 'borrowable' || doc.ebook_access === 'printdisabled';
+  const publicStream = Boolean(
+    iaId && !accessRestricted && (doc.ebook_access === 'public' || doc.has_fulltext)
+  );
 
   return {
     id: `ol-${doc.key}`,
@@ -180,14 +185,17 @@ export async function searchOpenLibrary(
   ctx: LibraryQueryContext,
   timeoutMs = 4500
 ): Promise<WorldBookResult[]> {
-  const q = ctx.query.trim();
+  const parsed = parseBookSearchQuery(ctx.query);
+  const q = parsed.cleaned;
+  const titleQ = parsed.titleQuery || q;
   const cat = ctx.categoryTerm.trim();
   const pageNum = Math.max(1, ctx.page || 1);
   const olLang = resolveOpenLibraryLangCode(ctx.lang);
 
   const mainParams = new URLSearchParams();
-  mainParams.set('q', q ? (cat ? `${q} ${cat}` : q) : cat || 'world classics');
-  mainParams.set('limit', '20');
+  mainParams.set('q', q || cat || 'world classics');
+  mainParams.set('has_fulltext', 'true');
+  mainParams.set('limit', '24');
   mainParams.set('page', String(pageNum));
   mainParams.set('fields', SEARCH_FIELDS);
   if (olLang) {
@@ -198,10 +206,14 @@ export async function searchOpenLibrary(
     fetchOpenLibraryBatch(mainParams, timeoutMs, ctx.signal),
   ];
 
-  if (q) {
+  if (titleQ) {
     const titleParams = new URLSearchParams();
-    titleParams.set('title', q);
-    titleParams.set('limit', '12');
+    titleParams.set('title', titleQ);
+    if (parsed.authorQuery) {
+      titleParams.set('author', parsed.authorQuery);
+    }
+    titleParams.set('has_fulltext', 'true');
+    titleParams.set('limit', '16');
     titleParams.set('page', String(pageNum));
     titleParams.set('fields', SEARCH_FIELDS);
     if (olLang) {
@@ -221,7 +233,9 @@ export async function searchOpenLibrary(
     }
   }
 
-  return Array.from(dedupedDocs.values()).map(mapOpenLibraryDoc);
+  return Array.from(dedupedDocs.values())
+    .map(mapOpenLibraryDoc)
+    .filter((book) => hasWorkingBookLink(book));
 }
 
 export const openLibraryAdapter: DigitalLibraryAdapter = {
@@ -230,17 +244,22 @@ export const openLibraryAdapter: DigitalLibraryAdapter = {
   supportsEmptyBrowse: true,
   search: (ctx) => searchOpenLibrary(ctx, 4500),
   suggest: async (ctx): Promise<UnifiedBookSuggestionCandidate[]> => {
-    const q = ctx.query.trim();
+    const parsed = parseBookSearchQuery(ctx.query);
+    const q = parsed.cleaned;
+    const titleQ = parsed.titleQuery || q;
     const cat = ctx.categoryTerm.trim();
     const olLang = resolveOpenLibraryLangCode(ctx.lang);
 
     const titleParams = new URLSearchParams({
-      title: q,
+      title: titleQ,
       limit: '10',
       fields: SUGGEST_FIELDS,
     });
+    if (parsed.authorQuery) {
+      titleParams.set('author', parsed.authorQuery);
+    }
     const generalParams = new URLSearchParams({
-      q: cat ? `${q} ${cat}` : q,
+      q: q || cat,
       limit: '8',
       fields: SUGGEST_FIELDS,
     });

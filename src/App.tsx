@@ -1606,8 +1606,8 @@ export default function App() {
   );
 
   const handleSyncTranslatedView = useCallback(
-    (translatedSentences: string[], isTranslatedTab: boolean) => {
-      if (isPlaying || customAudioTitle) return;
+    (translatedSentences: string[], isTranslatedTab: boolean, forceSync = false) => {
+      if (!forceSync && (isPlaying || customAudioTitle)) return;
       if (isTranslatedTab && translatedSentences.length > 0) {
         const preservedIdx = Math.max(
           0,
@@ -1928,7 +1928,10 @@ export default function App() {
 
   const handleImportWorldPrintBook = useCallback(
     async (item: WorldBookResult, category: string) => {
+      if (worldActionLockRef.current) return;
+      worldActionLockRef.current = true;
       setImportingWorldId(item.id);
+      setImportingActionMode('read');
       setImportProgress({ stage: `Resolving ${item.title} (no OCR)…`, percent: 8 });
       try {
         let parsedBook = await findValidCachedBookForWorldItem(item, false);
@@ -1961,7 +1964,9 @@ export default function App() {
       } catch (err) {
         showNotice(err instanceof Error ? err.message : 'Unable to open this original print record.');
       } finally {
+        worldActionLockRef.current = false;
         setImportingWorldId(null);
+        setImportingActionMode(null);
         setImportProgress(null);
       }
     },
@@ -2265,11 +2270,27 @@ export default function App() {
       try {
         const preview = await fetchQuickViewPreview(item, controller.signal);
         if (controller.signal.aborted) return;
-        setScanModalState((prev) =>
-          prev && prev.book.id === item.id
-            ? { ...prev, preview, previewLoading: false }
-            : prev
-        );
+        setScanModalState((prev) => {
+          if (!prev || prev.book.id !== item.id) return prev;
+          const mergedFormats = preview.resolvedFormats
+            ? {
+                pdf: preview.resolvedFormats.pdf || prev.book.formats.pdf,
+                epub: preview.resolvedFormats.epub || prev.book.formats.epub,
+                txt: preview.resolvedFormats.txt || prev.book.formats.txt,
+              }
+            : prev.book.formats;
+          return {
+            ...prev,
+            book: {
+              ...prev.book,
+              iaIdentifier: preview.iaIdentifier || prev.book.iaIdentifier,
+              pageCount: preview.pageCount ?? prev.book.pageCount,
+              formats: mergedFormats,
+            },
+            preview,
+            previewLoading: false,
+          };
+        });
       } catch (err) {
         if (controller.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
           return;

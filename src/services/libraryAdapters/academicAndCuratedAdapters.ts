@@ -4,7 +4,8 @@ import {
   cleanWhitespace,
   decodeBasicEntities,
   fetchJsonWithTimeout,
-  fetchTextWithTimeout,
+  fetchTextWithCorsFallback,
+  hasWorkingBookLink,
   parsePublishedYear,
   sanitizeExternalHttpUrl,
 } from './httpClient.ts';
@@ -42,13 +43,17 @@ interface OpenAlexBookResponse {
       pdf_url?: string;
       source?: { display_name?: string };
     };
+    best_oa_location?: {
+      pdf_url?: string;
+      landing_page_url?: string;
+    };
     open_access?: { oa_url?: string };
     authorships?: Array<{ author?: { display_name?: string } }>;
     topics?: Array<{ display_name?: string }>;
   }>;
 }
 
-function mapOapenRestItem(item: OapenRestItem): WorldBookResult | null {
+function mapOapenRestItem(item: OapenRestItem, hostOrigin: string): WorldBookResult | null {
   const meta = item.metadata || [];
   const getMeta = (k: string) => meta.find((m) => m.key === k)?.value;
   const pdfStream = (item.bitstreams || []).find(
@@ -62,7 +67,7 @@ function mapOapenRestItem(item: OapenRestItem): WorldBookResult | null {
   const author = getMeta('dc.contributor.author') || 'OAPEN / DOAB Author';
   const rawPdf = pdfStream.retrieveLink.startsWith('http')
     ? pdfStream.retrieveLink
-    : `https://library.oapen.org${pdfStream.retrieveLink}`;
+    : `${hostOrigin}${pdfStream.retrieveLink}`;
   const pdfUrl = sanitizeExternalHttpUrl(rawPdf);
   if (!pdfUrl) return null;
 
@@ -85,6 +90,96 @@ function mapOapenRestItem(item: OapenRestItem): WorldBookResult | null {
   };
 }
 
+function sanitizeAcademicArchiveTerm(raw: string): string {
+  return (raw || '').replace(/[()":^{}[\]~*?\\]/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+async function searchArchiveOpenAccessFallback(
+  ctx: LibraryQueryContext,
+  timeoutMs = 4500
+): Promise<WorldBookResult[]> {
+  const cleanQ = sanitizeAcademicArchiveTerm(ctx.query);
+  const catKeywords = (ctx.categoryKeywords || [])
+    .map((k) => sanitizeAcademicArchiveTerm(k))
+    .filter(Boolean)
+    .slice(0, 4)
+    .map((k) => (/\s/.test(k) ? `"${k}"` : k));
+  const parts = [
+    `mediatype:(texts)`,
+    `(collection:(oapen) OR collection:(doabooks) OR collection:(knowledgeunlatched) OR collection:(mitpress) OR collection:(digitallibraryindia) OR subject:("open access"))`,
+    `NOT access-restricted-item:true`,
+    `(format:(PDF) OR format:("Text PDF") OR format:(EPUB))`,
+  ];
+  if (cleanQ) {
+    parts.push(`(title:(${cleanQ})^4 OR ${cleanQ})`);
+  } else if (catKeywords.length > 0) {
+    parts.push(`(${catKeywords.join(' OR ')})`);
+  }
+  if (ctx.lang && ctx.lang !== 'all' && ctx.lang !== 'auto') {
+    const shortLang = normalizeWorldLanguageCode(ctx.lang).split('-')[0];
+    if (shortLang) parts.push(`language:(${shortLang})`);
+  }
+
+  const pageNum = Math.max(1, ctx.page || 1);
+  const url = `https://archive.org/advancedsearch.php?q=${encodeURIComponent(
+    parts.join(' AND ')
+  )}&fl[]=identifier&fl[]=title&fl[]=creator&fl[]=subject&fl[]=language&fl[]=downloads&fl[]=format&fl[]=year&fl[]=imagecount&sort[]=downloads+desc&rows=18&page=${pageNum}&output=json`;
+
+  const data = await fetchJsonWithTimeout<{
+    response?: {
+      docs?: Array<{
+        identifier?: string;
+        title?: string;
+        creator?: string | string[];
+        subject?: string | string[];
+        language?: string | string[];
+        downloads?: number;
+        format?: string[];
+        year?: string | number;
+        imagecount?: number;
+      }>;
+    };
+  }>(url, timeoutMs, ctx.signal);
+
+  return (data.response?.docs || [])
+    .filter((d): d is Required<Pick<typeof d, 'identifier' | 'title'>> & typeof d =>
+      Boolean(d.identifier && d.title)
+    )
+    .map((d): WorldBookResult => {
+      const id = d.identifier;
+      const fmtList = Array.isArray(d.format) ? d.format.map((f) => f.toLowerCase()) : [];
+      const hasEpub = fmtList.some((f) => f.includes('epub'));
+      const hasPdf = fmtList.some((f) => f.includes('pdf'));
+      const authorRaw = Array.isArray(d.creator) ? d.creator[0] : d.creator;
+      const subjRaw = Array.isArray(d.subject) ? d.subject : d.subject ? [d.subject] : [];
+      const langRaw = Array.isArray(d.language) ? d.language[0] : d.language;
+      return {
+        id: `oapen-ia-${id}`,
+        title: d.title,
+        author: authorRaw || 'OAPEN / DOAB Monograph',
+        subjects: subjRaw.length ? subjRaw.slice(0, 5) : ['Academic Open Access', 'OAPEN / DOAB'],
+        sources: ['OAPEN / DOAB'],
+        formats: {
+          pdf: hasPdf
+            ? `https://archive.org/download/${encodeURIComponent(id)}/${encodeURIComponent(id)}.pdf`
+            : undefined,
+          epub: hasEpub
+            ? `https://archive.org/download/${encodeURIComponent(id)}/${encodeURIComponent(id)}.epub`
+            : undefined,
+        },
+        coverUrl: sanitizeExternalHttpUrl(`https://archive.org/services/img/${encodeURIComponent(id)}`),
+        language: normalizeWorldLanguageCode(langRaw) || 'en',
+        downloadCount: Math.max(150, d.downloads || 150),
+        iaIdentifier: id,
+        pageCount: d.imagecount && d.imagecount > 0 ? d.imagecount : undefined,
+        pageCountSource: d.imagecount && d.imagecount > 0 ? 'ia-imagecount' : undefined,
+        publishedYear: parsePublishedYear(d.year),
+        previewUrl: `https://archive.org/details/${encodeURIComponent(id)}`,
+      };
+    })
+    .filter((b) => hasWorkingBookLink(b));
+}
+
 export const oapenAdapter: DigitalLibraryAdapter = {
   id: 'oapen',
   sourceName: 'OAPEN / DOAB',
@@ -93,70 +188,185 @@ export const oapenAdapter: DigitalLibraryAdapter = {
     const pageNum = Math.max(1, ctx.page || 1);
     const term = [ctx.query.trim(), ctx.categoryTerm.trim()].filter(Boolean).join(' ').trim();
     const oapenTerm = term || 'open access';
+    const offset = (pageNum - 1) * 14;
+
+    // 1. Try OAPEN REST + DOAB REST concurrently (strictly keeping verified PDF links)
     const oapenUrl = `https://library.oapen.org/rest/search?query=${encodeURIComponent(
       oapenTerm
-    )}&expand=metadata,bitstreams&limit=14&offset=${(pageNum - 1) * 14}`;
+    )}&expand=metadata,bitstreams&limit=12&offset=${offset}`;
+    const doabUrl = `https://directory.doabooks.org/rest/search?query=${encodeURIComponent(
+      oapenTerm
+    )}&expand=metadata,bitstreams&limit=12&offset=${offset}`;
 
-    // Try OAPEN REST directly first; fall back seamlessly to OpenAlex Open Access Books
+    const restSettled = await Promise.allSettled([
+      fetchJsonWithTimeout<OapenRestItem[]>(oapenUrl, 2200, ctx.signal).then((items) =>
+        (Array.isArray(items) ? items : [])
+          .map((item) => mapOapenRestItem(item, 'https://library.oapen.org'))
+          .filter((x): x is WorldBookResult => Boolean(x))
+      ),
+      fetchJsonWithTimeout<OapenRestItem[]>(doabUrl, 2200, ctx.signal).then((items) =>
+        (Array.isArray(items) ? items : [])
+          .map((item) => mapOapenRestItem(item, 'https://directory.doabooks.org'))
+          .filter((x): x is WorldBookResult => Boolean(x))
+      ),
+    ]);
+    if (ctx.signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+
+    const restMerged: WorldBookResult[] = [];
+    for (const r of restSettled) {
+      if (r.status === 'fulfilled') restMerged.push(...r.value);
+    }
+    if (restMerged.length > 0) return restMerged.filter(hasWorkingBookLink);
+
+    // 2. Try OpenAlex Open Access Books (only keep results with verified direct PDF links)
+    let openAlexReached = false;
     try {
-      const items = await fetchJsonWithTimeout<OapenRestItem[]>(oapenUrl, 2800, ctx.signal);
-      if (Array.isArray(items) && items.length > 0) {
-        const mapped = items.map(mapOapenRestItem).filter((x): x is WorldBookResult => Boolean(x));
-        if (mapped.length > 0) return mapped;
-      }
-    } catch {
-      // OAPEN REST frequently blocks cloud IPs; fall back to OpenAlex Open Access Books
+      const searchParam = ctx.query.trim() || ctx.categoryTerm.trim() || 'history science philosophy';
+      const explicitLang =
+        ctx.lang && ctx.lang !== 'all' && ctx.lang !== 'auto'
+          ? normalizeWorldLanguageCode(ctx.lang).split('-')[0]
+          : '';
+      const langFilter = explicitLang ? `,language:${explicitLang}` : '';
+      const oaUrl = `https://api.openalex.org/works?search=${encodeURIComponent(
+        searchParam
+      )}&filter=is_oa:true,type:book${langFilter}&per-page=16&page=${pageNum}`;
+
+      const oaData = await fetchJsonWithTimeout<OpenAlexBookResponse>(oaUrl, 3400, ctx.signal);
+      openAlexReached = true;
+      const mapped = (oaData.results || [])
+        .filter((w) => w.title)
+        .map((w): WorldBookResult | null => {
+          const oaPdf = sanitizeExternalHttpUrl(
+            w.primary_location?.pdf_url || w.best_oa_location?.pdf_url
+          );
+          const oaLanding = sanitizeExternalHttpUrl(
+            w.open_access?.oa_url ||
+              w.best_oa_location?.landing_page_url ||
+              w.primary_location?.landing_page_url
+          );
+          const pdfFromOaUrl =
+            oaPdf || (oaLanding && /\.pdf(\?|$)/i.test(oaLanding) ? oaLanding : undefined);
+          if (!pdfFromOaUrl) return null;
+
+          const authors = (w.authorships || [])
+            .map((a) => a.author?.display_name)
+            .filter((n): n is string => Boolean(n))
+            .slice(0, 3);
+          const topics = (w.topics || [])
+            .map((t) => t.display_name)
+            .filter((n): n is string => Boolean(n))
+            .slice(0, 5);
+
+          return {
+            id: `doab-${(w.id || w.title!).split('/').pop()}`,
+            title: cleanWhitespace(w.title),
+            author: authors.join(', ') || 'Open Access Scholar',
+            subjects: topics.length ? topics : ['Open Access Book', 'DOAB'],
+            sources: ['OAPEN / DOAB'],
+            formats: { pdf: pdfFromOaUrl },
+            language: normalizeWorldLanguageCode(w.language) || 'en',
+            downloadCount: Math.max(120, w.cited_by_count || 120),
+            publishedYear: w.publication_year,
+            previewUrl: oaLanding,
+            publisher: w.primary_location?.source?.display_name || 'Open Access Monograph',
+          };
+        })
+        .filter((x): x is WorldBookResult => Boolean(x));
+      if (mapped.length > 0) return mapped.filter(hasWorkingBookLink);
+    } catch (err) {
+      if (ctx.signal?.aborted) throw err;
     }
 
-    const searchParam = ctx.query.trim() || ctx.categoryTerm.trim() || 'history science philosophy';
-    const explicitLang =
-      ctx.lang && ctx.lang !== 'all' && ctx.lang !== 'auto'
-        ? normalizeWorldLanguageCode(ctx.lang).split('-')[0]
-        : '';
-    const langFilter = explicitLang ? `,language:${explicitLang}` : '';
-    const oaUrl = `https://api.openalex.org/works?search=${encodeURIComponent(
-      searchParam
-    )}&filter=is_oa:true,type:book${langFilter}&per-page=12&page=${pageNum}`;
-
-    const oaData = await fetchJsonWithTimeout<OpenAlexBookResponse>(oaUrl, 4000, ctx.signal);
-    return (oaData.results || [])
-      .filter((w) => w.title)
-      .map((w) => {
-        const oaPdf = sanitizeExternalHttpUrl(w.primary_location?.pdf_url);
-        const oaLanding = sanitizeExternalHttpUrl(
-          w.open_access?.oa_url || w.primary_location?.landing_page_url || w.id
-        );
-        const pdfFromOaUrl =
-          oaPdf || (oaLanding && /\.pdf(\?|$)/i.test(oaLanding) ? oaLanding : undefined);
-        const authors = (w.authorships || [])
-          .map((a) => a.author?.display_name)
-          .filter((n): n is string => Boolean(n))
-          .slice(0, 3);
-        const topics = (w.topics || [])
-          .map((t) => t.display_name)
-          .filter((n): n is string => Boolean(n))
-          .slice(0, 5);
-
-        return {
-          id: `doab-${(w.id || w.title!).split('/').pop()}`,
-          title: cleanWhitespace(w.title),
-          author: authors.join(', ') || 'Open Access Scholar',
-          subjects: topics.length ? topics : ['Open Access Book', 'DOAB'],
-          sources: ['OAPEN / DOAB'],
-          formats: pdfFromOaUrl ? { pdf: pdfFromOaUrl } : {},
-          language: normalizeWorldLanguageCode(w.language) || 'en',
-          downloadCount: Math.max(120, w.cited_by_count || 120),
-          publishedYear: w.publication_year,
-          previewUrl: oaLanding,
-          publisher: w.primary_location?.source?.display_name || 'Open Access Monograph',
-        };
-      });
+    // 3. Reliable Internet Archive OAPEN / DOAB / MIT Press Open Access Monograph mirror
+    try {
+      return await searchArchiveOpenAccessFallback(ctx, 6000);
+    } catch (err) {
+      if (ctx.signal?.aborted || !openAlexReached) throw err;
+      return [];
+    }
   },
 };
 
 /* -------------------------------------------------------------------------- */
-/*  Standard Ebooks Curated Catalog Adapter                                   */
+/*  Standard Ebooks OPDS XML + Curated HTML Catalog Adapter                   */
 /* -------------------------------------------------------------------------- */
+
+export function parseStandardEbooksOpdsFeed(xml: string, filterQuery = ''): WorldBookResult[] {
+  if (!xml || !xml.includes('<entry')) return [];
+  const entries = xml.split('<entry>').slice(1);
+  const needle = filterQuery.trim().toLowerCase();
+  const results: WorldBookResult[] = [];
+
+  for (const entry of entries) {
+    if (results.length >= 20) break;
+    const titleMatch = entry.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+    if (!titleMatch) continue;
+    const title = decodeBasicEntities(cleanWhitespace(titleMatch[1].replace(/<[^>]+>/g, '')));
+    if (!title) continue;
+
+    const authorMatch = entry.match(/<author>[\s\S]*?<name>([\s\S]*?)<\/name>/i);
+    const author = decodeBasicEntities(
+      cleanWhitespace((authorMatch?.[1] || 'Standard Ebooks').replace(/<[^>]+>/g, ''))
+    );
+
+    const langMatch = entry.match(/<dc:language[^>]*>([\s\S]*?)<\/dc:language>/i);
+    const summaryMatch =
+      entry.match(/<summary[^>]*>([\s\S]*?)<\/summary>/i) ||
+      entry.match(/<content[^>]*>([\s\S]*?)<\/content>/i);
+
+    const epubMatch =
+      entry.match(/<link[^>]+type=["']application\/epub\+zip["'][^>]+href=["']([^"']+)["']/i) ||
+      entry.match(/<link[^>]+href=["']([^"']+\.epub[^"']*)["'][^>]*>/i);
+    if (!epubMatch?.[1]) continue;
+
+    const rawEpub = epubMatch[1].startsWith('http')
+      ? epubMatch[1]
+      : `https://standardebooks.org${epubMatch[1]}`;
+    const epubUrl = sanitizeExternalHttpUrl(rawEpub);
+    if (!epubUrl) continue;
+
+    const coverMatch =
+      entry.match(/<link[^>]+rel=["'][^"']*opds-spec\.org\/image(?:-thumbnail)?["'][^>]+href=["']([^"']+)["']/i) ||
+      entry.match(/<link[^>]+type=["']image\/(?:jpeg|png|webp)["'][^>]+href=["']([^"']+)["']/i);
+    const coverUrl = coverMatch?.[1]
+      ? sanitizeExternalHttpUrl(
+          coverMatch[1].startsWith('http')
+            ? coverMatch[1]
+            : `https://standardebooks.org${coverMatch[1]}`
+        )
+      : undefined;
+
+    const altMatch = entry.match(/<id>([^<]+)<\/id>/i);
+    const publishedMatch =
+      entry.match(/<published>([^<]+)<\/published>/i) ||
+      entry.match(/<dc:issued>([^<]+)<\/dc:issued>/i);
+
+    if (needle) {
+      const hay = `${title} ${author} ${summaryMatch?.[1] || ''}`.toLowerCase();
+      if (!hay.includes(needle)) continue;
+    }
+
+    const fileSlug = epubUrl.split('/').pop()?.replace(/\.epub.*$/i, '') || title;
+    results.push({
+      id: `se-opds-${fileSlug}`,
+      title,
+      author,
+      subjects: ['Classic Literature', 'Curated Edition'],
+      sources: ['Standard Ebooks'],
+      formats: { epub: epubUrl },
+      coverUrl,
+      language: normalizeWorldLanguageCode(langMatch?.[1]) || 'en',
+      downloadCount: 520,
+      publishedYear: parsePublishedYear(publishedMatch?.[1]),
+      description: summaryMatch
+        ? decodeBasicEntities(cleanWhitespace(summaryMatch[1].replace(/<[^>]+>/g, '')))
+        : undefined,
+      previewUrl: sanitizeExternalHttpUrl(altMatch?.[1]),
+    });
+  }
+
+  return results;
+}
 
 function parseStandardEbooksHtml(html: string): WorldBookResult[] {
   const results: WorldBookResult[] = [];
@@ -223,14 +433,30 @@ export const standardEbooksAdapter: DigitalLibraryAdapter = {
       .filter(Boolean)
       .join(' ')
       .trim();
+
+    // 1. Try OPDS Atom feed if accessible
+    try {
+      const opdsXml = await fetchTextWithCorsFallback(
+        'https://standardebooks.org/opds/all',
+        2600,
+        ctx.signal,
+        { Accept: 'application/atom+xml, application/xml, text/xml' }
+      );
+      const parsedOpds = parseStandardEbooksOpdsFeed(opdsXml, term);
+      if (parsedOpds.length > 0) return parsedOpds;
+    } catch (err) {
+      if (ctx.signal?.aborted) throw err;
+    }
+
+    // 2. Public HTML catalog search fallback (works cleanly without Patron OPDS auth)
     const htmlUrl = term
       ? `https://standardebooks.org/ebooks?query=${encodeURIComponent(term)}&page=${pageNum}`
       : `https://standardebooks.org/ebooks?page=${pageNum}`;
 
-    const html = await fetchTextWithTimeout(htmlUrl, 4200, ctx.signal, {
+    const html = await fetchTextWithCorsFallback(htmlUrl, 4200, ctx.signal, {
       Accept: 'text/html,application/xhtml+xml',
     });
-    return parseStandardEbooksHtml(html);
+    return parseStandardEbooksHtml(html).filter(hasWorkingBookLink);
   },
 };
 
@@ -298,7 +524,12 @@ export const googleBooksAdapter: DigitalLibraryAdapter = {
         ctx.signal
       );
       return (data.items || [])
-        .filter((v) => v.volumeInfo?.title)
+        .filter((v) =>
+          Boolean(
+            v.volumeInfo?.title &&
+              (v.accessInfo?.pdf?.downloadLink || v.accessInfo?.epub?.downloadLink)
+          )
+        )
         .map((v) => {
           const info = v.volumeInfo!;
           const thumb = sanitizeExternalHttpUrl(
@@ -312,7 +543,7 @@ export const googleBooksAdapter: DigitalLibraryAdapter = {
             title: info.title!,
             author: info.authors?.join(', ') || 'Google Books Open',
             subjects: info.categories || ['Public Domain'],
-            sources: ['Google Books'],
+            sources: ['Google Books'] as WorldBookResult['sources'],
             formats: {
               pdf: sanitizeExternalHttpUrl(v.accessInfo?.pdf?.downloadLink),
               epub: sanitizeExternalHttpUrl(v.accessInfo?.epub?.downloadLink),
@@ -328,7 +559,8 @@ export const googleBooksAdapter: DigitalLibraryAdapter = {
             description: info.description,
             publisher: info.publisher,
           };
-        });
+        })
+        .filter(hasWorkingBookLink);
     } catch {
       return [];
     }
@@ -387,7 +619,7 @@ export const googleBooksAdapter: DigitalLibraryAdapter = {
 };
 
 /* -------------------------------------------------------------------------- */
-/*  Wikisource Public Domain Texts Adapter                                    */
+/*  Multilingual Wikisource Public Domain Texts Adapter                       */
 /* -------------------------------------------------------------------------- */
 
 interface WikisourceSearchResponse {
@@ -427,6 +659,14 @@ function stripSearchHtmlTags(html?: string): string {
   return decodeBasicEntities(cleanWhitespace((html || '').replace(/<[^>]+>/g, ' ')));
 }
 
+function buildWikisourceFormats(wikiLang: string, title: string): WorldBookResult['formats'] {
+  const slug = encodeURIComponent(title.replace(/ /g, '_'));
+  return {
+    epub: `https://ws-export.wmcloud.org/?format=epub&lang=${encodeURIComponent(wikiLang)}&page=${slug}`,
+    txt: `https://${wikiLang}.wikisource.org/w/api.php?action=query&prop=extracts&explaintext=1&titles=${slug}&format=json&origin=*`,
+  };
+}
+
 export const wikisourceAdapter: DigitalLibraryAdapter = {
   id: 'wikisource',
   sourceName: 'Wikisource',
@@ -456,7 +696,7 @@ export const wikisourceAdapter: DigitalLibraryAdapter = {
             author: 'Wikisource Archive',
             subjects: ['Wikisource', 'Public Domain'],
             sources: ['Wikisource'],
-            formats: {},
+            formats: buildWikisourceFormats(wikiLang, item.title),
             language: appLang,
             downloadCount: 250,
             previewUrl: `https://${wikiLang}.wikisource.org/wiki/${wikiSlug}`,
@@ -480,7 +720,7 @@ export const wikisourceAdapter: DigitalLibraryAdapter = {
           author: 'Wikisource Archive',
           subjects: ['Wikisource', 'Public Domain'],
           sources: ['Wikisource'],
-          formats: {},
+          formats: buildWikisourceFormats(wikiLang, item.title),
           language: appLang,
           downloadCount: Math.max(120, Math.round((item.wordcount || 500) / 10)),
           previewUrl: `https://${wikiLang}.wikisource.org/wiki/${wikiSlug}`,

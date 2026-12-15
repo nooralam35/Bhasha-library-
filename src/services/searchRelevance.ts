@@ -1,4 +1,4 @@
-import { findWorldLanguage, normalizeWorldLanguageCode } from '../data/languages';
+import { findWorldLanguage, normalizeWorldLanguageCode, WORLD_LANGUAGES } from '../data/languages';
 import type { WorldBookResult } from '../types';
 
 export interface CategorySearchSpec {
@@ -34,11 +34,13 @@ export const CATEGORY_SEARCH_CONFIG: Record<string, CategorySearchSpec> = {
     keywords: [
       'business',
       'finance',
+      'financial',
       'economics',
       'economic',
       'management',
       'marketing',
       'investment',
+      'investing',
       'accounting',
       'entrepreneur',
       'leadership',
@@ -48,6 +50,8 @@ export const CATEGORY_SEARCH_CONFIG: Record<string, CategorySearchSpec> = {
       'startup',
       'wealth',
       'money',
+      'banking',
+      'enterprise',
     ],
   },
   Science: {
@@ -695,45 +699,161 @@ function stripLeadingArticle(normTitle: string): string {
 
 export type TitleMatchType = 'exact' | 'prefix' | 'phrase' | 'tokens' | 'partial' | 'none';
 
+const QUERY_STOPWORDS = new Set([
+  'the',
+  'a',
+  'an',
+  'of',
+  'to',
+  'in',
+  'on',
+  'for',
+  'and',
+  'or',
+  'by',
+  'with',
+  'from',
+  'into',
+  'at',
+  'as',
+  'is',
+  'introduction',
+]);
+
+const GENERIC_PLACEHOLDER_AUTHOR_RE =
+  /^(?:internet archive|open library author|public domain author|google books open|wikisource archive|unknown|anonymous|various)$/i;
+
+const NON_BOOK_ARCHIVE_NOISE_RE =
+  /\b(?:central board of film certification|cbfc|cia reading room|cia-rdp\d+|lok sabha secretariat|incident of fire|defense technical information center|dtic ada\d+|nasa technical reports server)\b/i;
+
+const ACADEMIC_PAPER_SUBTITLE_RE =
+  /\b(?:toward|towards|framework|modeling|ferroptosis|carcinoma|pancreatic|malignancies|genetic insights|systematic review|meta-analysis|empirical|clinical trial|study guide|summary|cliffs?notes|workbook|companion|adaptation)\b/i;
+
+export interface ParsedBookQuery {
+  cleaned: string;
+  titleQuery: string;
+  authorQuery: string;
+}
+
+export function cleanBookSearchInput(raw: string): string {
+  let s = (raw || '')
+    .normalize('NFKC')
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/[“”"«»]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!s) return '';
+
+  // Strip pasted file extensions like "Rich Dad Poor Dad.pdf"
+  const withoutExt = s.replace(/\.(pdf|epub|txt|djvu|mobi)\b/gi, ' ').replace(/\s+/g, ' ').trim();
+  if (withoutExt.length >= 2) s = withoutExt;
+
+  // Strip common pasted search suffix noise ("free pdf download", "book pdf", "ebook download")
+  const withoutNoise = s
+    .replace(
+      /\b(?:free\s+pdf\s+download|pdf\s+free\s+download|full\s+book\s+pdf|free\s+download|pdf\s+download|ebook\s+download|read\s+online|full\s+book|pdf\s+book|book\s+pdf|in\s+pdf|ebook)\b/gi,
+      ' '
+    )
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (withoutNoise.length >= 2) s = withoutNoise;
+
+  return s;
+}
+
+export function parseBookSearchQuery(raw: string): ParsedBookQuery {
+  const cleaned = cleanBookSearchInput(raw);
+  if (!cleaned) return { cleaned: '', titleQuery: '', authorQuery: '' };
+
+  // Detect pasted "<Book Title> by <Author Name>"
+  const byMatch = cleaned.match(/^(.{3,}?)\s+\bby\b\s+([A-Za-z\u0900-\u097F\u0600-\u06FF].{1,})$/i);
+  if (byMatch) {
+    const titlePart = byMatch[1].trim();
+    const authorPart = byMatch[2].trim();
+    // Guard against titles like "Step by Step" or "Day by Day"
+    if (titlePart.toLowerCase() !== authorPart.toLowerCase() && !/^(step|day|side|one)$/i.test(titlePart)) {
+      return {
+        cleaned: `${titlePart} ${authorPart}`.replace(/\s+/g, ' ').trim(),
+        titleQuery: titlePart,
+        authorQuery: authorPart,
+      };
+    }
+  }
+
+  return { cleaned, titleQuery: cleaned, authorQuery: '' };
+}
+
+function getSignificantTokens(tokens: string[]): string[] {
+  const sig = tokens.filter((t) => t.length >= 2 && !QUERY_STOPWORDS.has(t));
+  if (sig.length > 0) return sig;
+  const min2 = tokens.filter((t) => t.length >= 2);
+  return min2.length > 0 ? min2 : tokens;
+}
+
 export function classifyTitleMatch(
   title: string,
   author: string,
   query: string
 ): { matchType: TitleMatchType; score: number } {
-  const nq = normalizeSearchText(query);
+  const parsedQ = parseBookSearchQuery(query);
+  const nq = normalizeSearchText(parsedQ.titleQuery || parsedQ.cleaned);
+  const nqFull = normalizeSearchText(parsedQ.cleaned);
+  const nqAuthorHint = normalizeSearchText(parsedQ.authorQuery);
   if (!nq) return { matchType: 'none', score: 0 };
 
-  const nt = normalizeSearchText(title);
+  const cleanCandidateTitle = (title || '').replace(/\.(pdf|epub|txt|djvu)\b/gi, ' ');
+  const nt = normalizeSearchText(cleanCandidateTitle);
   const ntNoArticle = stripLeadingArticle(nt);
   const nqNoArticle = stripLeadingArticle(nq);
-  const nMain = normalizeSearchText(stripSubtitlePart(title));
+  const nMain = normalizeSearchText(stripSubtitlePart(cleanCandidateTitle));
   const nMainNoArticle = stripLeadingArticle(nMain);
+  const na = normalizeSearchText(author);
+  const hasRealAuthor = Boolean(author && !GENERIC_PLACEHOLDER_AUTHOR_RE.test(author.trim()));
 
   const isDerivative =
     /\b(adaptation|summary|study guide|workbook|companion|cliff\s?notes|comic)\b/i.test(title) &&
     !/\b(adaptation|summary|study guide|workbook|companion|cliff\s?notes|comic)\b/i.test(query);
 
-  // Tier 5: Exact title matches (full title, main title before subtitle, or sans leading article)
+  // Explicit "Title by Author" match
+  if (nqAuthorHint && hasRealAuthor && (nt === nq || ntNoArticle === nqNoArticle || nMain === nq)) {
+    const authorMatches = na.includes(nqAuthorHint) || nqAuthorHint.split(' ').every((t) => na.includes(t));
+    if (authorMatches) {
+      return { matchType: 'exact', score: 112_000 };
+    }
+  }
+
+  // Exact full-title matches (full title, sans leading article, or legitimate book subtitle)
+  if (nt === nq || (nqNoArticle.length >= 2 && ntNoArticle === nqNoArticle)) {
+    return { matchType: 'exact', score: nt === nq ? 108_000 : 104_000 };
+  }
+
   if (
-    nt === nq ||
-    (nqNoArticle.length >= 2 && ntNoArticle === nqNoArticle) ||
-    (!isDerivative &&
-      (nMain === nq || (nqNoArticle.length >= 2 && nMainNoArticle === nqNoArticle)))
+    !isDerivative &&
+    (nMain === nq || (nqNoArticle.length >= 2 && nMainNoArticle === nqNoArticle))
   ) {
-    const exactBonus = nt === nq ? 100_000 : nMain === nq ? 96_000 : 92_000;
-    const bloatPenalty = Math.min(800, Math.max(0, nt.length - nq.length) * 6);
-    return { matchType: 'exact', score: exactBonus - bloatPenalty };
+    const subtitlePart = (cleanCandidateTitle || '').slice(stripSubtitlePart(cleanCandidateTitle).length);
+    const looksLikeUnrelatedPaper =
+      ACADEMIC_PAPER_SUBTITLE_RE.test(subtitlePart) ||
+      (nt.length > nq.length * 2.7 + 12 && !nt.includes(nqFull));
+    if (!looksLikeUnrelatedPaper) {
+      const bloatPenalty = Math.min(1_200, Math.max(0, nt.length - nq.length) * 8);
+      return { matchType: 'exact', score: 94_000 - bloatPenalty };
+    }
+    return {
+      matchType: 'phrase',
+      score: 38_000 - Math.min(800, nt.length * 4),
+    };
   }
 
   // Tier 4: Title starts cleanly with query prefix
   if (
     nt.startsWith(`${nq} `) ||
-    nt.startsWith(nq) ||
+    (nq.length >= 4 && nt.startsWith(nq)) ||
     nMain.startsWith(`${nq} `) ||
     (nqNoArticle.length >= 2 &&
-      (ntNoArticle.startsWith(`${nqNoArticle} `) || ntNoArticle.startsWith(nqNoArticle)))
+      (ntNoArticle.startsWith(`${nqNoArticle} `) || (nqNoArticle.length >= 4 && ntNoArticle.startsWith(nqNoArticle))))
   ) {
-    const lenPenalty = Math.min(1200, Math.max(0, nt.length - nq.length) * 8);
+    const lenPenalty = Math.min(1800, Math.max(0, nt.length - nq.length) * 10);
     return { matchType: 'prefix', score: 68_000 - lenPenalty };
   }
 
@@ -742,46 +862,63 @@ export function classifyTitleMatch(
   if (phraseIdx >= 0) {
     return {
       matchType: 'phrase',
-      score: 42_000 - Math.min(3000, phraseIdx * 45) - Math.min(800, nt.length * 4),
+      score: 44_000 - Math.min(3000, phraseIdx * 45) - Math.min(800, nt.length * 4),
     };
   }
 
-  // Tier 2 & 1: Token coverage across title and author
-  const rawTokens = nq.split(' ').filter(Boolean);
-  const qTokens =
-    rawTokens.filter((t) => t.length >= 2).length > 0
-      ? rawTokens.filter((t) => t.length >= 2)
-      : rawTokens;
-
+  // Tier 2 & 1: Stopword-aware token coverage across title + author
+  const rawTokens = nqFull.split(' ').filter(Boolean);
+  const qTokens = getSignificantTokens(rawTokens);
   if (qTokens.length === 0) return { matchType: 'none', score: 0 };
 
   const titleWords = nt.split(' ').filter(Boolean);
+  const authorWords = hasRealAuthor ? na.split(' ').filter(Boolean) : [];
   let matchedWordTokens = 0;
   let matchedPrefixTokens = 0;
+  let matchedTitleOrAuthorTokens = 0;
 
   for (const qt of qTokens) {
     if (titleWords.includes(qt)) {
       matchedWordTokens++;
       matchedPrefixTokens++;
-    } else if (titleWords.some((tw) => tw.startsWith(qt)) || nt.includes(qt)) {
+      matchedTitleOrAuthorTokens++;
+    } else if (titleWords.some((tw) => tw.startsWith(qt)) || (qt.length >= 4 && nt.includes(qt))) {
       matchedPrefixTokens++;
+      matchedTitleOrAuthorTokens++;
+    } else if (
+      hasRealAuthor &&
+      (authorWords.includes(qt) || authorWords.some((aw) => aw.startsWith(qt)) || (qt.length >= 4 && na.includes(qt)))
+    ) {
+      matchedTitleOrAuthorTokens++;
     }
+  }
+
+  // Combined "Title + Author" match (e.g. "Atomic Habits James Clear", "Godaan Premchand")
+  if (
+    hasRealAuthor &&
+    matchedPrefixTokens >= 1 &&
+    matchedPrefixTokens < qTokens.length &&
+    matchedTitleOrAuthorTokens === qTokens.length
+  ) {
+    return {
+      matchType: 'exact',
+      score: 88_000 + matchedWordTokens * 600 - Math.min(800, nt.length * 4),
+    };
   }
 
   if (matchedPrefixTokens === qTokens.length) {
     return {
       matchType: 'tokens',
-      score: 22_000 + matchedWordTokens * 900 - Math.min(800, nt.length * 3),
+      score: 26_000 + matchedWordTokens * 1_100 - Math.min(800, nt.length * 4),
     };
   }
 
-  const na = normalizeSearchText(author);
-  const authorPhrase = na.includes(nq);
-  const authorTokenHits = qTokens.filter((qt) => na.includes(qt)).length;
+  const authorPhrase = hasRealAuthor && na.includes(nq);
+  const authorTokenHits = hasRealAuthor ? qTokens.filter((qt) => na.includes(qt)).length : 0;
 
   if (matchedPrefixTokens > 0 || authorPhrase || authorTokenHits > 0) {
     const titleRatio = matchedPrefixTokens / qTokens.length;
-    const authorBonus = authorPhrase ? 6_000 : (authorTokenHits / qTokens.length) * 3_500;
+    const authorBonus = authorPhrase ? 12_000 : (authorTokenHits / qTokens.length) * 4_500;
     return {
       matchType: 'partial',
       score: Math.round(titleRatio * 12_000 + matchedWordTokens * 600 + authorBonus),
@@ -792,11 +929,18 @@ export function classifyTitleMatch(
 }
 
 export function computeCategoryScore(
-  book: { title?: string; subjects?: string[]; description?: string },
+  book: { title?: string; subjects?: string[]; description?: string; category?: string },
   category: string
 ): { matches: boolean; score: number } {
   if (!category || category === 'All Books') {
     return { matches: true, score: 0 };
+  }
+
+  if (
+    book.category &&
+    normalizeSearchText(book.category) === normalizeSearchText(category)
+  ) {
+    return { matches: true, score: 18_000 };
   }
 
   const keywords = getCategoryMatchKeywords(category);
@@ -831,6 +975,13 @@ export function computeCategoryScore(
 
   const score = Math.min(24_000, subjectHits * 7_500 + titleHits * 6_500 + descHits * 2_000);
   return { matches: true, score };
+}
+
+export function filterBooksStrictlyByGenre<
+  T extends { title?: string; subjects?: string[]; description?: string; category?: string },
+>(books: T[], genre: string): T[] {
+  if (!genre || genre === 'All Books') return books;
+  return books.filter((book) => computeCategoryScore(book, genre).matches);
 }
 
 const EXPLICIT_MULTI_VOLUME_COMPLETE_RE =
@@ -953,17 +1104,35 @@ export function scoreWorldBookRelevance(
   );
   const formatScore =
     (isStreamable ? 900 : 0) +
-    (book.formats.pdf && !isWeakExternalPdfUrl(book.formats.pdf) ? 350 : book.formats.pdf ? 50 : 0) +
-    (book.formats.epub ? 250 : 0) +
-    (book.formats.txt ? 120 : 0);
+    (book.formats.pdf && !isWeakExternalPdfUrl(book.formats.pdf) ? 450 : book.formats.pdf ? 50 : 0) +
+    (book.formats.epub ? 300 : 0) +
+    (book.formats.txt ? 150 : 0);
   const partialPenalty = isPartialVolumeBook(book, query) ? -4_500 : 0;
   const popularityScore = Math.min(
-    500,
-    Math.round(Math.log10(1 + Math.max(0, book.downloadCount)) * 75)
+    3_500,
+    Math.round(Math.log10(1 + Math.max(0, book.downloadCount)) * 600)
   );
-  const sourceCountBonus = Math.min(400, (book.sources?.length || 1) * 120);
+  const hasRealAuthor = Boolean(book.author && !GENERIC_PLACEHOLDER_AUTHOR_RE.test(book.author.trim()));
+  const authorScore = hasRealAuthor ? 1_400 : 0;
+  const spamFilenamePenalty = /\.(pdf|epub|txt)\b|pdfdrive/i.test(book.title || '') ? -3_500 : 0;
+  const isNonBookArchiveNoise =
+    (NON_BOOK_ARCHIVE_NOISE_RE.test(book.author || '') ||
+      NON_BOOK_ARCHIVE_NOISE_RE.test(book.title || '')) &&
+    !NON_BOOK_ARCHIVE_NOISE_RE.test(query || '');
+  const nonBookPenalty = isNonBookArchiveNoise ? -45_000 : 0;
+  const sourceCountBonus = Math.min(1_200, (book.sources?.length || 1) * 300);
 
-  return titleScore + categoryScore + formatScore + partialPenalty + sourceCountBonus + popularityScore;
+  return (
+    titleScore +
+    categoryScore +
+    formatScore +
+    partialPenalty +
+    authorScore +
+    spamFilenamePenalty +
+    nonBookPenalty +
+    sourceCountBonus +
+    popularityScore
+  );
 }
 
 export type BookSearchScope = 'all' | 'title' | 'author' | 'language';
@@ -1034,3 +1203,201 @@ export function matchesBookFilterQuery(
   );
   return textMatchesNormalizedTokens(combined, nq, qTokens);
 }
+
+const DIRECT_URL_WITH_SCHEME_RE = /^https?:\/\/[^\s/$.?#].[^\s]*$/i;
+const DIRECT_URL_WWW_RE = /^www\.[a-z0-9-]+(\.[a-z0-9-]+)+([/?#][^\s]*)?$/i;
+const DIRECT_FILE_HOST_RE =
+  /^[a-z0-9-]+(\.[a-z0-9-]+)+\/[^\s]*\.(pdf|epub|txt|html?|djvu)(\?[^\s]*)?$/i;
+
+export function detectDirectBookUrl(rawInput: string): string | null {
+  const trimmed = (rawInput || '').trim();
+  if (!trimmed || /\s/.test(trimmed)) return null;
+
+  if (DIRECT_URL_WITH_SCHEME_RE.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        return parsed.toString();
+      }
+    } catch {
+      return null;
+    }
+  }
+
+  if (DIRECT_URL_WWW_RE.test(trimmed) || DIRECT_FILE_HOST_RE.test(trimmed)) {
+    try {
+      return new URL(`https://${trimmed}`).toString();
+    } catch {
+      return null;
+    }
+  }
+
+  return null;
+}
+
+const GENRE_CONNECTOR_STOPWORDS = new Set(['and', 'or', 'of', 'the', 'books', 'book']);
+
+function normalizeGenrePhrase(text: string): string {
+  const norm = normalizeSearchText(text);
+  if (!norm) return '';
+  const tokens = norm.split(/\s+/).filter((t) => t && !GENRE_CONNECTOR_STOPWORDS.has(t));
+  return tokens.length > 0 ? tokens.join(' ') : norm;
+}
+
+function scoreMatchingCategories(
+  query: string,
+  categories: readonly string[]
+): Array<{ category: string; score: number }> {
+  const nqRaw = normalizeSearchText(query);
+  const nq = normalizeGenrePhrase(query);
+  if (!nq || nq.length < 2) return [];
+  const qTokens = nq.split(/\s+/).filter((t) => t.length >= 2);
+  if (qTokens.length === 0) return [];
+
+  const scored: Array<{ category: string; score: number }> = [];
+
+  for (const cat of categories) {
+    if (cat === 'All Books') continue;
+    const normCat = normalizeGenrePhrase(cat);
+    const spec = CATEGORY_SEARCH_CONFIG[cat];
+    const keywordList = (spec?.keywords || [])
+      .map((k) => normalizeSearchText(k))
+      .filter(Boolean);
+
+    let score = 0;
+    if (normCat === nq || normalizeSearchText(cat) === nqRaw) {
+      score = 1000;
+    } else if (normCat.includes(nq) && nq.length >= 4) {
+      score = 650;
+    } else if (keywordList.some((kw) => kw === nq || kw === nqRaw)) {
+      score = 500;
+    } else {
+      const catMatches = qTokens.filter((t) => normCat.includes(t)).length;
+      const kwExactMatches = qTokens.filter((t) => keywordList.some((kw) => kw === t)).length;
+      const kwPartialMatches = qTokens.filter((t) =>
+        keywordList.some((kw) => kw === t || (t.length >= 4 && kw.includes(t)))
+      ).length;
+
+      if (catMatches === qTokens.length) {
+        score = 800;
+      } else if (kwExactMatches === qTokens.length) {
+        score = 550;
+      } else if (catMatches > 0 || kwPartialMatches === qTokens.length) {
+        score = catMatches * 160 + kwPartialMatches * 110;
+      } else if (kwPartialMatches > 0) {
+        score = kwPartialMatches * 70;
+      }
+    }
+
+    if (score > 0) {
+      scored.push({ category: cat, score });
+    }
+  }
+
+  scored.sort((a, b) => b.score - a.score);
+  return scored;
+}
+
+export function resolveMatchingCategories(
+  query: string,
+  categories: readonly string[]
+): string[] {
+  return scoreMatchingCategories(query, categories).map((entry) => entry.category);
+}
+
+export interface PrimaryGenreResolution {
+  primaryGenre: string;
+  source: 'selected' | 'query' | 'all';
+}
+
+export function identifyPrimaryGenreDetails(
+  query: string,
+  selectedCategory: string,
+  categories: readonly string[]
+): PrimaryGenreResolution {
+  const cleanSelected = (selectedCategory || '').trim();
+  const hasValidSelected =
+    Boolean(cleanSelected) &&
+    cleanSelected !== 'All Books' &&
+    categories.includes(cleanSelected);
+
+  const cleanQuery = cleanBookSearchInput(query);
+  if (cleanQuery && !detectDirectBookUrl(cleanQuery)) {
+    const scored = scoreMatchingCategories(cleanQuery, categories);
+    const top = scored[0];
+    if (top) {
+      // Exact or multi-word category phrase overrides default 'All Books' (or switches if query explicitly names another genre)
+      if (top.score >= 900) {
+        return { primaryGenre: top.category, source: 'query' };
+      }
+      if (!hasValidSelected && top.score >= 450) {
+        return { primaryGenre: top.category, source: 'query' };
+      }
+    }
+  }
+
+  if (hasValidSelected) {
+    return { primaryGenre: cleanSelected, source: 'selected' };
+  }
+
+  return { primaryGenre: 'All Books', source: 'all' };
+}
+
+export function identifyPrimaryGenre(
+  query: string,
+  selectedCategory: string,
+  categories: readonly string[]
+): string {
+  return identifyPrimaryGenreDetails(query, selectedCategory, categories).primaryGenre;
+}
+
+export function buildUnifiedGenreOptions(options: {
+  allCategories: readonly string[];
+  groupCategories: readonly string[];
+  matchedCategories?: readonly string[];
+  activeCategory?: string;
+}): string[] {
+  const seen = new Set<string>();
+  const merged: string[] = [];
+
+  const pushUnique = (cat: string) => {
+    const clean = (cat || '').trim();
+    if (!clean || seen.has(clean)) return;
+    seen.add(clean);
+    merged.push(clean);
+  };
+
+  pushUnique('All Books');
+
+  if (options.activeCategory && options.allCategories.includes(options.activeCategory)) {
+    pushUnique(options.activeCategory);
+  }
+
+  for (const matched of options.matchedCategories || []) {
+    if (options.allCategories.includes(matched)) {
+      pushUnique(matched);
+    }
+  }
+
+  for (const cat of options.groupCategories) {
+    pushUnique(cat);
+  }
+
+  return merged;
+}
+
+export function resolveLanguageCodeFromQuery(query: string): string | null {
+  const nq = normalizeSearchText(query);
+  if (!nq) return null;
+  for (const lang of WORLD_LANGUAGES) {
+    if (
+      normalizeSearchText(lang.code) === nq ||
+      normalizeSearchText(lang.name) === nq ||
+      normalizeSearchText(lang.shortLabel) === nq
+    ) {
+      return lang.code;
+    }
+  }
+  return null;
+}
+

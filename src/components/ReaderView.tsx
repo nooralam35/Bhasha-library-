@@ -154,7 +154,7 @@ export interface ReaderViewProps {
   onClickOriginalSentence: (sentenceIndex: number, customSentences?: string[]) => void;
   onListenChapter: (chapterIndex: number) => void;
   onListenTranslated: (sentences: string[], startIndex?: number) => void;
-  onSyncTranslatedView?: (sentences: string[], isTranslatedTab: boolean) => void;
+  onSyncTranslatedView?: (sentences: string[], isTranslatedTab: boolean, force?: boolean) => void;
   onSyncOriginalView?: (sentences: string[], bookId: string, pageNumber: number) => void;
   onRegisterContinueHandler?: (fn: (() => Promise<boolean> | boolean | void) | null) => void;
   onRegisterCancelContinuation?: (fn: (() => void) | null) => void;
@@ -311,12 +311,14 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const autoAdvanceAbortRef = useRef<AbortController | null>(null);
   const autoAdvanceActiveRef = useRef<boolean>(false);
 
-  // Page-turn & chapter-slide transition refs (compositor-only CSS animations)
+  // Page-turn curl & chapter transition refs (compositor-only CSS animations)
   const tabStageRef = useRef<HTMLDivElement | null>(null);
   const origPdfStageRef = useRef<HTMLDivElement | null>(null);
   const transPdfStageRef = useRef<HTMLDivElement | null>(null);
   const origPaperRef = useRef<HTMLDivElement | null>(null);
   const transPaperRef = useRef<HTMLDivElement | null>(null);
+  const origCurlOverlayRef = useRef<HTMLDivElement | null>(null);
+  const transCurlOverlayRef = useRef<HTMLDivElement | null>(null);
   const touchSwipeStartRef = useRef<{ x: number; y: number; blocked: boolean } | null>(null);
   const prevNavStateRef = useRef<{
     bookId: string | undefined;
@@ -584,11 +586,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     setWpm(computed);
   }, [activeSentenceIndex, chapter, sessionWords]);
 
-  // Only run translation when '{Target Language} Reader' (subTab === 'translated') is explicitly triggered
+  // Run translation when '{Target Language} Reader' or 'Dual Pane' is active
   useEffect(() => {
     transAbortRef.current?.abort();
     if (!book || !chapter) return;
-    if (subTab !== 'translated') return;
+    if (subTab !== 'translated' && !isDualPane) return;
 
     const cached = translatedCache[cacheKey];
     if (cached && cached.length > 0) {
@@ -703,6 +705,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     targetMeta.ocrLang,
     cacheKey,
     subTab,
+    isDualPane,
     preservePdfLayout,
     targetLang,
     translationMode,
@@ -730,7 +733,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
   useEffect(() => {
     if (!onSyncTranslatedView || autoAdvanceActiveRef.current) return;
-    if (subTab === 'translated') {
+    if (subTab === 'translated' || (isDualPane && isTranslatedAudio)) {
       const hasTranslated = translatedModel.flatSentences.some((s) => s.trim().length > 0);
       if (hasTranslated) {
         onSyncTranslatedView(translatedModel.flatSentences, true);
@@ -738,12 +741,12 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     } else if (subTab === 'original' && !isDualPane) {
       onSyncTranslatedView([], false);
     }
-  }, [subTab, isDualPane, translatedModel.flatSentences, onSyncTranslatedView]);
+  }, [subTab, isDualPane, isTranslatedAudio, translatedModel.flatSentences, onSyncTranslatedView]);
 
   // Keep Original PDF page text tightly synced with the dock audio queue when not playing translated audio
   useEffect(() => {
     if (!onSyncOriginalView || autoAdvanceActiveRef.current || !book?.rawPdfBlob) return;
-    if (subTab === 'translated' || isTranslatedAudio) return;
+    if ((subTab === 'translated' && !isDualPane) || isTranslatedAudio) return;
     if (!hasSpeakableSegments(originalModel.flatSentences)) return;
     onSyncOriginalView(originalModel.flatSentences, book.id, pdfPage);
   }, [
@@ -751,6 +754,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     book?.rawPdfBlob,
     pdfPage,
     subTab,
+    isDualPane,
     isTranslatedAudio,
     originalModel.flatSentences,
     onSyncOriginalView,
@@ -877,6 +881,149 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     pdfPage,
     pdfTotalPages,
     zoomPercent,
+    targetLang,
+    translationMode,
+    keepTechTerms,
+    simpleOutput,
+    translatedCache,
+    onCacheChapterTranslation,
+  ]);
+
+  // Passive background pre-loader for the next 2 pages/chapters (bitmaps + auto-OCR + translation)
+  useEffect(() => {
+    if (!book || !chapter) return;
+    if (subTab !== 'original' && subTab !== 'translated' && !isDualPane) return;
+
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        try {
+          if (book.rawPdfBlob) {
+            scheduleAdjacentPdfPrefetch({
+              pdfBlob: book.rawPdfBlob,
+              anchorPage: pdfPage,
+              zoomPercent,
+              stepSize: 1,
+            });
+          }
+
+          if (subTab !== 'translated' && !isDualPane && !isTranslatedAudio) {
+            return;
+          }
+
+          const effOcrLang = resolveEffectiveOcrLang(
+            scriptFilter,
+            book.language,
+            translationMode,
+            targetMeta.ocrLang
+          );
+
+          for (const offset of [1, 2]) {
+            if (controller.signal.aborted) return;
+            if (book.rawPdfBlob) {
+              const nextPage = pdfPage + offset;
+              if (nextPage > effectivePdfTotalPages) break;
+              const nextKey = `${book.id}::page-${nextPage}::${targetLang}::${translationMode}::${
+                keepTechTerms ? '1' : '0'
+              }::${simpleOutput ? '1' : '0'}`;
+              if (translatedCache[nextKey]?.length) continue;
+
+              const ov = await prefetchTextLayerOverlay(
+                book.rawPdfBlob,
+                nextPage,
+                zoomPercent,
+                book.language || 'auto',
+                targetLang,
+                translationMode,
+                keepTechTerms,
+                controller.signal,
+                Boolean(simpleOutput)
+              );
+              if (controller.signal.aborted) return;
+              if (ov && ov.translatedParagraphs.length > 0) {
+                onCacheChapterTranslation(nextKey, ov.translatedParagraphs);
+                continue;
+              }
+
+              const precomputed = book.pageParagraphs?.[nextPage - 1];
+              if (precomputed && precomputed.some((p) => p.trim().length > 0)) {
+                const translated = await translateParagraphsAligned(
+                  precomputed,
+                  book.language || 'auto',
+                  targetLang,
+                  () => {},
+                  controller.signal,
+                  { mode: translationMode, keepTechTerms, simple: Boolean(simpleOutput) }
+                );
+                if (!controller.signal.aborted && translated.length > 0) {
+                  onCacheChapterTranslation(nextKey, translated);
+                }
+              } else {
+                const scannedOv = await recognizeAndCacheScannedPageOverlay({
+                  pdfBlob: book.rawPdfBlob,
+                  pageNumber: nextPage,
+                  zoomPercent,
+                  sourceLang: book.language || 'auto',
+                  ocrLang: effOcrLang,
+                  translateToLang: targetLang,
+                  translationMode,
+                  keepTechTerms,
+                  simpleOutput: Boolean(simpleOutput),
+                  signal: controller.signal,
+                });
+                if (
+                  !controller.signal.aborted &&
+                  scannedOv &&
+                  scannedOv.translatedParagraphs.length > 0
+                ) {
+                  onCacheChapterTranslation(nextKey, scannedOv.translatedParagraphs);
+                }
+              }
+            } else {
+              const nextChapIdx = chapterIndex + offset;
+              if (nextChapIdx >= book.chapters.length) break;
+              const nextKey = `${book.id}::${nextChapIdx}::${targetLang}::${translationMode}::${
+                keepTechTerms ? '1' : '0'
+              }::${simpleOutput ? '1' : '0'}`;
+              if (translatedCache[nextKey]?.length) continue;
+              const nextParas = book.chapters[nextChapIdx]?.paragraphs || [];
+              if (nextParas.length === 0) continue;
+
+              const translated = await translateParagraphsAligned(
+                nextParas,
+                book.language || 'auto',
+                targetLang,
+                () => {},
+                controller.signal,
+                { mode: translationMode, keepTechTerms, simple: Boolean(simpleOutput) }
+              );
+              if (!controller.signal.aborted && translated.length > 0) {
+                onCacheChapterTranslation(nextKey, translated);
+              }
+            }
+          }
+        } catch {
+          // Non-fatal passive background preload
+        }
+      })();
+    }, 480);
+
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [
+    book,
+    chapter,
+    subTab,
+    isDualPane,
+    isTranslatedAudio,
+    chapterIndex,
+    pdfPage,
+    effectivePdfTotalPages,
+    zoomPercent,
+    scriptFilter,
+    targetMeta.ocrLang,
     targetLang,
     translationMode,
     keepTechTerms,
@@ -1454,47 +1601,50 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       restartSingleCssAnimation(tabStageRef.current, 'bb-tab-fade');
     }
 
-    if (chapterChanged) {
-      const chapDir: 'next' | 'prev' = chapterIndex > prev.chapterIndex ? 'next' : 'prev';
+    if (chapterChanged || pageChanged) {
+      const dir: 'next' | 'prev' = chapterChanged
+        ? chapterIndex > prev.chapterIndex
+          ? 'next'
+          : 'prev'
+        : pdfPage > prev.pdfPage
+        ? 'next'
+        : 'prev';
+
       restartDirectionalCssAnimation(
         origPaperRef.current,
-        'bb-chapter-slide-next',
-        'bb-chapter-slide-prev',
-        chapDir
+        'bb-page-turn-next',
+        'bb-page-turn-prev',
+        dir
       );
       restartDirectionalCssAnimation(
         transPaperRef.current,
-        'bb-chapter-slide-next',
-        'bb-chapter-slide-prev',
-        chapDir
+        'bb-page-turn-next',
+        'bb-page-turn-prev',
+        dir
       );
-      if (book?.rawPdfBlob) {
-        restartDirectionalCssAnimation(
-          origPdfStageRef.current,
-          'bb-page-turn-next',
-          'bb-page-turn-prev',
-          chapDir
-        );
-        restartDirectionalCssAnimation(
-          transPdfStageRef.current,
-          'bb-page-turn-next',
-          'bb-page-turn-prev',
-          chapDir
-        );
-      }
-    } else if (pageChanged) {
-      const pageDir: 'next' | 'prev' = pdfPage > prev.pdfPage ? 'next' : 'prev';
       restartDirectionalCssAnimation(
         origPdfStageRef.current,
         'bb-page-turn-next',
         'bb-page-turn-prev',
-        pageDir
+        dir
       );
       restartDirectionalCssAnimation(
         transPdfStageRef.current,
         'bb-page-turn-next',
         'bb-page-turn-prev',
-        pageDir
+        dir
+      );
+      restartDirectionalCssAnimation(
+        origCurlOverlayRef.current,
+        'bb-curl-overlay-next',
+        'bb-curl-overlay-prev',
+        dir
+      );
+      restartDirectionalCssAnimation(
+        transCurlOverlayRef.current,
+        'bb-curl-overlay-next',
+        'bb-curl-overlay-prev',
+        dir
       );
     }
 
@@ -2194,7 +2344,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                     </span>
                   </button>
 
-                  {book.rawPdfBlob && subTab === 'translated' && (
+                  {book.rawPdfBlob && (subTab === 'translated' || isDualPane) && (
                     <button
                       type="button"
                       onClick={() => setPreservePdfLayout((v) => !v)}
@@ -2502,7 +2652,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <span className="text-[11px] uppercase tracking-wider font-medium text-[#57534E] dark:text-[#B8B0A4]">
-                {subTab === 'translated'
+                {isDualPane
+                  ? `DUAL PANE · ORIGINAL + ${targetMeta.shortLabel.toUpperCase()}`
+                  : subTab === 'translated'
                   ? `${targetMeta.name.toUpperCase()} READER`
                   : 'ORIGINAL PDF'}
               </span>
@@ -2634,7 +2786,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             {/* Right Layout Mode & OCR (Auto script detection, Zoom & Text Scale remain active silently) */}
             <div className="flex flex-wrap items-center gap-1.5 shrink-0">
 
-              {book.rawPdfBlob && subTab === 'translated' && (
+              {book.rawPdfBlob && (subTab === 'translated' || isDualPane) && (
                 <button
                   type="button"
                   onClick={() => setPreservePdfLayout((v) => !v)}
@@ -2742,693 +2894,688 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             </div>
           ))}
         </section>
-      ) : subTab === 'original' || isDualPane ? (
-        /* Original PDF Document Area + Listen {Target Language} directly underneath */
-        <section
-          className="px-3 sm:px-6 py-4 sm:py-6"
-          onTouchStart={handleStageTouchStart}
-          onTouchEnd={handleStageTouchEnd}
-        >
-          <div className="max-w-4xl mx-auto space-y-4">
-            <div className="rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6]/60 dark:bg-[#1E1B18] overflow-hidden min-w-0 flex flex-col">
-              <div className="px-3.5 py-2.5 border-b border-[#D6CEBE] dark:border-[#3A342E] bg-[#F8F5EE] dark:bg-[#23201C] flex flex-wrap items-center justify-between gap-2">
-                <div className="min-w-0">
-                  <span className="text-[10px] uppercase tracking-wider font-semibold text-[#57534E] dark:text-[#B8B0A4] block">
-                    {pageHasNoEmbeddedText
-                      ? 'Scanned Document · No Embedded Text'
-                      : 'Original PDF Document · Without OCR'}
-                  </span>
-                  <div className="text-xs font-serif font-semibold text-[#1C1917] dark:text-[#F5F2EB] truncate">
-                    {book.title} · Page {currentPageDisplay} of {totalPagesDisplay}
-                  </div>
-                </div>
-
-                <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (editingOriginal) {
-                        setEditingOriginal(false);
-                      } else {
-                        setOriginalDraft(activeSourceParagraphs.join('\n\n'));
-                        setEditingOriginal(true);
-                      }
-                    }}
-                    className={`h-[32px] px-2.5 rounded border text-[11px] font-medium inline-flex items-center gap-1 whitespace-nowrap cursor-pointer ${
-                      editingOriginal
-                        ? 'border-[#9A3412] bg-[#9A3412]/12 text-[#9A3412] dark:text-[#FDBA74]'
-                        : 'border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] hover:bg-[#EDE7DA] text-[#44403C] dark:text-[#D6CEBE]'
-                    }`}
-                  >
-                    <Pencil className="w-3 h-3" />
-                    {editingOriginal ? 'Editing Source' : 'Edit Text'}
-                  </button>
-                  <button
-                    type="button"
-                    disabled={originalModel.flatSentences.length === 0}
-                    onClick={() => {
-                      unlockAudioPlayback();
-                      onClickOriginalSentence(0, originalModel.flatSentences);
-                    }}
-                    className="h-[32px] px-2.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] hover:bg-[#EDE7DA] disabled:opacity-45 text-[11px] font-medium text-[#1C1917] dark:text-[#F5F2EB] flex items-center gap-1 whitespace-nowrap cursor-pointer"
-                  >
-                    <Headphones className="w-3 h-3 text-[#9A3412]" />
-                    Listen Original
-                  </button>
+      ) : (() => {
+        const originalPaneCard = (
+          <div className="rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6]/60 dark:bg-[#1E1B18] overflow-hidden min-w-0 flex flex-col">
+            <div className="px-3.5 py-2.5 border-b border-[#D6CEBE] dark:border-[#3A342E] bg-[#F8F5EE] dark:bg-[#23201C] flex flex-wrap items-center justify-between gap-2">
+              <div className="min-w-0">
+                <span className="text-[10px] uppercase tracking-wider font-semibold text-[#57534E] dark:text-[#B8B0A4] block">
+                  {pageHasNoEmbeddedText
+                    ? 'Scanned Document · No Embedded Text'
+                    : 'Original PDF Document · Without OCR'}
+                </span>
+                <div className="text-xs font-serif font-semibold text-[#1C1917] dark:text-[#F5F2EB] truncate">
+                  {book.title} · Page {currentPageDisplay} of {totalPagesDisplay}
                 </div>
               </div>
 
-              {book.rawPdfBlob && pageHasNoEmbeddedText && (
-                <div className="px-3.5 py-2.5 border-b border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF5EA] dark:bg-[#26211B] flex flex-wrap items-center justify-between gap-2 text-xs">
-                  <span className="text-[#57534E] dark:text-[#D6CFC4]">
-                    Scanned PDF page (no embedded text). Extract text via OCR or convert directly into {targetMeta.name}.
-                  </span>
-                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                    <button
-                      type="button"
-                      disabled={ocrRunning}
-                      onClick={() => handleRunOcr()}
-                      className="h-[28px] px-2.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] hover:bg-[#F3EFE6] disabled:opacity-50 text-[11px] font-medium text-[#1C1917] dark:text-[#F5F2EB] flex items-center gap-1 cursor-pointer"
-                    >
-                      {ocrRunning ? (
-                        <Loader2 className="w-3 h-3 animate-spin text-[#9A3412]" />
-                      ) : (
-                        <ScanText className="w-3 h-3 text-[#9A3412]" />
-                      )}
-                      OCR Extract
-                    </button>
-                    <button
-                      type="button"
-                      disabled={ocrRunning}
-                      onClick={() => handleRunOcr({ convertToTarget: true })}
-                      className="h-[28px] px-2.5 rounded bg-[#9A3412] hover:bg-[#7C2D12] disabled:opacity-50 text-[11px] font-medium text-[#FBF9F5] flex items-center gap-1 cursor-pointer"
-                    >
-                      <Languages className="w-3 h-3" />
-                      OCR &amp; Convert → {targetMeta.shortLabel}
-                    </button>
-                  </div>
-                </div>
-              )}
-
-              {book.rawPdfBlob && isPlaying && !isTranslatedAudio && activeSentenceText && (
-                <div className="px-3.5 py-2 border-b border-[#D6CEBE] dark:border-[#3A342E] bg-[#FEF7EC] dark:bg-[#241E17] flex items-start justify-between gap-3 text-xs">
-                  <div className="min-w-0 flex-1">
-                    <span className="text-[10px] font-mono uppercase tracking-wider text-[#9A3412] dark:text-[#EA580C] font-semibold mr-2">
-                      Reading p.{currentPageDisplay} · {activeSentenceIndex + 1}/{Math.max(1, originalModel.flatSentences.length)}
-                    </span>
-                    <span className="font-serif text-[#1C1917] dark:text-[#F5F2EB]">
-                      {activeSentenceText}
-                    </span>
-                  </div>
-                </div>
-              )}
-
-              {book.rawPdfBlob && editingOriginal && (
-                <div className="px-4 py-3 border-b border-[#E5DEC9] dark:border-[#2E2924] bg-[#FDFBF7] dark:bg-[#191613] space-y-3">
-                  <div className="text-xs font-medium text-[#57534E] dark:text-[#B8B0A4]">
-                    Edit extracted OCR source text directly. Saved changes apply to reading and translation.
-                  </div>
-                  <textarea
-                    rows={8}
-                    value={originalDraft}
-                    onChange={(e) => setOriginalDraft(e.target.value)}
-                    style={{ fontSize: `${Math.round(15 * (zoomPercent / 115) * comfortMultiplier)}px` }}
-                    dir={
-                      isRtlLanguageOrText(book.language, activeSourceParagraphs[0])
-                        ? 'rtl'
-                        : 'ltr'
+              <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (editingOriginal) {
+                      setEditingOriginal(false);
+                    } else {
+                      setOriginalDraft(activeSourceParagraphs.join('\n\n'));
+                      setEditingOriginal(true);
                     }
-                    className="w-full p-3.5 rounded-md border border-[#B45309]/50 bg-[#FBF9F5] dark:bg-[#161412] font-serif leading-[1.82] focus:outline-none focus:ring-2 focus:ring-[#B45309]/30"
-                  />
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        const clean = originalDraft.trim();
-                        if (!clean) return;
-                        const paras = clean
-                          .split(/\n{2,}/)
-                          .map((p) => p.replace(/\s+/g, ' ').trim())
-                          .filter(Boolean);
-                        setDynamicPageParas(paras);
-                        setProbedNoEmbeddedText(false);
-                        await onApplyOcrText(currentPageDisplay, clean);
-                        setEditingOriginal(false);
-                        setTranslatedParas([]);
-                      }}
-                      className="h-[40px] px-4 rounded-md bg-[#9A3412] hover:bg-[#7C2D12] text-[#FBF9F5] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
-                    >
-                      <Check className="w-3.5 h-3.5" />
-                      Save OCR Text
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setEditingOriginal(false)}
-                      className="h-[40px] px-3 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] text-xs font-medium text-[#57534E] dark:text-[#B8B0A4] inline-flex items-center gap-1 cursor-pointer"
-                    >
-                      <X className="w-3.5 h-3.5" />
-                      Cancel
-                    </button>
-                  </div>
-                </div>
-              )}
+                  }}
+                  className={`h-[32px] px-2.5 rounded border text-[11px] font-medium inline-flex items-center gap-1 whitespace-nowrap cursor-pointer ${
+                    editingOriginal
+                      ? 'border-[#9A3412] bg-[#9A3412]/12 text-[#9A3412] dark:text-[#FDBA74]'
+                      : 'border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] hover:bg-[#EDE7DA] text-[#44403C] dark:text-[#D6CEBE]'
+                  }`}
+                >
+                  <Pencil className="w-3 h-3" />
+                  {editingOriginal ? 'Editing Source' : 'Edit Text'}
+                </button>
+                <button
+                  type="button"
+                  disabled={originalModel.flatSentences.length === 0}
+                  onClick={() => {
+                    unlockAudioPlayback();
+                    onClickOriginalSentence(0, originalModel.flatSentences);
+                  }}
+                  className="h-[32px] px-2.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] hover:bg-[#EDE7DA] disabled:opacity-45 text-[11px] font-medium text-[#1C1917] dark:text-[#F5F2EB] flex items-center gap-1 whitespace-nowrap cursor-pointer"
+                >
+                  <Headphones className="w-3 h-3 text-[#9A3412]" />
+                  Listen Original
+                </button>
+              </div>
+            </div>
 
-              <div className="p-3 sm:p-4 space-y-4 bb-page-stage">
-                {book.rawPdfBlob ? (
-                  <div ref={origPdfStageRef} className="flex flex-col items-center gap-5">
-                    {visibleOriginalPdfPages.map((pgNum) => (
-                      <div key={`${book.id}-orig-slot`} className="w-full flex flex-col items-center gap-1.5">
-                        <PdfPageCanvas
-                          key={`${book.id}-orig-canvas`}
-                          pdfBlob={book.rawPdfBlob!}
-                          pageNumber={pgNum}
-                          zoomPercent={zoomPercent}
-                          prefetchStepSize={1}
-                          enablePrefetch={pgNum === pdfPage}
-                          onCanvasReady={
-                            pgNum === pdfPage
-                              ? (canvas) => {
-                                  pdfCanvasRef.current = canvas;
-                                }
-                              : undefined
-                          }
-                          onTotalPages={pgNum === pdfPage ? handleReportPdfTotalPages : undefined}
-                        />
-                      </div>
-                    ))}
-                  </div>
-                ) : (
-                  <div
-                    ref={origPaperRef}
-                    className="rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FDFBF7] dark:bg-[#191613] shadow-sm px-5 sm:px-7 py-6 space-y-4"
+            {book.rawPdfBlob && pageHasNoEmbeddedText && (
+              <div className="px-3.5 py-2.5 border-b border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF5EA] dark:bg-[#26211B] flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="text-[#57534E] dark:text-[#D6CFC4]">
+                  Scanned PDF page (no embedded text). Extract text via OCR or convert directly into {targetMeta.name}.
+                </span>
+                <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    disabled={ocrRunning}
+                    onClick={() => handleRunOcr()}
+                    className="h-[28px] px-2.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] hover:bg-[#F3EFE6] disabled:opacity-50 text-[11px] font-medium text-[#1C1917] dark:text-[#F5F2EB] flex items-center gap-1 cursor-pointer"
                   >
-                    <div className="flex items-center justify-between text-[10px] uppercase tracking-widest text-[#78716C] border-b border-[#E5DEC9] dark:border-[#2E2924] pb-2">
-                      <span className="truncate max-w-[65%]">{book.title}</span>
-                      <span className="truncate">{book.author}</span>
-                    </div>
-                    <h3 className="font-serif text-lg font-semibold text-[#1C1917] dark:text-[#F5F2EB]">
-                      {chapter.title}
-                    </h3>
-
-                    {editingOriginal ? (
-                      <div className="space-y-3">
-                        <p className="text-xs text-[#57534E] dark:text-[#B8B0A4]">
-                          Edit or correct source text directly, then save to update reading and translation.
-                        </p>
-                        <textarea
-                          rows={9}
-                          value={originalDraft}
-                          onChange={(e) => setOriginalDraft(e.target.value)}
-                          style={{ fontSize: `${Math.round(16 * (zoomPercent / 115) * comfortMultiplier)}px` }}
-                          dir={
-                            isRtlLanguageOrText(book.language, activeSourceParagraphs[0])
-                              ? 'rtl'
-                              : 'ltr'
-                          }
-                          className="w-full p-3.5 rounded-md border border-[#B45309]/50 bg-[#FBF9F5] dark:bg-[#161412] font-serif leading-[1.85] focus:outline-none focus:ring-2 focus:ring-[#B45309]/30"
-                        />
-                        <div className="flex items-center gap-2">
-                          <button
-                            type="button"
-                            onClick={async () => {
-                              const clean = originalDraft.trim();
-                              if (!clean) return;
-                              await onApplyOcrText(currentPageDisplay, clean);
-                              setEditingOriginal(false);
-                              setTranslatedParas([]);
-                            }}
-                            className="h-[40px] px-4 rounded-md bg-[#9A3412] hover:bg-[#7C2D12] text-[#FBF9F5] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
-                          >
-                            <Check className="w-3.5 h-3.5" />
-                            Save Changes
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setEditingOriginal(false)}
-                            className="h-[40px] px-3 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] text-xs font-medium text-[#57534E] dark:text-[#B8B0A4] inline-flex items-center gap-1 cursor-pointer"
-                          >
-                            <X className="w-3.5 h-3.5" />
-                            Cancel
-                          </button>
-                        </div>
-                      </div>
+                    {ocrRunning ? (
+                      <Loader2 className="w-3 h-3 animate-spin text-[#9A3412]" />
                     ) : (
-                      <div
+                      <ScanText className="w-3 h-3 text-[#9A3412]" />
+                    )}
+                    OCR Extract
+                  </button>
+                  <button
+                    type="button"
+                    disabled={ocrRunning}
+                    onClick={() => handleRunOcr({ convertToTarget: true })}
+                    className="h-[28px] px-2.5 rounded bg-[#9A3412] hover:bg-[#7C2D12] disabled:opacity-50 text-[11px] font-medium text-[#FBF9F5] flex items-center gap-1 cursor-pointer"
+                  >
+                    <Languages className="w-3 h-3" />
+                    OCR &amp; Convert → {targetMeta.shortLabel}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {book.rawPdfBlob && isPlaying && !isTranslatedAudio && activeSentenceText && (
+              <div className="px-3.5 py-2 border-b border-[#D6CEBE] dark:border-[#3A342E] bg-[#FEF7EC] dark:bg-[#241E17] flex items-start justify-between gap-3 text-xs">
+                <div className="min-w-0 flex-1">
+                  <span className="text-[10px] font-mono uppercase tracking-wider text-[#9A3412] dark:text-[#EA580C] font-semibold mr-2">
+                    Reading p.{currentPageDisplay} · {activeSentenceIndex + 1}/{Math.max(1, originalModel.flatSentences.length)}
+                  </span>
+                  <span className="font-serif text-[#1C1917] dark:text-[#F5F2EB]">
+                    {activeSentenceText}
+                  </span>
+                </div>
+              </div>
+            )}
+
+            {book.rawPdfBlob && editingOriginal && (
+              <div className="px-4 py-3 border-b border-[#E5DEC9] dark:border-[#2E2924] bg-[#FDFBF7] dark:bg-[#191613] space-y-3">
+                <div className="text-xs font-medium text-[#57534E] dark:text-[#B8B0A4]">
+                  Edit extracted OCR source text directly. Saved changes apply to reading and translation.
+                </div>
+                <textarea
+                  rows={8}
+                  value={originalDraft}
+                  onChange={(e) => setOriginalDraft(e.target.value)}
+                  style={{ fontSize: `${Math.round(15 * (zoomPercent / 115) * comfortMultiplier)}px` }}
+                  dir={
+                    isRtlLanguageOrText(book.language, activeSourceParagraphs[0])
+                      ? 'rtl'
+                      : 'ltr'
+                  }
+                  className="w-full p-3.5 rounded-md border border-[#B45309]/50 bg-[#FBF9F5] dark:bg-[#161412] font-serif leading-[1.82] focus:outline-none focus:ring-2 focus:ring-[#B45309]/30"
+                />
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const clean = originalDraft.trim();
+                      if (!clean) return;
+                      const paras = clean
+                        .split(/\n{2,}/)
+                        .map((p) => p.replace(/\s+/g, ' ').trim())
+                        .filter(Boolean);
+                      setDynamicPageParas(paras);
+                      setProbedNoEmbeddedText(false);
+                      await onApplyOcrText(currentPageDisplay, clean);
+                      setEditingOriginal(false);
+                      setTranslatedParas([]);
+                    }}
+                    className="h-[40px] px-4 rounded-md bg-[#9A3412] hover:bg-[#7C2D12] text-[#FBF9F5] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Check className="w-3.5 h-3.5" />
+                    Save OCR Text
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setEditingOriginal(false)}
+                    className="h-[40px] px-3 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] text-xs font-medium text-[#57534E] dark:text-[#B8B0A4] inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            )}
+
+            <div className="p-3 sm:p-4 space-y-4 bb-page-stage">
+              <div ref={origCurlOverlayRef} aria-hidden="true" className="bb-curl-overlay" />
+              {book.rawPdfBlob ? (
+                <div ref={origPdfStageRef} className="flex flex-col items-center gap-5">
+                  {visibleOriginalPdfPages.map((pgNum) => (
+                    <div key={`${book.id}-orig-slot-${pgNum}`} className="w-full flex flex-col items-center gap-1.5">
+                      <PdfPageCanvas
+                        key={`${book.id}-orig-canvas`}
+                        pdfBlob={book.rawPdfBlob!}
+                        pageNumber={pgNum}
+                        zoomPercent={zoomPercent}
+                        prefetchStepSize={1}
+                        enablePrefetch={pgNum === pdfPage}
+                        onCanvasReady={
+                          pgNum === pdfPage
+                            ? (canvas) => {
+                                pdfCanvasRef.current = canvas;
+                              }
+                            : undefined
+                        }
+                        onTotalPages={pgNum === pdfPage ? handleReportPdfTotalPages : undefined}
+                      />
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <div
+                  ref={origPaperRef}
+                  className="rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FDFBF7] dark:bg-[#191613] shadow-sm px-5 sm:px-7 py-6 space-y-4"
+                >
+                  <div className="flex items-center justify-between text-[10px] uppercase tracking-widest text-[#78716C] border-b border-[#E5DEC9] dark:border-[#2E2924] pb-2">
+                    <span className="truncate max-w-[65%]">{book.title}</span>
+                    <span className="truncate">{book.author}</span>
+                  </div>
+                  <h3 className="font-serif text-lg font-semibold text-[#1C1917] dark:text-[#F5F2EB]">
+                    {chapter.title}
+                  </h3>
+
+                  {editingOriginal ? (
+                    <div className="space-y-3">
+                      <p className="text-xs text-[#57534E] dark:text-[#B8B0A4]">
+                        Edit or correct source text directly, then save to update reading and translation.
+                      </p>
+                      <textarea
+                        rows={9}
+                        value={originalDraft}
+                        onChange={(e) => setOriginalDraft(e.target.value)}
                         style={{ fontSize: `${Math.round(16 * (zoomPercent / 115) * comfortMultiplier)}px` }}
                         dir={
                           isRtlLanguageOrText(book.language, activeSourceParagraphs[0])
                             ? 'rtl'
                             : 'ltr'
                         }
-                        className={`font-serif ${textScale === 'normal' ? 'leading-[1.78]' : 'leading-[1.95]'} space-y-3.5 select-text`}
-                      >
-                        {originalModel.paragraphSentences.map((para) => (
-                          <p key={para.paraIndex} className="whitespace-pre-wrap">
-                            {para.lines.map((line, lIdx) => (
-                              <React.Fragment key={lIdx}>
-                                {lIdx > 0 && <br />}
-                                {line.indent}
-                                {line.items.map((sent) => {
-                                  const isActive = !isTranslatedAudio && sent.index === activeSentenceIndex;
-                                  return (
-                                    <span
-                                      key={sent.index}
-                                      ref={isActive ? activeSentRef : undefined}
-                                      title="Click to read aloud from this segment"
-                                      onClick={() => {
-                                        if ((window.getSelection()?.toString().trim() || '').length >= 2) {
-                                          return;
-                                        }
-                                        cancelContinuation();
-                                        onClickOriginalSentence(sent.index, originalModel.flatSentences);
-                                      }}
-                                      className={`bb-sentence ${isActive ? 'bb-sentence-active' : ''}`}
-                                    >
-                                      {sent.text}{' '}
-                                    </span>
-                                  );
-                                })}
-                              </React.Fragment>
-                            ))}
-                          </p>
-                        ))}
+                        className="w-full p-3.5 rounded-md border border-[#B45309]/50 bg-[#FBF9F5] dark:bg-[#161412] font-serif leading-[1.85] focus:outline-none focus:ring-2 focus:ring-[#B45309]/30"
+                      />
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const clean = originalDraft.trim();
+                            if (!clean) return;
+                            await onApplyOcrText(currentPageDisplay, clean);
+                            setEditingOriginal(false);
+                            setTranslatedParas([]);
+                          }}
+                          className="h-[40px] px-4 rounded-md bg-[#9A3412] hover:bg-[#7C2D12] text-[#FBF9F5] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <Check className="w-3.5 h-3.5" />
+                          Save Changes
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setEditingOriginal(false)}
+                          className="h-[40px] px-3 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] text-xs font-medium text-[#57534E] dark:text-[#B8B0A4] inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                          Cancel
+                        </button>
                       </div>
-                    )}
-                    <div className="pt-3 border-t border-[#E5DEC9] dark:border-[#2E2924] text-center font-mono text-[11px] text-[#78716C] tabular-nums">
-                      Page {currentPageDisplay} of {totalPagesDisplay}
                     </div>
-                  </div>
-                )}
-              </div>
-            </div>
-
-            {/* Listen {Target Language} directly below the Original PDF document area */}
-            <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-              <button
-                type="button"
-                disabled={
-                  preparingTargetAudio ||
-                  (!book.rawPdfBlob &&
-                    activeSourceParagraphs.length === 0 &&
-                    translatedModel.flatSentences.length === 0)
-                }
-                onClick={handleListenTargetLanguage}
-                className="h-[40px] px-4 rounded-md bg-[#9A3412] hover:bg-[#7C2D12] disabled:opacity-50 text-[#FBF9F5] text-xs font-semibold flex items-center gap-2 whitespace-nowrap shadow-sm cursor-pointer transition-colors"
-              >
-                {preparingTargetAudio ? (
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                ) : (
-                  <Headphones className="w-4 h-4" />
-                )}
-                {preparingTargetAudio
-                  ? `Preparing ${targetMeta.shortLabel}…`
-                  : `Listen ${targetMeta.shortLabel}`}
-              </button>
-
-              {transError && (
-                <div className="flex flex-wrap items-center gap-2">
-                  <p className="text-xs text-[#9A3412] dark:text-[#EA580C]">{transError}</p>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setTransError(null);
-                      setTransRetryTick((t) => t + 1);
-                      onChangeSubTab('translated');
-                    }}
-                    className="h-[30px] px-2.5 rounded border border-[#9A3412]/40 bg-[#9A3412]/10 text-[#9A3412] dark:text-[#FDBA74] text-xs font-medium cursor-pointer"
-                  >
-                    Retry Translation
-                  </button>
-                </div>
-              )}
-            </div>
-          </div>
-        </section>
-      ) : (
-        /* Translated {Language} Reader Sub-Tab */
-        <section
-          className="px-3 sm:px-6 py-4 sm:py-6"
-          onTouchStart={handleStageTouchStart}
-          onTouchEnd={handleStageTouchEnd}
-        >
-          <div className={`${book.rawPdfBlob && preservePdfLayout ? 'max-w-4xl' : 'max-w-3xl'} mx-auto space-y-4`}>
-            <div className="rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6]/60 dark:bg-[#1E1B18] overflow-hidden min-w-0 flex flex-col">
-              <div className="px-3.5 py-2.5 border-b border-[#D6CEBE] dark:border-[#3A342E] bg-[#F8F5EE] dark:bg-[#23201C] flex flex-wrap items-center justify-between gap-2">
-                <div className="min-w-0">
-                  <span className="text-[10px] uppercase tracking-wider font-semibold text-[#9A3412] dark:text-[#EA580C] block">
-                    {targetMeta.name} Reader Document
-                  </span>
-                  <div className="text-xs font-serif font-semibold text-[#1C1917] dark:text-[#F5F2EB] truncate">
-                    {book.title} · Page {currentPageDisplay} of {totalPagesDisplay}
-                  </div>
-                </div>
-
-                <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                  {book.rawPdfBlob && (
-                    <button
-                      type="button"
-                      disabled={ocrRunning}
-                      onClick={() => handleRunOcr({ convertToTarget: true })}
-                      title={`Run OCR & convert this page into ${targetMeta.name}`}
-                      className="h-[32px] px-2.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] hover:bg-[#EDE7DA] disabled:opacity-50 text-[11px] font-medium text-[#1C1917] dark:text-[#F5F2EB] inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
-                    >
-                      {ocrRunning ? (
-                        <Loader2 className="w-3 h-3 animate-spin text-[#9A3412]" />
-                      ) : (
-                        <ScanText className="w-3 h-3 text-[#9A3412]" />
-                      )}
-                      OCR
-                    </button>
-                  )}
-                  {book.rawPdfBlob && preservePdfLayout && (
-                    <button
-                      type="button"
-                      onClick={() => setShowTranslationOverlay((v) => !v)}
-                      title="Toggle non-destructive OCR/transliteration overlay on or off to view the raw scan"
-                      className={`h-[32px] px-2.5 rounded border text-[11px] font-medium inline-flex items-center gap-1 whitespace-nowrap cursor-pointer ${
-                        showTranslationOverlay
-                          ? 'border-[#9A3412] bg-[#9A3412]/10 text-[#9A3412] dark:text-[#FDBA74]'
-                          : 'border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] text-[#44403C] dark:text-[#D6CEBE]'
-                      }`}
-                    >
-                      <Eye className="w-3 h-3" />
-                      {showTranslationOverlay ? 'Overlay On' : 'Raw Scan'}
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    disabled={translatedParas.length === 0 && !editingTranslated}
-                    onClick={() => {
-                      if (editingTranslated) {
-                        setEditingTranslated(false);
-                      } else {
-                        setTranslatedDraft(translatedParas.join('\n\n'));
-                        setEditingTranslated(true);
-                      }
-                    }}
-                    className={`h-[32px] px-2.5 rounded border text-[11px] font-medium inline-flex items-center gap-1 whitespace-nowrap cursor-pointer disabled:opacity-45 ${
-                      editingTranslated
-                        ? 'border-[#9A3412] bg-[#9A3412]/12 text-[#9A3412] dark:text-[#FDBA74]'
-                        : 'border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] hover:bg-[#EDE7DA] text-[#44403C] dark:text-[#D6CEBE]'
-                    }`}
-                  >
-                    <Pencil className="w-3 h-3" />
-                    {editingTranslated ? 'Editing' : 'Edit Text'}
-                  </button>
-                </div>
-              </div>
-
-              {editingTranslated && (
-                <div className="px-4 py-3 border-b border-[#E5DEC9] dark:border-[#2E2924] bg-[#FDFBF7] dark:bg-[#191613] space-y-3">
-                  <div className="text-xs font-medium text-[#57534E] dark:text-[#B8B0A4]">
-                    Edit translated or transliterated text directly. Saved changes apply to reading and Listen aloud.
-                  </div>
-                  <textarea
-                    rows={8}
-                    value={translatedDraft}
-                    onChange={(e) => setTranslatedDraft(e.target.value)}
-                    dir={targetMeta.rtl ? 'rtl' : 'ltr'}
-                    style={{ fontSize: `${Math.round(16 * (zoomPercent / 115) * comfortMultiplier)}px` }}
-                    className="w-full p-3.5 rounded-md border border-[#B45309]/50 bg-[#FBF9F5] dark:bg-[#161412] font-serif leading-[1.85] focus:outline-none focus:ring-2 focus:ring-[#B45309]/30"
-                  />
-                  <div className="flex flex-wrap items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const editedParas = translatedDraft
-                          .split(/\n{2,}/)
-                          .map((p) => p.trim())
-                          .filter(Boolean);
-                        if (editedParas.length === 0) return;
-                        setTranslatedParas(editedParas);
-                        onCacheChapterTranslation(cacheKey, editedParas);
-                        const rebuilt = buildSegmentedParagraphModel(editedParas, targetLang).flatSentences;
-                        if (rebuilt.length > 0) {
-                          onSyncTranslatedView?.(rebuilt, true);
-                        }
-                        setEditingTranslated(false);
-                      }}
-                      className="h-[40px] px-4 rounded-md bg-[#9A3412] hover:bg-[#7C2D12] text-[#FBF9F5] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
-                    >
-                      <Check className="w-3.5 h-3.5" />
-                      Save Changes
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setEditingTranslated(false)}
-                      className="h-[40px] px-3 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] text-xs font-medium text-[#57534E] dark:text-[#B8B0A4] inline-flex items-center gap-1 cursor-pointer"
-                    >
-                      <X className="w-3.5 h-3.5" />
-                      Cancel
-                    </button>
-                  </div>
-                </div>
-              )}
-
-              {autoAdvancingPage !== null && (
-                <div className="px-4 py-2 border-b border-[#E5DEC9] dark:border-[#2E2924] bg-[#9A3412]/10 flex items-center gap-2 text-xs text-[#9A3412] dark:text-[#EA580C]">
-                  <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
-                  <span>Loading Page {autoAdvancingPage} for continuous playback…</span>
-                </div>
-              )}
-
-              {translating && (
-                <div className="px-4 py-2 border-b border-[#E5DEC9] dark:border-[#2E2924] bg-[#F8F5EE]/70 dark:bg-[#1E1B18] flex items-center gap-2 text-xs text-[#57534E] dark:text-[#B8B0A4]">
-                  <Loader2 className="w-3.5 h-3.5 animate-spin text-[#9A3412] shrink-0" />
-                  <div className="flex-1 h-1.5 bg-[#EBE6DF] dark:bg-[#2E2924] rounded-full overflow-hidden">
-                    <div className="h-full bg-[#9A3412] transition-all" style={{ width: `${transPct}%` }} />
-                  </div>
-                  <span className="font-mono tabular-nums">{transPct}%</span>
-                </div>
-              )}
-
-              {!translating && transError && (
-                <div className="px-4 py-2.5 border-b border-[#E5DEC9] dark:border-[#2E2924] bg-[#9A3412]/10 flex flex-wrap items-center justify-between gap-2 text-xs">
-                  <span className="text-[#9A3412] dark:text-[#FDBA74]">{transError}</span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setTransError(null);
-                      setTransRetryTick((t) => t + 1);
-                    }}
-                    className="h-[30px] px-3 rounded bg-[#9A3412] hover:bg-[#7C2D12] text-[#FBF9F5] text-xs font-medium cursor-pointer shrink-0"
-                  >
-                    Retry {targetMeta.shortLabel} Translation
-                  </button>
-                </div>
-              )}
-
-              <div className="p-3 sm:p-4 space-y-4 bb-page-stage">
-                {book.rawPdfBlob && preservePdfLayout ? (
-                  <div ref={transPdfStageRef} className="w-full">
-                    <PdfPageCanvas
-                      key={`${book.id}-tr-${showTranslationOverlay ? targetLang : 'raw'}-${translationMode}-${keepTechTerms ? '1' : '0'}-${simpleOutput ? '1' : '0'}`}
-                      pdfBlob={book.rawPdfBlob}
-                      pageNumber={pdfPage}
-                      zoomPercent={zoomPercent}
-                      sourceLang={book.language}
-                      ocrLang={resolveEffectiveOcrLang(
-                        scriptFilter,
-                        book.language,
-                        translationMode,
-                        targetMeta.ocrLang
-                      )}
-                      translateToLang={showTranslationOverlay ? targetLang : undefined}
-                      translationMode={translationMode}
-                      keepTechTerms={keepTechTerms}
-                      simpleOutput={Boolean(simpleOutput)}
-                      ocrRefreshNonce={ocrRefreshNonce}
-                      activeSegmentIndex={isTranslatedAudio ? activeSentenceIndex : -1}
-                      activeWordTokenIndex={activeWordTokenIndex}
-                      isPlaying={isPlaying}
-                      onSwitchToTextView={() => {
-                        setPreservePdfLayout(false);
-                      }}
-                      onSegmentClick={(flat, startIdx) => {
-                        cancelContinuation();
-                        unlockAudioPlayback();
-                        onListenTranslated(flat, startIdx);
-                      }}
-                      onTotalPages={handleReportPdfTotalPages}
-                      onWordLookup={onWordLookup}
-                      onPageTextExtracted={(pgNum, sourceParas, transParas) => {
-                        if (pgNum !== pdfPage) return;
-                        if (sourceParas.length > 0) {
-                          setDynamicPageParas(sourceParas);
-                          const pageKey = `${book.id}::${pgNum}`;
-                          const existingPre = (book.pageParagraphs?.[pgNum - 1] || []).filter(
-                            (p) => p.trim().length > 0
-                          );
-                          if (existingPre.length === 0 && !appliedOcrPagesRef.current.has(pageKey)) {
-                            appliedOcrPagesRef.current.add(pageKey);
-                            onApplyOcrText(pgNum, sourceParas.join('\n\n'));
-                            setProbedNoEmbeddedText(false);
-                          }
-                        }
-                        if (transParas.length > 0) {
-                          setTranslatedParas(transParas);
-                          onCacheChapterTranslation(cacheKey, transParas);
-                        }
-                      }}
-                    />
-                  </div>
-                ) : (
-                  <div
-                    ref={transPaperRef}
-                    className="rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FDFBF7] dark:bg-[#191613] shadow-sm px-5 sm:px-7 py-6 space-y-4"
-                  >
-                    <div className="flex items-center justify-between text-[10px] uppercase tracking-widest text-[#78716C] border-b border-[#E5DEC9] dark:border-[#2E2924] pb-2">
-                      <span className="truncate max-w-full">
-                        {book.title} ({targetMeta.shortLabel})
-                      </span>
-                    </div>
-
+                  ) : (
                     <div
                       style={{ fontSize: `${Math.round(16 * (zoomPercent / 115) * comfortMultiplier)}px` }}
-                      dir={targetMeta.rtl ? 'rtl' : 'ltr'}
-                      className={`font-serif ${textScale === 'normal' ? 'leading-[1.82]' : 'leading-[1.98]'} space-y-4 select-text`}
+                      dir={
+                        isRtlLanguageOrText(book.language, activeSourceParagraphs[0])
+                          ? 'rtl'
+                          : 'ltr'
+                      }
+                      className={`font-serif ${textScale === 'normal' ? 'leading-[1.78]' : 'leading-[1.95]'} space-y-3.5 select-text`}
                     >
-                      {translatedModel.byParagraph.length === 0 && pageHasNoEmbeddedText && !translating ? (
-                        <div className="py-6 text-center space-y-3" dir="ltr">
-                          <p className="text-xs text-[#57534E] dark:text-[#B8B0A4]">
-                            This page has no embedded text layer. Convert it into {targetMeta.name} using OCR.
-                          </p>
-                          <div className="flex flex-wrap items-center justify-center gap-2">
-                            <button
-                              type="button"
-                              disabled={ocrRunning}
-                              onClick={() => handleRunOcr()}
-                              className="h-[32px] px-3 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#201D1A] text-xs font-medium text-[#1C1917] dark:text-[#F5F2EB] cursor-pointer"
-                            >
-                              Extract OCR Text
-                            </button>
-                            <button
-                              type="button"
-                              disabled={ocrRunning}
-                              onClick={() => handleRunOcr({ convertToTarget: true })}
-                              className="h-[32px] px-3 rounded bg-[#9A3412] hover:bg-[#7C2D12] text-xs font-medium text-[#FBF9F5] cursor-pointer"
-                            >
-                              OCR &amp; Convert → {targetMeta.shortLabel}
-                            </button>
-                          </div>
-                        </div>
-                      ) : null}
-                      {translatedModel.byParagraph.map((para, pIdx) => (
-                        <p key={pIdx} className="whitespace-pre-wrap">
-                          {para.items.length > 0 ? (
-                            para.lines.map((line, lIdx) => (
-                              <React.Fragment key={lIdx}>
-                                {lIdx > 0 && <br />}
-                                {line.indent}
-                                {line.items.map((sent) => {
-                                  const isActiveSent = isTranslatedAudio && sent.index === activeSentenceIndex;
-                                  const tokens = tokenizeSentenceWords(sent.text);
-                                  return (
-                                    <span
-                                      key={sent.index}
-                                      ref={isActiveSent ? activeTransSentRef : undefined}
-                                      title="Click to read aloud from this segment"
-                                      onClick={() => {
-                                        if ((window.getSelection()?.toString().trim() || '').length >= 2) {
-                                          return;
-                                        }
-                                        cancelContinuation();
-                                        unlockAudioPlayback();
-                                        onListenTranslated(translatedModel.flatSentences, sent.index);
-                                      }}
-                                      onMouseUp={(e) => {
-                                        const sel = window.getSelection()?.toString().trim() || '';
-                                        if (sel.length >= 2 && sel.length <= 80) {
-                                          onWordLookup(sel, sent.text, e.clientX, e.clientY, targetLang);
-                                        }
-                                      }}
-                                      className={`bb-sentence ${isActiveSent ? 'bb-sentence-active' : ''}`}
-                                    >
-                                      {tokens.map((tok, tIdx) =>
-                                        tok.isWord ? (
-                                          <span
-                                            key={tIdx}
-                                            className={`bb-word ${
-                                              isActiveSent && isPlaying && tIdx === activeWordTokenIndex
-                                                ? 'bb-word-active'
-                                                : ''
-                                            }`}
-                                          >
-                                            {tok.text}
-                                          </span>
-                                        ) : (
-                                          <React.Fragment key={tIdx}>{tok.text}</React.Fragment>
-                                        )
-                                      )}{' '}
-                                    </span>
-                                  );
-                                })}
-                              </React.Fragment>
-                            ))
-                          ) : (
-                            <span className="text-xs text-[#78716C] italic">
-                              {translating ? 'Translating paragraph…' : ''}
-                            </span>
-                          )}
+                      {originalModel.paragraphSentences.map((para) => (
+                        <p key={para.paraIndex} className="whitespace-pre-wrap">
+                          {para.lines.map((line, lIdx) => (
+                            <React.Fragment key={lIdx}>
+                              {lIdx > 0 && <br />}
+                              {line.indent}
+                              {line.items.map((sent) => {
+                                const isActive = !isTranslatedAudio && sent.index === activeSentenceIndex;
+                                return (
+                                  <span
+                                    key={sent.index}
+                                    ref={isActive ? activeSentRef : undefined}
+                                    title="Click to read aloud from this segment"
+                                    onClick={() => {
+                                      if ((window.getSelection()?.toString().trim() || '').length >= 2) {
+                                        return;
+                                      }
+                                      cancelContinuation();
+                                      onClickOriginalSentence(sent.index, originalModel.flatSentences);
+                                    }}
+                                    className={`bb-sentence ${isActive ? 'bb-sentence-active' : ''}`}
+                                  >
+                                    {sent.text}{' '}
+                                  </span>
+                                );
+                              })}
+                            </React.Fragment>
+                          ))}
                         </p>
                       ))}
                     </div>
-
-                    <div className="pt-3 border-t border-[#E5DEC9] dark:border-[#2E2924] text-center font-mono text-[11px] text-[#78716C] tabular-nums">
-                      Page {currentPageDisplay} of {totalPagesDisplay} · {targetMeta.label}
-                    </div>
+                  )}
+                  <div className="pt-3 border-t border-[#E5DEC9] dark:border-[#2E2924] text-center font-mono text-[11px] text-[#78716C] tabular-nums">
+                    Page {currentPageDisplay} of {totalPagesDisplay}
                   </div>
-                )}
-              </div>
-            </div>
-
-            {/* Listen {Target Language} directly below the Hindi reader document area */}
-            <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-              <button
-                type="button"
-                disabled={
-                  preparingTargetAudio ||
-                  (!book.rawPdfBlob &&
-                    activeSourceParagraphs.length === 0 &&
-                    translatedModel.flatSentences.length === 0)
-                }
-                onClick={handleListenTargetLanguage}
-                className="h-[40px] px-4 rounded-md bg-[#9A3412] hover:bg-[#7C2D12] disabled:opacity-50 text-[#FBF9F5] text-xs font-semibold flex items-center gap-2 whitespace-nowrap shadow-sm cursor-pointer transition-colors"
-              >
-                {preparingTargetAudio ? (
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                ) : (
-                  <Headphones className="w-4 h-4" />
-                )}
-                {preparingTargetAudio
-                  ? `Preparing ${targetMeta.shortLabel}…`
-                  : `Listen ${targetMeta.shortLabel}`}
-              </button>
-
-              {transError && (
-                <div className="flex flex-wrap items-center gap-2">
-                  <p className="text-xs text-[#9A3412] dark:text-[#EA580C]">{transError}</p>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setTransError(null);
-                      setTransRetryTick((t) => t + 1);
-                    }}
-                    className="h-[30px] px-2.5 rounded border border-[#9A3412]/40 bg-[#9A3412]/10 text-[#9A3412] dark:text-[#FDBA74] text-xs font-medium cursor-pointer"
-                  >
-                    Retry Translation
-                  </button>
                 </div>
               )}
             </div>
           </div>
-        </section>
-      )}
+        );
+
+        const translatedPaneCard = (
+          <div className="rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6]/60 dark:bg-[#1E1B18] overflow-hidden min-w-0 flex flex-col">
+            <div className="px-3.5 py-2.5 border-b border-[#D6CEBE] dark:border-[#3A342E] bg-[#F8F5EE] dark:bg-[#23201C] flex flex-wrap items-center justify-between gap-2">
+              <div className="min-w-0">
+                <span className="text-[10px] uppercase tracking-wider font-semibold text-[#9A3412] dark:text-[#EA580C] block">
+                  {targetMeta.name} Reader Document
+                </span>
+                <div className="text-xs font-serif font-semibold text-[#1C1917] dark:text-[#F5F2EB] truncate">
+                  {book.title} · Page {currentPageDisplay} of {totalPagesDisplay}
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                {book.rawPdfBlob && (
+                  <button
+                    type="button"
+                    disabled={ocrRunning}
+                    onClick={() => handleRunOcr({ convertToTarget: true })}
+                    title={`Run OCR & convert this page into ${targetMeta.name}`}
+                    className="h-[32px] px-2.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] hover:bg-[#EDE7DA] disabled:opacity-50 text-[11px] font-medium text-[#1C1917] dark:text-[#F5F2EB] inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
+                  >
+                    {ocrRunning ? (
+                      <Loader2 className="w-3 h-3 animate-spin text-[#9A3412]" />
+                    ) : (
+                      <ScanText className="w-3 h-3 text-[#9A3412]" />
+                    )}
+                    OCR
+                  </button>
+                )}
+                {book.rawPdfBlob && preservePdfLayout && (
+                  <button
+                    type="button"
+                    onClick={() => setShowTranslationOverlay((v) => !v)}
+                    title="Toggle non-destructive OCR/transliteration overlay on or off to view the raw scan"
+                    className={`h-[32px] px-2.5 rounded border text-[11px] font-medium inline-flex items-center gap-1 whitespace-nowrap cursor-pointer ${
+                      showTranslationOverlay
+                        ? 'border-[#9A3412] bg-[#9A3412]/10 text-[#9A3412] dark:text-[#FDBA74]'
+                        : 'border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] text-[#44403C] dark:text-[#D6CEBE]'
+                    }`}
+                  >
+                    <Eye className="w-3 h-3" />
+                    {showTranslationOverlay ? 'Overlay On' : 'Raw Scan'}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={translatedParas.length === 0 && !editingTranslated}
+                  onClick={() => {
+                    if (editingTranslated) {
+                      setEditingTranslated(false);
+                    } else {
+                      setTranslatedDraft(translatedParas.join('\n\n'));
+                      setEditingTranslated(true);
+                    }
+                  }}
+                  className={`h-[32px] px-2.5 rounded border text-[11px] font-medium inline-flex items-center gap-1 whitespace-nowrap cursor-pointer disabled:opacity-45 ${
+                    editingTranslated
+                      ? 'border-[#9A3412] bg-[#9A3412]/12 text-[#9A3412] dark:text-[#FDBA74]'
+                      : 'border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] hover:bg-[#EDE7DA] text-[#44403C] dark:text-[#D6CEBE]'
+                  }`}
+                >
+                  <Pencil className="w-3 h-3" />
+                  {editingTranslated ? 'Editing' : 'Edit Text'}
+                </button>
+              </div>
+            </div>
+
+            {editingTranslated && (
+              <div className="px-4 py-3 border-b border-[#E5DEC9] dark:border-[#2E2924] bg-[#FDFBF7] dark:bg-[#191613] space-y-3">
+                <div className="text-xs font-medium text-[#57534E] dark:text-[#B8B0A4]">
+                  Edit translated or transliterated text directly. Saved changes apply to reading and Listen aloud.
+                </div>
+                <textarea
+                  rows={8}
+                  value={translatedDraft}
+                  onChange={(e) => setTranslatedDraft(e.target.value)}
+                  dir={targetMeta.rtl ? 'rtl' : 'ltr'}
+                  style={{ fontSize: `${Math.round(16 * (zoomPercent / 115) * comfortMultiplier)}px` }}
+                  className="w-full p-3.5 rounded-md border border-[#B45309]/50 bg-[#FBF9F5] dark:bg-[#161412] font-serif leading-[1.85] focus:outline-none focus:ring-2 focus:ring-[#B45309]/30"
+                />
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const editedParas = translatedDraft
+                        .split(/\n{2,}/)
+                        .map((p) => p.trim())
+                        .filter(Boolean);
+                      if (editedParas.length === 0) return;
+                      setTranslatedParas(editedParas);
+                      onCacheChapterTranslation(cacheKey, editedParas);
+                      const rebuilt = buildSegmentedParagraphModel(editedParas, targetLang).flatSentences;
+                      if (rebuilt.length > 0) {
+                        onSyncTranslatedView?.(rebuilt, true, true);
+                      }
+                      setEditingTranslated(false);
+                    }}
+                    className="h-[40px] px-4 rounded-md bg-[#9A3412] hover:bg-[#7C2D12] text-[#FBF9F5] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Check className="w-3.5 h-3.5" />
+                    Save Changes
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setEditingTranslated(false)}
+                    className="h-[40px] px-3 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] text-xs font-medium text-[#57534E] dark:text-[#B8B0A4] inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {autoAdvancingPage !== null && (
+              <div className="px-4 py-2 border-b border-[#E5DEC9] dark:border-[#2E2924] bg-[#9A3412]/10 flex items-center gap-2 text-xs text-[#9A3412] dark:text-[#EA580C]">
+                <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                <span>Loading Page {autoAdvancingPage} for continuous playback…</span>
+              </div>
+            )}
+
+            {translating && (
+              <div className="px-4 py-2 border-b border-[#E5DEC9] dark:border-[#2E2924] bg-[#F8F5EE]/70 dark:bg-[#1E1B18] flex items-center gap-2 text-xs text-[#57534E] dark:text-[#B8B0A4]">
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-[#9A3412] shrink-0" />
+                <div className="flex-1 h-1.5 bg-[#EBE6DF] dark:bg-[#2E2924] rounded-full overflow-hidden">
+                  <div className="h-full bg-[#9A3412] transition-all" style={{ width: `${transPct}%` }} />
+                </div>
+                <span className="font-mono tabular-nums">{transPct}%</span>
+              </div>
+            )}
+
+            {!translating && transError && (
+              <div className="px-4 py-2.5 border-b border-[#E5DEC9] dark:border-[#2E2924] bg-[#9A3412]/10 flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="text-[#9A3412] dark:text-[#FDBA74]">{transError}</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTransError(null);
+                    setTransRetryTick((t) => t + 1);
+                  }}
+                  className="h-[30px] px-3 rounded bg-[#9A3412] hover:bg-[#7C2D12] text-[#FBF9F5] text-xs font-medium cursor-pointer shrink-0"
+                >
+                  Retry {targetMeta.shortLabel} Translation
+                </button>
+              </div>
+            )}
+
+            <div className="p-3 sm:p-4 space-y-4 bb-page-stage">
+              <div ref={transCurlOverlayRef} aria-hidden="true" className="bb-curl-overlay" />
+              {book.rawPdfBlob && preservePdfLayout ? (
+                <div ref={transPdfStageRef} className="w-full">
+                  <PdfPageCanvas
+                    key={`${book.id}-tr-${showTranslationOverlay ? targetLang : 'raw'}-${translationMode}-${keepTechTerms ? '1' : '0'}-${simpleOutput ? '1' : '0'}`}
+                    pdfBlob={book.rawPdfBlob}
+                    pageNumber={pdfPage}
+                    zoomPercent={zoomPercent}
+                    sourceLang={book.language}
+                    ocrLang={resolveEffectiveOcrLang(
+                      scriptFilter,
+                      book.language,
+                      translationMode,
+                      targetMeta.ocrLang
+                    )}
+                    translateToLang={showTranslationOverlay ? targetLang : undefined}
+                    translationMode={translationMode}
+                    keepTechTerms={keepTechTerms}
+                    simpleOutput={Boolean(simpleOutput)}
+                    ocrRefreshNonce={ocrRefreshNonce}
+                    activeSegmentIndex={isTranslatedAudio ? activeSentenceIndex : -1}
+                    activeWordTokenIndex={activeWordTokenIndex}
+                    isPlaying={isPlaying}
+                    onSwitchToTextView={() => {
+                      setPreservePdfLayout(false);
+                    }}
+                    onSegmentClick={(flat, startIdx) => {
+                      cancelContinuation();
+                      unlockAudioPlayback();
+                      onListenTranslated(flat, startIdx);
+                    }}
+                    onTotalPages={handleReportPdfTotalPages}
+                    onWordLookup={onWordLookup}
+                    onPageTextExtracted={(pgNum, sourceParas, transParas) => {
+                      if (pgNum !== pdfPage) return;
+                      if (sourceParas.length > 0) {
+                        setDynamicPageParas(sourceParas);
+                        const pageKey = `${book.id}::${pgNum}`;
+                        const existingPre = (book.pageParagraphs?.[pgNum - 1] || []).filter(
+                          (p) => p.trim().length > 0
+                        );
+                        if (existingPre.length === 0 && !appliedOcrPagesRef.current.has(pageKey)) {
+                          appliedOcrPagesRef.current.add(pageKey);
+                          onApplyOcrText(pgNum, sourceParas.join('\n\n'));
+                          setProbedNoEmbeddedText(false);
+                        }
+                      }
+                      if (transParas.length > 0) {
+                        setTranslatedParas(transParas);
+                        onCacheChapterTranslation(cacheKey, transParas);
+                      }
+                    }}
+                  />
+                </div>
+              ) : (
+                <div
+                  ref={transPaperRef}
+                  className="rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FDFBF7] dark:bg-[#191613] shadow-sm px-5 sm:px-7 py-6 space-y-4"
+                >
+                  <div className="flex items-center justify-between text-[10px] uppercase tracking-widest text-[#78716C] border-b border-[#E5DEC9] dark:border-[#2E2924] pb-2">
+                    <span className="truncate max-w-full">
+                      {book.title} ({targetMeta.shortLabel})
+                    </span>
+                  </div>
+
+                  <div
+                    style={{ fontSize: `${Math.round(16 * (zoomPercent / 115) * comfortMultiplier)}px` }}
+                    dir={targetMeta.rtl ? 'rtl' : 'ltr'}
+                    className={`font-serif ${textScale === 'normal' ? 'leading-[1.82]' : 'leading-[1.98]'} space-y-4 select-text`}
+                  >
+                    {translatedModel.byParagraph.length === 0 && pageHasNoEmbeddedText && !translating ? (
+                      <div className="py-6 text-center space-y-3" dir="ltr">
+                        <p className="text-xs text-[#57534E] dark:text-[#B8B0A4]">
+                          This page has no embedded text layer. Convert it into {targetMeta.name} using OCR.
+                        </p>
+                        <div className="flex flex-wrap items-center justify-center gap-2">
+                          <button
+                            type="button"
+                            disabled={ocrRunning}
+                            onClick={() => handleRunOcr()}
+                            className="h-[32px] px-3 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#201D1A] text-xs font-medium text-[#1C1917] dark:text-[#F5F2EB] cursor-pointer"
+                          >
+                            Extract OCR Text
+                          </button>
+                          <button
+                            type="button"
+                            disabled={ocrRunning}
+                            onClick={() => handleRunOcr({ convertToTarget: true })}
+                            className="h-[32px] px-3 rounded bg-[#9A3412] hover:bg-[#7C2D12] text-xs font-medium text-[#FBF9F5] cursor-pointer"
+                          >
+                            OCR &amp; Convert → {targetMeta.shortLabel}
+                          </button>
+                        </div>
+                      </div>
+                    ) : null}
+                    {translatedModel.byParagraph.map((para, pIdx) => (
+                      <p key={pIdx} className="whitespace-pre-wrap">
+                        {para.items.length > 0 ? (
+                          para.lines.map((line, lIdx) => (
+                            <React.Fragment key={lIdx}>
+                              {lIdx > 0 && <br />}
+                              {line.indent}
+                              {line.items.map((sent) => {
+                                const isActiveSent = isTranslatedAudio && sent.index === activeSentenceIndex;
+                                const tokens = tokenizeSentenceWords(sent.text);
+                                return (
+                                  <span
+                                    key={sent.index}
+                                    ref={isActiveSent ? activeTransSentRef : undefined}
+                                    title="Click to read aloud from this segment"
+                                    onClick={() => {
+                                      if ((window.getSelection()?.toString().trim() || '').length >= 2) {
+                                        return;
+                                      }
+                                      cancelContinuation();
+                                      unlockAudioPlayback();
+                                      onListenTranslated(translatedModel.flatSentences, sent.index);
+                                    }}
+                                    onMouseUp={(e) => {
+                                      const sel = window.getSelection()?.toString().trim() || '';
+                                      if (sel.length >= 2 && sel.length <= 80) {
+                                        onWordLookup(sel, sent.text, e.clientX, e.clientY, targetLang);
+                                      }
+                                    }}
+                                    className={`bb-sentence ${isActiveSent ? 'bb-sentence-active' : ''}`}
+                                  >
+                                    {tokens.map((tok, tIdx) =>
+                                      tok.isWord ? (
+                                        <span
+                                          key={tIdx}
+                                          className={`bb-word ${
+                                            isActiveSent && isPlaying && tIdx === activeWordTokenIndex
+                                              ? 'bb-word-active'
+                                              : ''
+                                          }`}
+                                        >
+                                          {tok.text}
+                                        </span>
+                                      ) : (
+                                        <React.Fragment key={tIdx}>{tok.text}</React.Fragment>
+                                      )
+                                    )}{' '}
+                                  </span>
+                                );
+                              })}
+                            </React.Fragment>
+                          ))
+                        ) : (
+                          <span className="text-xs text-[#78716C] italic">
+                            {translating ? 'Translating paragraph…' : ''}
+                          </span>
+                        )}
+                      </p>
+                    ))}
+                  </div>
+
+                  <div className="pt-3 border-t border-[#E5DEC9] dark:border-[#2E2924] text-center font-mono text-[11px] text-[#78716C] tabular-nums">
+                    Page {currentPageDisplay} of {totalPagesDisplay} · {targetMeta.label}
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+        );
+
+        const listenTargetFooter = (
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+            <button
+              type="button"
+              disabled={
+                preparingTargetAudio ||
+                (!book.rawPdfBlob &&
+                  activeSourceParagraphs.length === 0 &&
+                  translatedModel.flatSentences.length === 0)
+              }
+              onClick={handleListenTargetLanguage}
+              className="h-[40px] px-4 rounded-md bg-[#9A3412] hover:bg-[#7C2D12] disabled:opacity-50 text-[#FBF9F5] text-xs font-semibold flex items-center gap-2 whitespace-nowrap shadow-sm cursor-pointer transition-colors"
+            >
+              {preparingTargetAudio ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <Headphones className="w-4 h-4" />
+              )}
+              {preparingTargetAudio
+                ? `Preparing ${targetMeta.shortLabel}…`
+                : `Listen ${targetMeta.shortLabel}`}
+            </button>
+
+            {transError && (
+              <div className="flex flex-wrap items-center gap-2">
+                <p className="text-xs text-[#9A3412] dark:text-[#EA580C]">{transError}</p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTransError(null);
+                    setTransRetryTick((t) => t + 1);
+                    if (!isDualPane) onChangeSubTab('translated');
+                  }}
+                  className="h-[30px] px-2.5 rounded border border-[#9A3412]/40 bg-[#9A3412]/10 text-[#9A3412] dark:text-[#FDBA74] text-xs font-medium cursor-pointer"
+                >
+                  Retry Translation
+                </button>
+              </div>
+            )}
+          </div>
+        );
+
+        if (isDualPane) {
+          return (
+            <section
+              className="px-3 sm:px-6 py-4 sm:py-6"
+              onTouchStart={handleStageTouchStart}
+              onTouchEnd={handleStageTouchEnd}
+            >
+              <div className="max-w-7xl mx-auto grid grid-cols-1 lg:grid-cols-2 gap-4 items-start">
+                <div className="min-w-0 space-y-4">{originalPaneCard}</div>
+                <div className="min-w-0 space-y-4">
+                  {translatedPaneCard}
+                  {listenTargetFooter}
+                </div>
+              </div>
+            </section>
+          );
+        }
+
+        if (subTab === 'original') {
+          return (
+            <section
+              className="px-3 sm:px-6 py-4 sm:py-6"
+              onTouchStart={handleStageTouchStart}
+              onTouchEnd={handleStageTouchEnd}
+            >
+              <div className="max-w-4xl mx-auto space-y-4">
+                {originalPaneCard}
+                {listenTargetFooter}
+              </div>
+            </section>
+          );
+        }
+
+        return (
+          <section
+            className="px-3 sm:px-6 py-4 sm:py-6"
+            onTouchStart={handleStageTouchStart}
+            onTouchEnd={handleStageTouchEnd}
+          >
+            <div className={`${book.rawPdfBlob && preservePdfLayout ? 'max-w-4xl' : 'max-w-3xl'} mx-auto space-y-4`}>
+              {translatedPaneCard}
+              {listenTargetFooter}
+            </div>
+          </section>
+        );
+      })()}
       </div>
 
       {/* End-of-Page Auto-Saved Continuation Bar & Floating Re-center Speaking Sentence Button */}
       {(subTab === 'original' || subTab === 'translated') && (
-        <div className="max-w-3xl mx-auto px-4 sm:px-6 pb-6 pt-2">
+        <div className={`${isDualPane ? 'max-w-7xl' : 'max-w-3xl'} mx-auto px-4 sm:px-6 pb-6 pt-2`}>
           <div className="pt-4 border-t border-[#D6CEBE] dark:border-[#3A342E] flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-2 text-xs text-[#57534E] dark:text-[#B8B0A4]">
               <Check className="w-4 h-4 text-[#15803D] dark:text-[#22C55E] shrink-0" />

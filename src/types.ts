@@ -294,11 +294,31 @@ export type WorldBookSource =
   | 'Open Library'
   | 'Internet Archive'
   | 'OAPEN / DOAB'
+  | 'OpenStax'
+  | 'LibreTexts'
+  | 'NCERT Books'
   | 'arXiv Open'
+  | 'NCBI / Europe PMC'
+  | 'CORE Open'
   | 'Standard Ebooks'
   | 'Google Books'
   | 'Wikisource'
+  | 'StoryWeaver'
   | 'Direct Web';
+
+export interface NormalizedWorldBook {
+  id: string;
+  title: string;
+  author: string;
+  language: string;
+  year: number | null;
+  pages: number | null;
+  coverUrl: string | null;
+  sourceName: string;
+  pdfUrl: string | null;
+  epubUrl: string | null;
+  textUrl: string | null;
+}
 
 export interface WorldBookResult {
   id: string;

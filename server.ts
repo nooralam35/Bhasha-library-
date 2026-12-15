@@ -12,6 +12,7 @@ import { fileURLToPath } from 'url';
 import {
   aggregateBookTitleSuggestions,
   aggregateWorldBookSearch,
+  defaultLibraryRegistry,
 } from './src/services/libraryAdapters/aggregator.ts';
 import { searchGutendex } from './src/services/libraryAdapters/gutendexAdapter.ts';
 import {
@@ -20,8 +21,11 @@ import {
 import { transliterateTextLocally, transliterateUrduToDevanagari } from './src/services/transliterator.ts';
 import {
   detectPartialVolumeMarker,
+  filterBooksStrictlyByGenre,
+  identifyPrimaryGenre,
   isWeakExternalPdfUrl,
 } from './src/services/searchRelevance.ts';
+import { WORLD_BOOK_CATEGORIES } from './src/types.ts';
 import {
   extractRemoteDocumentMetadata,
   type RemoteMetadataResult,
@@ -322,44 +326,106 @@ async function createServer() {
   app.get('/api/world-search', async (req, res) => {
     const query = typeof req.query.q === 'string' ? req.query.q.trim() : '';
     const rawCat = typeof req.query.category === 'string' ? req.query.category.trim() : 'All Books';
+    const disableAutoGenre = req.query.autoGenre === '0' || req.query.autoGenre === 'false';
+    const strictCategory = req.query.strictCategory === '1' || req.query.strictCategory === 'true';
+    const resolvedCat = disableAutoGenre
+      ? rawCat || 'All Books'
+      : identifyPrimaryGenre(query, rawCat, WORLD_BOOK_CATEGORIES);
     const lang =
       typeof req.query.lang === 'string' && req.query.lang.trim() ? req.query.lang.trim() : 'all';
     const page = Math.max(1, Math.min(20, Math.floor(Number(req.query.page) || 1)));
+    const rawSources = typeof req.query.sources === 'string' ? req.query.sources.trim() : '';
+    const allAdapters = defaultLibraryRegistry.list();
+    const requestedAdapterIds = rawSources
+      ? new Set(
+          rawSources
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean)
+        )
+      : null;
+    const selectedAdapters = requestedAdapterIds
+      ? allAdapters.filter((a) => requestedAdapterIds.has(a.id))
+      : allAdapters;
 
-    const cacheKey = `${query.toLowerCase()}::${rawCat.toLowerCase()}::${lang.toLowerCase()}::p${page}`;
-    const cached = getCached(worldSearchCache, cacheKey);
-    if (cached) {
-      res.setHeader('X-BhashaBook-Search-Cache', 'HIT');
-      res.json(cached);
-      return;
+    const isSelectiveRetry = Boolean(requestedAdapterIds && selectedAdapters.length > 0);
+    const cacheKey = `${query.toLowerCase()}::${resolvedCat.toLowerCase()}::${lang.toLowerCase()}::p${page}`;
+
+    const formatStrictPayload = <
+      T extends {
+        results: Parameters<typeof filterBooksStrictlyByGenre>[0];
+      },
+    >(
+      payload: T
+    ) => {
+      const filteredResults =
+        strictCategory && resolvedCat !== 'All Books'
+          ? filterBooksStrictlyByGenre(payload.results, resolvedCat)
+          : payload.results;
+      return {
+        ...payload,
+        results: filteredResults,
+        resolvedCategory: resolvedCat,
+      };
+    };
+
+    type WorldSearchPayload = Awaited<ReturnType<typeof aggregateWorldBookSearch>>;
+
+    if (!isSelectiveRetry) {
+      const cached = getCached<WorldSearchPayload>(worldSearchCache, cacheKey);
+      if (cached) {
+        res.setHeader('X-BhashaBook-Search-Cache', 'HIT');
+        res.json(formatStrictPayload(cached));
+        return;
+      }
     }
 
-    let pending = inFlightWorldSearch.get(cacheKey);
+    const flightKey = isSelectiveRetry
+      ? `${cacheKey}::retry=${Array.from(requestedAdapterIds!).sort().join(',')}`
+      : cacheKey;
+
+    let pending = inFlightWorldSearch.get(flightKey) as Promise<WorldSearchPayload> | undefined;
     if (!pending) {
-      pending = (async () => {
+      pending = (async (): Promise<WorldSearchPayload> => {
         try {
           const payload = await aggregateWorldBookSearch(
             query,
-            rawCat,
+            resolvedCat,
             undefined,
-            undefined,
+            selectedAdapters,
             page,
             lang
           );
-          if (payload.results.length > 0) {
+          if (isSelectiveRetry && requestedAdapterIds) {
+            const filteredStatus = { ...payload.sourceStatus };
+            const filteredCounts = { ...payload.sourceCounts };
+            for (const key of Object.keys(filteredStatus) as Array<keyof typeof filteredStatus>) {
+              if (!requestedAdapterIds.has(key)) {
+                delete filteredStatus[key];
+                delete filteredCounts[key];
+              }
+            }
+            return {
+              ...payload,
+              sourceStatus: filteredStatus,
+              sourceCounts: filteredCounts,
+            };
+          }
+          const hasAnyError = Object.values(payload.sourceStatus).includes('error');
+          if (payload.results.length > 0 && !hasAnyError) {
             setCached(worldSearchCache, cacheKey, payload);
           }
           return payload;
         } finally {
-          inFlightWorldSearch.delete(cacheKey);
+          inFlightWorldSearch.delete(flightKey);
         }
       })();
-      inFlightWorldSearch.set(cacheKey, pending);
+      inFlightWorldSearch.set(flightKey, pending);
     }
 
     const payload = await pending;
-    res.setHeader('X-BhashaBook-Search-Cache', 'MISS');
-    res.json(payload);
+    res.setHeader('X-BhashaBook-Search-Cache', isSelectiveRetry ? 'RETRY' : 'MISS');
+    res.json(formatStrictPayload(payload));
   });
 
   /**
@@ -1051,13 +1117,14 @@ async function createServer() {
       .replace(/[ \t]{2,}/g, ' ')
       .trim();
 
-  async function fetchInitialTextSnippet(rawUrl: string, maxBytes = 16000): Promise<string> {
+  async function fetchInitialTextSnippet(rawUrl: string, maxBytes = 24000): Promise<string> {
     const parsed = await assertSafePublicUrl(rawUrl);
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 3800);
+    const timer = setTimeout(() => controller.abort(), 5200);
     try {
       const upstream = await fetch(parsed.toString(), {
         signal: controller.signal,
+        redirect: 'follow',
         headers: {
           'User-Agent': 'BhashaBook/2.0 (+global-open-library)',
           Range: `bytes=0-${maxBytes - 1}`,
@@ -1135,7 +1202,42 @@ async function createServer() {
     raw: string
   ): Array<{ pageNumber: number; label: string; text: string }> {
     if (!raw || !raw.trim()) return [];
-    let clean = raw.replace(/\r\n/g, '\n').replace(/\u000c/g, '\n\n');
+    let normalizedInput = raw.trim();
+
+    if (normalizedInput.startsWith('{') && normalizedInput.includes('"extract"')) {
+      try {
+        const parsedJson = JSON.parse(normalizedInput) as {
+          query?: { pages?: Record<string, { title?: string; extract?: string }> };
+        };
+        const pagesObj = parsedJson.query?.pages;
+        if (pagesObj) {
+          const first = Object.values(pagesObj).find((p) => p?.extract);
+          if (first?.extract) {
+            normalizedInput = first.extract;
+          }
+        }
+      } catch {
+        // Incomplete JSON slice from byte-range fetch; fall back to extract field regex
+        const extMatch = normalizedInput.match(/"extract"\s*:\s*"([\s\S]+)/);
+        if (extMatch?.[1]) {
+          normalizedInput = extMatch[1]
+            .replace(/\\n/g, '\n')
+            .replace(/\\"/g, '"')
+            .replace(/"\s*}\s*}\s*}\s*$/, '');
+        }
+      }
+    } else if (/^<(?:pmc-articleset|\?xml|article)/i.test(normalizedInput)) {
+      const pMatches = Array.from(
+        normalizedInput.matchAll(/<(p|article-title|title)(?:\s+[^>]*)?>([\s\S]*?)<\/\1>/gi)
+      )
+        .map((m) => stripHtmlTags(m[2]))
+        .filter((t) => t.length > 20);
+      if (pMatches.length > 0) {
+        normalizedInput = pMatches.join('\n\n');
+      }
+    }
+
+    let clean = normalizedInput.replace(/\r\n/g, '\n').replace(/\u000c/g, '\n\n');
     const gutenStart = clean.search(/\*\*\*\s*START OF (?:THE|THIS) PROJECT GUTENBERG EBOOK/i);
     if (gutenStart !== -1) {
       const afterMarker = clean.indexOf('\n', gutenStart);
@@ -1198,6 +1300,8 @@ async function createServer() {
     const author = typeof req.query.author === 'string' ? req.query.author.trim() : 'Unknown Author';
     const ia = typeof req.query.ia === 'string' ? req.query.ia.trim() : '';
     const previewUrl = typeof req.query.previewUrl === 'string' ? req.query.previewUrl.trim() : '';
+    const pdfUrlHint = typeof req.query.pdf === 'string' ? req.query.pdf.trim() : '';
+    const epubUrlHint = typeof req.query.epub === 'string' ? req.query.epub.trim() : '';
     const txtUrl = typeof req.query.txt === 'string' ? req.query.txt.trim() : '';
     const language = typeof req.query.language === 'string' ? req.query.language.trim() : 'en';
     const yearStr = typeof req.query.year === 'string' ? req.query.year.trim() : '';
@@ -1208,7 +1312,7 @@ async function createServer() {
       typeof req.query.authorDetails === 'string' ? req.query.authorDetails.trim() : '';
     const hintPublisher = typeof req.query.publisher === 'string' ? req.query.publisher.trim() : '';
 
-    const cacheKey = `${id}::${ia}::${previewUrl}::${txtUrl}::${title.toLowerCase()}`;
+    const cacheKey = `${id}::${ia}::${previewUrl}::${pdfUrlHint}::${txtUrl}::${title.toLowerCase()}`;
     const cached = getCached(quickPreviewCache, cacheKey);
     if (cached) {
       res.json(cached);
@@ -1220,122 +1324,254 @@ async function createServer() {
       pending = (async () => {
         try {
           let summary = hintDesc ? stripHtmlTags(hintDesc) : '';
-    let authorName = author;
-    let authorDetails = hintAuthorDetails;
-    let authorLifespan = '';
-    let publisher = hintPublisher;
-    let publishedYear = yearStr ? Number(yearStr) || undefined : undefined;
-    let pageCount = pagesStr ? Number(pagesStr) || undefined : undefined;
-    let subjects = subjectsRaw
-      ? subjectsRaw.split('||').map((s) => s.trim()).filter(Boolean)
-      : [];
-    let resolvedTxtUrl = txtUrl;
-    let resolvedIa = ia && /^[a-zA-Z0-9._-]+$/.test(ia) ? ia : '';
-    const initialPageImages: string[] = [];
-    const tableOfContents: Array<{ title: string; page?: number }> = [];
-    const tocSeen = new Set<string>();
-    const addTocEntry = (entryTitle: string, page?: number) => {
-      const cleaned = stripHtmlTags(entryTitle || '').replace(/\s+/g, ' ').trim();
-      if (!cleaned || cleaned.length > 120) return;
-      const key = cleaned.toLowerCase();
-      if (tocSeen.has(key)) return;
-      tocSeen.add(key);
-      tableOfContents.push({
-        title: cleaned,
-        page: page && Number.isFinite(page) && page > 0 ? Math.round(page) : undefined,
-      });
-    };
-
-    const tasks: Array<Promise<void>> = [];
-
-    // 1. Open Library work, table of contents & author details
-    if (previewUrl && previewUrl.includes('openlibrary.org/works/')) {
-      tasks.push(
-        (async () => {
-          try {
-            const u = new URL(previewUrl);
-            const workPath = u.pathname.replace(/\/$/, '');
-            const workJson = await fetchJsonWithTimeout<{
-              description?: string | { value?: string };
-              first_publish_date?: string;
-              subjects?: string[];
-              excerpts?: Array<{ excerpt?: string; pages?: string }>;
-              table_of_contents?: Array<{ title?: string; label?: string; pagenum?: string }>;
-              authors?: Array<{ author?: { key?: string } }>;
-            }>(`https://openlibrary.org${workPath}.json`, 3400);
-
-            if (!summary && workJson.description) {
-              const rawDesc =
-                typeof workJson.description === 'string'
-                  ? workJson.description
-                  : workJson.description.value || '';
-              if (rawDesc) summary = stripHtmlTags(rawDesc);
+          let authorName = author;
+          let authorDetails = hintAuthorDetails;
+          let authorLifespan = '';
+          let publisher = hintPublisher;
+          let publishedYear = yearStr ? Number(yearStr) || undefined : undefined;
+          let pageCount = pagesStr ? Number(pagesStr) || undefined : undefined;
+          let subjects = subjectsRaw
+            ? subjectsRaw.split('||').map((s) => s.trim()).filter(Boolean)
+            : [];
+          let resolvedPdfUrl = pdfUrlHint;
+          let resolvedEpubUrl = epubUrlHint;
+          const candidateTxtUrls: string[] = [];
+          const pushTxtCandidate = (u?: string) => {
+            if (u && !candidateTxtUrls.includes(u)) {
+              candidateTxtUrls.push(u);
             }
-            if (subjects.length === 0 && Array.isArray(workJson.subjects)) {
-              subjects = workJson.subjects.slice(0, 6);
+          };
+
+          let resolvedIa = ia && /^[a-zA-Z0-9._-]+$/.test(ia) ? ia : '';
+          if (!resolvedIa && previewUrl) {
+            const iaMatch = previewUrl.match(/archive\.org\/details\/([a-zA-Z0-9._-]+)/i);
+            if (iaMatch && iaMatch[1]) {
+              resolvedIa = iaMatch[1];
             }
-            if (Array.isArray(workJson.table_of_contents)) {
-              for (const row of workJson.table_of_contents.slice(0, 14)) {
-                const label = [row.label, row.title].filter(Boolean).join(': ').trim();
-                const pg = row.pagenum ? Number(String(row.pagenum).replace(/[^\d]/g, '')) : undefined;
-                if (label) addTocEntry(label, pg);
-              }
-            }
-            const subTasks: Array<Promise<void>> = [];
-            if (tableOfContents.length === 0) {
-              subTasks.push(
+          }
+
+          const initialPageImages: string[] = [];
+          let initialPageExcerpts: Array<{ pageNumber: number; label: string; text: string }> = [];
+          const tableOfContents: Array<{ title: string; page?: number }> = [];
+          const tocSeen = new Set<string>();
+          const addTocEntry = (entryTitle: string, page?: number) => {
+            const cleaned = stripHtmlTags(entryTitle || '').replace(/\s+/g, ' ').trim();
+            if (!cleaned || cleaned.length > 120) return;
+            const key = cleaned.toLowerCase();
+            if (tocSeen.has(key)) return;
+            tocSeen.add(key);
+            tableOfContents.push({
+              title: cleaned,
+              page: page && Number.isFinite(page) && page > 0 ? Math.round(page) : undefined,
+            });
+          };
+
+          const primaryTasks: Array<Promise<void>> = [];
+
+          // 1. Open Library work/edition, table of contents, ocaid & author details
+          if (previewUrl && /openlibrary\.org\/(?:works|books)\//i.test(previewUrl)) {
+            primaryTasks.push(
+              (async () => {
+                try {
+                  const u = new URL(previewUrl);
+                  const olPath = u.pathname.replace(/\/$/, '');
+                  const isWork = olPath.startsWith('/works/');
+                  const olJson = await fetchJsonWithTimeout<{
+                    description?: string | { value?: string };
+                    first_publish_date?: string;
+                    subjects?: string[];
+                    ocaid?: string;
+                    number_of_pages?: number;
+                    publishers?: string[];
+                    excerpts?: Array<{ excerpt?: string; pages?: string }>;
+                    table_of_contents?: Array<{ title?: string; label?: string; pagenum?: string }>;
+                    authors?: Array<{ author?: { key?: string }; key?: string }>;
+                  }>(`https://openlibrary.org${olPath}.json`, 4800);
+
+                  if (!resolvedIa && olJson.ocaid && /^[a-zA-Z0-9._-]+$/.test(olJson.ocaid)) {
+                    resolvedIa = olJson.ocaid;
+                  }
+                  if (!pageCount && olJson.number_of_pages) pageCount = olJson.number_of_pages;
+                  if (!publisher && olJson.publishers?.[0]) publisher = olJson.publishers[0];
+                  if (!summary && olJson.description) {
+                    const rawDesc =
+                      typeof olJson.description === 'string'
+                        ? olJson.description
+                        : olJson.description.value || '';
+                    if (rawDesc) summary = stripHtmlTags(rawDesc);
+                  }
+                  if (subjects.length === 0 && Array.isArray(olJson.subjects)) {
+                    subjects = olJson.subjects.slice(0, 6);
+                  }
+                  if (Array.isArray(olJson.table_of_contents)) {
+                    for (const row of olJson.table_of_contents.slice(0, 14)) {
+                      const label = [row.label, row.title].filter(Boolean).join(': ').trim();
+                      const pg = row.pagenum ? Number(String(row.pagenum).replace(/[^\d]/g, '')) : undefined;
+                      if (label) addTocEntry(label, pg);
+                    }
+                  }
+                  const subTasks: Array<Promise<void>> = [];
+                  if (isWork && (tableOfContents.length === 0 || !resolvedIa || !pageCount)) {
+                    subTasks.push(
+                      (async () => {
+                        try {
+                          const edRes = await fetchJsonWithTimeout<{
+                            entries?: Array<{
+                              number_of_pages?: number;
+                              publishers?: string[];
+                              ocaid?: string;
+                              table_of_contents?: Array<{ title?: string; label?: string; pagenum?: string }>;
+                            }>;
+                          }>(`https://openlibrary.org${olPath}/editions.json?limit=5`, 3400);
+                          for (const ed of edRes.entries || []) {
+                            if (!resolvedIa && ed.ocaid && /^[a-zA-Z0-9._-]+$/.test(ed.ocaid)) {
+                              resolvedIa = ed.ocaid;
+                            }
+                            if (!pageCount && ed.number_of_pages) pageCount = ed.number_of_pages;
+                            if (!publisher && ed.publishers?.[0]) publisher = ed.publishers[0];
+                            if (Array.isArray(ed.table_of_contents) && tableOfContents.length === 0) {
+                              for (const row of ed.table_of_contents.slice(0, 14)) {
+                                const label = [row.label, row.title].filter(Boolean).join(': ').trim();
+                                const pg = row.pagenum
+                                  ? Number(String(row.pagenum).replace(/[^\d]/g, ''))
+                                  : undefined;
+                                if (label) addTocEntry(label, pg);
+                              }
+                            }
+                          }
+                        } catch {
+                          // Non-fatal edition lookup
+                        }
+                      })()
+                    );
+                  }
+                  const firstAuthorKey = olJson.authors?.[0]?.author?.key || olJson.authors?.[0]?.key;
+                  if (firstAuthorKey && /^\/authors\/OL[A-Z0-9]+$/.test(firstAuthorKey)) {
+                    subTasks.push(
+                      (async () => {
+                        try {
+                          const authorJson = await fetchJsonWithTimeout<{
+                            personal_name?: string;
+                            name?: string;
+                            birth_date?: string;
+                            death_date?: string;
+                            bio?: string | { value?: string };
+                          }>(`https://openlibrary.org${firstAuthorKey}.json`, 3600);
+                          if (authorJson.personal_name || authorJson.name) {
+                            authorName = authorJson.personal_name || authorJson.name || authorName;
+                          }
+                          if (authorJson.birth_date || authorJson.death_date) {
+                            authorLifespan = `${authorJson.birth_date || '?'} – ${authorJson.death_date || ''}`.trim();
+                          }
+                          const rawBio =
+                            typeof authorJson.bio === 'string'
+                              ? authorJson.bio
+                              : authorJson.bio?.value || '';
+                          if (rawBio) {
+                            authorDetails = stripHtmlTags(rawBio).slice(0, 460);
+                          }
+                        } catch {
+                          // Non-fatal
+                        }
+                      })()
+                    );
+                  }
+                  await Promise.allSettled(subTasks);
+                } catch {
+                  // Non-fatal
+                }
+              })()
+            );
+          }
+
+          // 2. Gutendex metadata + deterministic Gutenberg plain-text fallbacks
+          if (id.startsWith('gutendex-')) {
+            const gId = id.replace('gutendex-', '');
+            if (/^\d+$/.test(gId)) {
+              primaryTasks.push(
                 (async () => {
                   try {
-                    const edRes = await fetchJsonWithTimeout<{
-                      entries?: Array<{
-                        number_of_pages?: number;
-                        publishers?: string[];
-                        table_of_contents?: Array<{ title?: string; label?: string; pagenum?: string }>;
-                      }>;
-                    }>(`https://openlibrary.org${workPath}/editions.json?limit=3`, 2200);
-                    for (const ed of edRes.entries || []) {
-                      if (!pageCount && ed.number_of_pages) pageCount = ed.number_of_pages;
-                      if (!publisher && ed.publishers?.[0]) publisher = ed.publishers[0];
-                      if (Array.isArray(ed.table_of_contents) && tableOfContents.length === 0) {
-                        for (const row of ed.table_of_contents.slice(0, 14)) {
-                          const label = [row.label, row.title].filter(Boolean).join(': ').trim();
-                          const pg = row.pagenum
-                            ? Number(String(row.pagenum).replace(/[^\d]/g, ''))
-                            : undefined;
-                          if (label) addTocEntry(label, pg);
-                        }
+                    const gBook = await fetchJsonWithTimeout<{
+                      summaries?: string[];
+                      authors?: Array<{ name?: string; birth_year?: number | null; death_year?: number | null }>;
+                      subjects?: string[];
+                      bookshelves?: string[];
+                      formats?: Record<string, string>;
+                    }>(`https://gutendex.com/books/${gId}`, 5200);
+                    if (!summary && gBook.summaries?.[0]) {
+                      summary = stripHtmlTags(gBook.summaries[0]);
+                    }
+                    if (subjects.length === 0 && Array.isArray(gBook.subjects)) {
+                      subjects = gBook.subjects.slice(0, 6);
+                    }
+                    const a = gBook.authors?.[0];
+                    if (a) {
+                      if (a.name) authorName = a.name;
+                      if (a.birth_year || a.death_year) {
+                        authorLifespan = `${a.birth_year ?? '?'} – ${a.death_year ?? ''}`.trim();
+                      }
+                    }
+                    if (gBook.formats) {
+                      const gTxt =
+                        gBook.formats['text/plain; charset=utf-8'] ||
+                        gBook.formats['text/plain; charset=us-ascii'] ||
+                        gBook.formats['text/plain'] ||
+                        '';
+                      if (gTxt) pushTxtCandidate(gTxt);
+                      if (!resolvedEpubUrl && gBook.formats['application/epub+zip']) {
+                        resolvedEpubUrl = gBook.formats['application/epub+zip'];
                       }
                     }
                   } catch {
-                    // Non-fatal edition lookup
+                    // Non-fatal Gutendex API timeout — Gutenberg mirror fallback handles text below
                   }
+                  pushTxtCandidate(`https://www.gutenberg.org/cache/epub/${gId}/pg${gId}.txt`);
+                  pushTxtCandidate(`https://www.gutenberg.org/files/${gId}/${gId}-0.txt`);
+                  pushTxtCandidate(`https://www.gutenberg.org/files/${gId}/${gId}.txt`);
                 })()
               );
             }
-            const firstAuthorKey = workJson.authors?.[0]?.author?.key;
-            if (firstAuthorKey && /^\/authors\/OL[A-Z0-9]+$/.test(firstAuthorKey)) {
-              subTasks.push(
+          }
+
+          // 3. Google Books volume details
+          if (id.startsWith('gb-')) {
+            const volId = id.replace('gb-', '');
+            if (/^[a-zA-Z0-9_-]+$/.test(volId)) {
+              primaryTasks.push(
                 (async () => {
                   try {
-                    const authorJson = await fetchJsonWithTimeout<{
-                      personal_name?: string;
-                      name?: string;
-                      birth_date?: string;
-                      death_date?: string;
-                      bio?: string | { value?: string };
-                    }>(`https://openlibrary.org${firstAuthorKey}.json`, 3000);
-                    if (authorJson.personal_name || authorJson.name) {
-                      authorName = authorJson.personal_name || authorJson.name || authorName;
+                    const vol = await fetchJsonWithTimeout<{
+                      volumeInfo?: {
+                        description?: string;
+                        authors?: string[];
+                        publisher?: string;
+                        publishedDate?: string;
+                        pageCount?: number;
+                        categories?: string[];
+                      };
+                      searchInfo?: { textSnippet?: string };
+                    }>(`https://www.googleapis.com/books/v1/volumes/${encodeURIComponent(volId)}`, 5200);
+                    const vi = vol.volumeInfo;
+                    if (vi) {
+                      if (!summary && vi.description) summary = stripHtmlTags(vi.description);
+                      if (!publisher && vi.publisher) publisher = vi.publisher;
+                      if (!pageCount && vi.pageCount) pageCount = vi.pageCount;
+                      if (vi.authors?.length) authorName = vi.authors.join(', ');
+                      if (subjects.length === 0 && vi.categories?.length) {
+                        subjects = vi.categories.slice(0, 6);
+                      }
                     }
-                    if (authorJson.birth_date || authorJson.death_date) {
-                      authorLifespan = `${authorJson.birth_date || '?'} – ${authorJson.death_date || ''}`.trim();
-                    }
-                    const rawBio =
-                      typeof authorJson.bio === 'string'
-                        ? authorJson.bio
-                        : authorJson.bio?.value || '';
-                    if (rawBio) {
-                      authorDetails = stripHtmlTags(rawBio).slice(0, 460);
+                    const snippet = vol.searchInfo?.textSnippet
+                      ? stripHtmlTags(vol.searchInfo.textSnippet)
+                      : '';
+                    if (snippet && initialPageExcerpts.length === 0) {
+                      initialPageExcerpts = [
+                        {
+                          pageNumber: 1,
+                          label: 'Opening Excerpt',
+                          text: snippet,
+                        },
+                      ];
                     }
                   } catch {
                     // Non-fatal
@@ -1343,184 +1579,210 @@ async function createServer() {
                 })()
               );
             }
-            await Promise.allSettled(subTasks);
-          } catch {
-            // Non-fatal
           }
-        })()
-      );
-    }
 
-    // 2. Gutendex metadata
-    if (id.startsWith('gutendex-')) {
-      const gId = id.replace('gutendex-', '');
-      if (/^\d+$/.test(gId)) {
-        tasks.push(
-          (async () => {
-            try {
-              const gBook = await fetchJsonWithTimeout<{
-                summaries?: string[];
-                authors?: Array<{ name?: string; birth_year?: number | null; death_year?: number | null }>;
-                subjects?: string[];
-                bookshelves?: string[];
-                formats?: Record<string, string>;
-              }>(`https://gutendex.com/books/${gId}`, 3600);
-              if (!summary && gBook.summaries?.[0]) {
-                summary = stripHtmlTags(gBook.summaries[0]);
-              }
-              const a = gBook.authors?.[0];
-              if (a) {
-                if (a.name) authorName = a.name;
-                if (a.birth_year || a.death_year) {
-                  authorLifespan = `${a.birth_year ?? '?'} – ${a.death_year ?? ''}`.trim();
-                }
-              }
-              if (!resolvedTxtUrl && gBook.formats) {
-                resolvedTxtUrl =
-                  gBook.formats['text/plain; charset=utf-8'] ||
-                  gBook.formats['text/plain; charset=us-ascii'] ||
-                  gBook.formats['text/plain'] ||
-                  '';
-              }
-            } catch {
-              // Non-fatal
-            }
-          })()
-        );
-      }
-    }
-
-    // 3. Google Books volume details
-    if (id.startsWith('gb-')) {
-      const volId = id.replace('gb-', '');
-      if (/^[a-zA-Z0-9_-]+$/.test(volId)) {
-        tasks.push(
-          (async () => {
-            try {
-              const vol = await fetchJsonWithTimeout<{
-                volumeInfo?: {
-                  description?: string;
-                  authors?: string[];
-                  publisher?: string;
-                  publishedDate?: string;
-                  pageCount?: number;
-                  categories?: string[];
-                };
-              }>(`https://www.googleapis.com/books/v1/volumes/${encodeURIComponent(volId)}`, 3600);
-              const vi = vol.volumeInfo;
-              if (vi) {
-                if (!summary && vi.description) summary = stripHtmlTags(vi.description);
-                if (!publisher && vi.publisher) publisher = vi.publisher;
-                if (!pageCount && vi.pageCount) pageCount = vi.pageCount;
-                if (vi.authors?.length) authorName = vi.authors.join(', ');
-              }
-            } catch {
-              // Non-fatal
-            }
-          })()
-        );
-      }
-    }
-
-    // 4. Internet Archive rich metadata + initial 4 scan page images
-    if (resolvedIa) {
-      tasks.push(
-        (async () => {
-          try {
-            const meta = await fetchJsonWithTimeout<{
-              metadata?: {
-                description?: string | string[];
-                creator?: string | string[];
-                publisher?: string | string[];
-                date?: string | string[];
-                imagecount?: string | number;
-                'access-restricted-item'?: string;
-              };
-              files?: Array<{ name: string; format?: string }>;
-            }>(`https://archive.org/metadata/${encodeURIComponent(resolvedIa)}`, 3800);
-
-            const m = meta.metadata;
-            if (m) {
-              const rawDesc = Array.isArray(m.description) ? m.description[0] : m.description;
-              if (!summary && rawDesc) summary = stripHtmlTags(rawDesc);
-              const rawPub = Array.isArray(m.publisher) ? m.publisher[0] : m.publisher;
-              if (!publisher && rawPub) publisher = rawPub;
-              const rawYear = Array.isArray(m.date) ? m.date[0] : m.date;
-              if (!publishedYear && rawYear) {
-                const yr = Number(String(rawYear).slice(0, 4));
-                if (!Number.isNaN(yr) && yr > 0) publishedYear = yr;
-              }
-              const imgCount = Number(m.imagecount || 0);
-              if (!pageCount && Number.isFinite(imgCount) && imgCount > 0) {
-                pageCount = Math.round(imgCount);
-              }
-              const restricted =
-                String(m['access-restricted-item'] || '').toLowerCase() === 'true';
-              if (!restricted) {
-                const count = Number.isFinite(imgCount) && imgCount > 0 ? Math.min(5, Math.round(imgCount)) : 5;
-                const probeUrl = `https://archive.org/download/${encodeURIComponent(resolvedIa)}/page/n0_w600.jpg`;
+          // 4. Wikisource sections + opening excerpt preview
+          if (previewUrl && /\.wikisource\.org\/wiki\//i.test(previewUrl)) {
+            primaryTasks.push(
+              (async () => {
                 try {
-                  const pCtrl = new AbortController();
-                  const pTimer = setTimeout(() => pCtrl.abort(), 2600);
-                  const probeRes = await fetch(probeUrl, { method: 'HEAD', signal: pCtrl.signal });
-                  clearTimeout(pTimer);
-                  if (probeRes.ok && (probeRes.headers.get('content-type') || '').startsWith('image/')) {
-                    for (let i = 0; i < count; i++) {
-                      const imgUrl = `https://archive.org/download/${encodeURIComponent(resolvedIa)}/page/n${i}_w600.jpg`;
-                      initialPageImages.push(`/api/proxy-book?url=${encodeURIComponent(imgUrl)}`);
+                  const u = new URL(previewUrl);
+                  const wikiTitle = decodeURIComponent(u.pathname.replace(/^\/wiki\//, ''));
+                  if (wikiTitle) {
+                    const apiUrl = `${u.origin}/w/api.php?action=parse&page=${encodeURIComponent(
+                      wikiTitle
+                    )}&prop=sections|text&format=json&origin=*`;
+                    const parsedWiki = await fetchJsonWithTimeout<{
+                      parse?: {
+                        sections?: Array<{ line?: string; index?: string; level?: string }>;
+                        text?: { '*'?: string };
+                      };
+                    }>(apiUrl, 5200);
+                    const secs = parsedWiki.parse?.sections || [];
+                    for (const s of secs.slice(0, 14)) {
+                      if (s.line) addTocEntry(s.line);
+                    }
+                    const htmlText = parsedWiki.parse?.text?.['*'] || '';
+                    if (htmlText && initialPageExcerpts.length === 0) {
+                      const plain = stripHtmlTags(
+                        htmlText.replace(/<style[\s\S]*?<\/style>/gi, ' ').replace(/<script[\s\S]*?<\/script>/gi, ' ')
+                      );
+                      const wikiPages = splitSnippetIntoInitialPages(plain);
+                      if (wikiPages.length > 0) {
+                        initialPageExcerpts = wikiPages;
+                      }
                     }
                   }
                 } catch {
-                  // No public scan page thumbnails available
+                  // Non-fatal
+                }
+              })()
+            );
+          }
+
+          await Promise.allSettled(primaryTasks);
+
+          // 5. Internet Archive verified inspection + metadata + initial scan page thumbnails
+          if (resolvedIa) {
+            try {
+              const [inspectRes, metaRes] = await Promise.allSettled([
+                inspectInternetArchiveItem(resolvedIa),
+                fetchJsonWithTimeout<{
+                  metadata?: {
+                    description?: string | string[];
+                    creator?: string | string[];
+                    publisher?: string | string[];
+                    date?: string | string[];
+                    imagecount?: string | number;
+                    pages?: string | number;
+                    'access-restricted-item'?: string;
+                  };
+                  files?: Array<{ name: string; format?: string }>;
+                }>(`https://archive.org/metadata/${encodeURIComponent(resolvedIa)}`, 5500),
+              ]);
+
+              if (inspectRes.status === 'fulfilled') {
+                const info = inspectRes.value;
+                if (info.pdf) resolvedPdfUrl = info.pdf;
+                if (info.epub) resolvedEpubUrl = info.epub;
+                if (info.txt) pushTxtCandidate(info.txt);
+                if (info.pageCount && (!pageCount || info.pageCount > 0)) {
+                  pageCount = info.pageCount;
                 }
               }
+
+              let restricted = false;
+              let hasScanArchiveFiles = false;
+              if (metaRes.status === 'fulfilled') {
+                const meta = metaRes.value;
+                const m = meta.metadata;
+                if (m) {
+                  const rawDesc = Array.isArray(m.description) ? m.description[0] : m.description;
+                  if (!summary && rawDesc) summary = stripHtmlTags(rawDesc);
+                  const rawPub = Array.isArray(m.publisher) ? m.publisher[0] : m.publisher;
+                  if (!publisher && rawPub) publisher = rawPub;
+                  const rawYear = Array.isArray(m.date) ? m.date[0] : m.date;
+                  if (!publishedYear && rawYear) {
+                    const yr = Number(String(rawYear).slice(0, 4));
+                    if (!Number.isNaN(yr) && yr > 0) publishedYear = yr;
+                  }
+                  const imgCount = Number(m.imagecount || m.pages || 0);
+                  if (!pageCount && Number.isFinite(imgCount) && imgCount > 0) {
+                    pageCount = Math.round(imgCount);
+                  }
+                  restricted =
+                    String(m['access-restricted-item'] || '').toLowerCase() === 'true';
+                }
+                if (Array.isArray(meta.files)) {
+                  hasScanArchiveFiles = meta.files.some((f) => {
+                    const fmt = (f.format || '').toLowerCase();
+                    const nm = (f.name || '').toLowerCase();
+                    return (
+                      fmt.includes('jp2') ||
+                      fmt.includes('scandata') ||
+                      fmt.includes('djvu') ||
+                      fmt.includes('image container pdf') ||
+                      nm.endsWith('_jp2.zip') ||
+                      nm.endsWith('_scandata.xml')
+                    );
+                  });
+                }
+              }
+
+              if (!restricted) {
+                const count =
+                  typeof pageCount === 'number' && Number.isFinite(pageCount) && pageCount > 0
+                    ? Math.min(5, Math.round(pageCount))
+                    : 5;
+                let hasPageImages = hasScanArchiveFiles;
+                if (!hasPageImages) {
+                  const probeUrl = `https://archive.org/download/${encodeURIComponent(resolvedIa)}/page/n0_w600.jpg`;
+                  try {
+                    const pCtrl = new AbortController();
+                    const pTimer = setTimeout(() => pCtrl.abort(), 4200);
+                    const probeRes = await fetch(probeUrl, {
+                      method: 'GET',
+                      redirect: 'follow',
+                      signal: pCtrl.signal,
+                      headers: {
+                        'User-Agent': 'BhashaBook/2.0 (+global-open-library)',
+                        Range: 'bytes=0-63',
+                      },
+                    });
+                    clearTimeout(pTimer);
+                    if (
+                      (probeRes.ok || probeRes.status === 206) &&
+                      (probeRes.headers.get('content-type') || '').startsWith('image/')
+                    ) {
+                      hasPageImages = true;
+                    }
+                    await probeRes.body?.cancel().catch(() => {});
+                  } catch {
+                    // Fallback to PDF range rendering on client if scan image probe unavailable
+                  }
+                }
+                if (hasPageImages) {
+                  for (let i = 0; i < count; i++) {
+                    const imgUrl = `https://archive.org/download/${encodeURIComponent(resolvedIa)}/page/n${i}_w600.jpg`;
+                    initialPageImages.push(`/api/proxy-book?url=${encodeURIComponent(imgUrl)}`);
+                  }
+                }
+              }
+            } catch {
+              // Non-fatal
             }
-            if (!resolvedTxtUrl && Array.isArray(meta.files)) {
-              const txtFile = meta.files.find(
-                (f) => f.name.endsWith('.txt') && !f.name.includes('_meta')
-              );
-              if (txtFile) {
-                resolvedTxtUrl = `https://archive.org/download/${encodeURIComponent(
-                  resolvedIa
-                )}/${encodeURIComponent(txtFile.name).replace(/%2F/g, '/')}`;
+          }
+
+          if (txtUrl) {
+            pushTxtCandidate(txtUrl);
+          }
+
+          let verifiedTxtUrl = '';
+          for (const candidateTxt of candidateTxtUrls) {
+            if (initialPageExcerpts.length > 0) break;
+            const rawSnippet = await fetchInitialTextSnippet(candidateTxt, 28000);
+            if (rawSnippet) {
+              const parsedPages = splitSnippetIntoInitialPages(rawSnippet);
+              if (parsedPages.length > 0) {
+                initialPageExcerpts = parsedPages;
+                verifiedTxtUrl = candidateTxt;
+                if (tableOfContents.length === 0) {
+                  for (const tocItem of extractTocFromSnippet(rawSnippet)) {
+                    addTocEntry(tocItem.title, tocItem.page);
+                  }
+                }
+                break;
               }
             }
-          } catch {
-            // Non-fatal
           }
-        })()
-      );
-    }
 
-    await Promise.allSettled(tasks);
+          const finalTxtUrl = verifiedTxtUrl || candidateTxtUrls[0] || undefined;
 
-    let initialPageExcerpts: Array<{ pageNumber: number; label: string; text: string }> = [];
-    if (resolvedTxtUrl) {
-      const rawSnippet = await fetchInitialTextSnippet(resolvedTxtUrl, 24000);
-      initialPageExcerpts = splitSnippetIntoInitialPages(rawSnippet);
-      if (tableOfContents.length === 0) {
-        for (const item of extractTocFromSnippet(rawSnippet)) {
-          addTocEntry(item.title, item.page);
-        }
-      }
-    }
+          if (!summary) {
+            const subjPart = subjects.length > 0 ? ` covering ${subjects.slice(0, 3).join(', ')}` : '';
+            const yearPart = publishedYear ? ` (published ${publishedYear})` : '';
+            const pagesPart = pageCount ? ` spanning approximately ${pageCount} pages` : '';
+            summary = `“${title}” by ${authorName}${yearPart} is an archival edition${pagesPart}${subjPart}. Preview the available details and opening pages below before initiating a full scan.`;
+          }
 
-    if (!summary) {
-      const subjPart = subjects.length > 0 ? ` covering ${subjects.slice(0, 3).join(', ')}` : '';
-      const yearPart = publishedYear ? ` (published ${publishedYear})` : '';
-      const pagesPart = pageCount ? ` spanning approximately ${pageCount} pages` : '';
-      summary = `“${title}” by ${authorName}${yearPart} is an archival edition${pagesPart}${subjPart}. Preview the available details and opening pages below before initiating a full scan.`;
-    }
+          if (!authorDetails) {
+            const lifePart = authorLifespan ? `Active / Lifespan: ${authorLifespan}. ` : '';
+            const subjPart =
+              subjects.length > 0 ? `Known for works in ${subjects.slice(0, 3).join(', ')}. ` : '';
+            const pubPart = publisher ? `Edition published by ${publisher}.` : '';
+            authorDetails =
+              `${lifePart}${subjPart}${pubPart}`.trim() ||
+              `Cataloged work attributed to ${authorName}.`;
+          }
 
-    if (!authorDetails) {
-      const lifePart = authorLifespan ? `Active / Lifespan: ${authorLifespan}. ` : '';
-      const subjPart =
-        subjects.length > 0 ? `Known for works in ${subjects.slice(0, 3).join(', ')}. ` : '';
-      const pubPart = publisher ? `Edition published by ${publisher}.` : '';
-      authorDetails =
-        `${lifePart}${subjPart}${pubPart}`.trim() ||
-        `Cataloged work attributed to ${authorName}.`;
-    }
+          const resolvedFormats =
+            resolvedPdfUrl || resolvedEpubUrl || finalTxtUrl
+              ? {
+                  pdf: resolvedPdfUrl || undefined,
+                  epub: resolvedEpubUrl || undefined,
+                  txt: finalTxtUrl,
+                }
+              : undefined;
 
           const previewPayload = {
             summary: summary.slice(0, 1400),
@@ -1535,9 +1797,18 @@ async function createServer() {
             tableOfContents: tableOfContents.slice(0, 14),
             initialPageImages,
             initialPageExcerpts,
+            iaIdentifier: resolvedIa || undefined,
+            resolvedFormats,
           };
 
-          setCached(quickPreviewCache, cacheKey, previewPayload);
+          const hasSubstantivePreview =
+            initialPageImages.length > 0 ||
+            initialPageExcerpts.length > 0 ||
+            tableOfContents.length > 0 ||
+            Boolean(resolvedFormats?.pdf || resolvedFormats?.epub || resolvedFormats?.txt);
+          if (hasSubstantivePreview) {
+            setCached(quickPreviewCache, cacheKey, previewPayload);
+          }
           return previewPayload;
         } finally {
           inFlightQuickPreview.delete(cacheKey);
@@ -1803,7 +2074,7 @@ async function createServer() {
         upstreamHeaders.Range = validRangeHeader;
       }
 
-      const upstream = await fetch(parsed.toString(), {
+      let upstream = await fetch(parsed.toString(), {
         signal: controller.signal,
         redirect: 'follow',
         headers: upstreamHeaders,
@@ -1817,6 +2088,35 @@ async function createServer() {
       }
 
       await assertSafePublicUrl(upstream.url);
+
+      // Standard Ebooks serves an XHTML redirect page with a short-lived ?download-token=... before the EPUB ZIP
+      const initialCt = (upstream.headers.get('content-type') || '').toLowerCase();
+      if (
+        parsed.hostname.endsWith('standardebooks.org') &&
+        /\.epub$/i.test(parsed.pathname) &&
+        (initialCt.includes('html') || initialCt.includes('xml'))
+      ) {
+        const interstitial = (await upstream.text()).slice(0, 64_000);
+        const tokenMatch =
+          interstitial.match(/http-equiv=["']refresh["'][^>]+content=["'][^"']*url=([^"'\s>]+)/i) ||
+          interstitial.match(/href=["']([^"']+\?download-token=[^"']+)["']/i);
+        if (tokenMatch?.[1]) {
+          const tokenUrl = new URL(tokenMatch[1], upstream.url || parsed.toString()).toString();
+          await assertSafePublicUrl(tokenUrl);
+          upstream = await fetch(tokenUrl, {
+            signal: controller.signal,
+            redirect: 'follow',
+            headers: upstreamHeaders,
+          });
+          if (!upstream.ok || upstream.status === 204) {
+            res.status(upstream.status === 204 ? 502 : upstream.status).json({
+              error: `Upstream HTTP ${upstream.status}`,
+            });
+            return;
+          }
+          await assertSafePublicUrl(upstream.url);
+        }
+      }
 
       const isPartial206 = upstream.status === 206;
       const upstreamContentRange = upstream.headers.get('content-range');

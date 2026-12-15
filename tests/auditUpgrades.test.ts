@@ -540,5 +540,230 @@ test('inferSourceLangForText and resolveEffectiveOcrLang adapt cleanly across al
   assert.equal(resolveEffectiveOcrLang('ara', 'auto', 'hin'), 'ara');
 });
 
+test('internetArchiveAdapter joins categoryKeywords with OR instead of implicit AND', async () => {
+  const capturedUrls: string[] = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    capturedUrls.push(url);
+    return new Response(JSON.stringify({ response: { docs: [] } }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }) as typeof fetch;
+
+  try {
+    await internetArchiveAdapter.search({
+      query: '',
+      category: 'School Textbooks',
+      categoryTerm: 'textbook primer school reader',
+      categoryKeywords: ['textbook', 'school', 'curriculum', 'lesson', 'syllabus'],
+      page: 1,
+    });
+    const decoded = decodeURIComponent(capturedUrls[0] || '');
+    assert.ok(
+      decoded.includes('(textbook OR school OR curriculum OR lesson OR syllabus'),
+      `Expected OR-joined category clause in Archive query, got: ${decoded}`
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('gutendexAdapter and oapenAdapter fall back to Internet Archive mirrors on upstream errors/403/429', async () => {
+  const { oapenAdapter } = await import('../src/services/libraryAdapters/academicAndCuratedAdapters');
+  const originalFetch = globalThis.fetch;
+
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.includes('gutendex.com')) {
+      return new Response('Timeout', { status: 504 });
+    }
+    if (url.includes('oapen.org')) {
+      return new Response('Forbidden', { status: 403 });
+    }
+    if (url.includes('openalex.org')) {
+      return new Response('Rate limited', { status: 429 });
+    }
+    if (url.includes('archive.org/advancedsearch.php')) {
+      const decoded = decodeURIComponent(url);
+      if (decoded.includes('collection:(gutenberg)')) {
+        return new Response(
+          JSON.stringify({
+            response: {
+              docs: [
+                {
+                  identifier: 'alicewonderland1900carr',
+                  title: "Alice's Adventures in Wonderland",
+                  creator: 'Lewis Carroll',
+                  format: ['Text PDF', 'EPUB'],
+                  downloads: 4500,
+                },
+              ],
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (decoded.includes('collection:(oapen)')) {
+        return new Response(
+          JSON.stringify({
+            response: {
+              docs: [
+                {
+                  identifier: 'oapen_sample_monograph',
+                  title: 'Open Access Foundations',
+                  creator: 'Academic Author',
+                  format: ['PDF'],
+                  downloads: 900,
+                },
+              ],
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+    }
+    return new Response(JSON.stringify({ response: { docs: [] } }), { status: 200 });
+  }) as typeof fetch;
+
+  try {
+    const ctx: LibraryQueryContext = {
+      query: 'physics',
+      category: 'All Books',
+      categoryTerm: '',
+      categoryKeywords: [],
+      page: 1,
+    };
+    const gBooks = await gutendexAdapter.search(ctx);
+    assert.equal(gBooks.length, 1);
+    assert.equal(gBooks[0].sources[0], 'Gutendex');
+    assert.ok(gBooks[0].formats.pdf?.includes('alicewonderland1900carr'));
+
+    const oBooks = await oapenAdapter.search(ctx);
+    assert.equal(oBooks.length, 1);
+    assert.equal(oBooks[0].sources[0], 'OAPEN / DOAB');
+    assert.ok(oBooks[0].formats.pdf?.includes('oapen_sample_monograph'));
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('openLibraryAdapter filters out catalog stubs without Archive identifier or fulltext', async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async () => {
+    return new Response(
+      JSON.stringify({
+        docs: [
+          {
+            key: '/works/OL1W',
+            title: 'Metadata Only Stub',
+            author_name: ['Author A'],
+            has_fulltext: false,
+          },
+          {
+            key: '/works/OL2W',
+            title: 'Readable Open Book',
+            author_name: ['Author B'],
+            ia: ['readableopenbook00b'],
+            has_fulltext: true,
+            ebook_access: 'public',
+          },
+        ],
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  }) as typeof fetch;
+
+  try {
+    const books = await openLibraryAdapter.search({
+      query: 'readable',
+      category: 'All Books',
+      categoryTerm: '',
+      categoryKeywords: [],
+      page: 1,
+    });
+    assert.equal(books.length, 1);
+    assert.equal(books[0].title, 'Readable Open Book');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('retryFailedWorldBookSources queries only failed sources and merges recovered results without wiping loaded books', async () => {
+  const { retryFailedWorldBookSources } = await import('../src/services/worldBooks');
+  const originalFetch = globalThis.fetch;
+  const capturedUrls: string[] = [];
+
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    capturedUrls.push(url);
+    return new Response(
+      JSON.stringify({
+        results: [
+          {
+            id: 'oapen-recovered-1',
+            title: 'Recovered Open Monograph',
+            author: 'Scholar X',
+            subjects: ['Science'],
+            sources: ['OAPEN / DOAB'],
+            formats: { pdf: 'https://archive.org/download/rec1/rec1.pdf' },
+            language: 'en',
+            downloadCount: 400,
+          },
+        ],
+        sourceStatus: { oapen: 'ok', gutendex: 'ok' },
+        sourceCounts: { oapen: 1, gutendex: 0 },
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  }) as typeof fetch;
+
+  try {
+    const merged = await retryFailedWorldBookSources({
+      query: 'science',
+      category: 'All Books',
+      page: 1,
+      lang: 'all',
+      existingResults: [
+        {
+          id: 'ia-existing-1',
+          title: 'Existing Book',
+          author: 'Author One',
+          subjects: ['History'],
+          sources: ['Internet Archive'],
+          formats: { pdf: 'https://archive.org/download/ex1/ex1.pdf' },
+          language: 'en',
+          downloadCount: 800,
+        },
+      ],
+      existingCounts: {
+        archive: 1,
+        openLibrary: 0,
+        gutenberg: 0,
+        arxiv: 0,
+        oapen: 0,
+        standardEbooks: 0,
+        googleBooks: 0,
+        wikisource: 0,
+      },
+      failedSources: ['OAPEN / DOAB', 'Gutendex'],
+      failedSourceIds: ['oapen', 'gutendex'],
+    });
+
+    assert.ok(
+      capturedUrls[0]?.includes('sources=oapen%2Cgutendex'),
+      `Expected selective sources query parameter, got: ${capturedUrls[0]}`
+    );
+    assert.equal(merged.results.length, 2);
+    assert.equal(merged.failedSources.length, 0);
+    assert.equal(merged.sourceCounts.archive, 1);
+    assert.equal(merged.sourceCounts.oapen, 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+
 
 

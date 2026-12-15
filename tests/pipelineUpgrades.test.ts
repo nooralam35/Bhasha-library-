@@ -223,3 +223,70 @@ test('1-Click PDF & Save Original reuse offline IndexedDB cached rawPdfBlob with
     globalThis.setTimeout = origSetTimeout;
   }
 });
+
+test('fetchQuickViewPreview passes pdf/epub hints, keeps resolvedFormats, and avoids caching failed network calls', async () => {
+  const origFetch = globalThis.fetch;
+  const capturedUrls: string[] = [];
+  let attempt = 0;
+
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    attempt += 1;
+    capturedUrls.push(String(input));
+    if (attempt === 1) {
+      return new Response('Upstream error', { status: 503 });
+    }
+    return new Response(
+      JSON.stringify({
+        summary: 'Premchand classic novel.',
+        authorName: 'Munshi Premchand',
+        authorDetails: 'Hindi literary novelist.',
+        pageCount: 380,
+        subjects: ['Hindi Fiction'],
+        iaIdentifier: 'godaan-by-munshi-premchand-ebook_202310',
+        resolvedFormats: {
+          pdf: 'https://archive.org/download/godaan-by-munshi-premchand-ebook_202310/GodaanByMunshiPremchandEbook.pdf',
+          txt: 'https://archive.org/download/godaan-by-munshi-premchand-ebook_202310/GodaanByMunshiPremchandEbook_djvu.txt',
+        },
+        tableOfContents: [{ title: 'भाग १', page: 1 }],
+        initialPageImages: ['https://archive.org/download/godaan-by-munshi-premchand-ebook_202310/page/n0_w600.jpg'],
+        initialPageExcerpts: [{ pageNumber: 1, label: 'Page 1', text: 'होरी राम ने दोनों बैलों को सानी-पानी दे दिया...' }],
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  }) as typeof fetch;
+
+  const sampleItem: WorldBookResult = {
+    id: 'qv-resolved-format-test',
+    title: 'Godaan',
+    author: 'Munshi Premchand',
+    subjects: ['Fiction'],
+    sources: ['Internet Archive'],
+    formats: {
+      pdf: 'https://archive.org/download/godaan-by-munshi-premchand-ebook_202310/godaan-by-munshi-premchand-ebook_202310.pdf',
+      epub: 'https://archive.org/download/godaan-by-munshi-premchand-ebook_202310/godaan.epub',
+    },
+    language: 'hi',
+    downloadCount: 1500,
+  };
+
+  try {
+    const failedFallback = await fetchQuickViewPreview(sampleItem);
+    assert.equal(attempt, 1);
+    assert.equal(failedFallback.initialPageExcerpts.length, 0);
+
+    // Must retry network instead of serving empty failed response from cache
+    const recovered = await fetchQuickViewPreview(sampleItem);
+    assert.equal(attempt, 2);
+    assert.ok(capturedUrls[1].includes('pdf='));
+    assert.ok(capturedUrls[1].includes('epub='));
+    assert.equal(
+      recovered.resolvedFormats?.pdf,
+      'https://archive.org/download/godaan-by-munshi-premchand-ebook_202310/GodaanByMunshiPremchandEbook.pdf'
+    );
+    assert.equal(recovered.iaIdentifier, 'godaan-by-munshi-premchand-ebook_202310');
+    assert.equal(recovered.pageCount, 380);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+

@@ -1,6 +1,6 @@
 import { findWorldLanguage, normalizeWorldLanguageCode } from '../../data/languages.ts';
 import type { WorldBookResult } from '../../types.ts';
-import { detectPartialVolumeMarker } from '../searchRelevance.ts';
+import { detectPartialVolumeMarker, parseBookSearchQuery } from '../searchRelevance.ts';
 import {
   fetchJsonWithTimeout,
   parsePublishedYear,
@@ -93,6 +93,82 @@ function sanitizeLuceneTerm(raw: string): string {
   return (raw || '').replace(/[()":^{}[\]~*?\\]/g, ' ').replace(/\s+/g, ' ').trim();
 }
 
+const IA_STOPWORDS = new Set([
+  'the',
+  'a',
+  'an',
+  'of',
+  'to',
+  'in',
+  'on',
+  'for',
+  'and',
+  'or',
+  'by',
+  'with',
+  'from',
+]);
+
+function buildArchiveTitleClause(rawQuery: string): {
+  strictClause: string;
+  broadClause: string;
+  wantsArchiveNoise: boolean;
+} {
+  const parsed = parseBookSearchQuery(rawQuery);
+  const safeTitle = sanitizeLuceneTerm(parsed.titleQuery || parsed.cleaned);
+  const safeAuthor = sanitizeLuceneTerm(parsed.authorQuery);
+  const safeFull = sanitizeLuceneTerm(parsed.cleaned);
+  const wantsArchiveNoise = /\b(?:cia|cbfc|censor|reading room|dtic|nasa)\b/i.test(safeFull);
+
+  if (!safeTitle) {
+    return { strictClause: '', broadClause: '', wantsArchiveNoise };
+  }
+
+  const allWords = safeTitle.split(/\s+/).filter(Boolean);
+  const sigWords = allWords.filter((w) => w.length >= 2 && !IA_STOPWORDS.has(w.toLowerCase()));
+  const titleTokens = sigWords.length > 0 ? sigWords : allWords;
+
+  let strictClause: string;
+  if (titleTokens.length >= 2) {
+    const allInTitle = titleTokens.map((w) => `title:(${w})`).join(' AND ');
+    strictClause = `(title:("${safeTitle}")^16 OR (${allInTitle})^8 OR creator:("${safeTitle}")^4)`;
+  } else {
+    strictClause = `(title:(${titleTokens[0]})^8 OR creator:(${titleTokens[0]})^4)`;
+  }
+
+  if (safeAuthor) {
+    strictClause = `((${strictClause} AND ${safeAuthor})^12 OR ${strictClause})`;
+  }
+
+  const broadClause = `(title:(${safeFull})^4 OR ${safeFull})`;
+  return { strictClause, broadClause, wantsArchiveNoise };
+}
+
+function buildArchiveCategoryOrClause(ctx: LibraryQueryContext): string {
+  const candidates: string[] = [];
+  const seen = new Set<string>();
+  for (const kw of ctx.categoryKeywords || []) {
+    const clean = sanitizeLuceneTerm(kw);
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    candidates.push(/\s/.test(clean) ? `"${clean}"` : clean);
+    if (candidates.length >= 6) break;
+  }
+  const fallbackWords = sanitizeLuceneTerm(ctx.categoryTerm).split(/\s+/).filter(Boolean);
+  for (const w of fallbackWords) {
+    const key = w.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    candidates.push(w);
+    if (candidates.length >= 8) break;
+  }
+  if (candidates.length === 0) return '';
+  if (candidates.length === 1) return candidates[0];
+  return `(${candidates.join(' OR ')})`;
+}
+
 function buildArchiveLanguageClause(lang?: string): string {
   if (!lang || lang === 'all' || lang === 'auto') return '';
   const norm = normalizeWorldLanguageCode(lang);
@@ -114,50 +190,87 @@ export const internetArchiveAdapter: DigitalLibraryAdapter = {
   sourceName: 'Internet Archive',
   supportsEmptyBrowse: true,
   search: async (ctx: LibraryQueryContext): Promise<WorldBookResult[]> => {
-    const cleanQuery = sanitizeLuceneTerm(ctx.query);
-    const cleanCat = sanitizeLuceneTerm(ctx.categoryTerm);
+    const { strictClause, broadClause, wantsArchiveNoise } = buildArchiveTitleClause(ctx.query);
+    const catClause = buildArchiveCategoryOrClause(ctx);
     const langClause = buildArchiveLanguageClause(ctx.lang);
-    const fmtClause = `NOT access-restricted-item:true AND (format:(PDF) OR format:("Text PDF") OR format:("Image Container PDF") OR format:(EPUB) OR format:(DjVuTXT))`;
-
-    const parts = [`mediatype:(texts)`];
-    if (cleanQuery) {
-      parts.push(`(title:(${cleanQuery})^4 OR ${cleanQuery})`);
-    }
-    if (cleanCat) {
-      parts.push(`(${cleanCat})`);
-    }
-    if (langClause) {
-      parts.push(langClause);
-    }
-    parts.push(fmtClause);
-    const qClause = parts.join(' AND ');
-
+    const noiseFilter = wantsArchiveNoise
+      ? ''
+      : ` AND NOT collection:(cia_reading_room) AND NOT creator:("Central Board of Film Certification")`;
+    const fmtClause = `NOT access-restricted-item:true${noiseFilter} AND (format:(PDF) OR format:("Text PDF") OR format:("Image Container PDF") OR format:(EPUB) OR format:(DjVuTXT))`;
     const pageNum = Math.max(1, ctx.page || 1);
-    const sortPart = cleanQuery ? '' : '&sort[]=downloads+desc';
-    const url = `https://archive.org/advancedsearch.php?q=${encodeURIComponent(
-      qClause
-    )}&fl[]=identifier&fl[]=title&fl[]=creator&fl[]=subject&fl[]=language&fl[]=downloads&fl[]=format&fl[]=year&fl[]=avg_rating&fl[]=imagecount&fl[]=volume&fl[]=access-restricted-item${sortPart}&rows=32&page=${pageNum}&output=json`;
 
-    const data = await fetchJsonWithTimeout<InternetArchiveApiResponse>(url, 4500, ctx.signal);
-    return (data.response?.docs || [])
-      .filter((d) => d.identifier && d.title && String(d['access-restricted-item'] || '').toLowerCase() !== 'true')
-      .map(mapInternetArchiveDoc);
+    const buildUrl = (queryClause: string, rows = 32) => {
+      const parts = [`mediatype:(texts)`];
+      if (queryClause) parts.push(queryClause);
+      if (catClause) parts.push(catClause);
+      if (langClause) parts.push(langClause);
+      parts.push(fmtClause);
+      return `https://archive.org/advancedsearch.php?q=${encodeURIComponent(
+        parts.join(' AND ')
+      )}&fl[]=identifier&fl[]=title&fl[]=creator&fl[]=subject&fl[]=language&fl[]=downloads&fl[]=format&fl[]=year&fl[]=avg_rating&fl[]=imagecount&fl[]=volume&fl[]=access-restricted-item&sort[]=downloads+desc&rows=${rows}&page=${pageNum}&output=json`;
+    };
+
+    const primaryData = await fetchJsonWithTimeout<InternetArchiveApiResponse>(
+      buildUrl(strictClause, 32),
+      6500,
+      ctx.signal
+    );
+    const primaryDocs = (primaryData.response?.docs || []).filter(
+      (d) =>
+        d.identifier &&
+        d.title &&
+        String(d['access-restricted-item'] || '').toLowerCase() !== 'true'
+    );
+
+    if (strictClause && broadClause && primaryDocs.length < 6 && pageNum === 1) {
+      try {
+        const fallbackData = await fetchJsonWithTimeout<InternetArchiveApiResponse>(
+          buildUrl(broadClause, 20),
+          3500,
+          ctx.signal
+        );
+        const seen = new Set(primaryDocs.map((d) => d.identifier));
+        for (const doc of fallbackData.response?.docs || []) {
+          if (
+            doc.identifier &&
+            doc.title &&
+            !seen.has(doc.identifier) &&
+            String(doc['access-restricted-item'] || '').toLowerCase() !== 'true'
+          ) {
+            seen.add(doc.identifier);
+            primaryDocs.push(doc);
+          }
+        }
+      } catch {
+        // Keep primary matches if fallback times out
+      }
+    }
+
+    return primaryDocs.map(mapInternetArchiveDoc);
   },
   suggest: async (ctx: LibraryQueryContext): Promise<UnifiedBookSuggestionCandidate[]> => {
-    const cleanQ = sanitizeLuceneTerm(ctx.query);
-    if (!cleanQ) return [];
-    const cleanCat = sanitizeLuceneTerm(ctx.categoryTerm);
+    const { strictClause, wantsArchiveNoise } = buildArchiveTitleClause(ctx.query);
+    if (!strictClause) return [];
+    const catClause = buildArchiveCategoryOrClause(ctx);
     const langClause = buildArchiveLanguageClause(ctx.lang);
-    const parts = [`mediatype:(texts)`, `title:(${cleanQ})`];
-    if (cleanCat) parts.push(`(${cleanCat})`);
+    const parts = [
+      `mediatype:(texts)`,
+      strictClause,
+      `NOT access-restricted-item:true`,
+    ];
+    if (!wantsArchiveNoise) {
+      parts.push(`NOT collection:(cia_reading_room)`);
+      parts.push(`NOT creator:("Central Board of Film Certification")`);
+    }
+    if (catClause) parts.push(catClause);
     if (langClause) parts.push(langClause);
     const iaQ = parts.join(' AND ');
 
     const url = `https://archive.org/advancedsearch.php?q=${encodeURIComponent(
       iaQ
-    )}&fl[]=identifier&fl[]=title&fl[]=creator&fl[]=subject&fl[]=downloads&fl[]=year&rows=8&page=1&output=json`;
+    )}&fl[]=identifier&fl[]=title&fl[]=creator&fl[]=subject&fl[]=downloads&fl[]=year&sort[]=downloads+desc&rows=10&page=1&output=json`;
 
-    const data = await fetchJsonWithTimeout<InternetArchiveApiResponse>(url, 2400, ctx.signal);
+    const data = await fetchJsonWithTimeout<InternetArchiveApiResponse>(url, 2600, ctx.signal);
     return (data.response?.docs || [])
       .filter((d) => d.identifier && d.title)
       .map((d) => {
