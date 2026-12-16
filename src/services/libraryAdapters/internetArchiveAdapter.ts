@@ -212,7 +212,7 @@ export const internetArchiveAdapter: DigitalLibraryAdapter = {
 
     const primaryData = await fetchJsonWithTimeout<InternetArchiveApiResponse>(
       buildUrl(strictClause, 32),
-      6500,
+      6000,
       ctx.signal
     );
     const primaryDocs = (primaryData.response?.docs || []).filter(

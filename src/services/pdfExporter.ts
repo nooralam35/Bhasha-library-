@@ -7,7 +7,7 @@ import {
   type LoadedPdfFontBundle,
 } from './fontManager';
 import { detectTextLanguage } from './parsers';
-import { buildPdfDocumentParams } from './pdfConfig';
+import { buildPdfDocumentParams, openPdfDocumentSafely } from './pdfConfig';
 import {
   extractPageLayoutBlocks,
   hasReadablePdfParagraphs,
@@ -894,9 +894,9 @@ export async function exportLayoutPreservedPdfBlob(
   if (buffer.byteLength < 64) {
     throw new Error('Source PDF buffer is empty or truncated.');
   }
-  const pdfDoc = await pdfjsLib.getDocument(
+  const pdfDoc = await openPdfDocumentSafely(() =>
     buildPdfDocumentParams(new Uint8Array(buffer.slice(0)))
-  ).promise;
+  );
 
   const startPage = Math.max(1, pageRange?.start ?? 1);
   const endPage = Math.min(pdfDoc.numPages, pageRange?.end ?? pdfDoc.numPages);

@@ -1,8 +1,27 @@
 import { findWorldLanguage } from '../data/languages';
 import type { StudioTone, StudioVoiceCategory } from '../types';
 
+export const STRICT_VERBATIM_TTS_RULE =
+  'STRICT VERBATIM READING: Read ONLY the exact input text word-for-word, strictly verbatim. Do NOT interpret, explain, paraphrase, translate, summarize, add commentary or greetings, or introduce hallucinations. Only articulate the visible words and follow the written punctuation marks.';
+
 export const TEACHER_VOICE_STYLE_INSTRUCTION =
-  'Speak in a warm, natural, conversational tone, like a patient teacher explaining clearly to a learner—never robotic, rushed, or monotone. Maintain a gentle 0.9x pace with natural pitch modulation, brief breath pauses at commas, reflective beats at colons and semicolons, and a relaxed breath at each period.';
+  'Read the exact visible text strictly verbatim in a warm, natural, conversational tone at a gentle 0.9x pace—do not introduce interpretations, explanations, or hallucinations. Articulate only the visible words with brief breath pauses at commas, reflective beats at colons and semicolons, and a relaxed breath at each period.';
+
+export function buildVerbatimTtsStyleInstruction(
+  baseDeliveryStyle: string,
+  langCode: string,
+  customStyle?: string
+): string {
+  const langLower = (langCode || 'en').split(/[-_]/)[0].toLowerCase().trim();
+  const hindiDirective =
+    langLower === 'hi' || langLower === 'sa' || langLower === 'mr' || langLower === 'ne'
+      ? 'Read the exact translated Hindi Devanagari text strictly verbatim—pronounce every visible Devanagari word and punctuation mark accurately without adding, omitting, interpreting, or altering any word.'
+      : '';
+  const delivery = customStyle?.trim()
+    ? customStyle.trim().slice(0, 220)
+    : (baseDeliveryStyle || '').trim();
+  return [STRICT_VERBATIM_TTS_RULE, delivery, hindiDirective].filter(Boolean).join(' ');
+}
 
 export interface WordToken {
   text: string;
@@ -183,10 +202,17 @@ export function prepareTextForTts(rawText: string, ttsLang: string): string {
 
   out = out
     .replace(/॥/g, '।')
-    .replace(/([।.?!,;:])([^\s"'”’)\]])/g, '$1 $2')
+    .replace(/([।.?!,;:])([^\s"'”’)\]])/g, (m, punc, next, offset, str) => {
+      const prev = offset > 0 ? str[offset - 1] : '';
+      if ((punc === '.' || punc === ',' || punc === ':') && /\d/.test(prev) && /\d/.test(next)) {
+        return m;
+      }
+      return `${punc} ${next}`;
+    })
     .replace(/\s*[—–]+\s*/g, '; ')
     .replace(/\(([^)]+)\)/g, '; $1; ')
     .replace(/\.{2,}/g, '; ')
+    .replace(/;\s*([।.?!,;:])/g, '$1')
     .replace(/[“”„‟]/g, '"')
     .replace(/[‘’‚]/g, "'")
     .replace(/\s+([,;:])/g, '$1')

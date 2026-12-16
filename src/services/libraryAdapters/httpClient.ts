@@ -1,11 +1,60 @@
 const USER_AGENT = 'BhashaBook/2.0 (+global-open-library)';
 
+export const DEFAULT_HTTP_TIMEOUT_MS = 6000;
+
 const MAX_ARCHIVE_CONCURRENT = 2;
 let archiveActiveCount = 0;
 const archiveWaitQueue: Array<() => void> = [];
 
 function isArchiveSearchUrl(url: string): boolean {
   return url.includes('archive.org/advancedsearch.php');
+}
+
+function isBrowserRuntime(): boolean {
+  return typeof window !== 'undefined' && typeof window.location !== 'undefined';
+}
+
+function isProxyUrl(url: string): boolean {
+  return (
+    url.startsWith('/api/proxy-book') ||
+    url.includes('api.allorigins.win/') ||
+    url.includes('corsproxy.io/')
+  );
+}
+
+function clampTimeoutMs(timeoutMs?: number): number {
+  if (typeof timeoutMs !== 'number' || !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    return DEFAULT_HTTP_TIMEOUT_MS;
+  }
+  return Math.min(timeoutMs, DEFAULT_HTTP_TIMEOUT_MS);
+}
+
+export function buildCorsProxyUrls(
+  url: string,
+  options?: { expectPdf?: boolean; includeLocalProxy?: boolean }
+): string[] {
+  const encoded = encodeURIComponent(url);
+  const urls = [
+    `https://api.allorigins.win/raw?url=${encoded}`,
+    `https://corsproxy.io/?url=${encoded}`,
+  ];
+  if (options?.includeLocalProxy) {
+    const params = new URLSearchParams({ url });
+    if (options.expectPdf) params.set('expect', 'pdf');
+    urls.push(`/api/proxy-book?${params.toString()}`);
+  }
+  return urls;
+}
+
+function looksLikeSpaShellHtml(bodyText: string): boolean {
+  const lower = bodyText.slice(0, 1500).toLowerCase();
+  return (
+    (lower.includes('<!doctype html') || lower.includes('<html')) &&
+    (lower.includes('id="root"') ||
+      lower.includes("id='root'") ||
+      lower.includes('/src/main.tsx') ||
+      lower.includes('vite'))
+  );
 }
 
 async function acquireArchiveSlot(externalSignal?: AbortSignal): Promise<() => void> {
@@ -97,20 +146,235 @@ async function waitBriefRetryDelay(ms: number, externalSignal?: AbortSignal): Pr
   });
 }
 
+export interface CorsFallbackFetchOptions {
+  timeoutMs?: number;
+  externalSignal?: AbortSignal;
+  extraHeaders?: Record<string, string>;
+  expectPdf?: boolean;
+  expectJson?: boolean;
+  allowProxyInNonBrowser?: boolean;
+  includeLocalProxy?: boolean;
+  preferLocalProxyFirst?: boolean;
+}
+
+/**
+ * Fetches any external URL with a strict 6s per-attempt AbortController timeout and an automatic
+ * CORS fallback proxy chain: direct -> api.allorigins.win -> corsproxy.io (-> /api/proxy-book in browser).
+ * Rejects 0-byte payloads and HTML/JSON error/SPA-shell responses when expecting PDF/JSON/data.
+ */
+export async function fetchResponseWithCorsFallback(
+  url: string,
+  options: CorsFallbackFetchOptions = {}
+): Promise<Response> {
+  const {
+    timeoutMs = DEFAULT_HTTP_TIMEOUT_MS,
+    externalSignal,
+    extraHeaders,
+    expectPdf = false,
+    expectJson = false,
+    allowProxyInNonBrowser = false,
+    includeLocalProxy = isBrowserRuntime(),
+    preferLocalProxyFirst = false,
+  } = options;
+
+  const attemptTimeout = clampTimeoutMs(timeoutMs);
+  const canUseCorsProxies =
+    /^https?:\/\//i.test(url) &&
+    !isProxyUrl(url) &&
+    (isBrowserRuntime() || allowProxyInNonBrowser);
+
+  const candidates: string[] = [];
+  if (canUseCorsProxies) {
+    const proxyList = buildCorsProxyUrls(url, {
+      expectPdf,
+      includeLocalProxy: includeLocalProxy && isBrowserRuntime(),
+    });
+    if (preferLocalProxyFirst && includeLocalProxy && isBrowserRuntime()) {
+      const localProxy = proxyList.find((u) => u.startsWith('/api/proxy-book'));
+      const publicProxies = proxyList.filter((u) => !u.startsWith('/api/proxy-book'));
+      if (localProxy) candidates.push(localProxy);
+      candidates.push(url, ...publicProxies);
+    } else {
+      candidates.push(url, ...proxyList);
+    }
+  } else {
+    candidates.push(url);
+  }
+
+  let lastError: unknown = null;
+
+  for (const candidateUrl of candidates) {
+    if (externalSignal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
+
+    const { signal, cleanup } = createLinkedSignal(attemptTimeout, externalSignal);
+    try {
+      const headers: Record<string, string> = candidateUrl.startsWith('/')
+        ? { ...(extraHeaders || {}) }
+        : {
+            'User-Agent': USER_AGENT,
+            ...(expectJson ? { Accept: 'application/json, text/plain;q=0.9, */*;q=0.8' } : {}),
+            ...(extraHeaders || {}),
+          };
+
+      const res = await fetch(candidateUrl, {
+        signal,
+        headers: Object.keys(headers).length > 0 ? headers : undefined,
+      });
+      if (!res.ok || res.status === 204) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+      const len = res.headers?.get?.('content-length');
+      if (len === '0') {
+        throw new Error('Upstream returned empty (0-byte) response');
+      }
+      const ctype = (res.headers?.get?.('content-type') || '').toLowerCase();
+      if (
+        expectPdf &&
+        (ctype.includes('text/html') ||
+          ctype.includes('application/xhtml') ||
+          ctype.includes('application/json'))
+      ) {
+        throw new Error(`Expected PDF binary but received ${ctype || 'non-PDF payload'}`);
+      }
+      if (expectJson && ctype.includes('text/html')) {
+        throw new Error('Expected JSON payload but received HTML page');
+      }
+      if (
+        candidateUrl.startsWith('/api/proxy-book') &&
+        ctype.includes('text/html') &&
+        typeof res.clone === 'function'
+      ) {
+        const preview = await res.clone().text().catch(() => '');
+        if (looksLikeSpaShellHtml(preview)) {
+          throw new Error('Local proxy unavailable (SPA shell returned)');
+        }
+      }
+      return res;
+    } catch (err) {
+      lastError = err;
+      if (externalSignal?.aborted) throw err;
+    } finally {
+      cleanup();
+    }
+  }
+
+  throw lastError instanceof Error
+    ? lastError
+    : new Error(`Failed to fetch resource after CORS fallback chain: ${url}`);
+}
+
+/**
+ * Fetches a PDF resource via direct -> api.allorigins.win -> corsproxy.io (-> /api/proxy-book)
+ * using a 6-second AbortController timeout per attempt and verifies the %PDF- header bytes.
+ */
+export async function fetchVerifiedPdfWithCorsFallback(
+  url: string,
+  options: Omit<CorsFallbackFetchOptions, 'expectPdf'> = {}
+): Promise<{ arrayBuffer: ArrayBuffer; resolvedUrl: string }> {
+  const {
+    timeoutMs = DEFAULT_HTTP_TIMEOUT_MS,
+    externalSignal,
+    extraHeaders,
+    allowProxyInNonBrowser = false,
+    includeLocalProxy = isBrowserRuntime(),
+    preferLocalProxyFirst = false,
+  } = options;
+
+  const attemptTimeout = clampTimeoutMs(timeoutMs);
+  const canUseCorsProxies =
+    /^https?:\/\//i.test(url) &&
+    !isProxyUrl(url) &&
+    (isBrowserRuntime() || allowProxyInNonBrowser);
+
+  const candidates: string[] = [];
+  if (canUseCorsProxies) {
+    const proxyList = buildCorsProxyUrls(url, {
+      expectPdf: true,
+      includeLocalProxy: includeLocalProxy && isBrowserRuntime(),
+    });
+    if (preferLocalProxyFirst && includeLocalProxy && isBrowserRuntime()) {
+      const localProxy = proxyList.find((u) => u.startsWith('/api/proxy-book'));
+      const publicProxies = proxyList.filter((u) => !u.startsWith('/api/proxy-book'));
+      if (localProxy) candidates.push(localProxy);
+      candidates.push(url, ...publicProxies);
+    } else {
+      candidates.push(url, ...proxyList);
+    }
+  } else {
+    candidates.push(url);
+  }
+
+  let lastError: unknown = null;
+
+  for (const candidateUrl of candidates) {
+    if (externalSignal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
+
+    const { signal, cleanup } = createLinkedSignal(attemptTimeout, externalSignal);
+    try {
+      const headers: Record<string, string> = candidateUrl.startsWith('/')
+        ? { ...(extraHeaders || {}) }
+        : { 'User-Agent': USER_AGENT, ...(extraHeaders || {}) };
+
+      const res = await fetch(candidateUrl, {
+        signal,
+        headers: Object.keys(headers).length > 0 ? headers : undefined,
+      });
+      if (!res.ok || res.status === 204) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+      const len = res.headers?.get?.('content-length');
+      if (len === '0') {
+        throw new Error('Upstream returned empty (0-byte) PDF');
+      }
+      const ctype = (res.headers?.get?.('content-type') || '').toLowerCase();
+      if (
+        ctype.includes('text/html') ||
+        ctype.includes('application/xhtml') ||
+        ctype.includes('application/json')
+      ) {
+        throw new Error(`Expected PDF binary but received ${ctype}`);
+      }
+      const buffer = await res.arrayBuffer();
+      if (buffer.byteLength < 64) {
+        throw new Error(`Downloaded PDF is incomplete (${buffer.byteLength} bytes)`);
+      }
+      const head = new TextDecoder('ascii').decode(buffer.slice(0, 1024));
+      if (!head.includes('%PDF-')) {
+        throw new Error('Downloaded resource does not start with a valid %PDF- signature');
+      }
+      return { arrayBuffer: buffer, resolvedUrl: candidateUrl };
+    } catch (err) {
+      lastError = err;
+      if (externalSignal?.aborted) throw err;
+    } finally {
+      cleanup();
+    }
+  }
+
+  throw lastError instanceof Error
+    ? lastError
+    : new Error(`Unable to fetch verified PDF after CORS proxy retries: ${url}`);
+}
+
 export async function fetchJsonWithTimeout<T>(
   url: string,
-  timeoutMs = 5200,
+  timeoutMs = DEFAULT_HTTP_TIMEOUT_MS,
   externalSignal?: AbortSignal,
   extraHeaders?: Record<string, string>
 ): Promise<T> {
   const maxAttempts = isArchiveSearchUrl(url) ? 2 : 1;
+  const cappedTimeout = clampTimeoutMs(timeoutMs);
   let lastError: unknown;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     const releaseSlot = isArchiveSearchUrl(url)
       ? await acquireArchiveSlot(externalSignal)
       : null;
-    const attemptTimeout = attempt > 1 ? Math.max(timeoutMs, 5800) : timeoutMs;
+    const attemptTimeout = attempt > 1 ? DEFAULT_HTTP_TIMEOUT_MS : cappedTimeout;
     const { signal, cleanup } = createLinkedSignal(attemptTimeout, externalSignal);
     try {
       const res = await fetch(url, {
@@ -131,25 +395,34 @@ export async function fetchJsonWithTimeout<T>(
         await waitBriefRetryDelay(180 * attempt, externalSignal);
         continue;
       }
+      if (
+        isBrowserRuntime() &&
+        !externalSignal?.aborted &&
+        /^https?:\/\//i.test(url) &&
+        !isProxyUrl(url)
+      ) {
+        return await fetchJsonWithCorsFallback<T>(url, cappedTimeout, externalSignal, extraHeaders);
+      }
       throw err;
     } finally {
       cleanup();
       releaseSlot?.();
     }
   }
+
   throw lastError;
 }
 
 export async function fetchTextWithTimeout(
   url: string,
-  timeoutMs = 5200,
+  timeoutMs = DEFAULT_HTTP_TIMEOUT_MS,
   externalSignal?: AbortSignal,
   extraHeaders?: Record<string, string>
 ): Promise<string> {
   const releaseSlot = isArchiveSearchUrl(url)
     ? await acquireArchiveSlot(externalSignal)
     : null;
-  const { signal, cleanup } = createLinkedSignal(timeoutMs, externalSignal);
+  const { signal, cleanup } = createLinkedSignal(clampTimeoutMs(timeoutMs), externalSignal);
   try {
     const res = await fetch(url, {
       signal,
@@ -240,34 +513,46 @@ export function toNormalizedWorldBook(book: {
   };
 }
 
+export function filterVerifiedWorkingResults<
+  T extends { formats?: { pdf?: string | null; epub?: string | null; txt?: string | null } }
+>(items: T[]): T[] {
+  return items.filter(hasWorkingBookLink);
+}
+
 /**
- * Fetches text/XML/OPDS feeds directly first, falling back cleanly in browser contexts
- * through same-origin /api/proxy-book and lightweight public CORS proxies (allorigins / corsproxy.io).
+ * Fetches text/XML/OPDS feeds directly first (6s timeout limit), falling back cleanly
+ * through api.allorigins.win -> corsproxy.io -> same-origin /api/proxy-book.
  */
 export async function fetchTextWithCorsFallback(
   url: string,
-  timeoutMs = 4500,
+  timeoutMs = DEFAULT_HTTP_TIMEOUT_MS,
   externalSignal?: AbortSignal,
-  extraHeaders?: Record<string, string>
+  extraHeaders?: Record<string, string>,
+  options?: { allowProxyInNonBrowser?: boolean; includeLocalProxy?: boolean }
 ): Promise<string> {
+  const cappedTimeout = clampTimeoutMs(timeoutMs);
   try {
-    return await fetchTextWithTimeout(url, timeoutMs, externalSignal, extraHeaders);
+    const text = await fetchTextWithTimeout(url, cappedTimeout, externalSignal, extraHeaders);
+    if (!looksLikeSpaShellHtml(text)) {
+      return text;
+    }
+    throw new Error('Received SPA HTML shell instead of feed text');
   } catch (primaryErr) {
     if (externalSignal?.aborted) throw primaryErr;
-    const isBrowser = typeof window !== 'undefined' && typeof window.location !== 'undefined';
-    if (!isBrowser) throw primaryErr;
+    const isBrowser = isBrowserRuntime();
+    if (!isBrowser && !options?.allowProxyInNonBrowser) throw primaryErr;
 
-    const candidates = [
-      `/api/proxy-book?url=${encodeURIComponent(url)}`,
-      `https://api.allorigins.win/raw?url=${encodeURIComponent(url)}`,
-      `https://corsproxy.io/?url=${encodeURIComponent(url)}`,
-    ];
+    const candidates = buildCorsProxyUrls(url, {
+      includeLocalProxy: options?.includeLocalProxy ?? isBrowser,
+    });
 
     for (const proxyUrl of candidates) {
       if (externalSignal?.aborted) throw primaryErr;
       try {
-        const text = await fetchTextWithTimeout(proxyUrl, timeoutMs, externalSignal, extraHeaders);
-        if (text && text.trim().length > 0) return text;
+        const text = await fetchTextWithTimeout(proxyUrl, cappedTimeout, externalSignal, extraHeaders);
+        if (text && text.trim().length > 0 && !looksLikeSpaShellHtml(text)) {
+          return text;
+        }
       } catch {
         // Try next CORS fallback
       }
@@ -278,22 +563,49 @@ export async function fetchTextWithCorsFallback(
 
 export async function fetchJsonWithCorsFallback<T>(
   url: string,
-  timeoutMs = 4500,
+  timeoutMs = DEFAULT_HTTP_TIMEOUT_MS,
   externalSignal?: AbortSignal,
-  extraHeaders?: Record<string, string>
+  extraHeaders?: Record<string, string>,
+  options?: { allowProxyInNonBrowser?: boolean; includeLocalProxy?: boolean }
 ): Promise<T> {
+  const cappedTimeout = clampTimeoutMs(timeoutMs);
+  const { signal, cleanup } = createLinkedSignal(cappedTimeout, externalSignal);
   try {
-    return await fetchJsonWithTimeout<T>(url, timeoutMs, externalSignal, extraHeaders);
+    const res = await fetch(url, {
+      signal,
+      headers: {
+        Accept: 'application/json, text/plain;q=0.9, */*;q=0.8',
+        'User-Agent': USER_AGENT,
+        ...extraHeaders,
+      },
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return (await res.json()) as T;
   } catch (primaryErr) {
     if (externalSignal?.aborted) throw primaryErr;
-    const isBrowser = typeof window !== 'undefined' && typeof window.location !== 'undefined';
-    if (!isBrowser) throw primaryErr;
+    const isBrowser = isBrowserRuntime();
+    if (!isBrowser && !options?.allowProxyInNonBrowser) throw primaryErr;
 
-    const raw = await fetchTextWithCorsFallback(url, timeoutMs, externalSignal, {
-      Accept: 'application/json, text/plain;q=0.9, */*;q=0.8',
-      ...extraHeaders,
+    const candidates = buildCorsProxyUrls(url, {
+      includeLocalProxy: options?.includeLocalProxy ?? isBrowser,
     });
-    return JSON.parse(raw) as T;
+
+    for (const proxyUrl of candidates) {
+      if (externalSignal?.aborted) throw primaryErr;
+      try {
+        const raw = await fetchTextWithTimeout(proxyUrl, cappedTimeout, externalSignal, {
+          Accept: 'application/json, text/plain;q=0.9, */*;q=0.8',
+          ...extraHeaders,
+        });
+        if (!raw || !raw.trim() || looksLikeSpaShellHtml(raw)) continue;
+        return JSON.parse(raw) as T;
+      } catch {
+        // Try next CORS fallback
+      }
+    }
+    throw primaryErr;
+  } finally {
+    cleanup();
   }
 }
 

@@ -42,6 +42,8 @@ export interface SpeechSynthesisSettings {
   autoTone?: boolean;
   finePunctuation?: boolean;
   maxChunkLength?: number;
+  watchdogCheckIntervalMs?: number;
+  watchdogStallMs?: number;
 }
 
 export interface SpeechSynthesisBoundaryEvent {
@@ -50,6 +52,12 @@ export interface SpeechSynthesisBoundaryEvent {
   overallCharIndex: number;
   chunkIndex: number;
   chunkText: string;
+}
+
+export interface WatchdogRecoveryEvent {
+  chunkIndex: number;
+  action: 'resume' | 'restart';
+  reason: string;
 }
 
 export interface SpeechSynthesisCallbacks {
@@ -63,6 +71,7 @@ export interface SpeechSynthesisCallbacks {
   onEnd?: () => void;
   onChunkStart?: (chunkIndex: number, totalChunks: number, text: string) => void;
   onBoundary?: (event: SpeechSynthesisBoundaryEvent) => void;
+  onWatchdogRecover?: (event: WatchdogRecoveryEvent) => void;
   onError?: (error: Error) => void;
 }
 
@@ -268,6 +277,8 @@ interface InternalSegment {
   charOffset: number;
 }
 
+const MAX_STALL_RECOVERIES = 2;
+
 export class SpeechSynthesisService {
   private settings: SpeechSynthesisSettings;
   private callbacks: SpeechSynthesisCallbacks;
@@ -280,11 +291,15 @@ export class SpeechSynthesisService {
   private generationId = 0;
   private pauseTimer: number | null = null;
   private watchdogTimer: number | null = null;
+  private watchdogIntervalTimer: number | null = null;
   private startVerifyTimer: number | null = null;
   private heartbeatTimer: number | null = null;
   private resumeVerifyTimer: number | null = null;
   private visibilityListener: (() => void) | null = null;
   private activeRunResolve: ((completed: boolean) => void) | null = null;
+  private currentChunkBoundarySeen = false;
+  private lastUtteranceActivityAt = 0;
+  private nudgedCurrentStall = false;
 
   constructor(
     initialSettings: SpeechSynthesisSettings = {},
@@ -583,7 +598,7 @@ export class SpeechSynthesisService {
     }
   }
 
-  private speakChunkAt(chunkIdx: number, activeGen: number): void {
+  private speakChunkAt(chunkIdx: number, activeGen: number, restartAttempt = 0): void {
     if (this.state !== 'playing' || activeGen !== this.generationId) return;
     if (!this.isSupported()) return;
 
@@ -626,18 +641,55 @@ export class SpeechSynthesisService {
 
     let settled = false;
     let chunkStarted = false;
-    this.armWatchdog(segment.text, activeGen, chunkIdx, () => {
+    this.currentChunkBoundarySeen = false;
+    this.nudgedCurrentStall = false;
+    this.lastUtteranceActivityAt = Date.now();
+
+    const restartOrAdvanceChunk = (reason: string) => {
       if (settled || activeGen !== this.generationId || this.state !== 'playing') return;
       settled = true;
+      this.clearWatchdog();
+      this.clearStartVerifyTimer();
       try {
         window.speechSynthesis.cancel();
       } catch {
         // ignore
       }
-      this.speakChunkAt(chunkIdx + 1, activeGen);
-    });
+      if (restartAttempt < MAX_STALL_RECOVERIES) {
+        this.callbacks.onWatchdogRecover?.({
+          chunkIndex: chunkIdx,
+          action: 'restart',
+          reason,
+        });
+        this.speakChunkAt(chunkIdx, activeGen, restartAttempt + 1);
+      } else {
+        this.speakChunkAt(chunkIdx + 1, activeGen, 0);
+      }
+    };
+
+    this.armWatchdog(
+      segment.text,
+      activeGen,
+      chunkIdx,
+      () => {
+        if (settled || activeGen !== this.generationId || this.state !== 'playing') return;
+        settled = true;
+        this.clearWatchdog();
+        this.clearStartVerifyTimer();
+        try {
+          window.speechSynthesis.cancel();
+        } catch {
+          // ignore
+        }
+        this.speakChunkAt(chunkIdx + 1, activeGen, 0);
+      },
+      () => chunkStarted,
+      () => settled,
+      restartOrAdvanceChunk
+    );
 
     this.clearStartVerifyTimer();
+    const startVerifyMs = Math.min(2600, Math.max(300, effective.watchdogStallMs ?? 2600));
     this.startVerifyTimer = window.setTimeout(() => {
       this.startVerifyTimer = null;
       if (settled || chunkStarted || activeGen !== this.generationId || this.state !== 'playing') {
@@ -647,26 +699,35 @@ export class SpeechSynthesisService {
       if (synth.paused) {
         try {
           synth.resume();
+          this.lastUtteranceActivityAt = Date.now();
+          this.callbacks.onWatchdogRecover?.({
+            chunkIndex: chunkIdx,
+            action: 'resume',
+            reason: 'start-paused',
+          });
         } catch {
-          // ignore
+          restartOrAdvanceChunk('start-resume-failed');
         }
       } else if (!synth.speaking && !synth.pending) {
-        try {
-          synth.speak(utterance);
-        } catch {
-          // handled by watchdog if synth permanently fails
-        }
+        restartOrAdvanceChunk('start-dropped');
       }
-    }, 2600);
+    }, startVerifyMs);
 
     utterance.onstart = () => {
       chunkStarted = true;
+      this.lastUtteranceActivityAt = Date.now();
+      this.nudgedCurrentStall = false;
       this.clearStartVerifyTimer();
       if (activeGen !== this.generationId || this.state !== 'playing') return;
-      this.callbacks.onChunkStart?.(chunkIdx, this.segments.length, segment.text);
+      if (restartAttempt === 0) {
+        this.callbacks.onChunkStart?.(chunkIdx, this.segments.length, segment.text);
+      }
     };
 
     utterance.onboundary = (event) => {
+      this.currentChunkBoundarySeen = true;
+      this.lastUtteranceActivityAt = Date.now();
+      this.nudgedCurrentStall = false;
       if (activeGen !== this.generationId || this.state !== 'playing') return;
       if (typeof event.charIndex !== 'number') return;
       this.callbacks.onBoundary?.({
@@ -679,12 +740,14 @@ export class SpeechSynthesisService {
     };
 
     utterance.onresume = () => {
+      this.lastUtteranceActivityAt = Date.now();
       if (activeGen !== this.generationId) return;
       this.clearResumeVerifyTimer();
     };
 
     utterance.onend = () => {
       this.clearWatchdog();
+      this.clearStartVerifyTimer();
       this.clearResumeVerifyTimer();
       if (settled || activeGen !== this.generationId) return;
       settled = true;
@@ -696,21 +759,22 @@ export class SpeechSynthesisService {
           segment.pauseAfterMs / Math.max(0.75, Math.min(1.5, effectiveRate))
         );
         if (pauseMs <= 0) {
-          this.speakChunkAt(chunkIdx + 1, activeGen);
+          this.speakChunkAt(chunkIdx + 1, activeGen, 0);
           return;
         }
         this.pauseTimer = window.setTimeout(() => {
           this.pauseTimer = null;
           if (this.state !== 'playing' || activeGen !== this.generationId) return;
-          this.speakChunkAt(chunkIdx + 1, activeGen);
+          this.speakChunkAt(chunkIdx + 1, activeGen, 0);
         }, pauseMs);
       } else {
-        this.speakChunkAt(chunkIdx + 1, activeGen);
+        this.speakChunkAt(chunkIdx + 1, activeGen, 0);
       }
     };
 
     utterance.onerror = (event) => {
       this.clearWatchdog();
+      this.clearStartVerifyTimer();
       this.clearResumeVerifyTimer();
       if (settled || activeGen !== this.generationId) return;
       const errCode = (event as SpeechSynthesisErrorEvent | undefined)?.error || 'unknown';
@@ -725,7 +789,11 @@ export class SpeechSynthesisService {
       this.pauseTimer = window.setTimeout(() => {
         this.pauseTimer = null;
         if (this.state === 'playing' && activeGen === this.generationId) {
-          this.speakChunkAt(chunkIdx + 1, activeGen);
+          if (restartAttempt < 1) {
+            this.speakChunkAt(chunkIdx, activeGen, restartAttempt + 1);
+          } else {
+            this.speakChunkAt(chunkIdx + 1, activeGen, 0);
+          }
         }
       }, 150);
     };
@@ -737,6 +805,7 @@ export class SpeechSynthesisService {
       window.speechSynthesis.speak(utterance);
     } catch (err) {
       this.clearWatchdog();
+      this.clearStartVerifyTimer();
       if (!settled) {
         settled = true;
         this.callbacks.onError?.(
@@ -745,7 +814,7 @@ export class SpeechSynthesisService {
         if (this.state === 'playing' && activeGen === this.generationId) {
           this.pauseTimer = window.setTimeout(() => {
             this.pauseTimer = null;
-            this.speakChunkAt(chunkIdx + 1, activeGen);
+            this.speakChunkAt(chunkIdx + 1, activeGen, 0);
           }, 250);
         }
       }
@@ -756,7 +825,10 @@ export class SpeechSynthesisService {
     chunkText: string,
     activeGen: number,
     chunkIdx: number,
-    onTimeout?: () => void
+    onTimeout?: () => void,
+    hasStarted?: () => boolean,
+    isSettled?: () => boolean,
+    onStallRestart?: (reason: string) => void
   ): void {
     this.clearWatchdog();
     const rate = Math.max(0.5, this.settings.rate ?? 0.9);
@@ -775,24 +847,116 @@ export class SpeechSynthesisService {
         } catch {
           // ignore
         }
-        this.speakChunkAt(chunkIdx + 1, activeGen);
+        this.speakChunkAt(chunkIdx + 1, activeGen, 0);
       }
     }, timeoutMs);
+
+    const checkIntervalMs = Math.max(25, this.settings.watchdogCheckIntervalMs ?? 1000);
+    const stallMs = Math.max(150, this.settings.watchdogStallMs ?? 4500);
+    const isAndroid =
+      typeof navigator !== 'undefined' && /Android/i.test(navigator.userAgent);
+
+    this.watchdogIntervalTimer = window.setInterval(() => {
+      if (
+        this.state !== 'playing' ||
+        activeGen !== this.generationId ||
+        this.pauseTimer !== null ||
+        this.pausedBetweenChunks ||
+        isSettled?.()
+      ) {
+        return;
+      }
+      if (!this.isSupported()) return;
+
+      const synth = window.speechSynthesis;
+      const idleMs = Date.now() - this.lastUtteranceActivityAt;
+      const started = hasStarted ? hasStarted() : true;
+
+      // 1. Paused unexpectedly while playback state is still playing -> immediate resume
+      if (synth.paused) {
+        try {
+          synth.resume();
+          this.callbacks.onWatchdogRecover?.({
+            chunkIndex: chunkIdx,
+            action: 'resume',
+            reason: 'paused-while-playing',
+          });
+          this.lastUtteranceActivityAt = Date.now();
+          if (!this.nudgedCurrentStall) {
+            this.nudgedCurrentStall = true;
+            return;
+          }
+        } catch {
+          // Fall through to restart
+        }
+        onStallRestart?.('resume-failed');
+        return;
+      }
+
+      // 2. Utterance silently dropped by Chrome/Android mid-sentence -> restart current chunk immediately
+      if (started && !synth.speaking && !synth.pending) {
+        onStallRestart?.('dropped-mid-sentence');
+        return;
+      }
+
+      // 3. Stalled before firing onstart
+      if (!started && idleMs >= Math.min(2600, stallMs)) {
+        onStallRestart?.('unstarted-stall');
+        return;
+      }
+
+      // 4. Mid-sentence boundary stall (voices with onboundary events) or long un-nudged stall
+      if (started && this.currentChunkBoundarySeen && idleMs >= stallMs) {
+        if (!this.nudgedCurrentStall) {
+          this.nudgedCurrentStall = true;
+          try {
+            if (!isAndroid && synth.speaking) {
+              synth.pause();
+            }
+            synth.resume();
+            this.callbacks.onWatchdogRecover?.({
+              chunkIndex: chunkIdx,
+              action: 'resume',
+              reason: 'boundary-stall-nudge',
+            });
+            return;
+          } catch {
+            // Restart below
+          }
+        }
+        if (idleMs >= stallMs + Math.min(2000, stallMs)) {
+          onStallRestart?.('boundary-stall-restart');
+        }
+      }
+    }, checkIntervalMs);
   }
 
   private startDesktopHeartbeat(): void {
     const isAndroid =
       typeof navigator !== 'undefined' && /Android/i.test(navigator.userAgent);
-    if (isAndroid) return;
     this.clearHeartbeat();
     this.heartbeatTimer = window.setInterval(() => {
       if (this.state !== 'playing' || !this.isSupported()) return;
       const synth = window.speechSynthesis;
-      if (synth.speaking && !synth.paused) {
-        synth.pause();
-        synth.resume();
+      if (synth.paused) {
+        try {
+          synth.resume();
+          this.lastUtteranceActivityAt = Date.now();
+        } catch {
+          // ignore
+        }
+        return;
       }
-    }, 10000);
+      if (!isAndroid && synth.speaking) {
+        try {
+          synth.pause();
+          synth.resume();
+          this.lastUtteranceActivityAt = Date.now();
+        } catch {
+          // ignore
+        }
+      }
+    }, 9500);
   }
 
   private ensureVisibilityRecovery(): void {
@@ -804,8 +968,9 @@ export class SpeechSynthesisService {
       try {
         if (synth.paused) {
           synth.resume();
+          this.lastUtteranceActivityAt = Date.now();
         } else if (!synth.speaking && !synth.pending && this.currentChunkIndex < this.segments.length) {
-          this.speakChunkAt(this.currentChunkIndex, this.generationId);
+          this.speakChunkAt(this.currentChunkIndex, this.generationId, 0);
         }
       } catch {
         // ignore visibility transition errors
@@ -832,6 +997,10 @@ export class SpeechSynthesisService {
     if (this.watchdogTimer !== null) {
       window.clearTimeout(this.watchdogTimer);
       this.watchdogTimer = null;
+    }
+    if (this.watchdogIntervalTimer !== null) {
+      window.clearInterval(this.watchdogIntervalTimer);
+      this.watchdogIntervalTimer = null;
     }
   }
 

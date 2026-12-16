@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { setExtraCustomLanguages, WORLD_LANGUAGES } from '../data/languages';
+import { safeStorage } from './safeStorage';
 import type {
   DockModuleConfig,
   LanguageOption,
@@ -683,7 +684,7 @@ function createDefaultState(): BhashaCustomizationState {
 function loadState(): BhashaCustomizationState {
   if (typeof window === 'undefined') return createDefaultState();
   try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
+    const raw = safeStorage.getItem(STORAGE_KEY);
     if (!raw) return createDefaultState();
     const parsed = JSON.parse(raw) as Partial<BhashaCustomizationState>;
     return {
@@ -712,13 +713,7 @@ const listeners = new Set<() => void>();
 function saveAndEmit(next: BhashaCustomizationState) {
   currentState = next;
   setExtraCustomLanguages(next.customLanguages);
-  if (typeof window !== 'undefined') {
-    try {
-      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
-    } catch {
-      // ignore quota errors
-    }
-  }
+  safeStorage.setJson(STORAGE_KEY, next);
   listeners.forEach((fn) => fn());
 }
 

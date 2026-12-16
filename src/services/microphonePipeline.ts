@@ -1,3 +1,5 @@
+import { safeStorage } from './safeStorage';
+
 export type MicPermissionState = 'granted' | 'prompt' | 'denied' | 'unsupported';
 
 const MIC_STORAGE_KEY = 'bhashabook_mic_permission_v1';
@@ -32,22 +34,14 @@ export function isInsideIframe(): boolean {
 }
 
 export function getSavedMicPermissionHint(): MicPermissionState | null {
-  try {
-    const val = window.localStorage.getItem(MIC_STORAGE_KEY);
-    if (val === 'granted' || val === 'prompt' || val === 'denied') return val;
-  } catch {
-    // ignore storage errors
-  }
+  const val = safeStorage.getItem(MIC_STORAGE_KEY);
+  if (val === 'granted' || val === 'prompt' || val === 'denied') return val;
   return null;
 }
 
 function saveMicPermissionHint(state: MicPermissionState): void {
-  try {
-    if (state === 'unsupported') return;
-    window.localStorage.setItem(MIC_STORAGE_KEY, state);
-  } catch {
-    // ignore storage errors
-  }
+  if (state === 'unsupported') return;
+  safeStorage.setItem(MIC_STORAGE_KEY, state);
 }
 
 export async function queryMicrophonePermission(): Promise<MicPermissionState> {

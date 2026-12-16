@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { buildPdfRangeUrlParams } from '../src/services/pdfConfig';
 import { buildUnicodeCanvasFont } from '../src/services/pdfExporter';
+import { scheduleAdjacentPdfPrefetch } from '../src/services/pdfPageCache';
+import { translateTextCascaded } from '../src/services/translator';
 import {
   downloadFullPdfForWorldBook,
   downloadOriginalWorldBookFile,
@@ -289,4 +291,80 @@ test('fetchQuickViewPreview passes pdf/epub hints, keeps resolvedFormats, and av
     globalThis.fetch = origFetch;
   }
 });
+
+test('aborting in-flight translation and superseding scheduleAdjacentPdfPrefetch waves emits zero unhandled rejections', async () => {
+  const origFetch = globalThis.fetch;
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => {
+    unhandled.push(reason);
+  };
+  process.on('unhandledRejection', onUnhandled);
+
+  globalThis.fetch = ((_url: RequestInfo | URL, init?: RequestInit) =>
+    new Promise<Response>((_resolve, reject) => {
+      const sig = init?.signal;
+      if (sig?.aborted) {
+        reject(sig.reason ?? new DOMException('signal is aborted without reason', 'AbortError'));
+        return;
+      }
+      sig?.addEventListener(
+        'abort',
+        () => {
+          reject(sig.reason ?? new DOMException('signal is aborted without reason', 'AbortError'));
+        },
+        { once: true }
+      );
+    })) as typeof fetch;
+
+  try {
+    const controller = new AbortController();
+    const pending = translateTextCascaded(
+      'Regression check paragraph for clean abort handling without unhandled rejections.',
+      'en',
+      'hi',
+      controller.signal
+    );
+
+    // Trigger abort without reason, matching browser AbortController.abort() behavior
+    controller.abort();
+
+    await assert.rejects(pending, (err: unknown) => {
+      return err instanceof DOMException && err.name === 'AbortError';
+    });
+
+    // Supersede multiple prefetch waves rapidly on the same PDF blob
+    const dummyBlob = new Blob(['%PDF-1.4\n'], { type: 'application/pdf' });
+    scheduleAdjacentPdfPrefetch({
+      pdfBlob: dummyBlob,
+      anchorPage: 1,
+      zoomPercent: 115,
+      stepSize: 1,
+      translateOverlayOptions: {
+        sourceLang: 'en',
+        translateToLang: 'hi',
+        translationMode: 'free',
+        keepTechTerms: false,
+      },
+    });
+    scheduleAdjacentPdfPrefetch({
+      pdfBlob: dummyBlob,
+      anchorPage: 1,
+      zoomPercent: 115,
+      stepSize: 1,
+    });
+    scheduleAdjacentPdfPrefetch({
+      pdfBlob: dummyBlob,
+      anchorPage: 2,
+      zoomPercent: 115,
+      stepSize: 1,
+    });
+
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(unhandled.length, 0);
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+    globalThis.fetch = origFetch;
+  }
+});
+
 

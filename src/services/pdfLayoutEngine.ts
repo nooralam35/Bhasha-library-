@@ -1,4 +1,5 @@
 import * as pdfjsLib from 'pdfjs-dist';
+import { preserveAndRepairDevanagari } from '../utils/devanagariIntegrity';
 
 export interface PdfLayoutBlock {
   index: number;
@@ -55,9 +56,11 @@ export async function extractPageLayoutBlocks(
     height?: number;
   }>) {
     if (!rawItem.str || !Array.isArray(rawItem.transform)) continue;
-    const normalized = rawItem.str
-      .normalize('NFKC')
-      .replace(/[\u200E\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, '');
+    const normalized = preserveAndRepairDevanagari(
+      rawItem.str
+        .normalize('NFC')
+        .replace(/[\u200E\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, '')
+    );
     if (!normalized.trim()) continue;
 
     const tx = pdfjsLib.Util.transform(viewport.transform, rawItem.transform);
@@ -312,30 +315,62 @@ export async function extractPageLayoutBlocks(
 }
 
 /**
- * Samples the median outer-border paper color around a block so text masking
- * matches cream, white, shaded, or tinted backgrounds without visual patches.
+ * Estimates the page's dominant paper background color by sampling sparse margin and gutter points.
+ */
+export function samplePagePaperBackgroundRgb(
+  ctx: CanvasRenderingContext2D
+): { r: number; g: number; b: number; lum: number } {
+  const cw = ctx.canvas.width;
+  const ch = ctx.canvas.height;
+  if (cw < 8 || ch < 8) return { r: 251, g: 249, b: 245, lum: 249 };
+
+  const samples: Array<[number, number, number]> = [];
+  const xs = [0.03, 0.06, 0.5, 0.94, 0.97].map((f) => Math.max(0, Math.min(cw - 1, Math.floor(cw * f))));
+  const ys = [0.03, 0.08, 0.25, 0.5, 0.75, 0.92, 0.97].map((f) =>
+    Math.max(0, Math.min(ch - 1, Math.floor(ch * f)))
+  );
+
+  for (const py of ys) {
+    for (const px of xs) {
+      const d = ctx.getImageData(px, py, 1, 1).data;
+      samples.push([d[0], d[1], d[2]]);
+    }
+  }
+
+  samples.sort((a, b) => a[0] + a[1] + a[2] - (b[0] + b[1] + b[2]));
+  const pick = samples[Math.floor(samples.length * 0.82)] || [251, 249, 245];
+  const lum = 0.2126 * pick[0] + 0.7152 * pick[1] + 0.0722 * pick[2];
+  return { r: pick[0], g: pick[1], b: pick[2], lum };
+}
+
+/**
+ * Samples the clean outer-halo paper color around a block so text masking blends smoothly
+ * without dark stain/stroke patches on light paper.
  */
 export function sampleBlockBackgroundRgb(
   ctx: CanvasRenderingContext2D,
   x: number,
   y: number,
   w: number,
-  h: number
+  h: number,
+  paperBaseline?: { r: number; g: number; b: number; lum: number }
 ): { bg: string; isDarkBg: boolean } {
   const cw = ctx.canvas.width;
   const ch = ctx.canvas.height;
-  const sx = Math.max(0, Math.floor(x) - 2);
-  const sy = Math.max(0, Math.floor(y) - 2);
-  const ex = Math.min(cw - 1, Math.ceil(x + w) + 2);
-  const ey = Math.min(ch - 1, Math.ceil(y + h) + 2);
+  const sx = Math.max(0, Math.floor(x) - 5);
+  const sy = Math.max(0, Math.floor(y) - 5);
+  const ex = Math.min(cw - 1, Math.ceil(x + w) + 5);
+  const ey = Math.min(ch - 1, Math.ceil(y + h) + 5);
 
   if (ex <= sx || ey <= sy) {
-    return { bg: '#FFFFFF', isDarkBg: false };
+    return paperBaseline
+      ? { bg: `rgb(${paperBaseline.r}, ${paperBaseline.g}, ${paperBaseline.b})`, isDarkBg: paperBaseline.lum < 128 }
+      : { bg: '#FFFFFF', isDarkBg: false };
   }
 
   const samples: Array<[number, number, number]> = [];
-  const stepX = Math.max(1, Math.floor((ex - sx) / 6));
-  const stepY = Math.max(1, Math.floor((ey - sy) / 4));
+  const stepX = Math.max(1, Math.floor((ex - sx) / 8));
+  const stepY = Math.max(1, Math.floor((ey - sy) / 5));
 
   const readPx = (px: number, py: number) => {
     const d = ctx.getImageData(px, py, 1, 1).data;
@@ -353,14 +388,134 @@ export function sampleBlockBackgroundRgb(
 
   if (samples.length === 0) return { bg: '#FFFFFF', isDarkBg: false };
 
-  // Prefer the brightest quartile (actual background paper rather than neighboring strokes)
+  // Prefer the cleanest brightest 86th-percentile outer ring pixel (un-inked paper margin)
   samples.sort((a, b) => a[0] + a[1] + a[2] - (b[0] + b[1] + b[2]));
-  const pick = samples[Math.floor(samples.length * 0.78)];
+  const pick = samples[Math.floor(samples.length * 0.86)];
+  const p92 = samples[Math.floor(samples.length * 0.92)];
   const lum = 0.2126 * pick[0] + 0.7152 * pick[1] + 0.0722 * pick[2];
+  const p92Lum = 0.2126 * p92[0] + 0.7152 * p92[1] + 0.0722 * p92[2];
+
+  // If the page is light paper, guard against localized ink stamps, ruled lines, or shadows turning a mask brown/dark
+  if (
+    paperBaseline &&
+    paperBaseline.lum > 165 &&
+    lum < 160 &&
+    (p92Lum > 155 || w < cw * 0.55 || h < ch * 0.08)
+  ) {
+    return {
+      bg: `rgb(${paperBaseline.r}, ${paperBaseline.g}, ${paperBaseline.b})`,
+      isDarkBg: false,
+    };
+  }
+
   return {
     bg: `rgb(${pick[0]}, ${pick[1]}, ${pick[2]})`,
     isDarkBg: lum < 128,
   };
+}
+
+/**
+ * Resolves overlapping overlay bounding boxes, adds full opaque scan-mask bleed within neighbor bounds
+ * (eliminating exposed slits where underlying ink could peek through), normalizes extreme body font spikes,
+ * and clamps maxHeight so rendered overlay boxes never collide.
+ */
+export function normalizeOverlayBoundingBoxes<T extends PdfLayoutBlock>(
+  blocks: T[],
+  pageWidth: number,
+  pageHeight: number
+): T[] {
+  if (!blocks || blocks.length === 0 || pageWidth <= 0 || pageHeight <= 0) return [];
+
+  const padX = Math.min(8, Math.max(4, pageWidth * 0.008));
+  const padY = Math.min(6, Math.max(3, pageHeight * 0.006));
+
+  const cloned: T[] = blocks.map((b) => {
+    const x = Math.max(0, Math.min(pageWidth - 18, b.x - padX));
+    const y = Math.max(0, Math.min(pageHeight - 12, b.y - padY));
+    const width = Math.max(18, Math.min(pageWidth - x, b.width + padX * 2));
+    const height = Math.max(12, Math.min(pageHeight - y, b.height + padY * 2));
+    return {
+      ...b,
+      x,
+      y,
+      width,
+      height,
+      maxHeight: Math.min(pageHeight - y, Math.max(height, b.maxHeight || height)),
+    };
+  });
+
+  // Sort strictly into top-to-bottom, left-to-right reading order
+  cloned.sort((a, b) => {
+    const band = Math.min(a.height, b.height) * 0.45;
+    if (Math.abs(a.y - b.y) <= band) {
+      return a.x - b.x;
+    }
+    return a.y - b.y || a.x - b.x;
+  });
+
+  // Normalize outlier body font spikes so adjacent lines never jump from 12px to 26px arbitrarily
+  const bodyCandidates = cloned.filter((b) => b.lineCount >= 2 || b.text.length >= 24);
+  if (bodyCandidates.length >= 2) {
+    const sortedFonts = bodyCandidates.map((b) => b.fixedFontSize).sort((a, b) => a - b);
+    const medFont = sortedFonts[Math.floor(sortedFonts.length / 2)];
+    for (const blk of cloned) {
+      const ratio = blk.fixedFontSize / Math.max(1, medFont);
+      if (ratio >= 0.82 && ratio <= 1.25) {
+        blk.fixedFontSize = medFont;
+      } else if (blk.text.length >= 16 && blk.fixedFontSize > medFont * 1.45) {
+        blk.fixedFontSize = Number((medFont * 1.18).toFixed(2));
+      }
+    }
+  }
+
+  // De-overlap pairs flushly without leaving exposed ink slits between stacked paragraphs
+  for (let i = 0; i < cloned.length; i++) {
+    const a = cloned[i];
+    for (let j = i + 1; j < cloned.length; j++) {
+      const b = cloned[j];
+      const horizOverlap = Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x);
+      if (horizOverlap <= 2) continue;
+
+      if (b.y < a.y + a.height) {
+        const sameRow =
+          Math.abs(a.y - b.y) <= Math.min(a.height, b.height) * 0.45 && b.x > a.x + 8;
+        if (sameRow) {
+          a.width = Math.max(16, b.x - a.x);
+        } else {
+          const midY = Math.max(
+            a.y + 10,
+            Math.min(b.y + b.height - 10, (a.y + a.height + b.y) * 0.5)
+          );
+          a.height = Math.max(10, midY - a.y);
+          const bBottom = b.y + b.height;
+          b.y = Math.max(b.y, midY);
+          b.height = Math.max(10, bBottom - b.y);
+        }
+      }
+    }
+  }
+
+  // Clamp maxHeight strictly up to the nearest overlapping block below
+  for (let i = 0; i < cloned.length; i++) {
+    const cur = cloned[i];
+    let minNextY = pageHeight - 1;
+    for (let j = i + 1; j < cloned.length; j++) {
+      const nxt = cloned[j];
+      if (nxt.y < cur.y + Math.min(10, cur.height * 0.5)) continue;
+      const horizOverlap = Math.min(cur.x + cur.width, nxt.x + nxt.width) - Math.max(cur.x, nxt.x);
+      if (horizOverlap > 2) {
+        minNextY = Math.min(minNextY, nxt.y);
+      }
+    }
+    const maxSlack = Math.min(12, cur.height * 0.18);
+    cur.maxHeight = Math.max(
+      cur.height,
+      Math.min(minNextY - cur.y, cur.height + maxSlack)
+    );
+    cur.index = i;
+  }
+
+  return cloned;
 }
 
 /**

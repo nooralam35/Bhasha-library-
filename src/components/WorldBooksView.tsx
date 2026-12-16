@@ -51,7 +51,11 @@ import {
 import { WORLD_BOOK_CATEGORIES, type WorldBookResult } from '../types';
 import { BookCoverImage } from './BookCoverImage';
 import { CatalogPagination } from './CatalogPagination';
+import { ErrorBoundary } from './ErrorBoundary';
 import { UnifiedGenreFilter } from './UnifiedGenreFilter';
+import { SEARCH_DEBOUNCE_MS } from '../utils/debounce';
+import { loadWorldFeedSnapshot, saveWorldFeedSnapshot } from '../services/sessionStateStore';
+import { useAsyncActionLock } from '../utils/actionLock';
 
 type FormatFilter = 'all' | 'pdf' | 'epub_txt';
 type SortOption = 'relevance' | 'downloads' | 'rating' | 'pages' | 'year' | 'title';
@@ -77,6 +81,7 @@ interface WorldBooksViewProps {
   downloadingOriginalId: string | null;
   scanLoadingBookId?: string | null;
   importProgress: { stage: string; percent: number } | null;
+  isActive?: boolean;
 }
 
 const POPULAR_SEARCHES = [
@@ -162,6 +167,7 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
   downloadingOriginalId,
   scanLoadingBookId,
   importProgress,
+  isActive = true,
 }) => {
   const [query, setQuery] = useState('');
   const [settledQuery, setSettledQuery] = useState('');
@@ -182,30 +188,34 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
     [query, detectedDirectUrl]
   );
 
-  const [results, setResults] = useState<WorldBookResult[]>([]);
+  const initialCachedFeed = useMemo(() => loadWorldFeedSnapshot(), []);
+  const [results, setResults] = useState<WorldBookResult[]>(() => initialCachedFeed?.results || []);
+  const resultsCountRef = useRef(results.length);
+  resultsCountRef.current = results.length;
   const [recommendedResults, setRecommendedResults] = useState<WorldBookResult[]>([]);
   const [recommendedLoading, setRecommendedLoading] = useState(false);
-  const [sourceCounts, setSourceCounts] = useState<FederatedSearchResponse['sourceCounts']>({
-    archive: 0,
-    openLibrary: 0,
-    gutenberg: 0,
-    arxiv: 0,
-    oapen: 0,
-    standardEbooks: 0,
-    googleBooks: 0,
-    wikisource: 0,
-    openStax: 0,
-    libreTexts: 0,
-    ncert: 0,
-    ncbi: 0,
-    core: 0,
-    storyWeaver: 0,
-  });
+  const [sourceCounts, setSourceCounts] = useState<FederatedSearchResponse['sourceCounts']>(() => ({
+    archive: initialCachedFeed?.sourceCounts?.archive || 0,
+    openLibrary: initialCachedFeed?.sourceCounts?.openLibrary || 0,
+    gutenberg: initialCachedFeed?.sourceCounts?.gutenberg || 0,
+    arxiv: initialCachedFeed?.sourceCounts?.arxiv || 0,
+    oapen: initialCachedFeed?.sourceCounts?.oapen || 0,
+    standardEbooks: initialCachedFeed?.sourceCounts?.standardEbooks || 0,
+    googleBooks: initialCachedFeed?.sourceCounts?.googleBooks || 0,
+    wikisource: initialCachedFeed?.sourceCounts?.wikisource || 0,
+    openStax: initialCachedFeed?.sourceCounts?.openStax || 0,
+    libreTexts: initialCachedFeed?.sourceCounts?.libreTexts || 0,
+    ncert: initialCachedFeed?.sourceCounts?.ncert || 0,
+    ncbi: initialCachedFeed?.sourceCounts?.ncbi || 0,
+    core: initialCachedFeed?.sourceCounts?.core || 0,
+    storyWeaver: initialCachedFeed?.sourceCounts?.storyWeaver || 0,
+  }));
   const [loading, setLoading] = useState(false);
+  const [isBackgroundRefreshing, setIsBackgroundRefreshing] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [retryingFailed, setRetryingFailed] = useState(false);
-  const [upstreamPage, setUpstreamPage] = useState(1);
-  const [hasMoreUpstream, setHasMoreUpstream] = useState(false);
+  const [upstreamPage, setUpstreamPage] = useState(() => initialCachedFeed?.page || 1);
+  const [hasMoreUpstream, setHasMoreUpstream] = useState(() => Boolean(initialCachedFeed?.hasMore));
   const [failedSources, setFailedSources] = useState<string[]>([]);
   const [failedSourceIds, setFailedSourceIds] = useState<ExternalLibraryId[]>([]);
   const [error, setError] = useState<string | null>(null);
@@ -231,6 +241,7 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
 
   const abortRef = useRef<AbortController | null>(null);
   const suggestAbortRef = useRef<AbortController | null>(null);
+  const loadMoreAbortRef = useRef<AbortController | null>(null);
   const searchContainerRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const skipNextSuggestRef = useRef(false);
@@ -240,10 +251,35 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
   const catalogTopRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const didMountRef = useRef(false);
+  const { runLocked, isPending, isAnyPending } = useAsyncActionLock();
 
   const isAnyTransferActive = Boolean(
-    importingBookId || downloadingFileId || downloadingOriginalId
+    importingBookId || downloadingFileId || downloadingOriginalId || isAnyPending
   );
+
+  // Abort all in-flight search, autocomplete, and pagination requests on tab switch or unmount
+  useEffect(() => {
+    if (isActive) return;
+    abortRef.current?.abort();
+    suggestAbortRef.current?.abort();
+    loadMoreAbortRef.current?.abort();
+    if (searchDebounceTimerRef.current !== null) {
+      window.clearTimeout(searchDebounceTimerRef.current);
+      searchDebounceTimerRef.current = null;
+    }
+  }, [isActive]);
+
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+      suggestAbortRef.current?.abort();
+      loadMoreAbortRef.current?.abort();
+      if (searchDebounceTimerRef.current !== null) {
+        window.clearTimeout(searchDebounceTimerRef.current);
+        searchDebounceTimerRef.current = null;
+      }
+    };
+  }, []);
 
   // Close suggestions dropdown on outside click
   useEffect(() => {
@@ -275,10 +311,18 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
     }
 
     abortRef.current?.abort();
+    loadMoreAbortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
 
-    setLoading(true);
+    const canRefreshInBackground =
+      !rawTrimmed &&
+      category === 'All Books' &&
+      lang === 'all' &&
+      resultsCountRef.current > 0;
+
+    setLoading(!canRefreshInBackground);
+    setIsBackgroundRefreshing(canRefreshInBackground);
     setLoadingMore(false);
     setError(null);
     setLoadMoreError(null);
@@ -361,6 +405,15 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
       setHasMoreUpstream(Boolean(response.hasMore));
       setUpstreamPage(response.page || 1);
 
+      if (!rawTrimmed && primaryGenre === 'All Books' && effectiveLang === 'all' && strictPrimaryResults.length > 0) {
+        saveWorldFeedSnapshot({
+          results: strictPrimaryResults,
+          sourceCounts: response.sourceCounts as unknown as Record<string, number>,
+          hasMore: Boolean(response.hasMore),
+          page: response.page || 1,
+        });
+      }
+
       if (
         needsSecondaryDiscovery &&
         recommendedSettled.status === 'fulfilled' &&
@@ -390,6 +443,7 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
     } finally {
       if (!controller.signal.aborted) {
         setLoading(false);
+        setIsBackgroundRefreshing(false);
         setRecommendedLoading(false);
       }
     }
@@ -397,27 +451,29 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
 
   const handleRetryFailedSources = async () => {
     if (loading || retryingFailed || failedSources.length === 0) return;
-    setRetryingFailed(true);
-    try {
-      const merged = await retryFailedWorldBookSources({
-        query,
-        category: activeCategory,
-        page: upstreamPage,
-        lang: languageFilter,
-        existingResults: results,
-        existingCounts: sourceCounts,
-        failedSources,
-        failedSourceIds,
-      });
-      setResults(merged.results);
-      setSourceCounts(merged.sourceCounts);
-      setFailedSources(merged.failedSources);
-      setFailedSourceIds(merged.failedSourceIds);
-    } catch {
-      // Preserve existing live results if retry fails
-    } finally {
-      setRetryingFailed(false);
-    }
+    await runLocked('retry-failed', async () => {
+      setRetryingFailed(true);
+      try {
+        const merged = await retryFailedWorldBookSources({
+          query,
+          category: activeCategory,
+          page: upstreamPage,
+          lang: languageFilter,
+          existingResults: results,
+          existingCounts: sourceCounts,
+          failedSources,
+          failedSourceIds,
+        });
+        setResults(merged.results);
+        setSourceCounts(merged.sourceCounts);
+        setFailedSources(merged.failedSources);
+        setFailedSourceIds(merged.failedSourceIds);
+      } catch {
+        // Preserve existing live results if retry fails
+      } finally {
+        setRetryingFailed(false);
+      }
+    });
   };
 
   // Silently recover any remaining timed-out sources in the background without alarming the user
@@ -436,10 +492,13 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
 
   const handleLoadMoreBooks = async () => {
     if (loading || loadingMore || !hasMoreUpstream) return;
-    const nextPage = upstreamPage + 1;
-    const controller = new AbortController();
-    setLoadingMore(true);
-    setLoadMoreError(null);
+    await runLocked('load-more', async () => {
+      const nextPage = upstreamPage + 1;
+      loadMoreAbortRef.current?.abort();
+      const controller = new AbortController();
+      loadMoreAbortRef.current = controller;
+      setLoadingMore(true);
+      setLoadMoreError(null);
     try {
       const response = await searchWorldBooks(
         query,
@@ -448,6 +507,7 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
         nextPage,
         languageFilter
       );
+      if (controller.signal.aborted) return;
       let addedCount = 0;
       setResults((prev) => {
         const seenIds = new Set(prev.map((b) => b.id));
@@ -488,23 +548,34 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
         err instanceof Error ? err.message : 'Unable to fetch the next batch of books.'
       );
     } finally {
-      setLoadingMore(false);
+      if (!controller.signal.aborted) {
+        setLoadingMore(false);
+      }
     }
+    });
   };
 
   // Initial, category, and language change search
   useEffect(() => {
+    if (!isActive) return;
     if (skipNextCategoryEffectRef.current) {
       skipNextCategoryEffectRef.current = false;
       return;
     }
     runSearch(query, activeCategory, languageFilter);
-    return () => abortRef.current?.abort();
+    return () => {
+      abortRef.current?.abort();
+      loadMoreAbortRef.current?.abort();
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeCategory, languageFilter]);
+  }, [activeCategory, languageFilter, isActive]);
 
-  // Fast real-time title auto-suggestions while typing (disabled when URL is pasted)
+  // Fast real-time title auto-suggestions while typing (300ms debounce, disabled when URL is pasted)
   useEffect(() => {
+    if (!isActive) {
+      suggestAbortRef.current?.abort();
+      return;
+    }
     if (skipNextSuggestRef.current) {
       skipNextSuggestRef.current = false;
       return;
@@ -547,26 +618,31 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
           setSuggestLoading(false);
         }
       }
-    }, 150);
+    }, SEARCH_DEBOUNCE_MS);
 
     return () => {
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [query, activeCategory, languageFilter]);
+  }, [query, activeCategory, languageFilter, isActive]);
 
-  // Smart debounced live search as user types or pastes (skip initial mount, URL inputs & explicit submits)
+  // Smart 300ms debounced live search as user types or pastes; immediately cancels any outdated fetch
   useEffect(() => {
     if (!didMountRef.current) {
       didMountRef.current = true;
       return;
     }
+    if (!isActive) return;
     if (skipNextDebouncedSearchRef.current) {
       skipNextDebouncedSearchRef.current = false;
       return;
     }
     const trimmed = query.trim();
     if (trimmed.length === 1 || detectDirectBookUrl(trimmed)) return;
+
+    // Cancel any outdated in-flight search or pagination request immediately when the user updates query/scope
+    abortRef.current?.abort();
+    loadMoreAbortRef.current?.abort();
 
     if (searchDebounceTimerRef.current !== null) {
       window.clearTimeout(searchDebounceTimerRef.current);
@@ -575,7 +651,7 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
       searchDebounceTimerRef.current = null;
       setSortBy('relevance');
       runSearch(trimmed, activeCategory, languageFilter, searchScope);
-    }, 240);
+    }, SEARCH_DEBOUNCE_MS);
 
     return () => {
       if (searchDebounceTimerRef.current !== null) {
@@ -584,7 +660,7 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
       }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [query, searchScope]);
+  }, [query, searchScope, isActive]);
 
   const handleSelectSuggestion = (item: BookTitleSuggestion) => {
     skipNextSuggestRef.current = true;
@@ -648,15 +724,21 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
     setActiveSuggestionIdx(-1);
     if (detectedDirectUrl) {
       if (!isAnyTransferActive) {
-        await onImportFromUrl(detectedDirectUrl);
+        await runLocked(`url:${detectedDirectUrl}`, () => onImportFromUrl(detectedDirectUrl));
       }
       return;
     }
-    if (query.trim().length >= 2) {
-      setSearchHistory(saveSearchHistoryQuery(query));
-    }
-    setSortBy('relevance');
-    runSearch(query, activeCategory, languageFilter, searchScope);
+    await runLocked(
+      'submit-search',
+      () => {
+        if (query.trim().length >= 2) {
+          setSearchHistory(saveSearchHistoryQuery(query));
+        }
+        setSortBy('relevance');
+        return runSearch(query, activeCategory, languageFilter, searchScope);
+      },
+      { cooldownMs: 250 }
+    );
   };
 
   const handlePopularClick = (term: string) => {
@@ -1459,6 +1541,16 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
         </div>
       )}
 
+      {/* Non-blocking Background Refresh Indicator while Cached Feed Renders Instantly */}
+      {isBackgroundRefreshing && !loading && (
+        <div className="px-3.5 py-2 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6]/70 dark:bg-[#201D1A] flex items-center justify-between gap-2 text-xs text-[#57534E] dark:text-[#B8B0A4]">
+          <span className="inline-flex items-center gap-2">
+            <Loader2 className="w-3.5 h-3.5 animate-spin text-[#B45309] shrink-0" />
+            <span>Showing cached catalog instantly — refreshing live archives in background…</span>
+          </span>
+        </div>
+      )}
+
       {/* Loading Skeleton Grid */}
       {loading && (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4" aria-busy="true">
@@ -1468,18 +1560,19 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
               className="p-4 rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] space-y-3.5"
             >
               <div className="flex gap-3.5">
-                <div className="w-[76px] h-[110px] rounded bg-[#EBE6DF] dark:bg-[#2A2622] shrink-0" />
+                <div className="w-[76px] h-[110px] rounded bb-skeleton shrink-0" />
                 <div className="flex-1 space-y-2 py-1">
-                  <div className="h-3 w-36 rounded bg-[#EBE6DF] dark:bg-[#2A2622]" />
-                  <div className="h-4 w-4/5 rounded bg-[#EBE6DF] dark:bg-[#2A2622]" />
-                  <div className="h-3 w-1/2 rounded bg-[#EBE6DF] dark:bg-[#2A2622]" />
+                  <div className="h-3 w-36 rounded bb-skeleton" />
+                  <div className="h-4 w-4/5 rounded bb-skeleton" />
+                  <div className="h-3 w-1/2 rounded bb-skeleton" />
+                  <div className="h-3 w-2/3 rounded bb-skeleton mt-2" />
                 </div>
               </div>
               <div className="grid grid-cols-2 gap-2">
-                <div className="h-9 rounded bg-[#EBE6DF] dark:bg-[#2A2622]" />
-                <div className="h-9 rounded bg-[#EBE6DF] dark:bg-[#2A2622]" />
-                <div className="h-9 rounded bg-[#EBE6DF] dark:bg-[#2A2622]" />
-                <div className="h-9 rounded bg-[#EBE6DF] dark:bg-[#2A2622]" />
+                <div className="h-9 rounded bb-skeleton" />
+                <div className="h-9 rounded bb-skeleton" />
+                <div className="h-9 rounded bb-skeleton" />
+                <div className="h-9 rounded bb-skeleton" />
               </div>
             </div>
           ))}
@@ -1612,7 +1705,12 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
                       <button
                         type="button"
                         disabled={isAnyTransferActive}
-                        onClick={() => onBookmarkWorldBook(book, cardCategory)}
+                        aria-busy={isPending(`bookmark:${book.id}`)}
+                        onClick={() =>
+                          void runLocked(`bookmark:${book.id}`, () =>
+                            onBookmarkWorldBook(book, cardCategory)
+                          )
+                        }
                         aria-label={`Bookmark ${book.title}`}
                         title="Save & bookmark to Library"
                         className={`w-7 h-7 rounded border flex items-center justify-center shrink-0 cursor-pointer transition-colors ${
@@ -1688,16 +1786,22 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
                       <button
                         type="button"
                         disabled={isAnyTransferActive}
+                        aria-busy={scanLoadingBookId === book.id}
                         onClick={() =>
-                          onOpenScanCopy(
-                            enrichedPageCounts[book.id]
-                              ? {
-                                  ...book,
-                                  pageCount: enrichedPageCounts[book.id],
-                                  pageCountSource: 'pdf-header',
-                                }
-                              : book,
-                            cardCategory
+                          void runLocked(
+                            `quickview:${book.id}`,
+                            () =>
+                              onOpenScanCopy(
+                                enrichedPageCounts[book.id]
+                                  ? {
+                                      ...book,
+                                      pageCount: enrichedPageCounts[book.id],
+                                      pageCountSource: 'pdf-header',
+                                    }
+                                  : book,
+                                cardCategory
+                              ),
+                            { cooldownMs: 350 }
                           )
                         }
                         title="Quick View: inspect summary, table of contents & opening pages before initiating a full scan"
@@ -1714,7 +1818,14 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
                       <button
                         type="button"
                         disabled={isAnyTransferActive}
-                        onClick={() => onOpenSaveFileMenu(book, cardCategory)}
+                        aria-busy={isSavingOriginalThis}
+                        onClick={() =>
+                          void runLocked(
+                            `save-menu:${book.id}`,
+                            () => onOpenSaveFileMenu(book, cardCategory),
+                            { cooldownMs: 300 }
+                          )
+                        }
                         title="Save original scan PDF or translate & download in 115+ languages"
                         className="h-[36px] px-2.5 rounded-md bg-[#B45309] hover:bg-[#9A3412] disabled:opacity-50 text-[#FBF9F5] text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
                       >
@@ -1733,7 +1844,12 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
                           <button
                             type="button"
                             disabled={isAnyTransferActive}
-                            onClick={() => onImportWorldBook(book, cardCategory, 'read')}
+                            aria-busy={isImportingThis && importingActionMode === 'read'}
+                            onClick={() =>
+                              void runLocked(`read:${book.id}`, () =>
+                                onImportWorldBook(book, cardCategory, 'read')
+                              )
+                            }
                             title="Import & Read Offline"
                             className="h-[34px] px-2.5 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2622] disabled:opacity-50 text-[#1C1917] dark:text-[#F5F2EB] text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
                           >
@@ -1750,7 +1866,12 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
                           <button
                             type="button"
                             disabled={isAnyTransferActive}
-                            onClick={() => onImportWorldBook(book, cardCategory, 'translate')}
+                            aria-busy={isImportingThis && importingActionMode === 'translate'}
+                            onClick={() =>
+                              void runLocked(`translate:${book.id}`, () =>
+                                onImportWorldBook(book, cardCategory, 'translate')
+                              )
+                            }
                             className="h-[34px] px-2.5 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2622] disabled:opacity-50 text-[#1C1917] dark:text-[#F5F2EB] text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
                           >
                             {isImportingThis && importingActionMode === 'translate' ? (
@@ -1766,7 +1887,12 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
                           <button
                             type="button"
                             disabled={isAnyTransferActive}
-                            onClick={() => onImportWorldBook(book, cardCategory, 'listen')}
+                            aria-busy={isImportingThis && importingActionMode === 'listen'}
+                            onClick={() =>
+                              void runLocked(`listen:${book.id}`, () =>
+                                onImportWorldBook(book, cardCategory, 'listen')
+                              )
+                            }
                             className="h-[34px] px-2.5 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2622] disabled:opacity-50 text-[#1C1917] dark:text-[#F5F2EB] text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
                           >
                             {isImportingThis && importingActionMode === 'listen' ? (
@@ -1782,7 +1908,12 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
                           <button
                             type="button"
                             disabled={isAnyTransferActive}
-                            onClick={() => onDownloadWorldBookFile(book)}
+                            aria-busy={isDownloadingThis}
+                            onClick={() =>
+                              void runLocked(`pdf:${book.id}`, () =>
+                                onDownloadWorldBookFile(book)
+                              )
+                            }
                             className="h-[34px] px-2.5 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6]/70 dark:bg-[#2A2622] hover:bg-[#EBE6DF] dark:hover:bg-[#35302A] disabled:opacity-50 text-[#1C1917] dark:text-[#F5F2EB] text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
                           >
                             {isDownloadingThis ? (
@@ -1798,7 +1929,12 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
                           <button
                             type="button"
                             disabled={isAnyTransferActive}
-                            onClick={() => onDownloadWorldBookFile(book)}
+                            aria-busy={isDownloadingThis}
+                            onClick={() =>
+                              void runLocked(`pdf:${book.id}`, () =>
+                                onDownloadWorldBookFile(book)
+                              )
+                            }
                             className="h-[34px] px-2.5 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6]/70 dark:bg-[#2A2622] hover:bg-[#EBE6DF] dark:hover:bg-[#35302A] disabled:opacity-50 text-[#1C1917] dark:text-[#F5F2EB] text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
                           >
                             {isDownloadingThis ? (
@@ -1812,7 +1948,12 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
                           <button
                             type="button"
                             disabled={isAnyTransferActive}
-                            onClick={() => onImportWorldBook(book, cardCategory, 'read')}
+                            aria-busy={isImportingThis && importingActionMode === 'read'}
+                            onClick={() =>
+                              void runLocked(`read:${book.id}`, () =>
+                                onImportWorldBook(book, cardCategory, 'read')
+                              )
+                            }
                             className="h-[34px] px-2.5 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2622] disabled:opacity-50 text-[#1C1917] dark:text-[#F5F2EB] text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
                           >
                             {isImportingThis && importingActionMode === 'read' ? (
@@ -1835,7 +1976,11 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
         };
 
         return (
-          <>
+          <ErrorBoundary
+            scope="World Books Catalog"
+            compact
+            resetKeys={[query, activeCategory, languageFilter, safePage, results.length]}
+          >
             {!loading && displayedResults.length > 0 && (
               <div ref={catalogTopRef} className="space-y-5 scroll-mt-4">
                 {effectivePrimaryGenre !== 'All Books' && (
@@ -1926,8 +2071,21 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
                       {[0, 1].map((idx) => (
                         <div
                           key={idx}
-                          className="p-4 rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] h-40 animate-pulse"
-                        />
+                          className="p-4 rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] space-y-3"
+                        >
+                          <div className="flex gap-3.5">
+                            <div className="w-[76px] h-[110px] rounded bb-skeleton shrink-0" />
+                            <div className="flex-1 space-y-2 py-1">
+                              <div className="h-3 w-32 rounded bb-skeleton" />
+                              <div className="h-4 w-3/4 rounded bb-skeleton" />
+                              <div className="h-3 w-1/2 rounded bb-skeleton" />
+                            </div>
+                          </div>
+                          <div className="grid grid-cols-2 gap-2">
+                            <div className="h-9 rounded bb-skeleton" />
+                            <div className="h-9 rounded bb-skeleton" />
+                          </div>
+                        </div>
                       ))}
                     </div>
                   ) : (
@@ -1939,7 +2097,7 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
                   )}
                 </section>
               )}
-          </>
+          </ErrorBoundary>
         );
       })()}
     </section>

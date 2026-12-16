@@ -6,11 +6,13 @@ import {
   generateTypographicCoverSvg,
   imageBlobToCroppedWebp,
 } from './coverCropper';
-import { buildPdfDocumentParams } from './pdfConfig';
+import { buildPdfDocumentParams, openPdfDocumentSafely } from './pdfConfig';
 import { createNativeBookPdfWithMapping } from './pdfExporter';
 import { hasReadablePdfParagraphs, isReadablePdfText } from './pdfLayoutEngine';
 import { normalizeWorldLanguageCode } from '../data/languages';
+import { yieldToMainThread } from '../utils/asyncYield';
 import { createSafeId } from '../utils/id';
+import { parsePlainTextInWorker } from './textWorkerClient';
 import type { BookChapter, BookRecord } from '../types';
 
 if (typeof window !== 'undefined') {
@@ -286,10 +288,9 @@ export async function verifyPdfIntegrity(
   const safeBuffer = rawBuffer.slice(0);
   let pdfDoc: pdfjsLib.PDFDocumentProxy | null = null;
   try {
-    const task = pdfjsLib.getDocument(
+    pdfDoc = await openPdfDocumentSafely(() =>
       buildPdfDocumentParams(new Uint8Array(safeBuffer.slice(0)))
     );
-    pdfDoc = await task.promise;
     const numPages = pdfDoc.numPages;
     if (!numPages || numPages < 1) {
       throw new Error('PDF document contains zero pages.');
@@ -347,13 +348,18 @@ export async function parseTxtBook(
 ): Promise<BookRecord> {
   onProgress?.('Reading text file...', 25);
   const raw = await readTxtWithFileReader(file);
-  onProgress?.('Extracting chapters...', 70);
+  onProgress?.('Extracting chapters in background worker...', 65);
 
-  const chapters = extractChaptersFromPlainText(raw);
+  const workerParsed = await parsePlainTextInWorker(
+    raw,
+    extractChaptersFromPlainText,
+    detectTextLanguage
+  );
+  const chapters = workerParsed.chapters;
   const title = metaOverrides?.title || cleanFileTitle(file.name) || 'Untitled Text';
   const author = metaOverrides?.author || 'Imported Document';
   const category = metaOverrides?.category || 'Library Import';
-  const language = metaOverrides?.language || detectTextLanguage(raw);
+  const language = metaOverrides?.language || workerParsed.language || 'en';
   const totalWords = chapters.reduce((acc, ch) => acc + ch.wordCount, 0);
 
   onProgress?.('Finalizing PDF book...', 100);
@@ -457,10 +463,9 @@ export async function parsePdfBook(
     throw new Error('PDF file is empty (0 bytes) or corrupted.');
   }
   const intactBuffer = rawBuffer.slice(0);
-  const loadingTask = pdfjsLib.getDocument(
+  const pdf = await openPdfDocumentSafely(() =>
     buildPdfDocumentParams(new Uint8Array(intactBuffer.slice(0)))
   );
-  const pdf = await loadingTask.promise;
 
   let title = metaOverrides?.title || cleanFileTitle(fileName) || 'Untitled PDF';
   let author = metaOverrides?.author || 'PDF Document';
@@ -508,10 +513,10 @@ export async function parsePdfBook(
     );
     pageTexts.push({ pageIndex: p - 1, text });
 
-    if (p % 12 === 0 || p === numPages) {
+    if (p % 8 === 0 || p === numPages) {
       const pct = 20 + Math.round((p / numPages) * 65);
       onProgress?.(`Parsing page ${p} of ${numPages}...`, pct);
-      await new Promise((r) => setTimeout(r, 0));
+      await yieldToMainThread({ timeoutMs: 24 });
     }
   }
 
@@ -649,10 +654,9 @@ export async function parsePdfBookDirectNoOcr(
     throw new Error('Downloaded file does not contain a valid PDF header (%PDF-).');
   }
   const intactBuffer = rawBuffer.slice(0);
-  const loadingTask = pdfjsLib.getDocument(
+  const pdf = await openPdfDocumentSafely(() =>
     buildPdfDocumentParams(new Uint8Array(intactBuffer.slice(0)))
   );
-  const pdf = await loadingTask.promise;
 
   let title = metaOverrides?.title || cleanFileTitle(fileName) || 'Untitled Print Book';
   let author = metaOverrides?.author || 'Original Print Edition';
@@ -928,6 +932,9 @@ export async function parseEpubBook(
     const item = spineItems[i];
     const pct = 30 + Math.round(((i + 1) / Math.max(1, spineItems.length)) * 60);
     onProgress?.(`Reading spine ${i + 1} of ${spineItems.length}...`, pct);
+    if (i > 0 && i % 4 === 0) {
+      await yieldToMainThread({ timeoutMs: 24 });
+    }
 
     let paragraphs: string[] = [];
     try {

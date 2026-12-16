@@ -8,6 +8,9 @@ import {
   type PdfExportSection,
 } from '../services/pdfExporter';
 import { translateParagraphsAligned } from '../services/translator';
+import { triggerBlobDownload } from '../utils/sandboxDownload';
+import { KeyedActionLock } from '../utils/actionLock';
+import { ErrorBoundary } from './ErrorBoundary';
 import type { BookRecord, TranslationMode } from '../types';
 
 interface ExportPdfViewProps {
@@ -41,6 +44,7 @@ export const ExportPdfView: React.FC<ExportPdfViewProps> = ({
   const [statusStage, setStatusStage] = useState<string>('Rendering PDF pages…');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const exportLockRef = useRef<KeyedActionLock>(new KeyedActionLock());
 
   const targetMeta = useMemo(() => findWorldLanguage(targetLang), [targetLang]);
 
@@ -65,25 +69,19 @@ export const ExportPdfView: React.FC<ExportPdfViewProps> = ({
   }
 
   const triggerDownload = (blob: Blob, filename: string) => {
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
+    triggerBlobDownload(blob, filename);
   };
 
   const handleExport = async () => {
-    abortRef.current?.abort();
-    const controller = new AbortController();
-    abortRef.current = controller;
+    await exportLockRef.current.runLocked('pdf-export', async () => {
+      abortRef.current?.abort();
+      const controller = new AbortController();
+      abortRef.current = controller;
 
-    setExporting(true);
-    setProgress(4);
-    setErrorMsg(null);
-    setStatusStage('Preparing document export…');
+      setExporting(true);
+      setProgress(4);
+      setErrorMsg(null);
+      setStatusStage('Preparing document export…');
 
     try {
       const safeTitle =
@@ -221,6 +219,7 @@ export const ExportPdfView: React.FC<ExportPdfViewProps> = ({
       setExporting(false);
       setProgress(0);
     }
+    });
   };
 
   return (
@@ -237,6 +236,16 @@ export const ExportPdfView: React.FC<ExportPdfViewProps> = ({
         </p>
       </div>
 
+      <ErrorBoundary
+        scope="PDF Exporter Controls"
+        compact
+        resetKeys={[book.id, scope, contentMode, targetLang]}
+        onReset={() => {
+          setExporting(false);
+          setProgress(0);
+          setErrorMsg(null);
+        }}
+      >
       <div className="space-y-4 p-5 rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6]/60 dark:bg-[#201D1A]">
         <div>
           <label className="block text-xs font-medium text-[#1C1917] dark:text-[#F5F2EB] mb-1.5">
@@ -338,6 +347,7 @@ export const ExportPdfView: React.FC<ExportPdfViewProps> = ({
           <button
             type="button"
             disabled={exporting}
+            aria-busy={exporting}
             onClick={handleExport}
             className="flex-1 h-[42px] rounded-md bg-[#1C1917] dark:bg-[#F5F2EB] hover:bg-[#292524] dark:hover:bg-[#EBE6DF] disabled:opacity-50 text-[#FBF9F5] dark:text-[#161412] text-xs font-medium flex items-center justify-center gap-2 cursor-pointer"
           >
@@ -356,6 +366,7 @@ export const ExportPdfView: React.FC<ExportPdfViewProps> = ({
           )}
         </div>
       </div>
+      </ErrorBoundary>
     </section>
   );
 };

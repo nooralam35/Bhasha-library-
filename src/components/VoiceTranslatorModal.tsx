@@ -39,6 +39,7 @@ import {
 import { resolveVoiceProfileBinding } from '../services/customizationStore';
 import { loadSessionPrefs, saveSessionPrefs } from '../services/sessionStateStore';
 import { translateParagraphsAligned } from '../services/translator';
+import { formatCleanApiError } from '../utils/errorFormatter';
 import type {
   LanguageOption,
   StudioTone,
@@ -446,7 +447,7 @@ export const VoiceTranslatorModal: React.FC<VoiceTranslatorModalProps> = ({
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') return;
       setTranslating(false);
-      setErrorMsg(err instanceof Error ? err.message : 'Translation failed. Please try again.');
+      setErrorMsg(formatCleanApiError(err, 'translate'));
     }
   };
 
@@ -497,8 +498,11 @@ export const VoiceTranslatorModal: React.FC<VoiceTranslatorModalProps> = ({
       };
       if (!res.ok) {
         throw new Error(
-          data.error ||
-            'Could not transcribe recorded audio. Type or paste text below to translate & speak.'
+          formatCleanApiError(
+            data.error ||
+              'Could not transcribe recorded audio. Type or paste text below to translate & speak.',
+            'transcribe'
+          )
         );
       }
       const text = (data.text || '').trim();
@@ -514,11 +518,7 @@ export const VoiceTranslatorModal: React.FC<VoiceTranslatorModalProps> = ({
       await runTranslateAndSpeak(text, autoSpeak, true);
     } catch (err) {
       setTranscribing(false);
-      setErrorMsg(
-        err instanceof Error
-          ? err.message
-          : 'Voice transcription unavailable. Type or paste text below and click Translate & Speak.'
-      );
+      setErrorMsg(formatCleanApiError(err, 'transcribe'));
     }
   };
 

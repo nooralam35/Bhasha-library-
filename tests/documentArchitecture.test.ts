@@ -40,12 +40,16 @@ import {
 } from '../src/services/mediaSessionManager';
 import {
   buildTranslationCacheKey,
+  computeReaderFontSizePx,
   DEFAULT_SESSION_PREFERENCES,
   extractBookIdFromTranslationCacheKey,
   loadSessionPrefs,
+  MAX_FONT_SCALE_PERCENT,
+  MIN_FONT_SCALE_PERCENT,
   resolveResumeBookTarget,
   sanitizeSessionPreferences,
   saveSessionPrefs,
+  textScaleFromFontScalePercent,
 } from '../src/services/sessionStateStore';
 import {
   analyzeAndRewriteLiteraryStyle,
@@ -863,6 +867,19 @@ test('sessionStateStore persists language, translation mode, voice studio, and r
   assert.equal(sanitized.zoomPercent, 200);
   assert.equal(sanitized.quranSelectedSurah, 114);
   assert.equal(sanitized.targetLang, 'hi');
+
+  // Dynamic fontScalePercent persistence, clamping, legacy migration & px calculation
+  assert.equal(DEFAULT_SESSION_PREFERENCES.fontScalePercent, 100);
+  assert.equal(sanitizeSessionPreferences({ fontScalePercent: 40 }).fontScalePercent, MIN_FONT_SCALE_PERCENT);
+  assert.equal(sanitizeSessionPreferences({ fontScalePercent: 300 }).fontScalePercent, MAX_FONT_SCALE_PERCENT);
+  assert.equal(sanitizeSessionPreferences({ textScale: 'large' }).fontScalePercent, 118);
+  assert.equal(sanitizeSessionPreferences({ textScale: 'xlarge' }).fontScalePercent, 138);
+  assert.equal(textScaleFromFontScalePercent(100), 'normal');
+  assert.equal(textScaleFromFontScalePercent(120), 'large');
+  assert.equal(textScaleFromFontScalePercent(145), 'xlarge');
+  assert.equal(computeReaderFontSizePx(16, 115, 100), 16);
+  assert.equal(computeReaderFontSizePx(16, 115, 150), 24);
+  assert.equal(computeReaderFontSizePx(16, 115, 75), 12);
 });
 
 test('buildTranslationCacheKey, extractBookIdFromTranslationCacheKey, and resolveResumeBookTarget preserve language and Resume position', () => {

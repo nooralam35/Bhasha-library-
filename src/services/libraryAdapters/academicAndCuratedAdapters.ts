@@ -1,6 +1,7 @@
 import { detectQueryScriptLanguage, normalizeWorldLanguageCode } from '../../data/languages.ts';
 import type { WorldBookResult } from '../../types.ts';
 import {
+  DEFAULT_HTTP_TIMEOUT_MS,
   cleanWhitespace,
   decodeBasicEntities,
   fetchJsonWithTimeout,
@@ -75,12 +76,16 @@ function mapOapenRestItem(item: OapenRestItem, hostOrigin: string): WorldBookRes
     .filter((m) => m.key === 'dc.subject.other' || m.key === 'dc.subject.classification')
     .map((m) => m.value)
     .slice(0, 5);
+  const isDoab = hostOrigin.includes('doabooks.org');
+  if (isDoab && !subjects.some((s) => s.toUpperCase() === 'DOAB')) {
+    subjects.push('DOAB');
+  }
 
   return {
-    id: `oapen-${item.uuid || title}`,
+    id: `${isDoab ? 'doab' : 'oapen'}-${item.uuid || title}`,
     title,
     author,
-    subjects: subjects.length ? subjects : ['Academic Open Access'],
+    subjects: subjects.length ? subjects : ['Academic Open Access', isDoab ? 'DOAB' : 'OAPEN'],
     sources: ['OAPEN / DOAB'],
     formats: { pdf: pdfUrl },
     language: normalizeWorldLanguageCode(getMeta('dc.language.iso')) || 'en',
@@ -199,12 +204,12 @@ export const oapenAdapter: DigitalLibraryAdapter = {
     )}&expand=metadata,bitstreams&limit=12&offset=${offset}`;
 
     const restSettled = await Promise.allSettled([
-      fetchJsonWithTimeout<OapenRestItem[]>(oapenUrl, 2200, ctx.signal).then((items) =>
+      fetchJsonWithTimeout<OapenRestItem[]>(oapenUrl, DEFAULT_HTTP_TIMEOUT_MS, ctx.signal).then((items) =>
         (Array.isArray(items) ? items : [])
           .map((item) => mapOapenRestItem(item, 'https://library.oapen.org'))
           .filter((x): x is WorldBookResult => Boolean(x))
       ),
-      fetchJsonWithTimeout<OapenRestItem[]>(doabUrl, 2200, ctx.signal).then((items) =>
+      fetchJsonWithTimeout<OapenRestItem[]>(doabUrl, DEFAULT_HTTP_TIMEOUT_MS, ctx.signal).then((items) =>
         (Array.isArray(items) ? items : [])
           .map((item) => mapOapenRestItem(item, 'https://directory.doabooks.org'))
           .filter((x): x is WorldBookResult => Boolean(x))
@@ -231,7 +236,7 @@ export const oapenAdapter: DigitalLibraryAdapter = {
         searchParam
       )}&filter=is_oa:true,type:book${langFilter}&per-page=16&page=${pageNum}`;
 
-      const oaData = await fetchJsonWithTimeout<OpenAlexBookResponse>(oaUrl, 3400, ctx.signal);
+      const oaData = await fetchJsonWithTimeout<OpenAlexBookResponse>(oaUrl, DEFAULT_HTTP_TIMEOUT_MS, ctx.signal);
       openAlexReached = true;
       const mapped = (oaData.results || [])
         .filter((w) => w.title)

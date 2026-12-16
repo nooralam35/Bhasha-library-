@@ -1,12 +1,20 @@
 import * as pdfjsLib from 'pdfjs-dist';
-import { buildPdfDocumentParams } from './pdfConfig';
+import { buildPdfDocumentParams, openPdfDocumentSafely } from './pdfConfig';
 import {
   extractPageLayoutBlocks,
   hasReadablePdfParagraphs,
+  normalizeOverlayBoundingBoxes,
   sampleBlockBackgroundRgb,
+  samplePagePaperBackgroundRgb,
   type PdfLayoutBlock,
 } from './pdfLayoutEngine';
 import { translateParagraphsAligned } from './translator';
+import { yieldToMainThread } from '../utils/asyncYield';
+import {
+  computeBlobFingerprint,
+  getPersistedPageBitmapRecord,
+  savePersistedPageBitmapRecord,
+} from './multiLayerCache';
 import type { TranslationMode } from '../types';
 
 export interface CachedPdfPage {
@@ -62,6 +70,73 @@ const pdfDocPromiseCache = new WeakMap<Blob, Promise<pdfjsLib.PDFDocumentProxy>>
 const pdfDocLruBlobs: Blob[] = [];
 const MAX_CACHED_PDF_DOCS = 4;
 
+// High-DPI offscreen rendered page canvas LRU cache
+const MAX_CACHED_RENDERED_PAGES = 40;
+const renderedPageCache = new Map<string, CachedPdfPage>();
+const inFlightPageRenders = new Map<string, Promise<CachedPdfPage>>();
+
+// Hindi Reader overlay cache (only populated & read when translateToLang is active)
+const MAX_CACHED_OVERLAYS = 40;
+const pageOverlayCache = new Map<string, CachedPageOverlay>();
+const inFlightOverlayBuilds = new Map<string, Promise<CachedPageOverlay | null>>();
+
+// Aggressive background prefetch coordinator per PDF blob
+const activePrefetchWaveByBlob = new Map<number, { token: number; abort: AbortController }>();
+
+export function invalidateCachedPdfDocument(pdfBlob: Blob): void {
+  const blobId = blobIds.get(pdfBlob);
+  const existingDocPromise = pdfDocPromiseCache.get(pdfBlob);
+  pdfDocPromiseCache.delete(pdfBlob);
+
+  const lruIdx = pdfDocLruBlobs.indexOf(pdfBlob);
+  if (lruIdx >= 0) {
+    pdfDocLruBlobs.splice(lruIdx, 1);
+  }
+
+  existingDocPromise
+    ?.then((doc) =>
+      (doc as unknown as { destroy?: () => Promise<void> }).destroy?.().catch(() => {})
+    )
+    .catch(() => {});
+
+  if (!blobId) return;
+
+  const wave = activePrefetchWaveByBlob.get(blobId);
+  if (wave) {
+    wave.abort.abort();
+    activePrefetchWaveByBlob.delete(blobId);
+  }
+
+  const pagePrefix = `${blobId}::p`;
+  for (const key of Array.from(renderedPageCache.keys())) {
+    if (key.startsWith(pagePrefix)) {
+      const entry = renderedPageCache.get(key);
+      renderedPageCache.delete(key);
+      if (entry) {
+        entry.canvas.width = 0;
+        entry.canvas.height = 0;
+      }
+    }
+  }
+  for (const key of Array.from(inFlightPageRenders.keys())) {
+    if (key.startsWith(pagePrefix)) {
+      inFlightPageRenders.delete(key);
+    }
+  }
+
+  const overlayPrefix = `${blobId}::ov::`;
+  for (const key of Array.from(pageOverlayCache.keys())) {
+    if (key.startsWith(overlayPrefix)) {
+      pageOverlayCache.delete(key);
+    }
+  }
+  for (const key of Array.from(inFlightOverlayBuilds.keys())) {
+    if (key.startsWith(overlayPrefix)) {
+      inFlightOverlayBuilds.delete(key);
+    }
+  }
+}
+
 export async function getSharedPdfDocument(pdfBlob: Blob): Promise<pdfjsLib.PDFDocumentProxy> {
   const existing = pdfDocPromiseCache.get(pdfBlob);
   if (existing) {
@@ -85,10 +160,11 @@ export async function getSharedPdfDocument(pdfBlob: Blob): Promise<pdfjsLib.PDFD
     if (!header.includes('%PDF-')) {
       throw new Error('Invalid PDF content: missing %PDF- header.');
     }
-    const task = pdfjsLib.getDocument(
+
+    const doc = await openPdfDocumentSafely(() =>
       buildPdfDocumentParams(new Uint8Array(buffer.slice(0)))
     );
-    const doc = await task.promise;
+
     if (!doc.numPages || doc.numPages < 1) {
       throw new Error('PDF document contains zero renderable pages.');
     }
@@ -115,11 +191,6 @@ export async function getSharedPdfDocument(pdfBlob: Blob): Promise<pdfjsLib.PDFD
 
   return loadPromise;
 }
-
-// High-DPI offscreen rendered page canvas LRU cache
-const MAX_CACHED_RENDERED_PAGES = 40;
-const renderedPageCache = new Map<string, CachedPdfPage>();
-const inFlightPageRenders = new Map<string, Promise<CachedPdfPage>>();
 
 function makePageCacheKey(pdfBlob: Blob, pageNumber: number, zoomKey: string): string {
   return `${getPdfBlobId(pdfBlob)}::p${pageNumber}::${zoomKey}`;
@@ -148,20 +219,115 @@ export function getCachedPdfPage(
   const { zoomKey } = getZoomCacheKey(zoomPercent);
   const key = makePageCacheKey(pdfBlob, pageNumber, zoomKey);
   const hit = renderedPageCache.get(key);
-  if (!hit || hit.canvas.width === 0 || hit.canvas.height === 0) return null;
+  if (!hit || hit.canvas.width === 0 || hit.canvas.height === 0) {
+    if (hit) renderedPageCache.delete(key);
+    return null;
+  }
   touchRenderedPage(key, hit);
   return hit;
 }
 
-function detectBlankRenderedBitmap(
-  ctx: CanvasRenderingContext2D,
+export function evictCachedPdfPage(
+  pdfBlob: Blob,
+  pageNumber: number,
+  zoomPercent: number
+): void {
+  const { zoomKey } = getZoomCacheKey(zoomPercent);
+  const key = makePageCacheKey(pdfBlob, pageNumber, zoomKey);
+  const hit = renderedPageCache.get(key);
+  renderedPageCache.delete(key);
+  inFlightPageRenders.delete(key);
+  if (hit) {
+    hit.canvas.width = 0;
+    hit.canvas.height = 0;
+  }
+}
+
+export const MAX_CANVAS_AUTO_RETRIES = 2;
+
+export function getCanvasRetryDelayMs(attempt: number): number {
+  if (!Number.isFinite(attempt) || attempt < 0 || attempt >= MAX_CANVAS_AUTO_RETRIES) {
+    return -1;
+  }
+  return 240 * (attempt + 1);
+}
+
+export function shouldAutoRetryCanvasRender(params: {
+  attempt: number;
+  cancelled: boolean;
+  error?: unknown;
+  canvasReady: boolean;
+}): boolean {
+  if (params.cancelled) return false;
+  if (params.attempt < 0 || params.attempt >= MAX_CANVAS_AUTO_RETRIES) return false;
+  if (params.error) {
+    const errName = params.error instanceof Error ? params.error.name : '';
+    if (errName === 'AbortError') return false;
+    return true;
+  }
+  return !params.canvasReady;
+}
+
+export function shouldInitializeOverlayOnMountOrActivation(params: {
+  hasTranslateLang: boolean;
+  hasPaintedBitmap: boolean;
+  isBlankScanPage: boolean;
+  translatingOverlay: boolean;
+  overlayCount: number;
+  error: string | null;
+  ocrNotice: string | null;
+}): boolean {
+  if (!params.hasTranslateLang) return false;
+  if (!params.hasPaintedBitmap) return false;
+  if (params.isBlankScanPage) return false;
+  if (params.translatingOverlay) return false;
+  if (params.overlayCount > 0) return false;
+  if (params.error || params.ocrNotice) return false;
+  return true;
+}
+
+export type CanvasFallbackUiState =
+  | 'retrying'
+  | 'render-error'
+  | 'overlay-fallback'
+  | 'loading'
+  | 'ready';
+
+export function resolveCanvasFallbackState(params: {
+  error: string | null;
+  isAutoRetrying: boolean;
+  hasPaintedBitmap: boolean;
+  overlayNotice: string | null;
+  ocrNotice: string | null;
+  overlayCount: number;
+  showOverlay: boolean;
+  rendering: boolean;
+  translatingOverlay: boolean;
+}): CanvasFallbackUiState {
+  if (params.isAutoRetrying && !params.hasPaintedBitmap) return 'retrying';
+  if (params.error) return 'render-error';
+  if (!params.hasPaintedBitmap) return 'loading';
+  if (
+    !params.rendering &&
+    !params.translatingOverlay &&
+    params.showOverlay &&
+    params.overlayCount === 0 &&
+    Boolean(params.overlayNotice || params.ocrNotice)
+  ) {
+    return 'overlay-fallback';
+  }
+  return 'ready';
+}
+
+export function detectBlankRenderedBitmap(
+  ctx: Pick<CanvasRenderingContext2D, 'getImageData'>,
   width: number,
   height: number
 ): boolean {
   if (width < 4 || height < 4) return true;
   try {
-    const stepX = Math.max(1, Math.floor(width / 20));
-    const stepY = Math.max(1, Math.floor(height / 24));
+    const stepX = Math.max(1, Math.floor(width / 64));
+    const stepY = Math.max(1, Math.floor(height / 80));
     const data = ctx.getImageData(0, 0, width, height).data;
     let nonWhiteSamples = 0;
     for (let y = Math.floor(stepY / 2); y < height; y += stepY) {
@@ -172,13 +338,13 @@ function detectBlankRenderedBitmap(
         const g = data[i + 1];
         const b = data[i + 2];
         const a = data[i + 3];
-        if (a > 10 && (r < 242 || g < 242 || b < 242)) {
+        if (a > 10 && (r < 246 || g < 246 || b < 246)) {
           nonWhiteSamples++;
-          if (nonWhiteSamples >= 3) return false;
+          if (nonWhiteSamples >= 2) return false;
         }
       }
     }
-    return nonWhiteSamples < 3;
+    return nonWhiteSamples < 2;
   } catch {
     return false;
   }
@@ -208,6 +374,47 @@ export async function renderAndCachePdfPage(
   let promise = inFlightPageRenders.get(key);
   if (!promise) {
     promise = (async () => {
+      // Layer 2 check: try hydrating pre-rendered page bitmap from IndexedDB before invoking PDF.js
+      try {
+        const fp = await computeBlobFingerprint(pdfBlob);
+        const l2Key = `${fp}::p${clampedPage}::${zoomKey}`;
+        const persisted = await getPersistedPageBitmapRecord(l2Key);
+        if (persisted && persisted.blob.size >= 32) {
+          const canvas = document.createElement('canvas');
+          canvas.width = Math.max(1, persisted.width);
+          canvas.height = Math.max(1, persisted.height);
+          const ctx = canvas.getContext('2d', { willReadFrequently: true });
+          if (ctx) {
+            let painted = false;
+            if (typeof createImageBitmap === 'function') {
+              try {
+                const bmp = await createImageBitmap(persisted.blob);
+                ctx.drawImage(bmp, 0, 0, canvas.width, canvas.height);
+                bmp.close?.();
+                painted = true;
+              } catch {
+                painted = false;
+              }
+            }
+            if (painted) {
+              const entry: CachedPdfPage = {
+                canvas,
+                width: canvas.width,
+                height: canvas.height,
+                logicalWidth: persisted.logicalWidth || Math.max(1, Math.round(canvas.width / dpr)),
+                pageNumber: clampedPage,
+                zoomKey,
+                isBlankPage: persisted.isBlankPage,
+              };
+              touchRenderedPage(key, entry);
+              return entry;
+            }
+          }
+        }
+      } catch {
+        // Proceed cleanly to live PDF.js rendering
+      }
+
       const page = await pdfDoc.getPage(clampedPage);
       const logicalViewport = page.getViewport({ scale });
       const hiViewport = page.getViewport({ scale: scale * dpr });
@@ -234,6 +441,7 @@ export async function renderAndCachePdfPage(
       }) as unknown as { promise: Promise<void> };
       await renderTask.promise;
 
+      await yieldToMainThread({ timeoutMs: 24 });
       const isBlankPage = detectBlankRenderedBitmap(ctx, offscreen.width, offscreen.height);
 
       const entry: CachedPdfPage = {
@@ -246,6 +454,40 @@ export async function renderAndCachePdfPage(
         isBlankPage,
       };
       touchRenderedPage(key, entry);
+
+      // Persist compressed page bitmap asynchronously to L2 IndexedDB during idle time
+      if (!isBlankPage && typeof offscreen.toBlob === 'function') {
+        void (async () => {
+          try {
+            await yieldToMainThread({ timeoutMs: 80 });
+            const fp = await computeBlobFingerprint(pdfBlob);
+            const l2Key = `${fp}::p${clampedPage}::${zoomKey}`;
+            const encodedBlob = await new Promise<Blob | null>((resolve) => {
+              try {
+                offscreen.toBlob((b) => resolve(b), 'image/webp', 0.86);
+              } catch {
+                resolve(null);
+              }
+            });
+            if (encodedBlob && encodedBlob.size >= 32) {
+              await savePersistedPageBitmapRecord({
+                key: l2Key,
+                blob: encodedBlob,
+                width: entry.width,
+                height: entry.height,
+                logicalWidth: entry.logicalWidth,
+                pageNumber: clampedPage,
+                zoomKey,
+                isBlankPage,
+                updatedAt: Date.now(),
+              });
+            }
+          } catch {
+            // L2 bitmap caching is strictly best-effort
+          }
+        })();
+      }
+
       return entry;
     })().finally(() => {
       inFlightPageRenders.delete(key);
@@ -255,13 +497,96 @@ export async function renderAndCachePdfPage(
   }
 
   const entry = await promise;
+  if (!entry || entry.canvas.width === 0 || entry.canvas.height === 0) {
+    renderedPageCache.delete(key);
+    throw new Error('Rendered PDF page buffer was empty.');
+  }
   return { entry, totalPages, pdfDoc };
 }
 
-// Hindi Reader overlay cache (only populated & read when translateToLang is active)
-const MAX_CACHED_OVERLAYS = 40;
-const pageOverlayCache = new Map<string, CachedPageOverlay>();
-const inFlightOverlayBuilds = new Map<string, Promise<CachedPageOverlay | null>>();
+export interface ScannedOverlayRecognizerParams {
+  pdfBlob: Blob;
+  pageNumber: number;
+  zoomPercent: number;
+  sourceLang: string;
+  ocrLang: string;
+  translateToLang: string;
+  translationMode: TranslationMode;
+  keepTechTerms: boolean;
+  simpleOutput?: boolean;
+  signal: AbortSignal;
+}
+
+export type ScannedOverlayRecognizer = (
+  params: ScannedOverlayRecognizerParams
+) => Promise<CachedPageOverlay | null>;
+
+let registeredScannedOverlayRecognizer: ScannedOverlayRecognizer | null = null;
+
+export function registerScannedOverlayRecognizer(fn: ScannedOverlayRecognizer): void {
+  registeredScannedOverlayRecognizer = fn;
+}
+
+/**
+ * Dynamically maps user-edited or re-translated paragraphs onto existing PDF scan bounding boxes.
+ * Preserves all bounding boxes 1:1 when paragraph counts match, clears trailing overflow boxes
+ * when fewer paragraphs exist, and carries excess paragraphs on the final block so no edited text is dropped.
+ */
+export function mapParagraphsToOverlayBlocks(
+  blocks: CachedOverlayBlock[],
+  customParagraphs?: string[]
+): CachedOverlayBlock[] {
+  if (!blocks || blocks.length === 0) return blocks;
+  if (!customParagraphs || customParagraphs.length === 0) return blocks;
+
+  const cleaned = customParagraphs.map((p) => (typeof p === 'string' ? p.trim() : ''));
+  const hasAnyContent = cleaned.some((p) => p.length > 0);
+  if (!hasAnyContent) return blocks;
+
+  if (cleaned.length <= blocks.length) {
+    return blocks.map((block, idx) => {
+      if (idx < cleaned.length) {
+        return {
+          ...block,
+          translatedText: cleaned[idx] || block.translatedText,
+        };
+      }
+      return {
+        ...block,
+        translatedText: '',
+      };
+    });
+  }
+
+  return blocks.map((block, idx) => {
+    if (idx < blocks.length - 1) {
+      return {
+        ...block,
+        translatedText: cleaned[idx] || block.translatedText,
+      };
+    }
+    return {
+      ...block,
+      translatedText: cleaned.slice(idx).filter(Boolean).join('\n'),
+    };
+  });
+}
+
+export function updateCachedPageOverlayParagraphs(
+  key: string,
+  translatedParagraphs: string[]
+): CachedPageOverlay | null {
+  const existing = pageOverlayCache.get(key);
+  if (!existing) return null;
+  const nextOverlays = mapParagraphsToOverlayBlocks(existing.overlays, translatedParagraphs);
+  const updated: CachedPageOverlay = {
+    ...existing,
+    overlays: nextOverlays,
+    translatedParagraphs: [...translatedParagraphs],
+  };
+  setCachedPageOverlay(key, updated);
+  return updated;
+}
 
 export function makeOverlayCacheKey(
   pdfBlob: Blob,
@@ -305,8 +630,11 @@ export async function prefetchTextLayerOverlay(
   translationMode: TranslationMode,
   keepTechTerms: boolean,
   signal?: AbortSignal,
-  simpleOutput = false
+  simpleOutput = false,
+  ocrLang?: string
 ): Promise<CachedPageOverlay | null> {
+  if (signal?.aborted) return null;
+
   const overlayKey = makeOverlayCacheKey(
     pdfBlob,
     pageNumber,
@@ -330,18 +658,45 @@ export async function prefetchTextLayerOverlay(
     const page = await pdfDoc.getPage(entry.pageNumber);
     const hiViewport = page.getViewport({ scale: scale * dpr });
     const layoutBlocks = await extractPageLayoutBlocks(page, hiViewport);
-    if (signal?.aborted || layoutBlocks.length === 0) return null;
+    if (signal?.aborted) return null;
+
+    const sourceParagraphs = layoutBlocks.map((b) => b.text);
+    const hasEmbedded =
+      layoutBlocks.length > 0 && hasReadablePdfParagraphs(sourceParagraphs);
+
+    if (!hasEmbedded) {
+      if (!entry.isBlankPage && registeredScannedOverlayRecognizer && signal) {
+        return await registeredScannedOverlayRecognizer({
+          pdfBlob,
+          pageNumber: entry.pageNumber,
+          zoomPercent,
+          sourceLang,
+          ocrLang: ocrLang || 'eng',
+          translateToLang,
+          translationMode,
+          keepTechTerms,
+          simpleOutput,
+          signal,
+        });
+      }
+      return null;
+    }
 
     const ctx = entry.canvas.getContext('2d', { willReadFrequently: true });
     if (!ctx) return null;
 
-    const bgSamples = layoutBlocks.map((b) =>
-      sampleBlockBackgroundRgb(ctx, b.x, b.y, b.width, b.height)
+    const normalizedBlocks = normalizeOverlayBoundingBoxes(
+      layoutBlocks,
+      entry.canvas.width,
+      entry.canvas.height
     );
-    const sourceParagraphs = layoutBlocks.map((b) => b.text);
-    if (!hasReadablePdfParagraphs(sourceParagraphs)) return null;
+    const normalizedSourceParagraphs = normalizedBlocks.map((b) => b.text);
+    const paperBaseline = samplePagePaperBackgroundRgb(ctx);
+    const bgSamples = normalizedBlocks.map((b) =>
+      sampleBlockBackgroundRgb(ctx, b.x, b.y, b.width, b.height, paperBaseline)
+    );
     const translatedTexts = await translateParagraphsAligned(
-      sourceParagraphs,
+      normalizedSourceParagraphs,
       sourceLang,
       translateToLang,
       () => {},
@@ -350,7 +705,7 @@ export async function prefetchTextLayerOverlay(
     );
     if (signal?.aborted) return null;
 
-    const overlays: CachedOverlayBlock[] = layoutBlocks.map((b, idx) => ({
+    const overlays: CachedOverlayBlock[] = normalizedBlocks.map((b, idx) => ({
       ...b,
       translatedText: translatedTexts[idx] || b.text,
       bgColor: bgSamples[idx].bg,
@@ -359,7 +714,7 @@ export async function prefetchTextLayerOverlay(
 
     const result: CachedPageOverlay = {
       overlays,
-      sourceParagraphs,
+      sourceParagraphs: normalizedSourceParagraphs,
       translatedParagraphs: overlays.map((ov) => ov.translatedText),
     };
     setCachedPageOverlay(overlayKey, result);
@@ -374,17 +729,8 @@ export async function prefetchTextLayerOverlay(
   return buildPromise;
 }
 
-// Aggressive background prefetch coordinator per PDF blob
-const activePrefetchWaveByBlob = new Map<number, { token: number; abort: AbortController }>();
-
 function yieldFrame(ms = 14): Promise<void> {
-  return new Promise((resolve) => {
-    if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
-      window.requestAnimationFrame(() => setTimeout(resolve, ms));
-    } else {
-      setTimeout(resolve, ms);
-    }
-  });
+  return yieldToMainThread({ timeoutMs: Math.max(16, ms) });
 }
 
 function buildPriorityPageList(
@@ -427,9 +773,10 @@ export interface PrefetchOptions {
   zoomPercent: number;
   stepSize?: number;
   includeAnchor?: boolean;
-  // Strictly optional translation prefetch ONLY when user explicitly activated Hindi Reader
+  // Optional overlay & scanned OCR pre-warming for current/next 2 pages
   translateOverlayOptions?: {
     sourceLang: string;
+    ocrLang?: string;
     translateToLang: string;
     translationMode: TranslationMode;
     keepTechTerms: boolean;
@@ -438,8 +785,8 @@ export interface PrefetchOptions {
 }
 
 /**
- * Aggressively preloads adjacent PDF page canvases (and optional text-layer overlays
- * strictly when Hindi Reader is already active) in distance-priority order so page navigation
+ * Aggressively preloads adjacent PDF page canvases (and text-layer/OCR overlays
+ * for the next 2 pages) in distance-priority order so page navigation
  * renders instantaneously with zero lag.
  */
 export function scheduleAdjacentPdfPrefetch(opts: PrefetchOptions): void {
@@ -451,6 +798,8 @@ export function scheduleAdjacentPdfPrefetch(opts: PrefetchOptions): void {
     includeAnchor = false,
     translateOverlayOptions,
   } = opts;
+
+  if (!pdfBlob || pdfBlob.size < 64) return;
 
   const blobId = getPdfBlobId(pdfBlob);
   const prevWave = activePrefetchWaveByBlob.get(blobId);
@@ -472,13 +821,13 @@ export function scheduleAdjacentPdfPrefetch(opts: PrefetchOptions): void {
         if (controller.signal.aborted) return;
         const alreadyCached = getCachedPdfPage(pdfBlob, targetPage, zoomPercent);
         if (!alreadyCached) {
-          await renderAndCachePdfPage(pdfBlob, targetPage, zoomPercent);
+          await renderAndCachePdfPage(pdfBlob, targetPage, zoomPercent).catch(() => null);
           if (controller.signal.aborted) return;
           await yieldFrame(12);
         }
       }
 
-      // Phase 2: Only when Hindi Reader is explicitly active, pre-warm next 2 text-layer overlays
+      // Phase 2: Pre-warm next 2 pages' text-layer / scanned OCR overlays in background
       if (translateOverlayOptions && translateOverlayOptions.translateToLang) {
         const overlayTargets = [anchorPage + 1, anchorPage + 2, anchorPage - 1].filter(
           (p) => p >= 1 && p <= pdfDoc.numPages
@@ -494,8 +843,9 @@ export function scheduleAdjacentPdfPrefetch(opts: PrefetchOptions): void {
             translateOverlayOptions.translationMode,
             translateOverlayOptions.keepTechTerms,
             controller.signal,
-            Boolean(translateOverlayOptions.simpleOutput)
-          );
+            Boolean(translateOverlayOptions.simpleOutput),
+            translateOverlayOptions.ocrLang
+          ).catch(() => null);
           if (controller.signal.aborted) return;
           await yieldFrame(18);
         }
@@ -528,4 +878,3 @@ export async function extractPdfSinglePageParagraphs(
     return [];
   }
 }
-

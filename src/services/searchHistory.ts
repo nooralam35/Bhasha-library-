@@ -1,3 +1,4 @@
+import { safeStorage } from './safeStorage';
 import { detectDirectBookUrl, normalizeSearchText } from './searchRelevance';
 
 export const SEARCH_HISTORY_STORAGE_KEY = 'bhashabook_world_search_history_v1';
@@ -11,16 +12,9 @@ export interface StorageLike {
 
 let inMemoryHistoryFallback: string[] = [];
 
-function resolveBrowserStorage(customStorage?: StorageLike): StorageLike | null {
+function resolveBrowserStorage(customStorage?: StorageLike): StorageLike {
   if (customStorage) return customStorage;
-  try {
-    if (typeof globalThis !== 'undefined' && 'localStorage' in globalThis && globalThis.localStorage) {
-      return globalThis.localStorage;
-    }
-  } catch {
-    return null;
-  }
-  return null;
+  return safeStorage;
 }
 
 function sanitizeHistoryList(raw: unknown): string[] {

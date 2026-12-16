@@ -1,10 +1,17 @@
 import type { LiteraryRewriteResult, LiteraryStyleAnalysis, TranslationMode } from '../types';
 import { detectQueryScriptLanguage, normalizeWorldLanguageCode } from '../data/languages';
+import { getPersistedTranslationChunk, savePersistedTranslationChunk } from './multiLayerCache';
+import { safeStorage } from './safeStorage';
 import {
   hasArabicOrUrduScript,
   hasDevanagariScript,
   transliterateTextLocally,
 } from './transliterator';
+import { formatCleanApiError } from '../utils/errorFormatter';
+import {
+  preserveAndRepairDevanagari,
+  stripBackstageTranslationArtifacts,
+} from '../utils/devanagariIntegrity';
 
 export interface TranslationOptions {
   mode?: TranslationMode;
@@ -267,16 +274,7 @@ export function inferSourceLangForText(text: string, sourceLang: string): string
 }
 
 function sanitizeDirectTranslation(text: string): string {
-  let out = (text || '').trim();
-  if (!out) return '';
-  if (out.startsWith('```') && out.endsWith('```')) {
-    out = out.replace(/^```[a-zA-Z]*\s*\n?/, '').replace(/\n?```$/, '').trim();
-  }
-  out = out.replace(
-    /^(?:Here is(?: the)?(?: literal| direct| standard)? translation\s*:?|Translation|Translated text|Literal translation|Word-for-word translation|Hindi translation|यहाँ[^:\n]{0,40}अनुवाद(?:\s*है)?\s*:?|शब्दशः अनुवाद|सीधा अनुवाद|अनुवाद)\s*:?\s*\n*/i,
-    ''
-  );
-  return out.trim();
+  return stripBackstageTranslationArtifacts(text);
 }
 
 function enforceIslamicHindiLexicon(
@@ -452,7 +450,8 @@ async function fetchJsonWithTimeout(
 ): Promise<Response> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(new Error('Translation request timed out')), timeoutMs);
-  const onAbort = () => controller.abort(externalSignal?.reason);
+  const onAbort = () =>
+    controller.abort(externalSignal?.reason ?? new DOMException('Aborted', 'AbortError'));
   if (externalSignal) {
     if (externalSignal.aborted) {
       clearTimeout(timer);
@@ -466,6 +465,44 @@ async function fetchJsonWithTimeout(
     clearTimeout(timer);
     externalSignal?.removeEventListener('abort', onAbort);
   }
+}
+
+const NON_LATIN_TRANSLATION_TARGETS = new Set([
+  'hi', 'mr', 'sa', 'ne', 'bho', 'mai', 'doi', 'kok', 'mag', 'hne', 'brx',
+  'ur', 'ar', 'fa', 'ps', 'sd', 'ks', 'ug', 'ckb',
+  'bn', 'ta', 'te', 'gu', 'pa', 'kn', 'ml', 'or', 'as', 'si',
+  'ru', 'uk', 'bg', 'sr', 'el', 'he', 'ja', 'ko', 'zh', 'th', 'km', 'lo', 'my',
+]);
+
+export function looksPhoneticOrBrokenTranslation(
+  sourceText: string,
+  translatedText: string,
+  targetLang: string,
+  mode: TranslationMode = 'free'
+): boolean {
+  if (mode === 'transliterate') return false;
+  const out = (translatedText || '').trim();
+  const src = (sourceText || '').trim();
+  if (!out) return true;
+
+  const tlBase = (targetLang || 'hi').split('-')[0].toLowerCase();
+  if (NON_LATIN_TRANSLATION_TARGETS.has(tlBase)) {
+    const srcLetters = (src.match(/\p{L}/gu) || []).length;
+    const outLetters = (out.match(/\p{L}/gu) || []).length;
+    const outLatin = (out.match(/[A-Za-z\u00C0-\u024F]/g) || []).length;
+    if (srcLetters >= 12 && out === src) return true;
+    if (outLetters >= 16 && outLatin / outLetters > 0.45) return true;
+  }
+
+  if (['hi', 'mr', 'sa', 'ne', 'bho', 'mai', 'doi', 'kok', 'mag', 'hne'].includes(tlBase)) {
+    const devaWords = out.match(/[\u0900-\u097F]+/g) || [];
+    if (devaWords.some((w) => w.length >= 20)) return true;
+    if (devaWords.length >= 3) {
+      const chandraCount = devaWords.filter((w) => /[\u0949\u0945\u090D\u0911]/.test(w)).length;
+      if (chandraCount >= 3 && chandraCount / devaWords.length >= 0.42) return true;
+    }
+  }
+  return false;
 }
 
 async function fetchGoogleGtxWithRetry(
@@ -529,39 +566,114 @@ async function fetchGoogleGtxWithRetry(
           if (mode === 'transliterate') {
             return transliterateTextLocally(text, sl, tl);
           }
-          const directUrl = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=${encodeURIComponent(
-            sl
-          )}&tl=${encodeURIComponent(tl)}&dt=t&q=${encodeURIComponent(text)}`;
-          res = await fetchJsonWithTimeout(directUrl, undefined, 9000, signal);
-          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const mirrorUrls = [
+            `https://translate.googleapis.com/translate_a/single?client=gtx&sl=${encodeURIComponent(
+              sl
+            )}&tl=${encodeURIComponent(tl)}&dt=t&q=${encodeURIComponent(text)}`,
+            `https://clients5.google.com/translate_a/single?client=dict-chrome-ex&sl=${encodeURIComponent(
+              sl
+            )}&tl=${encodeURIComponent(tl)}&dt=t&q=${encodeURIComponent(text)}`,
+          ];
+          let mirrorRes: Response | null = null;
+          for (const url of mirrorUrls) {
+            try {
+              const candidate = await fetchJsonWithTimeout(url, undefined, 8000, signal);
+              if (candidate.ok) {
+                mirrorRes = candidate;
+                break;
+              }
+            } catch (mirrorErr) {
+              if (signal?.aborted) throw mirrorErr;
+            }
+          }
+          if (!mirrorRes) throw new Error(`Translation service HTTP ${res.status}`);
+          res = mirrorRes;
         }
       } else {
         const directUrl = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=${encodeURIComponent(
           sl
         )}&tl=${encodeURIComponent(tl)}&dt=t&q=${encodeURIComponent(text)}`;
         try {
-          res = await fetchJsonWithTimeout(directUrl, undefined, 9000, signal);
+          res = await fetchJsonWithTimeout(directUrl, undefined, 8500, signal);
           if (!res.ok) throw new Error(`HTTP ${res.status}`);
         } catch (err) {
           if (signal?.aborted || (err instanceof DOMException && err.name === 'AbortError' && signal?.aborted)) {
             throw err;
           }
-          res = await fetchJsonWithTimeout(
-            '/api/translate',
-            {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ sl, tl, q: text, mode, simple: effectiveSimple }),
-            },
-            9000,
-            signal
-          );
-          if (!res.ok) throw new Error(`Proxy HTTP ${res.status}`);
+          const altMirrorUrl = `https://clients5.google.com/translate_a/single?client=dict-chrome-ex&sl=${encodeURIComponent(
+            sl
+          )}&tl=${encodeURIComponent(tl)}&dt=t&q=${encodeURIComponent(text)}`;
+          try {
+            const altRes = await fetchJsonWithTimeout(altMirrorUrl, undefined, 7000, signal);
+            if (altRes.ok) {
+              res = altRes;
+            } else {
+              throw new Error(`HTTP ${altRes.status}`);
+            }
+          } catch (altErr) {
+            if (signal?.aborted) throw altErr;
+            res = await fetchJsonWithTimeout(
+              '/api/translate',
+              {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ sl, tl, q: text, mode, simple: effectiveSimple }),
+              },
+              10000,
+              signal
+            );
+            if (!res.ok) {
+              let errText = `Translation service HTTP ${res.status}`;
+              try {
+                const errJson = (await res.json()) as { error?: string };
+                if (errJson?.error) errText = errJson.error;
+              } catch {
+                // ignore JSON parse errors
+              }
+              throw new Error(formatCleanApiError(errText, 'translate'));
+            }
+          }
         }
       }
 
       const json = await res.json();
-      return sanitizeDirectTranslation(parseGtxResponse(json).translated);
+      const parsedOut = sanitizeDirectTranslation(parseGtxResponse(json).translated);
+      if (
+        !preferServerDirect &&
+        looksPhoneticOrBrokenTranslation(text, parsedOut, tl, mode)
+      ) {
+        try {
+          const repairRes = await fetchJsonWithTimeout(
+            '/api/translate',
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                sl,
+                tl,
+                q: text,
+                mode,
+                simple: effectiveSimple,
+                preferGemini: true,
+              }),
+            },
+            12000,
+            signal
+          );
+          if (repairRes.ok) {
+            const repairJson = await repairRes.json();
+            const repaired = sanitizeDirectTranslation(parseGtxResponse(repairJson).translated);
+            if (repaired && !looksPhoneticOrBrokenTranslation(text, repaired, tl, mode)) {
+              return repaired;
+            }
+          }
+        } catch (repairErr) {
+          if (signal?.aborted || (repairErr instanceof DOMException && repairErr.name === 'AbortError' && signal?.aborted)) {
+            throw repairErr;
+          }
+        }
+      }
+      return parsedOut;
     } catch (err) {
       if (signal?.aborted || (err instanceof DOMException && err.name === 'AbortError' && signal?.aborted)) {
         throw err;
@@ -570,13 +682,13 @@ async function fetchGoogleGtxWithRetry(
         if (mode === 'transliterate') {
           return transliterateTextLocally(text, sl, tl);
         }
-        throw err;
+        throw new Error(formatCleanApiError(err, 'translate'));
       }
       await sleepWithAbort(350 * Math.pow(2, attempt), signal);
     }
   }
 
-  throw new Error('Translation failed after retries');
+  throw new Error(formatCleanApiError('Translation failed after retries', 'translate'));
 }
 
 const PERSISTENT_TRANS_CACHE_KEY = 'bhashabook_trans_cache_v1';
@@ -591,7 +703,7 @@ function ensurePersistentCacheLoaded() {
   if (persistentCacheLoaded || typeof window === 'undefined') return;
   persistentCacheLoaded = true;
   try {
-    const raw = window.localStorage.getItem(PERSISTENT_TRANS_CACHE_KEY);
+    const raw = safeStorage.getItem(PERSISTENT_TRANS_CACHE_KEY);
     if (!raw) return;
     const entries = JSON.parse(raw);
     if (Array.isArray(entries)) {
@@ -622,7 +734,7 @@ function schedulePersistCacheFlush() {
         compact.push([k, v]);
         totalChars += k.length + v.length;
       }
-      window.localStorage.setItem(PERSISTENT_TRANS_CACHE_KEY, JSON.stringify(compact));
+      safeStorage.setItem(PERSISTENT_TRANS_CACHE_KEY, JSON.stringify(compact));
     } catch {
       // ignore storage quota errors
     }
@@ -647,42 +759,54 @@ async function translateRawChunk(
   let shared = inFlightChunkRequests.get(cacheKey);
   if (!shared) {
     shared = (async () => {
-      const tlBase = tl.split('-')[0].toLowerCase();
-      const slBase = sl.split('-')[0].toLowerCase();
-      const isHindiTarget = tlBase === 'hi';
-      const isServerIndian =
-        SERVER_PREFERRED_INDIAN_LANGS.has(tlBase) || SERVER_PREFERRED_INDIAN_LANGS.has(slBase);
-      const preferDirectServer =
-        simple ||
-        isServerIndian ||
-        mode === 'transliterate' ||
-        mode === 'literary' ||
-        mode === 'literal' ||
-        mode === 'tutor' ||
-        (isHindiTarget && (slBase === 'ar' || /[\u0600-\u06FF\uFB50-\uFDFF\uFE70-\uFEFF]/.test(chunk)));
+      try {
+        const l2Hit = await getPersistedTranslationChunk(cacheKey);
+        if (l2Hit !== null) {
+          if (chunkTranslationCache.size >= 1400) {
+            const oldestKey = chunkTranslationCache.keys().next().value;
+            if (oldestKey) chunkTranslationCache.delete(oldestKey);
+          }
+          chunkTranslationCache.set(cacheKey, l2Hit);
+          return l2Hit;
+        }
 
-      const onDevice =
-        !preferDirectServer || isTranslatorOffline()
-          ? await tryChromeBuiltInTranslator(chunk, sl, targetLang, signal)
-          : null;
-      const result = sanitizeDirectTranslation(
-        onDevice !== null
-          ? onDevice
-          : await fetchGoogleGtxWithRetry(chunk, sl, targetLang, signal, mode, simple)
-      );
+        const tlBase = tl.split('-')[0].toLowerCase();
+        const slBase = sl.split('-')[0].toLowerCase();
+        const isHindiTarget = tlBase === 'hi';
+        const isServerIndian =
+          SERVER_PREFERRED_INDIAN_LANGS.has(tlBase) || SERVER_PREFERRED_INDIAN_LANGS.has(slBase);
+        const preferDirectServer =
+          simple ||
+          isServerIndian ||
+          mode === 'transliterate' ||
+          mode === 'literary' ||
+          mode === 'literal' ||
+          mode === 'tutor' ||
+          (isHindiTarget && (slBase === 'ar' || /[\u0600-\u06FF\uFB50-\uFDFF\uFE70-\uFEFF]/.test(chunk)));
 
-      if (chunkTranslationCache.size >= 1400) {
-        const oldestKey = chunkTranslationCache.keys().next().value;
-        if (oldestKey) chunkTranslationCache.delete(oldestKey);
+        const onDevice =
+          !preferDirectServer || isTranslatorOffline()
+            ? await tryChromeBuiltInTranslator(chunk, sl, targetLang, signal)
+            : null;
+        const result = sanitizeDirectTranslation(
+          onDevice !== null
+            ? onDevice
+            : await fetchGoogleGtxWithRetry(chunk, sl, targetLang, signal, mode, simple)
+        );
+
+        if (chunkTranslationCache.size >= 1400) {
+          const oldestKey = chunkTranslationCache.keys().next().value;
+          if (oldestKey) chunkTranslationCache.delete(oldestKey);
+        }
+        chunkTranslationCache.set(cacheKey, result);
+        void savePersistedTranslationChunk(cacheKey, result);
+        schedulePersistCacheFlush();
+        return result;
+      } finally {
+        inFlightChunkRequests.delete(cacheKey);
       }
-      chunkTranslationCache.set(cacheKey, result);
-      schedulePersistCacheFlush();
-      return result;
     })();
     inFlightChunkRequests.set(cacheKey, shared);
-    shared.finally(() => {
-      inFlightChunkRequests.delete(cacheKey);
-    });
   }
 
   return shared;
@@ -737,7 +861,7 @@ export async function translateTextCascaded(
     normSource !== 'auto' &&
     normSource.toLowerCase() === normTarget.toLowerCase()
   ) {
-    return trimmed;
+    return preserveAndRepairDevanagari(trimmed);
   }
 
   const chunks = chunkTextSemantically(
@@ -1048,7 +1172,7 @@ async function requestLiteraryRewriteChunk(
     } catch {
       // keep default HTTP status message
     }
-    throw new Error(errMsg);
+    throw new Error(formatCleanApiError(errMsg, 'literary'));
   }
 
   const data = (await res.json()) as Partial<LiteraryRewriteResult>;

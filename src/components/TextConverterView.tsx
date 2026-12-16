@@ -23,6 +23,8 @@ import {
 import { downloadChapterAudioMp3 } from '../services/audioDownloader';
 import { speakPhraseOnce, stopPhraseAudio, unlockAudioPlayback } from '../services/audiobookEngine';
 import { resolveVoiceProfileBinding, useAppCustomization } from '../services/customizationStore';
+import { triggerBlobDownload } from '../utils/sandboxDownload';
+import { useAsyncActionLock } from '../utils/actionLock';
 import { loadSessionPrefs, saveSessionPrefs } from '../services/sessionStateStore';
 import { exportSectionsToPdfBlob, ensureUnicodePdfFontsReady } from '../services/pdfExporter';
 import { detectTextLanguage } from '../services/parsers';
@@ -100,6 +102,7 @@ export const TextConverterView: React.FC<TextConverterViewProps> = ({
   const [copied, setCopied] = useState<boolean>(false);
   const abortRef = useRef<AbortController | null>(null);
   const { activeLanguages } = useAppCustomization();
+  const { runLocked, isPending } = useAsyncActionLock();
 
   useEffect(() => {
     saveSessionPrefs({
@@ -223,16 +226,22 @@ export const TextConverterView: React.FC<TextConverterViewProps> = ({
   };
 
   const handleConvert = () => {
-    void runConversion(inputText);
+    void runLocked('convert', () => runConversion(inputText), { cooldownMs: 250 });
   };
 
   const handleAnalyzeAndRewriteAuthorVoice = () => {
-    if (onChangeMode && translationMode !== 'literary') {
-      onChangeMode('literary');
-    }
-    if (inputText.trim()) {
-      void runConversion(inputText, sourceLang, targetLang, 'literary', sameLanguageRewrite);
-    }
+    void runLocked(
+      'analyze-rewrite',
+      () => {
+        if (onChangeMode && translationMode !== 'literary') {
+          onChangeMode('literary');
+        }
+        if (inputText.trim()) {
+          return runConversion(inputText, sourceLang, targetLang, 'literary', sameLanguageRewrite);
+        }
+      },
+      { cooldownMs: 250 }
+    );
   };
 
   useEffect(() => {
@@ -301,29 +310,35 @@ export const TextConverterView: React.FC<TextConverterViewProps> = ({
   const handleDownloadPdf = async () => {
     const content = outputText || inputText;
     if (!content.trim()) return;
-    await ensureUnicodePdfFontsReady(content, effectiveOutputLang);
-    const blob = await exportSectionsToPdfBlob(
-      `Manual Translation (${outputMeta.label})`,
-      `Converted via BhashaBook · Mode: ${translationMode}${
-        translationMode !== 'literary' && isSimple ? ' · Simple Language' : ''
-      }`,
-      [
-        {
-          heading: outputMeta.label,
-          paragraphs: content.split(/\n{2,}/).filter(Boolean),
-          rtl: outputMeta.rtl,
-        },
-      ]
+    await runLocked(
+      'download-pdf',
+      async () => {
+        setError(null);
+        try {
+          await ensureUnicodePdfFontsReady(content, effectiveOutputLang);
+          const blob = await exportSectionsToPdfBlob(
+            `Manual Translation (${outputMeta.label})`,
+            `Converted via BhashaBook · Mode: ${translationMode}${
+              translationMode !== 'literary' && isSimple ? ' · Simple Language' : ''
+            }`,
+            [
+              {
+                heading: outputMeta.label,
+                paragraphs: content.split(/\n{2,}/).filter(Boolean),
+                rtl: outputMeta.rtl,
+              },
+            ]
+          );
+          triggerBlobDownload(blob, `bhashabook-converted-${effectiveOutputLang}.pdf`);
+          onNotify?.(`PDF downloaded (${outputMeta.label}).`, 'success');
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'Unable to export PDF.';
+          setError(msg);
+          onNotify?.(msg, 'error');
+        }
+      },
+      { cooldownMs: 300 }
     );
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `bhashabook-converted-${effectiveOutputLang}.pdf`;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
-    onNotify?.(`PDF downloaded (${outputMeta.label}).`, 'success');
   };
 
   const handleSpeakText = async (text: string, lang: string) => {
@@ -356,36 +371,42 @@ export const TextConverterView: React.FC<TextConverterViewProps> = ({
   const handleDownloadMp3 = async () => {
     const content = (outputText || inputText).trim();
     if (!content) return;
-    setDownloadingMp3(true);
-    setError(null);
-    const binding = resolveVoiceProfileBinding(persona, studioCategory, studioTone);
-    try {
-      await downloadChapterAudioMp3(
-        content.split(/(?<=[.!?।\n])\s+/).filter(Boolean),
-        outputText.trim()
-          ? effectiveOutputLang
-          : sourceLang === 'auto'
-          ? 'en'
-          : sourceLang,
-        'converted-text',
-        undefined,
-        {
-          personaId: binding.personaId,
-          voice: binding.neuralVoiceName,
-          gender: persona?.gender || 'female',
-          category: binding.category,
-          tone: binding.tone,
-          autoTone,
+    await runLocked(
+      'download-mp3',
+      async () => {
+        setDownloadingMp3(true);
+        setError(null);
+        const binding = resolveVoiceProfileBinding(persona, studioCategory, studioTone);
+        try {
+          await downloadChapterAudioMp3(
+            content.split(/(?<=[.!?।\n])\s+/).filter(Boolean),
+            outputText.trim()
+              ? effectiveOutputLang
+              : sourceLang === 'auto'
+              ? 'en'
+              : sourceLang,
+            'converted-text',
+            undefined,
+            {
+              personaId: binding.personaId,
+              voice: binding.neuralVoiceName,
+              gender: persona?.gender || 'female',
+              category: binding.category,
+              tone: binding.tone,
+              autoTone,
+            }
+          );
+          onNotify?.('Audio file downloaded.', 'success');
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'Unable to export MP3 audio.';
+          setError(msg);
+          onNotify?.(msg, 'error');
+        } finally {
+          setDownloadingMp3(false);
         }
-      );
-      onNotify?.('Audio file downloaded.', 'success');
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Unable to export MP3 audio.';
-      setError(msg);
-      onNotify?.(msg, 'error');
-    } finally {
-      setDownloadingMp3(false);
-    }
+      },
+      { cooldownMs: 300 }
+    );
   };
 
   const wordCount = inputText.trim() ? inputText.trim().split(/\s+/).length : 0;
@@ -637,18 +658,19 @@ export const TextConverterView: React.FC<TextConverterViewProps> = ({
 
         <button
           type="button"
-          disabled={converting || !inputText.trim()}
+          disabled={converting || isPending('convert') || !inputText.trim()}
+          aria-busy={converting || isPending('convert')}
           onClick={handleConvert}
           className="h-[42px] px-5 rounded-md bg-[#9A3412] hover:bg-[#7C2D12] disabled:opacity-50 text-[#FBF9F5] text-sm font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
         >
-          {converting ? (
+          {converting || isPending('convert') ? (
             <Loader2 className="w-4 h-4 animate-spin" />
           ) : translationMode === 'literary' ? (
             <Feather className="w-4 h-4" />
           ) : (
             <Languages className="w-4 h-4" />
           )}
-          {converting
+          {converting || isPending('convert')
             ? translationMode === 'literary'
               ? 'Analyzing & Rewriting…'
               : 'Converting…'
@@ -850,39 +872,59 @@ export const TextConverterView: React.FC<TextConverterViewProps> = ({
 
         <button
           type="button"
-          disabled={!outputText.trim()}
-          onClick={handleDownloadPdf}
+          disabled={isPending('download-pdf') || !outputText.trim()}
+          aria-busy={isPending('download-pdf')}
+          onClick={() => void handleDownloadPdf()}
           className="h-[40px] px-4 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#201D1A] hover:bg-[#EBE6DF] dark:hover:bg-[#2A2622] disabled:opacity-40 text-xs font-medium text-[#1C1917] dark:text-[#F5F2EB] flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
         >
-          <FileDown className="w-3.5 h-3.5" />
-          Download PDF
+          {isPending('download-pdf') ? (
+            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+          ) : (
+            <FileDown className="w-3.5 h-3.5" />
+          )}
+          {isPending('download-pdf') ? 'Preparing PDF…' : 'Download PDF'}
         </button>
 
         <button
           type="button"
-          disabled={downloadingMp3 || !outputText.trim()}
-          onClick={handleDownloadMp3}
+          disabled={downloadingMp3 || isPending('download-mp3') || !outputText.trim()}
+          aria-busy={downloadingMp3 || isPending('download-mp3')}
+          onClick={() => void handleDownloadMp3()}
           className="h-[40px] px-4 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#201D1A] hover:bg-[#EBE6DF] dark:hover:bg-[#2A2622] disabled:opacity-40 text-xs font-medium text-[#1C1917] dark:text-[#F5F2EB] flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
         >
-          {downloadingMp3 ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
+          {downloadingMp3 || isPending('download-mp3') ? (
+            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+          ) : (
+            <Download className="w-3.5 h-3.5" />
+          )}
           Download MP3
         </button>
 
         <button
           type="button"
-          disabled={!inputText.trim() || !outputText.trim()}
+          disabled={isPending('save-library') || !inputText.trim() || !outputText.trim()}
+          aria-busy={isPending('save-library')}
           onClick={() =>
-            onSaveAsBook(
-              `Manual Conversion (${outputMeta.shortLabel})`,
-              inputText,
-              outputText,
-              sourceLang === 'auto' ? 'en' : sourceLang,
-              effectiveOutputLang
+            void runLocked(
+              'save-library',
+              () =>
+                onSaveAsBook(
+                  `Manual Conversion (${outputMeta.shortLabel})`,
+                  inputText,
+                  outputText,
+                  sourceLang === 'auto' ? 'en' : sourceLang,
+                  effectiveOutputLang
+                ),
+              { cooldownMs: 600 }
             )
           }
           className="h-[40px] px-4 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] hover:bg-[#F3EFE6] dark:hover:bg-[#201D1A] disabled:opacity-40 text-xs font-medium text-[#1C1917] dark:text-[#F5F2EB] flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
         >
-          <BookPlus className="w-3.5 h-3.5" />
+          {isPending('save-library') ? (
+            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+          ) : (
+            <BookPlus className="w-3.5 h-3.5" />
+          )}
           Save to Library
         </button>
       </div>

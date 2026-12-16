@@ -4,6 +4,7 @@ import { findWorldLanguage } from '../data/languages';
 import { speakPhraseOnce, unlockAudioPlayback } from '../services/audiobookEngine';
 import { loadSessionPrefs, saveSessionPrefs } from '../services/sessionStateStore';
 import { translateParagraphsAligned } from '../services/translator';
+import { useAsyncActionLock } from '../utils/actionLock';
 import type { TranslationMode } from '../types';
 
 interface SurahMeta {
@@ -53,6 +54,7 @@ interface QuranViewProps {
   keepTechTerms: boolean;
   onListenTranslated: (sentences: string[], langCode: string, title: string) => void;
   onWordLookup: (word: string, contextSentence: string, x: number, y: number, srcLang: string) => void;
+  isActive?: boolean;
 }
 
 export const QuranView: React.FC<QuranViewProps> = ({
@@ -62,6 +64,7 @@ export const QuranView: React.FC<QuranViewProps> = ({
   keepTechTerms,
   onListenTranslated,
   onWordLookup,
+  isActive = true,
 }) => {
   const [surahs, setSurahs] = useState<SurahMeta[]>(OFFLINE_SURAHS);
   const [selectedSurah, setSelectedSurah] = useState<number>(() => loadSessionPrefs().quranSelectedSurah);
@@ -79,35 +82,55 @@ export const QuranView: React.FC<QuranViewProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [retryNonce, setRetryNonce] = useState(0);
   const abortRef = useRef<AbortController | null>(null);
+  const surahListAbortRef = useRef<AbortController | null>(null);
+  const surahDetailAbortRef = useRef<AbortController | null>(null);
+  const { runLocked, isPending } = useAsyncActionLock();
 
   const targetMeta = useMemo(() => findWorldLanguage(targetLang), [targetLang]);
 
   useEffect(() => {
-    let active = true;
-    fetch('https://api.alquran.cloud/v1/surah')
+    if (isActive) return;
+    surahListAbortRef.current?.abort();
+    surahDetailAbortRef.current?.abort();
+    abortRef.current?.abort();
+  }, [isActive]);
+
+  useEffect(() => {
+    if (!isActive) return;
+    surahListAbortRef.current?.abort();
+    const controller = new AbortController();
+    surahListAbortRef.current = controller;
+
+    fetch('https://api.alquran.cloud/v1/surah', { signal: controller.signal })
       .then((r) => (r.ok ? r.json() : Promise.reject(new Error('HTTP error'))))
       .then((json: { data?: SurahMeta[] }) => {
-        if (active && Array.isArray(json.data) && json.data.length > 0) {
+        if (!controller.signal.aborted && Array.isArray(json.data) && json.data.length > 0) {
           setSurahs(json.data);
         }
       })
       .catch(() => {
-        // Keep built-in offline Surahs
+        // Keep built-in offline Surahs (also ignore AbortError)
       });
     return () => {
-      active = false;
+      controller.abort();
     };
-  }, [retryNonce]);
+  }, [retryNonce, isActive]);
 
   useEffect(() => {
-    let active = true;
+    if (!isActive) return;
+    surahDetailAbortRef.current?.abort();
+    const controller = new AbortController();
+    surahDetailAbortRef.current = controller;
+
     setLoadingSurah(true);
     setError(null);
 
-    fetch(`https://api.alquran.cloud/v1/surah/${selectedSurah}/editions/quran-uthmani,en.sahih`)
+    fetch(`https://api.alquran.cloud/v1/surah/${selectedSurah}/editions/quran-uthmani,en.sahih`, {
+      signal: controller.signal,
+    })
       .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
       .then((json: { data?: Array<{ ayahs?: Array<{ numberInSurah: number; text: string }> }> }) => {
-        if (!active) return;
+        if (controller.signal.aborted) return;
         const arList = json.data?.[0]?.ayahs || [];
         const enList = json.data?.[1]?.ayahs || [];
         if (arList.length > 0) {
@@ -121,8 +144,10 @@ export const QuranView: React.FC<QuranViewProps> = ({
           setAyahs(OFFLINE_AYAH_CACHE[selectedSurah]);
         }
       })
-      .catch(() => {
-        if (!active) return;
+      .catch((err) => {
+        if (controller.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+          return;
+        }
         if (OFFLINE_AYAH_CACHE[selectedSurah]) {
           setAyahs(OFFLINE_AYAH_CACHE[selectedSurah]);
         } else {
@@ -130,16 +155,17 @@ export const QuranView: React.FC<QuranViewProps> = ({
         }
       })
       .finally(() => {
-        if (active) setLoadingSurah(false);
+        if (!controller.signal.aborted) setLoadingSurah(false);
       });
 
     return () => {
-      active = false;
+      controller.abort();
     };
-  }, [selectedSurah, retryNonce]);
+  }, [selectedSurah, retryNonce, isActive]);
 
   useEffect(() => {
     abortRef.current?.abort();
+    if (!isActive) return;
     if (ayahs.length === 0) return;
 
     if (targetLang === 'ar') {
@@ -188,7 +214,7 @@ export const QuranView: React.FC<QuranViewProps> = ({
       });
 
     return () => controller.abort();
-  }, [ayahs, targetLang, translationMode, keepTechTerms]);
+  }, [ayahs, targetLang, translationMode, keepTechTerms, isActive]);
 
   const currentSurahMeta = surahs.find((s) => s.number === selectedSurah) || surahs[0];
 
@@ -252,15 +278,22 @@ export const QuranView: React.FC<QuranViewProps> = ({
 
           <button
             type="button"
-            disabled={ayahs.length === 0}
-            onClick={() => {
-              unlockAudioPlayback();
-              onListenTranslated(
-                ayahs.map((a) => a.arabic),
-                'ar',
-                `${currentSurahMeta?.englishName} (Arabic)`
-              );
-            }}
+            disabled={ayahs.length === 0 || isPending('listen-arabic')}
+            aria-busy={isPending('listen-arabic')}
+            onClick={() =>
+              void runLocked(
+                'listen-arabic',
+                () => {
+                  unlockAudioPlayback();
+                  onListenTranslated(
+                    ayahs.map((a) => a.arabic),
+                    'ar',
+                    `${currentSurahMeta?.englishName} (Arabic)`
+                  );
+                },
+                { cooldownMs: 450 }
+              )
+            }
             className="h-[38px] px-3 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#201D1A] hover:bg-[#EBE6DF] dark:hover:bg-[#2A2622] disabled:opacity-50 text-xs font-medium text-[#1C1917] dark:text-[#F5F2EB] flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
           >
             <Headphones className="w-3.5 h-3.5" />
@@ -269,15 +302,22 @@ export const QuranView: React.FC<QuranViewProps> = ({
 
           <button
             type="button"
-            disabled={translatedAyahs.length === 0}
-            onClick={() => {
-              unlockAudioPlayback();
-              onListenTranslated(
-                translatedAyahs.filter(Boolean),
-                targetLang,
-                `${currentSurahMeta?.englishName} (${targetMeta.shortLabel})`
-              );
-            }}
+            disabled={translatedAyahs.length === 0 || isPending('listen-target')}
+            aria-busy={isPending('listen-target')}
+            onClick={() =>
+              void runLocked(
+                'listen-target',
+                () => {
+                  unlockAudioPlayback();
+                  onListenTranslated(
+                    translatedAyahs.filter(Boolean),
+                    targetLang,
+                    `${currentSurahMeta?.englishName} (${targetMeta.shortLabel})`
+                  );
+                },
+                { cooldownMs: 450 }
+              )
+            }
             className="h-[38px] px-3 rounded-md bg-[#9A3412] hover:bg-[#7C2D12] disabled:opacity-50 text-[#FBF9F5] text-xs font-medium flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
           >
             <Volume2 className="w-3.5 h-3.5" />
@@ -297,17 +337,43 @@ export const QuranView: React.FC<QuranViewProps> = ({
       )}
 
       {loadingSurah ? (
-        <div className="py-16 flex flex-col items-center gap-2 text-[#57534E] dark:text-[#B8B0A4]">
-          <Loader2 className="w-6 h-6 animate-spin text-[#9A3412] dark:text-[#EA580C]" />
-          <span className="text-sm">Loading Surah {selectedSurah}…</span>
+        <div aria-label={`Loading Surah ${selectedSurah}`} className="space-y-4">
+          {Array.from({ length: 3 }).map((_, idx) => (
+            <div
+              key={idx}
+              className="p-4 sm:p-5 rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] space-y-3"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="h-4 w-12 rounded bb-skeleton" />
+                <div className="flex items-center gap-1.5">
+                  <div className="h-6 w-12 rounded bb-skeleton" />
+                  <div className="h-6 w-12 rounded bb-skeleton" />
+                </div>
+              </div>
+              <div className="h-7 w-4/5 ml-auto rounded bb-skeleton" />
+              <div className="pt-2 border-t border-[#EBE6DF] dark:border-[#2E2924] space-y-2">
+                <div className="h-4 w-full rounded bb-skeleton" />
+                <div className="h-4 w-2/3 rounded bb-skeleton" />
+              </div>
+            </div>
+          ))}
         </div>
       ) : error ? (
         <div className="p-4 rounded-lg border border-[#9A3412]/40 bg-[#F3EFE6] dark:bg-[#2D1816] flex items-center justify-between gap-3">
           <span className="text-xs text-[#9A3412] dark:text-[#FCA5A5]">{error}</span>
           <button
             type="button"
-            onClick={() => setRetryNonce((n) => n + 1)}
-            className="h-[34px] px-3 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] text-[#1C1917] dark:text-[#F5F2EB] text-xs font-medium flex items-center gap-1 cursor-pointer shrink-0"
+            disabled={isPending('retry-surah')}
+            onClick={() =>
+              void runLocked(
+                'retry-surah',
+                () => {
+                  setRetryNonce((n) => n + 1);
+                },
+                { cooldownMs: 400 }
+              )
+            }
+            className="h-[34px] px-3 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] text-[#1C1917] dark:text-[#F5F2EB] text-xs font-medium flex items-center gap-1 cursor-pointer shrink-0 disabled:opacity-50"
           >
             <RefreshCw className="w-3.5 h-3.5" />
             Retry
@@ -317,6 +383,8 @@ export const QuranView: React.FC<QuranViewProps> = ({
         <div className="space-y-4">
           {ayahs.map((ayah, idx) => {
             const trans = translatedAyahs[idx] || '';
+            const arSpeakKey = `ayah-ar-${ayah.numberInSurah}`;
+            const trSpeakKey = `ayah-tr-${ayah.numberInSurah}`;
             return (
               <article
                 key={ayah.numberInSurah}
@@ -329,11 +397,18 @@ export const QuranView: React.FC<QuranViewProps> = ({
                   <div className="flex items-center gap-1.5">
                     <button
                       type="button"
-                      onClick={() => {
-                        unlockAudioPlayback();
-                        speakPhraseOnce(ayah.arabic, 'ar');
-                      }}
-                      className="px-2 py-1 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#161412] hover:bg-[#EBE6DF] dark:hover:bg-[#2A2622] text-[11px] text-[#1C1917] dark:text-[#F5F2EB] flex items-center gap-1 cursor-pointer transition-colors"
+                      disabled={isPending(arSpeakKey)}
+                      onClick={() =>
+                        void runLocked(
+                          arSpeakKey,
+                          () => {
+                            unlockAudioPlayback();
+                            return speakPhraseOnce(ayah.arabic, 'ar');
+                          },
+                          { cooldownMs: 300 }
+                        )
+                      }
+                      className="px-2 py-1 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#161412] hover:bg-[#EBE6DF] dark:hover:bg-[#2A2622] text-[11px] text-[#1C1917] dark:text-[#F5F2EB] flex items-center gap-1 cursor-pointer transition-colors disabled:opacity-60"
                     >
                       <Volume2 className="w-3 h-3" />
                       AR
@@ -341,11 +416,18 @@ export const QuranView: React.FC<QuranViewProps> = ({
                     {trans && (
                       <button
                         type="button"
-                        onClick={() => {
-                          unlockAudioPlayback();
-                          speakPhraseOnce(trans, targetLang);
-                        }}
-                        className="px-2 py-1 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#161412] hover:bg-[#EBE6DF] dark:hover:bg-[#2A2622] text-[11px] text-[#1C1917] dark:text-[#F5F2EB] flex items-center gap-1 cursor-pointer transition-colors"
+                        disabled={isPending(trSpeakKey)}
+                        onClick={() =>
+                          void runLocked(
+                            trSpeakKey,
+                            () => {
+                              unlockAudioPlayback();
+                              return speakPhraseOnce(trans, targetLang);
+                            },
+                            { cooldownMs: 300 }
+                          )
+                        }
+                        className="px-2 py-1 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#161412] hover:bg-[#EBE6DF] dark:hover:bg-[#2A2622] text-[11px] text-[#1C1917] dark:text-[#F5F2EB] flex items-center gap-1 cursor-pointer transition-colors disabled:opacity-60"
                       >
                         <Volume2 className="w-3 h-3" />
                         {targetMeta.shortLabel}

@@ -232,15 +232,10 @@ export async function extractAndReconcileBookMetadata(book: BookRecord): Promise
 
       // If fast header parsing didn't find a count (e.g. compressed object streams), boot PDF.js lazily
       if (!detectedPages || detectedPages < 1) {
-        const [pdfjsLib, { buildPdfDocumentParams }] = await Promise.all([
-          import('pdfjs-dist'),
-          import('./pdfConfig'),
-        ]);
-        const loadingTask = pdfjsLib.getDocument(buildPdfDocumentParams(bytes));
-        const pdfDoc = await loadingTask.promise;
+        const { buildPdfDocumentParams, openPdfDocumentSafely } = await import('./pdfConfig');
+        const pdfDoc = await openPdfDocumentSafely(() => buildPdfDocumentParams(bytes));
         const numPages = pdfDoc.numPages;
         await (pdfDoc as unknown as { destroy?: () => Promise<void> }).destroy?.();
-        await loadingTask.destroy?.();
         if (numPages > 0) {
           detectedPages = numPages;
           source = 'pdfjs';

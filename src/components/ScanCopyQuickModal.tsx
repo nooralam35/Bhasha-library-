@@ -25,7 +25,9 @@ import { normalizeLocalizedDigits, resolvePageJumpTarget } from '../services/doc
 import type { QuickViewPreviewData, ScanCopyPayload } from '../services/worldBooks';
 import type { WorldBookResult } from '../types';
 import { BookCoverImage } from './BookCoverImage';
+import { ErrorBoundary } from './ErrorBoundary';
 import { PdfPageCanvas } from './PdfPageCanvas';
+import { useAsyncActionLock } from '../utils/actionLock';
 
 interface ScanCopyQuickModalProps {
   book: WorldBookResult | null;
@@ -71,11 +73,13 @@ export const ScanCopyQuickModal: React.FC<ScanCopyQuickModalProps> = ({
   const [totalPages, setTotalPages] = useState(1);
   const [zoomPercent, setZoomPercent] = useState(105);
   const [imgLoadError, setImgLoadError] = useState(false);
+  const [scanRetryNonce, setScanRetryNonce] = useState(0);
 
   const scanViewportRef = useRef<HTMLDivElement | null>(null);
   const pageJumpInputRef = useRef<HTMLInputElement | null>(null);
   const pageJumpFocusedRef = useRef(false);
   const pageJumpDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const { runLocked, isPending } = useAsyncActionLock();
 
   const isScanImages = payload?.mode === 'scan-images' && (payload.scanImageUrls?.length || 0) > 0;
   const maxPages = isScanImages ? payload!.scanImageUrls!.length : Math.max(1, totalPages);
@@ -258,7 +262,7 @@ export const ScanCopyQuickModal: React.FC<ScanCopyQuickModalProps> = ({
   const handleOpenScanTab = () => {
     setActiveTab('scan');
     if (!payload && !loading) {
-      onInitiateFullScan();
+      void runLocked('initiate-scan', () => onInitiateFullScan(), { cooldownMs: 400 });
     }
   };
 
@@ -990,15 +994,22 @@ export const ScanCopyQuickModal: React.FC<ScanCopyQuickModalProps> = ({
                 <div className="w-full flex flex-col items-center">
                   {visiblePageNumbers.map((pgNum) => (
                     <div key={`wrap-${book.id}`} className="w-full flex flex-col items-center gap-1">
-                      <PdfPageCanvas
-                        key={`scan-${book.id}`}
-                        pdfBlob={payload.pdfBlob!}
-                        pageNumber={pgNum}
-                        zoomPercent={zoomPercent}
-                        prefetchStepSize={1}
-                        enablePrefetch={true}
-                        onTotalPages={(total) => setTotalPages(total)}
-                      />
+                      <ErrorBoundary
+                        scope="Scan PDF Viewer"
+                        compact
+                        resetKeys={[book.id, pgNum, zoomPercent, scanRetryNonce]}
+                        onReset={() => setScanRetryNonce((n) => n + 1)}
+                      >
+                        <PdfPageCanvas
+                          pdfBlob={payload.pdfBlob!}
+                          pageNumber={pgNum}
+                          zoomPercent={zoomPercent}
+                          prefetchStepSize={1}
+                          enablePrefetch={true}
+                          isActive={activeTab === 'scan'}
+                          onTotalPages={(total) => setTotalPages(total)}
+                        />
+                      </ErrorBoundary>
                     </div>
                   ))}
                 </div>
@@ -1061,15 +1072,16 @@ export const ScanCopyQuickModal: React.FC<ScanCopyQuickModalProps> = ({
 
             <button
               type="button"
-              disabled={downloadingFile}
-              onClick={() => onDownloadPdf(book)}
+              disabled={downloadingFile || isPending('download-pdf')}
+              aria-busy={downloadingFile || isPending('download-pdf')}
+              onClick={() => void runLocked('download-pdf', () => onDownloadPdf(book))}
               className={`h-[38px] px-4 rounded-md ${
                 activeTab === 'overview' && !payload
                   ? 'border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6]/70 dark:bg-[#2A2622] hover:bg-[#EBE6DF] dark:hover:bg-[#35302A] text-[#1C1917] dark:text-[#F5F2EB]'
                   : 'bg-[#B45309] hover:bg-[#9A3412] text-[#FBF9F5]'
               } disabled:opacity-50 text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors`}
             >
-              {downloadingFile ? (
+              {downloadingFile || isPending('download-pdf') ? (
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
               ) : (
                 <Download className="w-3.5 h-3.5" />
@@ -1079,10 +1091,16 @@ export const ScanCopyQuickModal: React.FC<ScanCopyQuickModalProps> = ({
 
             <button
               type="button"
-              onClick={() => {
-                onClose();
-                onOpenSaveFileModal(book);
-              }}
+              onClick={() =>
+                void runLocked(
+                  'open-save-modal',
+                  () => {
+                    onClose();
+                    onOpenSaveFileModal(book);
+                  },
+                  { cooldownMs: 300 }
+                )
+              }
               className="h-[38px] px-3.5 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6]/70 dark:bg-[#2A2622] hover:bg-[#EBE6DF] dark:hover:bg-[#35302A] text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
             >
               <Languages className="w-3.5 h-3.5 text-[#9A3412]" />
@@ -1091,11 +1109,19 @@ export const ScanCopyQuickModal: React.FC<ScanCopyQuickModalProps> = ({
 
             <button
               type="button"
-              onClick={() => {
-                onClose();
-                onOpenFullPrintReader(book);
-              }}
-              className="h-[38px] px-3.5 rounded-md bg-[#1C1917] hover:bg-[#292524] dark:bg-[#F5F2EB] dark:hover:bg-[#E7E1D6] text-[#FBF9F5] dark:text-[#161412] text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
+              disabled={isPending('open-full-reader')}
+              aria-busy={isPending('open-full-reader')}
+              onClick={() =>
+                void runLocked(
+                  'open-full-reader',
+                  () => {
+                    onClose();
+                    return onOpenFullPrintReader(book);
+                  },
+                  { cooldownMs: 300 }
+                )
+              }
+              className="h-[38px] px-3.5 rounded-md bg-[#1C1917] hover:bg-[#292524] dark:bg-[#F5F2EB] dark:hover:bg-[#E7E1D6] disabled:opacity-50 text-[#FBF9F5] dark:text-[#161412] text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
             >
               <BookOpen className="w-3.5 h-3.5" />
               Open Full Reader (No OCR)

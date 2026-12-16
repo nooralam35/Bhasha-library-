@@ -5,6 +5,7 @@ import {
   splitSpeechChunks,
 } from './audiobookEngine';
 import { DEFAULT_VOICE_PERSONAS, resolveVoiceProfileBinding } from './customizationStore';
+import { triggerBlobDownload } from '../utils/sandboxDownload';
 import type { NeuralVoiceModel, StudioTone, StudioVoiceCategory } from '../types';
 
 export interface AudioDownloadVoiceOptions {
@@ -318,17 +319,10 @@ export async function downloadChapterAudioMp3(
     ext = 'mp3';
   }
 
-  const url = URL.createObjectURL(outBlob);
-  const a = document.createElement('a');
-  a.href = url;
   const safeName = (fileTitle || 'bhashabook-audio')
     .replace(/[^a-z0-9]+/gi, '-')
     .toLowerCase()
     .slice(0, 48);
-  a.download = `${safeName}-${resolvedLang}.${ext}`;
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+  triggerBlobDownload(outBlob, `${safeName}-${resolvedLang}.${ext}`);
   return ext;
 }

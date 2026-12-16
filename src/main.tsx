@@ -47,6 +47,33 @@ if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
   }
 }
 
+if (typeof window !== 'undefined') {
+  import('./services/pdfConfig')
+    .then(({ ensurePdfWorkerConfigured }) => ensurePdfWorkerConfigured(false))
+    .catch(() => {});
+
+  window.addEventListener('unhandledrejection', (event) => {
+    const reason = event.reason;
+    const name =
+      reason && typeof reason === 'object' && 'name' in reason
+        ? String((reason as { name?: unknown }).name || '')
+        : '';
+    const message =
+      reason instanceof Error
+        ? reason.message
+        : typeof reason === 'string'
+        ? reason
+        : '';
+    if (
+      name === 'AbortError' ||
+      name === 'RenderingCancelledException' ||
+      /aborted without reason|Rendering cancelled|signal is aborted/i.test(message)
+    ) {
+      event.preventDefault();
+    }
+  });
+}
+
 const rootEl = document.getElementById('root') || document.body.appendChild(document.createElement('div'));
 if (!rootEl.id) {
   rootEl.id = 'root';

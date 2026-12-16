@@ -1,6 +1,7 @@
 import * as pdfjsLib from 'pdfjs-dist';
 import { findWorldLanguage } from '../data/languages';
 import { createSafeId } from '../utils/id';
+import { triggerBlobDownload } from '../utils/sandboxDownload';
 import { generateTypographicCoverSvg, imageBlobToCroppedWebp } from './coverCropper';
 import {
   detectTextLanguage,
@@ -13,7 +14,7 @@ import {
   type ParseProgressCallback,
   type VerifiedPdfResult,
 } from './parsers';
-import { buildPdfRangeUrlParams } from './pdfConfig';
+import { buildPdfRangeUrlParams, ensurePdfWorkerConfigured } from './pdfConfig';
 import {
   ensureUnicodePdfFontsReady,
   exportLayoutPreservedPdfBlob,
@@ -22,6 +23,7 @@ import {
 } from './pdfExporter';
 import {
   googleBooksAdapter,
+  oapenAdapter,
   standardEbooksAdapter,
   wikisourceAdapter,
 } from './libraryAdapters/academicAndCuratedAdapters';
@@ -31,7 +33,13 @@ import {
   rankSuggestionCandidates,
 } from './libraryAdapters/aggregator';
 import { gutendexAdapter } from './libraryAdapters/gutendexAdapter';
-import { hasWorkingBookLink, toNormalizedWorldBook } from './libraryAdapters/httpClient';
+import {
+  DEFAULT_HTTP_TIMEOUT_MS,
+  fetchResponseWithCorsFallback,
+  hasWorkingBookLink,
+  toNormalizedWorldBook,
+} from './libraryAdapters/httpClient';
+import { internetArchiveAdapter } from './libraryAdapters/internetArchiveAdapter';
 import { libreTextsAdapter, openStaxAdapter } from './libraryAdapters/openEducationAdapters';
 import { openLibraryAdapter } from './libraryAdapters/openLibraryAdapter';
 import { ncbiAdapter } from './libraryAdapters/scienceAndStoriesAdapters';
@@ -55,6 +63,7 @@ import {
   resolveVerifiedFormatsDetailed,
   type ResolvedWorldFormats,
 } from './formatResolution';
+import { createSearchMultiLayerCache } from './multiLayerCache';
 import {
   WORLD_BOOK_CATEGORIES,
   type BookRecord,
@@ -156,9 +165,9 @@ export const WORLD_SOURCE_LABELS: Record<ExternalLibraryId, string> = {
   storyWeaver: 'StoryWeaver',
 };
 
-// Fast 3-minute in-memory search cache so category switches & backspaces feel instant
-const searchCache = new Map<string, { timestamp: number; data: FederatedSearchResponse }>();
+// Multi-layer search cache (L1 instant Memory LRU + L2 persistent IndexedDB)
 const SEARCH_CACHE_TTL_MS = 180_000;
+const searchCache = createSearchMultiLayerCache<FederatedSearchResponse>(SEARCH_CACHE_TTL_MS);
 
 export interface BookTitleSuggestion {
   id: string;
@@ -368,12 +377,18 @@ export async function searchWorldBooks(
   const cacheKey = `${query.trim().toLowerCase()}::${effectiveCategory}::${
     isStrictGenre ? 'strict' : 'open'
   }::${normLang}::p${pageNum}`;
-  const cached = searchCache.get(cacheKey);
-  if (cached && Date.now() - cached.timestamp < SEARCH_CACHE_TTL_MS) {
-    return cached.data;
+  const cached = await searchCache.get(cacheKey);
+  if (cached) {
+    return cached;
   }
 
   const sourceLabels = WORLD_SOURCE_LABELS;
+
+  const timedController = new AbortController();
+  const searchTimer = setTimeout(() => timedController.abort(), DEFAULT_HTTP_TIMEOUT_MS);
+  const onExternalAbort = () => timedController.abort();
+  if (signal?.aborted) timedController.abort();
+  else signal?.addEventListener('abort', onExternalAbort, { once: true });
 
   try {
     const params = new URLSearchParams({
@@ -389,8 +404,11 @@ export async function searchWorldBooks(
       params.set('autoGenre', '0');
     }
 
-    const res = await fetch(`/api/world-search?${params.toString()}`, { signal });
-    if (res.ok) {
+    const res = await fetch(`/api/world-search?${params.toString()}`, {
+      signal: timedController.signal,
+    });
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    if (res.ok && contentType.includes('application/json')) {
       const data = (await res.json()) as {
         results: WorldBookResult[];
         resolvedCategory?: string;
@@ -410,90 +428,67 @@ export async function searchWorldBooks(
         const strictlyFiltered = isStrictGenre
           ? filterBooksStrictlyByGenre(deduped, effectiveCategory)
           : deduped;
-        const counts = data.sourceCounts || {};
-        const payload: FederatedSearchResponse = {
-          results: strictlyFiltered,
-          activeSources,
-          failedSources,
-          failedSourceIds,
-          resolvedPrimaryGenre: data.resolvedCategory || effectiveCategory,
-          page: pageNum,
-          hasMore: strictlyFiltered.length >= 10 && pageNum < 15,
-          sourceCounts: {
-            archive: counts.internetArchive || 0,
-            openLibrary: counts.openLibrary || 0,
-            gutenberg: counts.gutendex || 0,
-            arxiv: counts.arxiv || 0,
-            oapen: counts.oapen || 0,
-            standardEbooks: counts.standardEbooks || 0,
-            googleBooks: counts.googleBooks || 0,
-            wikisource: counts.wikisource || 0,
-            openStax: counts.openStax || 0,
-            libreTexts: counts.libreTexts || 0,
-            ncert: counts.ncert || 0,
-            ncbi: counts.ncbi || 0,
-            core: counts.core || 0,
-            storyWeaver: counts.storyWeaver || 0,
-          },
-        };
-        if (failedSourceIds.length === 0) {
-          searchCache.set(cacheKey, { timestamp: Date.now(), data: payload });
+        if (strictlyFiltered.length > 0) {
+          const counts = data.sourceCounts || {};
+          const payload: FederatedSearchResponse = {
+            results: strictlyFiltered,
+            activeSources,
+            failedSources,
+            failedSourceIds,
+            resolvedPrimaryGenre: data.resolvedCategory || effectiveCategory,
+            page: pageNum,
+            hasMore: strictlyFiltered.length >= 10 && pageNum < 15,
+            sourceCounts: {
+              archive: counts.internetArchive || 0,
+              openLibrary: counts.openLibrary || 0,
+              gutenberg: counts.gutendex || 0,
+              arxiv: counts.arxiv || 0,
+              oapen: counts.oapen || 0,
+              standardEbooks: counts.standardEbooks || 0,
+              googleBooks: counts.googleBooks || 0,
+              wikisource: counts.wikisource || 0,
+              openStax: counts.openStax || 0,
+              libreTexts: counts.libreTexts || 0,
+              ncert: counts.ncert || 0,
+              ncbi: counts.ncbi || 0,
+              core: counts.core || 0,
+              storyWeaver: counts.storyWeaver || 0,
+            },
+          };
+          if (failedSourceIds.length === 0) {
+            void searchCache.set(cacheKey, payload);
+          }
+          return payload;
         }
-        return payload;
-      }
-
-      // If every upstream adapter errored (e.g. offline server), fall through to client adapters
-      if (activeSources.length > 0) {
-        const emptyPayload: FederatedSearchResponse = {
-          results: [],
-          activeSources,
-          failedSources,
-          failedSourceIds,
-          resolvedPrimaryGenre: data.resolvedCategory || effectiveCategory,
-          page: pageNum,
-          hasMore: false,
-          sourceCounts: {
-            archive: 0,
-            openLibrary: 0,
-            gutenberg: 0,
-            arxiv: 0,
-            oapen: 0,
-            standardEbooks: 0,
-            googleBooks: 0,
-            wikisource: 0,
-            openStax: 0,
-            libreTexts: 0,
-            ncert: 0,
-            ncbi: 0,
-            core: 0,
-            storyWeaver: 0,
-          },
-        };
-        return emptyPayload;
       }
     }
   } catch (err) {
-    if (err instanceof DOMException && err.name === 'AbortError') throw err;
+    if (signal?.aborted) throw err;
+  } finally {
+    clearTimeout(searchTimer);
+    signal?.removeEventListener('abort', onExternalAbort);
   }
 
-  // Fallback: modular client-side concurrent search via CORS-friendly adapters + proxy/CORS fallback
+  // Fallback: modular client-side concurrent search across all core & open libraries (Promise.allSettled)
   const ctx = buildClientAdapterContext(query, effectiveCategory, signal, pageNum, normLang);
   const clientAdapters = [
-    gutendexAdapter,
+    internetArchiveAdapter,
     openLibraryAdapter,
+    gutendexAdapter,
+    oapenAdapter,
+    arxivAdapter,
+    wikisourceAdapter,
     openStaxAdapter,
     libreTextsAdapter,
-    arxivAdapter,
     ncbiAdapter,
     standardEbooksAdapter,
     googleBooksAdapter,
-    wikisourceAdapter,
   ];
   const settledClient = await Promise.allSettled(clientAdapters.map((a) => a.search(ctx)));
 
   if (settledClient.every((r) => r.status === 'rejected')) {
     throw new Error(
-      'Unable to reach Open Library, Gutendex, OpenStax, or Internet Archive. Check your connection and retry.'
+      'Unable to reach Internet Archive, Open Library, Gutendex, DOAB, OAPEN, arXiv, or Wikisource. Check your connection and retry.'
     );
   }
 
@@ -530,11 +525,11 @@ export async function searchWorldBooks(
     page: pageNum,
     hasMore: strictFallback.length >= 8 && pageNum < 15,
     sourceCounts: {
-      archive: 0,
+      archive: clientCounts.internetArchive || 0,
       openLibrary: clientCounts.openLibrary || 0,
       gutenberg: clientCounts.gutendex || 0,
       arxiv: clientCounts.arxiv || 0,
-      oapen: 0,
+      oapen: clientCounts.oapen || 0,
       standardEbooks: clientCounts.standardEbooks || 0,
       googleBooks: clientCounts.googleBooks || 0,
       wikisource: clientCounts.wikisource || 0,
@@ -547,7 +542,7 @@ export async function searchWorldBooks(
     },
   };
   if (failedSourceIds.length === 0) {
-    searchCache.set(cacheKey, { timestamp: Date.now(), data: payload });
+    void searchCache.set(cacheKey, payload);
   }
   return payload;
 }
@@ -609,16 +604,28 @@ export async function retryFailedWorldBookSources(options: {
 
   const pageNum = Math.max(1, Math.floor(page));
   const normLang = (lang || 'all').trim().toLowerCase() || 'all';
-  const res = await fetch(
-    `/api/world-search?q=${encodeURIComponent(query)}&category=${encodeURIComponent(
-      category
-    )}&page=${pageNum}&lang=${encodeURIComponent(normLang)}&sources=${encodeURIComponent(
-      targetIds.join(',')
-    )}`,
-    { signal }
-  );
+  const retryController = new AbortController();
+  const retryTimer = setTimeout(() => retryController.abort(), DEFAULT_HTTP_TIMEOUT_MS);
+  const onAbort = () => retryController.abort();
+  if (signal?.aborted) retryController.abort();
+  else signal?.addEventListener('abort', onAbort, { once: true });
 
-  if (!res.ok) {
+  let res: Response;
+  try {
+    res = await fetch(
+      `/api/world-search?q=${encodeURIComponent(query)}&category=${encodeURIComponent(
+        category
+      )}&page=${pageNum}&lang=${encodeURIComponent(normLang)}&sources=${encodeURIComponent(
+        targetIds.join(',')
+      )}`,
+      { signal: retryController.signal }
+    );
+  } finally {
+    clearTimeout(retryTimer);
+    signal?.removeEventListener('abort', onAbort);
+  }
+
+  if (!res.ok || !(res.headers.get('content-type') || '').toLowerCase().includes('application/json')) {
     throw new Error(`Retry failed (${res.status})`);
   }
 
@@ -694,37 +701,12 @@ async function fetchWithCorsFallback(
   signal?: AbortSignal,
   expectPdf = false
 ): Promise<Response> {
-  const proxyParams = new URLSearchParams({ url });
-  if (expectPdf) proxyParams.set('expect', 'pdf');
-  const proxyUrl = `/api/proxy-book?${proxyParams.toString()}`;
-
-  // Proxy first for PDFs and major book archives so we hit disk cache & avoid wasted CORS timeouts
-  if (shouldPreferProxy(url, expectPdf)) {
-    try {
-      const proxied = await fetch(proxyUrl, { signal });
-      if (proxied.ok) return proxied;
-    } catch (err) {
-      if (err instanceof DOMException && err.name === 'AbortError') throw err;
-    }
-  }
-
-  try {
-    const direct = await fetch(url, { signal });
-    const len = direct.headers.get('content-length');
-    const ctype = (direct.headers.get('content-type') || '').toLowerCase();
-    const emptyOrHtml = len === '0' || (expectPdf && ctype.includes('text/html'));
-    if (direct.ok && direct.status !== 204 && !emptyOrHtml) {
-      return direct;
-    }
-  } catch (err) {
-    if (err instanceof DOMException && err.name === 'AbortError') throw err;
-  }
-
-  const proxied = await fetch(proxyUrl, { signal });
-  if (!proxied.ok) {
-    throw new Error(`Unable to download (${proxied.status})`);
-  }
-  return proxied;
+  return fetchResponseWithCorsFallback(url, {
+    timeoutMs: DEFAULT_HTTP_TIMEOUT_MS,
+    externalSignal: signal,
+    expectPdf,
+    preferLocalProxyFirst: shouldPreferProxy(url, expectPdf),
+  });
 }
 
 async function readResponseWithProgress(
@@ -792,7 +774,7 @@ async function readResponseWithProgress(
  * Downloads the original PDF and validates its non-empty byte size and %PDF- signature
  * before passing the raw ArrayBuffer directly to parsePdfBookDirectNoOcr (single PDF.js parse pass).
  */
-async function downloadOriginalPdfBuffer(
+export async function downloadOriginalPdfBuffer(
   url: string,
   label: string,
   onProgress?: ParseProgressCallback,
@@ -821,12 +803,11 @@ async function downloadOriginalPdfBuffer(
       const response =
         attempt === 0
           ? await fetchWithCorsFallback(url, signal, true)
-          : await fetch(
-              `/api/proxy-book?url=${encodeURIComponent(url)}&expect=pdf`,
-              { signal }
-            ).then((r) => {
-              if (!r.ok) throw new Error(`Proxy download failed (${r.status})`);
-              return r;
+          : await fetchResponseWithCorsFallback(url, {
+              timeoutMs: DEFAULT_HTTP_TIMEOUT_MS,
+              externalSignal: signal,
+              expectPdf: true,
+              preferLocalProxyFirst: false,
             });
 
       const buffer = await readResponseWithProgress(response, label, onProgress, signal);
@@ -940,6 +921,7 @@ export async function loadPdfQuickPreviewViaRange(
   let pdfDoc: pdfjsLib.PDFDocumentProxy | null = null;
 
   try {
+    await ensurePdfWorkerConfigured(false);
     loadingTask = pdfjsLib.getDocument(buildPdfRangeUrlParams(proxiedUrl));
     const docPromise = loadingTask.promise;
     const raceTimeout = new Promise<never>((_resolve, reject) => {
@@ -1205,13 +1187,10 @@ export async function compileScanImageUrlsToPdfBlob(
     const batch = scanImageUrls.slice(start, start + BATCH_SIZE);
     const results = await Promise.all(
       batch.map(async (rawUrl) => {
-        const fetchUrl = rawUrl.startsWith('/api/')
-          ? rawUrl
-          : `/api/proxy-book?url=${encodeURIComponent(rawUrl)}`;
         for (let attempt = 0; attempt < 2; attempt++) {
           if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
           try {
-            const res = await fetch(fetchUrl, { signal });
+            const res = await fetchWithCorsFallback(rawUrl, signal, false);
             if (res.ok) {
               const b = await res.blob();
               if (b.size > 400) return b;
@@ -1317,23 +1296,32 @@ export async function loadScanCopyForWorldBook(
     try {
       onProgress?.('Loading complete scanned book pages…', 45);
       let verifiedScanImage = false;
+      let resolvedScanPrefix = '/api/proxy-book';
       for (const probeCandidate of resolved.scanPageUrls.slice(0, 2)) {
-        const probe = await fetch(
-          `/api/proxy-book?url=${encodeURIComponent(probeCandidate)}`,
-          { signal }
-        );
+        const probe = await fetchWithCorsFallback(probeCandidate, signal, false);
         const isImg =
           probe.ok && (probe.headers.get('content-type') || '').startsWith('image/');
+        const probeUrl = probe.url || '';
         await probe.body?.cancel().catch(() => {});
         if (isImg) {
           verifiedScanImage = true;
+          if (probeUrl.includes('api.allorigins.win')) resolvedScanPrefix = 'allorigins';
+          else if (probeUrl.includes('corsproxy.io')) resolvedScanPrefix = 'corsproxy';
+          else if (!probeUrl.includes('/api/proxy-book')) resolvedScanPrefix = 'direct';
           break;
         }
       }
       if (verifiedScanImage) {
-        const proxiedUrls = resolved.scanPageUrls.map(
-          (u) => `/api/proxy-book?url=${encodeURIComponent(u)}`
-        );
+        const proxiedUrls = resolved.scanPageUrls.map((u) => {
+          if (resolvedScanPrefix === 'allorigins') {
+            return `https://api.allorigins.win/raw?url=${encodeURIComponent(u)}`;
+          }
+          if (resolvedScanPrefix === 'corsproxy') {
+            return `https://corsproxy.io/?url=${encodeURIComponent(u)}`;
+          }
+          if (resolvedScanPrefix === 'direct') return u;
+          return `/api/proxy-book?url=${encodeURIComponent(u)}`;
+        });
         const payload: ScanCopyPayload = {
           bookId: item.id,
           mode: 'scan-images',
@@ -1403,9 +1391,7 @@ export async function loadScanCopyForWorldBook(
   if (item.previewUrl) {
     try {
       onProgress?.('Fetching open catalog page…', 60);
-      const webRes = await fetch(`/api/proxy-book?url=${encodeURIComponent(item.previewUrl)}`, {
-        signal,
-      });
+      const webRes = await fetchWithCorsFallback(item.previewUrl, signal, false);
       if (webRes.ok) {
         const html = await webRes.text();
         const doc = new DOMParser().parseFromString(html, 'text/html');
@@ -1684,8 +1670,11 @@ export async function importWorldBook(
   // If no standalone .pdf file was downloadable, compile ALL Archive scan pages into a complete Original PDF (matching Quick View)
   if (!options?.skipArchiveLookup && detailed.scanPageUrls && detailed.scanPageUrls.length > 0) {
     try {
-      const firstProbe = await fetch(`/api/proxy-book?url=${encodeURIComponent(detailed.scanPageUrls[0])}`);
-      if (firstProbe.ok && (firstProbe.headers.get('content-type') || '').startsWith('image/')) {
+      const firstProbe = await fetchWithCorsFallback(detailed.scanPageUrls[0], undefined, false);
+      const probeOk =
+        firstProbe.ok && (firstProbe.headers.get('content-type') || '').startsWith('image/');
+      await firstProbe.body?.cancel().catch(() => {});
+      if (probeOk) {
         const compiledBlob = await compileScanImageUrlsToPdfBlob(item, detailed.scanPageUrls, onProgress);
         const buf = await compiledBlob.arrayBuffer();
         const scanBook = await parsePdfBookDirectNoOcr(
@@ -1834,20 +1823,7 @@ export async function importDirectPrintFromUrl(
   );
 }
 
-export function triggerBlobDownload(blob: Blob, filename: string) {
-  const blobUrl = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = blobUrl;
-  a.download = filename;
-  a.style.display = 'none';
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  // Defer revocation so Safari, iOS, Firefox & mobile WebViews finish reading the blob stream
-  setTimeout(() => {
-    URL.revokeObjectURL(blobUrl);
-  }, 60_000);
-}
+export { triggerBlobDownload };
 
 function buildSafeFilenameSlug(title: string): string {
   return (
@@ -1881,36 +1857,62 @@ export async function downloadFullPdfForWorldBook(
     return 'PDF';
   }
 
-  const scanPayload = await loadScanCopyForWorldBook(item, 'World Books', onProgress, signal);
+  try {
+    const scanPayload = await loadScanCopyForWorldBook(item, 'World Books', onProgress, signal);
 
-  if (scanPayload.pdfBlob && scanPayload.pdfBlob.size >= 64) {
-    const verified = await verifyPdfIntegrity(scanPayload.pdfBlob, onProgress);
-    triggerBlobDownload(verified.pdfBlob, `${safeName}.pdf`);
-    onProgress?.('PDF Saved', 100);
-    return 'PDF';
+    if (scanPayload.pdfBlob && scanPayload.pdfBlob.size >= 64) {
+      const verified = await verifyPdfIntegrity(scanPayload.pdfBlob, onProgress);
+      triggerBlobDownload(verified.pdfBlob, `${safeName}.pdf`);
+      onProgress?.('PDF Saved', 100);
+      return 'PDF';
+    }
+
+    if (scanPayload.scanImageUrls && scanPayload.scanImageUrls.length > 0) {
+      const compiledPdf = await compileScanImageUrlsToPdfBlob(
+        item,
+        scanPayload.scanImageUrls,
+        onProgress,
+        signal
+      );
+      triggerBlobDownload(compiledPdf, `${safeName}.pdf`);
+      onProgress?.('PDF Saved', 100);
+      return 'PDF';
+    }
+  } catch (scanErr) {
+    if (scanErr instanceof DOMException && scanErr.name === 'AbortError') throw scanErr;
   }
 
-  if (scanPayload.scanImageUrls && scanPayload.scanImageUrls.length > 0) {
-    const compiledPdf = await compileScanImageUrlsToPdfBlob(
-      item,
-      scanPayload.scanImageUrls,
-      onProgress,
-      signal
-    );
-    triggerBlobDownload(compiledPdf, `${safeName}.pdf`);
-    onProgress?.('PDF Saved', 100);
-    return 'PDF';
-  }
+  let sectionsToExport: Array<{ heading: string; paragraphs: string[] }> = [];
+  let subtitle = `${item.author || 'Bhasha Library'} · ${item.language || 'Book'}`;
 
-  const parsed = await importWorldBook(item, 'World Books', onProgress);
-  onProgress?.(`Rendering full PDF (${parsed.chapters.length} chapters)…`, 78);
-  const pdfBlob = await exportSectionsToPdfBlob(
-    parsed.title,
-    `${parsed.author} · ${parsed.chapters.length} chapters`,
-    parsed.chapters.map((ch) => ({
+  try {
+    const parsed = await importWorldBook(item, 'World Books', onProgress);
+    subtitle = `${parsed.author} · ${parsed.chapters.length} chapters`;
+    sectionsToExport = parsed.chapters.map((ch) => ({
       heading: ch.title,
       paragraphs: ch.paragraphs,
-    })),
+    }));
+  } catch (importErr) {
+    if (importErr instanceof DOMException && importErr.name === 'AbortError') throw importErr;
+    const summaryText =
+      (item.description || '').trim() ||
+      `Edition record for "${item.title}" by ${item.author || 'Unknown Author'}.`;
+    sectionsToExport = [
+      {
+        heading: item.title,
+        paragraphs: [
+          summaryText,
+          item.previewUrl ? `Source reference: ${item.previewUrl}` : '',
+        ].filter(Boolean),
+      },
+    ];
+  }
+
+  onProgress?.(`Rendering full PDF (${sectionsToExport.length} sections)…`, 78);
+  const pdfBlob = await exportSectionsToPdfBlob(
+    item.title,
+    subtitle,
+    sectionsToExport,
     (pct) => {
       onProgress?.(`Building PDF pages…`, 75 + Math.round(pct * 0.25));
     }

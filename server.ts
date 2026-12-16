@@ -19,6 +19,19 @@ import {
   fetchJsonWithTimeout,
 } from './src/services/libraryAdapters/httpClient.ts';
 import { transliterateTextLocally, transliterateUrduToDevanagari } from './src/services/transliterator.ts';
+import { buildVerbatimTtsStyleInstruction } from './src/services/speechProsody.ts';
+import { findWorldLanguage, normalizeWorldLanguageCode } from './src/data/languages.ts';
+import { formatCleanApiError, isTransientAiError } from './src/utils/errorFormatter.ts';
+import {
+  parseStrictJsonBlocks,
+  parseStrictJsonObject,
+  STRICT_JSON_ONLY_INSTRUCTION,
+} from './src/utils/jsonExtractor.ts';
+import {
+  BACKSTAGE_SILENT_TRANSLATION_RULE,
+  preserveAndRepairDevanagari,
+  stripBackstageTranslationArtifacts,
+} from './src/utils/devanagariIntegrity.ts';
 import {
   detectPartialVolumeMarker,
   filterBooksStrictlyByGenre,
@@ -248,8 +261,13 @@ async function createServer() {
   const pdfCmapsDir = path.join(__dirname, 'node_modules/pdfjs-dist/cmaps');
   const pdfWasmDir = path.join(__dirname, 'node_modules/pdfjs-dist/wasm');
   const pdfIccsDir = path.join(__dirname, 'node_modules/pdfjs-dist/iccs');
+  const corsSetHeaders = (res: express.Response) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+  };
+
   if (fs.existsSync(pdfWorkerFile)) {
     app.get('/pdfjs/pdf.worker.min.mjs', (_req, res) => {
+      res.setHeader('Access-Control-Allow-Origin', '*');
       res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
       res.setHeader('Cache-Control', 'public, max-age=604800');
       res.sendFile(pdfWorkerFile);
@@ -258,11 +276,11 @@ async function createServer() {
   if (fs.existsSync(pdfStandardFontsDir)) {
     app.use(
       '/pdfjs/standard_fonts',
-      express.static(pdfStandardFontsDir, { maxAge: '7d' })
+      express.static(pdfStandardFontsDir, { maxAge: '7d', setHeaders: corsSetHeaders })
     );
   }
   if (fs.existsSync(pdfCmapsDir)) {
-    app.use('/pdfjs/cmaps', express.static(pdfCmapsDir, { maxAge: '7d' }));
+    app.use('/pdfjs/cmaps', express.static(pdfCmapsDir, { maxAge: '7d', setHeaders: corsSetHeaders }));
   }
   if (fs.existsSync(pdfWasmDir)) {
     app.use(
@@ -270,6 +288,7 @@ async function createServer() {
       express.static(pdfWasmDir, {
         maxAge: '7d',
         setHeaders: (res, filePath) => {
+          res.setHeader('Access-Control-Allow-Origin', '*');
           if (filePath.endsWith('.wasm')) {
             res.setHeader('Content-Type', 'application/wasm');
           }
@@ -278,7 +297,7 @@ async function createServer() {
     );
   }
   if (fs.existsSync(pdfIccsDir)) {
-    app.use('/pdfjs/iccs', express.static(pdfIccsDir, { maxAge: '7d' }));
+    app.use('/pdfjs/iccs', express.static(pdfIccsDir, { maxAge: '7d', setHeaders: corsSetHeaders }));
   }
 
   app.get('/api/health', (_req, res) => {
@@ -2371,12 +2390,20 @@ async function createServer() {
     return null;
   };
 
+  const waitTransientBackoff = (ms: number): Promise<void> =>
+    ms > 0 ? new Promise((resolve) => setTimeout(resolve, ms)) : Promise.resolve();
+
   const resolveServerTargetLabel = (langCode: string): string => {
     const clean = (langCode || '').trim();
     if (!clean) return 'Hindi';
     if (TARGET_LANGUAGE_LABELS[clean]) return TARGET_LANGUAGE_LABELS[clean];
     const base = normalizeServerLangForGtx(clean, clean);
     if (TARGET_LANGUAGE_LABELS[base]) return TARGET_LANGUAGE_LABELS[base];
+    const normWorld = normalizeWorldLanguageCode(clean);
+    const meta = findWorldLanguage(clean);
+    if (meta && (meta.code.toLowerCase() === clean.toLowerCase() || meta.code.toLowerCase() === normWorld.toLowerCase())) {
+      return meta.label || meta.name;
+    }
     try {
       const display = new Intl.DisplayNames(['en'], { type: 'language' }).of(clean);
       if (display && display !== clean) return `${display} (${clean})`;
@@ -2386,42 +2413,10 @@ async function createServer() {
     return clean;
   };
 
-  const parseOcrJsonBlocks = (rawText: string): unknown[] => {
-    let clean = (rawText || '').trim();
-    if (!clean) return [];
-    if (clean.startsWith('```')) {
-      clean = clean.replace(/^```(?:json)?\s*\n?/i, '').replace(/\n?```$/, '').trim();
-    }
-    try {
-      const parsed = JSON.parse(clean);
-      if (Array.isArray(parsed)) return parsed;
-      if (parsed && typeof parsed === 'object' && Array.isArray((parsed as { blocks?: unknown[] }).blocks)) {
-        return (parsed as { blocks: unknown[] }).blocks;
-      }
-      return [];
-    } catch {
-      const start = clean.indexOf('[');
-      const end = clean.lastIndexOf(']');
-      if (start !== -1 && end > start) {
-        const recovered = JSON.parse(clean.slice(start, end + 1));
-        return Array.isArray(recovered) ? recovered : [];
-      }
-      throw new Error('Malformed JSON returned by OCR vision model.');
-    }
-  };
+  const parseOcrJsonBlocks = (rawText: string): unknown[] => parseStrictJsonBlocks(rawText);
 
-  const stripOuterTranslationWrappers = (text: string): string => {
-    let out = (text || '').trim();
-    if (!out) return '';
-    if (out.startsWith('```') && out.endsWith('```')) {
-      out = out.replace(/^```[a-zA-Z]*\s*\n?/, '').replace(/\n?```$/, '').trim();
-    }
-    out = out.replace(
-      /^(?:Here is(?: the)?(?: literal| direct| standard)? translation\s*:?|Translation|Translated text|Literal translation|Word-for-word translation|Hindi translation|यहाँ[^:\n]{0,40}अनुवाद(?:\s*है)?\s*:?|शब्दशः अनुवाद|सीधा अनुवाद|अनुवाद)\s*:?\s*\n*/i,
-      ''
-    );
-    return out.trim();
-  };
+  const stripOuterTranslationWrappers = (text: string): string =>
+    stripBackstageTranslationArtifacts(text);
 
   const ISLAMIC_HINDI_LEXICON_RULE = [
     'Strictly employ authentic Islamic theological Hindi terminology in standard Devanagari script, reflecting traditional Islamic discourse, dignity, and respect while avoiding Sanskritized or culturally mismatched religious vocabulary:',
@@ -2554,13 +2549,61 @@ async function createServer() {
     }
   };
 
+  const cleanServerParagraphText = (raw: string): string => {
+    let out = preserveAndRepairDevanagari((raw || '').replace(/\r\n?/g, '\n'));
+    out = out.replace(/([A-Za-z\u00C0-\u024F]{2,})-\s*\n+\s*([a-z\u00C0-\u024F]{2,})/g, '$1$2');
+    out = out
+      .replace(/\s*\n+\s*/g, ' ')
+      .replace(/[ \t]{2,}/g, ' ')
+      .replace(/^[=:;>\\~|<*^`\s]*[=:;>\\~|<*^`]\s+(?=[\p{L}0-9"'])/u, '')
+      .replace(/\s+([,.;:!?।॥])/g, '$1')
+      .trim();
+    return preserveAndRepairDevanagari(out);
+  };
+
+  const looksSuspiciousServerTranslation = (
+    srcText: string,
+    outText: string,
+    tlCode: string,
+    mode: string
+  ): boolean => {
+    if (mode === 'transliterate') return false;
+    const out = cleanServerParagraphText(outText);
+    const src = cleanServerParagraphText(srcText);
+    if (!out) return true;
+    const tlBase = (tlCode || 'hi').split('-')[0].toLowerCase();
+    const nonLatinTargets = new Set([
+      'hi', 'mr', 'sa', 'ne', 'bho', 'mai', 'doi', 'kok', 'mag', 'hne', 'brx',
+      'ur', 'ar', 'fa', 'ps', 'sd', 'ks', 'ug', 'ckb',
+      'bn', 'ta', 'te', 'gu', 'pa', 'kn', 'ml', 'or', 'as', 'si',
+      'ru', 'uk', 'bg', 'sr', 'el', 'he', 'ja', 'ko', 'zh', 'th',
+    ]);
+    if (nonLatinTargets.has(tlBase)) {
+      const srcLetters = (src.match(/\p{L}/gu) || []).length;
+      const outLetters = (out.match(/\p{L}/gu) || []).length;
+      const outLatin = (out.match(/[A-Za-z\u00C0-\u024F]/g) || []).length;
+      if (srcLetters >= 12 && out === src) return true;
+      if (outLetters >= 16 && outLatin / outLetters > 0.45) return true;
+    }
+    if (['hi', 'mr', 'sa', 'ne', 'bho', 'mai', 'doi', 'kok', 'mag', 'hne'].includes(tlBase)) {
+      const devaWords = out.match(/[\u0900-\u097F]+/g) || [];
+      if (devaWords.some((w) => w.length >= 20)) return true;
+      if (devaWords.length >= 3) {
+        const chandraCount = devaWords.filter((w) => /[\u0949\u0945\u090D\u0911]/.test(w)).length;
+        if (chandraCount >= 3 && chandraCount / devaWords.length >= 0.42) return true;
+      }
+    }
+    return false;
+  };
+
   const handleTranslateRequest = async (
     rawSl: string,
     rawTl: string,
     rawQ: string,
     rawMode: string,
     res: express.Response,
-    simple = false
+    simple = false,
+    preferGemini = false
   ) => {
     const normalizedSl = normalizeServerLangForGtx(rawSl, 'auto');
     const inferredScriptLang = detectServerAnyScriptLang(rawQ);
@@ -2590,7 +2633,7 @@ async function createServer() {
       return;
     }
 
-    const cacheKey = `${sl}::${tl}::${mode}::${effectiveSimple ? '1' : '0'}::${q}`;
+    const cacheKey = `${sl}::${tl}::${mode}::${effectiveSimple ? '1' : '0'}::${preferGemini ? 'g1' : 'g0'}::${q}`;
     const cached = serverTranslateCache.get(cacheKey);
     if (cached) {
       res.json(cached);
@@ -2611,6 +2654,7 @@ async function createServer() {
           GEMINI_ONLY_INDIAN_LANGS.has(tl.toLowerCase()) ||
           GEMINI_ONLY_INDIAN_LANGS.has(sl.toLowerCase());
         const preferGeminiDirect =
+          preferGemini ||
           effectiveSimple ||
           isTransliterate ||
           isLiterary ||
@@ -2632,8 +2676,19 @@ async function createServer() {
           if (!preferGeminiDirect) {
             const raced = await fetchGtxRace(gtxHosts, q, 4200);
             lastStatus = raced.status;
-            if (raced.data) {
-              return cacheSave(raced.data);
+            if (raced.data && Array.isArray(raced.data) && Array.isArray(raced.data[0])) {
+              raced.data[0] = (raced.data[0] as Array<[string, ...unknown[]]>).map((seg) =>
+                typeof seg?.[0] === 'string'
+                  ? [preserveAndRepairDevanagari(seg[0]), ...seg.slice(1)]
+                  : seg
+              );
+              const gtxJoined = (raced.data[0] as Array<[string, ...unknown[]]>)
+                .map((seg) => (typeof seg?.[0] === 'string' ? seg[0] : ''))
+                .join('')
+                .trim();
+              if (!looksSuspiciousServerTranslation(q, gtxJoined, tl, mode)) {
+                return cacheSave(raced.data);
+              }
             }
           }
 
@@ -2655,49 +2710,53 @@ async function createServer() {
                     : `Auto-detect the source language and script and phonetically transliterate the text verbatim into the script of ${targetDesc} without translating meaning.`,
                   'When the source uses Arabic/Urdu/Persian script into Devanagari: use proper nukta consonants (क़, ख़, ग़, ज़, ड़, ढ़, फ़), Arabic sun-letter assimilation for ال, proper vowel matras, nasalization (ं/ँ), gemination, and izafat (-ए-). When the source uses English, European, Cyrillic, Indian regional, or East Asian scripts into Devanagari: render crisp, natural phonetic Devanagari pronunciation for every word.',
                   'Convert punctuation cleanly to match the target script.',
-                  'Output ONLY the transliterated text without commentary, labels, parentheses, or markdown.',
+                  BACKSTAGE_SILENT_TRANSLATION_RULE,
+                  'Output ONLY the final transliterated text without commentary, labels, parentheses, or markdown.',
                   'Preserve all line breaks, paragraph breaks, and delimiter symbols (§, §L§, [[TT0]]) in their exact positions.',
                 ].join(' ')
               : isLiterary
               ? [
                   `You are a master literary translator and prose stylist writing in ${targetDesc}.`,
-                  'First silently analyze the original text’s tone, sentence structure (clause rhythm, length variation, syntax, punctuation), emotional depth, and distinctive authorial voice.',
-                  `Then render or rewrite the passage into ${targetDesc} in the exact same style, cadence, and emotional register so it reads and flows like the original book.`,
+                  'Detect the source language and analyze the original tone, sentence structure, emotional depth, and authorial voice silently backstage.',
+                  `Render or rewrite the passage into ${targetDesc} in the exact same style, cadence, and emotional register so it reads and flows like the original book.`,
                   'CRITICAL FIDELITY RULE: Maintain the author’s voice, metaphors, psychological nuance, and intellectual or poetic weight completely — NEVER change, omit, condense, or simplify the meaning.',
                   isHindiTarget
                     ? `Write in refined, evocative standard Hindi Devanagari script that mirrors the author's exact cadence and emotional depth. ${ISLAMIC_HINDI_LEXICON_RULE}`
                     : tl === 'ks'
                     ? `Write strictly in standard Kashmiri Perso-Arabic script (${targetDesc}) honoring the original literary cadence and depth.`
                     : `Write strictly in the native script of ${targetDesc}, preserving the author's exact voice and book-like prose flow.`,
-                  'Output ONLY the literary rewritten/translated text without commentary, analysis labels, footnotes, or markdown.',
+                  BACKSTAGE_SILENT_TRANSLATION_RULE,
+                  'Output ONLY the final formatted rewritten/translated text without commentary, analysis labels, footnotes, or markdown.',
                   'Preserve all line breaks, paragraph breaks, and delimiter symbols (§, §L§, [[TT0]]) in their exact positions.',
                 ]
                   .filter(Boolean)
                   .join(' ')
               : isStrictLiteral
               ? [
-                  `Ignore any contextual interpretation, tafsir, or paraphrasing and provide a strictly literal, word-for-word translation of the source text into ${targetDesc}.`,
+                  `Detect the source language internally backstage, ignore any contextual interpretation or paraphrasing, and provide a strictly literal, word-for-word translation of the source text into ${targetDesc}.`,
                   isHindiTarget
                     ? `Output the Hindi translation directly in Devanagari script without any Roman transliteration. Preserve word order and literal meanings closely. ${ISLAMIC_HINDI_LEXICON_RULE}`
                     : `Output directly in the native script of ${targetDesc}.`,
                   'Translate directly from any source language without pivoting through another language.',
                   simpleRule,
-                  'Output ONLY the translated text without introductory remarks, explanations, summaries, parenthetical notes, brackets, labels, or markdown formatting.',
+                  BACKSTAGE_SILENT_TRANSLATION_RULE,
+                  'Output ONLY the final translated text without introductory remarks, explanations, summaries, parenthetical notes, brackets, labels, or markdown formatting.',
                   'Preserve all line breaks, paragraph breaks, and delimiter symbols (§, §L§, [[TT0]]) in their exact positions.',
                 ]
                   .filter(Boolean)
                   .join(' ')
               : [
-                  `Translate the source text directly into clear, accurate, natural ${targetDesc} without pivoting through another language.`,
+                  `Detect the source language internally backstage and translate the source text directly into clear, accurate, natural ${targetDesc} without pivoting through another language.`,
                   isHindiTarget
                     ? `Translate into standard Hindi in Devanagari script. ${ISLAMIC_HINDI_LEXICON_RULE}`
                     : tl === 'ks'
                     ? `Write strictly in standard Kashmiri Perso-Arabic script (${targetDesc}) using natural everyday Kashmiri words — never output Gurmukhi, Punjabi, or Devanagari characters.`
                     : `Write strictly in the standard script and natural everyday phrasing of ${targetDesc}.`,
                   simpleRule,
+                  BACKSTAGE_SILENT_TRANSLATION_RULE,
                   'STRICT PROHIBITIONS: Do NOT add commentary, tafsir, summaries, introductory remarks, parenthetical explanations, footnotes, transliteration, labels, or markdown formatting.',
                   'Preserve all line breaks, paragraph breaks, and delimiter symbols (§, §L§, [[TT0]]) in their exact positions.',
-                  'Output ONLY the translated text.',
+                  'Output ONLY the final translated text.',
                 ]
                   .filter(Boolean)
                   .join(' ');
@@ -2723,16 +2782,30 @@ async function createServer() {
               thinkingLevel: ThinkingLevel;
               temperature?: number;
               timeoutMs: number;
+              waitBeforeMs: number;
             }> = [
-              { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW, timeoutMs: 18000 },
+              { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW, timeoutMs: 18000, waitBeforeMs: 0 },
               {
                 model: 'gemini-3.5-flash-lite',
                 thinkingLevel: ThinkingLevel.MINIMAL,
                 temperature: 0.1,
-                timeoutMs: 10000,
+                timeoutMs: 11000,
+                waitBeforeMs: 350,
+              },
+              {
+                model: 'gemini-3.5-flash-lite',
+                thinkingLevel: ThinkingLevel.MINIMAL,
+                temperature: 0.1,
+                timeoutMs: 13000,
+                waitBeforeMs: 950,
               },
             ];
-            for (const attempt of geminiAttempts) {
+            let lastGeminiErr: unknown = null;
+            for (let i = 0; i < geminiAttempts.length; i++) {
+              const attempt = geminiAttempts[i];
+              if (i > 0 && attempt.waitBeforeMs > 0 && isTransientAiError(lastGeminiErr)) {
+                await waitTransientBackoff(attempt.waitBeforeMs);
+              }
               try {
                 const gemRes = await ai.models.generateContent({
                   model: attempt.model,
@@ -2747,30 +2820,35 @@ async function createServer() {
                   },
                 });
                 const rawTranslated = stripOuterTranslationWrappers(gemRes.text || '');
-                let translated = isTransliterate
-                  ? rawTranslated
-                  : enforceIslamicHindiLexiconFallback(rawTranslated, sl, tl, q);
+                let translated = preserveAndRepairDevanagari(
+                  isTransliterate
+                    ? rawTranslated
+                    : enforceIslamicHindiLexiconFallback(rawTranslated, sl, tl, q)
+                );
                 if (
                   isTransliterate &&
                   isHindiTarget &&
                   /[\u0600-\u06FF\uFB50-\uFDFF\uFE70-\uFEFF]/.test(translated)
                 ) {
-                  translated = transliterateUrduToDevanagari(translated);
+                  translated = preserveAndRepairDevanagari(transliterateUrduToDevanagari(translated));
                 }
                 if (translated) {
-                  const detected = sl === 'auto' ? detectServerArabicScriptLang(q) || 'auto' : sl;
+                  const detected = sl === 'auto' ? detectServerAnyScriptLang(q) || 'auto' : sl;
                   return cacheSave([[[translated, q]], null, detected]);
                 }
-              } catch {
-                // try next Gemini fallback model
+              } catch (err) {
+                lastGeminiErr = err;
               }
+            }
+            if (lastGeminiErr && isTransientAiError(lastGeminiErr)) {
+              lastStatus = 503;
             }
           }
 
           // Deterministic phonetic fallback when transliterate mode is requested without Gemini API
           if (isTransliterate) {
-            const transliterated = transliterateTextLocally(q, sl, tl);
-            const detected = sl === 'auto' ? detectServerArabicScriptLang(q) || 'auto' : sl;
+            const transliterated = preserveAndRepairDevanagari(transliterateTextLocally(q, sl, tl));
+            const detected = sl === 'auto' ? detectServerAnyScriptLang(q) || 'auto' : sl;
             return cacheSave([[[transliterated, q]], null, detected]);
           }
 
@@ -2792,24 +2870,32 @@ async function createServer() {
             lastStatus = raced.status;
             if (raced.data && Array.isArray(raced.data) && Array.isArray(raced.data[0])) {
               const data = raced.data;
-              if ((sl === 'ar' || containsArabicScript) && gtxTl === 'hi') {
-                data[0] = (data[0] as Array<[string, ...unknown[]]>).map((seg) =>
-                  typeof seg?.[0] === 'string'
-                    ? [enforceIslamicHindiLexiconFallback(seg[0], sl, gtxTl, q), ...seg.slice(1)]
-                    : seg
-                );
-              }
+              data[0] = (data[0] as Array<[string, ...unknown[]]>).map((seg) =>
+                typeof seg?.[0] === 'string'
+                  ? [
+                      preserveAndRepairDevanagari(
+                        (sl === 'ar' || containsArabicScript) && gtxTl === 'hi'
+                          ? enforceIslamicHindiLexiconFallback(seg[0], sl, gtxTl, q)
+                          : seg[0]
+                      ),
+                      ...seg.slice(1),
+                    ]
+                  : seg
+              );
               return cacheSave(data);
             }
           }
 
           return {
             status: lastStatus >= 400 ? lastStatus : 502,
-            error: `Translate upstream ${lastStatus}`,
+            error: formatCleanApiError(`Translate upstream HTTP ${lastStatus}`, 'translate'),
           };
         } catch (err) {
-          const message = err instanceof Error ? err.message : 'Translation failed';
-          return { status: 502, error: message };
+          const transient = isTransientAiError(err);
+          return {
+            status: transient ? 503 : 502,
+            error: formatCleanApiError(err, 'translate'),
+          };
         } finally {
           inFlightTranslateRequests.delete(cacheKey);
         }
@@ -2821,7 +2907,9 @@ async function createServer() {
     if (result.payload) {
       res.json(result.payload);
     } else {
-      res.status(result.status || 502).json({ error: result.error || 'Translation failed' });
+      res.status(result.status || 502).json({
+        error: formatCleanApiError(result.error || 'Translation failed', 'translate'),
+      });
     }
   };
 
@@ -2831,7 +2919,8 @@ async function createServer() {
     const q = typeof req.query.q === 'string' ? req.query.q : '';
     const mode = typeof req.query.mode === 'string' ? req.query.mode : 'free';
     const simple = req.query.simple === 'true' || req.query.simple === '1';
-    await handleTranslateRequest(sl, tl, q, mode, res, simple);
+    const preferGemini = req.query.preferGemini === 'true' || req.query.preferGemini === '1';
+    await handleTranslateRequest(sl, tl, q, mode, res, simple, preferGemini);
   });
 
   app.post('/api/translate', async (req, res) => {
@@ -2840,7 +2929,8 @@ async function createServer() {
     const q = typeof req.body?.q === 'string' ? req.body.q : '';
     const mode = typeof req.body?.mode === 'string' ? req.body.mode : 'free';
     const simple = req.body?.simple === true || req.body?.simple === 'true';
-    await handleTranslateRequest(sl, tl, q, mode, res, simple);
+    const preferGemini = req.body?.preferGemini === true || req.body?.preferGemini === 'true';
+    await handleTranslateRequest(sl, tl, q, mode, res, simple, preferGemini);
   });
 
   const ALLOWED_FONT_FAMILIES = new Set([
@@ -3044,6 +3134,8 @@ async function createServer() {
           tl === 'hi'
             ? `Write rewrittenText strictly in evocative Devanagari Hindi honoring the author's voice. ${ISLAMIC_HINDI_LEXICON_RULE}`
             : '',
+          BACKSTAGE_SILENT_TRANSLATION_RULE,
+          STRICT_JSON_ONLY_INSTRUCTION,
         ]
           .filter(Boolean)
           .join('\n');
@@ -3057,50 +3149,79 @@ async function createServer() {
         }
         promptParts.push(`Original text:\n${rawText}`);
 
-        const response = await ai.models.generateContent({
-          model: 'gemini-4-hydrogen',
-          contents: promptParts.join('\n\n'),
-          config: {
-            systemInstruction,
-            thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
-            responseMimeType: 'application/json',
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: {
-                analysis: {
+        const literaryAttempts: Array<{
+          model: string;
+          thinkingLevel: ThinkingLevel;
+          timeoutMs: number;
+          waitBeforeMs: number;
+        }> = [
+          { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.MEDIUM, timeoutMs: 42000, waitBeforeMs: 0 },
+          { model: 'gemini-3.5-flash-lite', thinkingLevel: ThinkingLevel.LOW, timeoutMs: 28000, waitBeforeMs: 550 },
+          { model: 'gemini-3.5-flash-lite', thinkingLevel: ThinkingLevel.MINIMAL, timeoutMs: 24000, waitBeforeMs: 1100 },
+        ];
+
+        let rawJson = '';
+        let lastLiteraryErr: unknown = null;
+        for (let i = 0; i < literaryAttempts.length; i++) {
+          const attempt = literaryAttempts[i];
+          if (i > 0 && attempt.waitBeforeMs > 0 && isTransientAiError(lastLiteraryErr)) {
+            await waitTransientBackoff(attempt.waitBeforeMs);
+          }
+          try {
+            const response = await ai.models.generateContent({
+              model: attempt.model,
+              contents: promptParts.join('\n\n'),
+              config: {
+                systemInstruction,
+                thinkingConfig: { thinkingLevel: attempt.thinkingLevel },
+                responseMimeType: 'application/json',
+                responseSchema: {
                   type: Type.OBJECT,
                   properties: {
-                    tone: { type: Type.STRING },
-                    sentenceStructure: { type: Type.STRING },
-                    emotionalDepth: { type: Type.STRING },
-                    authorVoice: { type: Type.STRING },
-                    cadenceNotes: { type: Type.STRING },
+                    analysis: {
+                      type: Type.OBJECT,
+                      properties: {
+                        tone: { type: Type.STRING },
+                        sentenceStructure: { type: Type.STRING },
+                        emotionalDepth: { type: Type.STRING },
+                        authorVoice: { type: Type.STRING },
+                        cadenceNotes: { type: Type.STRING },
+                      },
+                      required: [
+                        'tone',
+                        'sentenceStructure',
+                        'emotionalDepth',
+                        'authorVoice',
+                        'cadenceNotes',
+                      ],
+                    },
+                    rewrittenText: { type: Type.STRING },
                   },
-                  required: [
-                    'tone',
-                    'sentenceStructure',
-                    'emotionalDepth',
-                    'authorVoice',
-                    'cadenceNotes',
-                  ],
+                  required: ['analysis', 'rewrittenText'],
                 },
-                rewrittenText: { type: Type.STRING },
+                abortSignal: AbortSignal.timeout(attempt.timeoutMs),
               },
-              required: ['analysis', 'rewrittenText'],
-            },
-            abortSignal: AbortSignal.timeout(45000),
-          },
-        });
-
-        const rawJson = (response.text ?? '').trim();
-        if (!rawJson) {
-          throw new Error('Model returned an empty response for literary style analysis.');
+            });
+            const candidate = (response.text ?? '').trim();
+            if (candidate) {
+              rawJson = candidate;
+              break;
+            }
+          } catch (err) {
+            lastLiteraryErr = err;
+          }
         }
 
-        const parsed = JSON.parse(rawJson) as {
+        if (!rawJson) {
+          throw lastLiteraryErr instanceof Error
+            ? lastLiteraryErr
+            : new Error('Model returned an empty response for literary style analysis.');
+        }
+
+        const parsed = parseStrictJsonObject<{
           analysis?: Partial<LiteraryRewriteResponsePayload['analysis']>;
           rewrittenText?: string;
-        };
+        }>(rawJson);
 
         const rewritten = stripOuterTranslationWrappers(String(parsed.rewrittenText || '').trim());
         if (!rewritten) {
@@ -3137,13 +3258,10 @@ async function createServer() {
       const payload = await pending;
       res.json(payload);
     } catch (err) {
-      const status =
-        typeof (err as { status?: number })?.status === 'number' &&
-        (err as { status: number }).status >= 400
-          ? (err as { status: number }).status
-          : 502;
-      res.status(status).json({
-        error: err instanceof Error ? err.message : 'Unable to analyze and rewrite literary style.',
+      const transient = isTransientAiError(err);
+      res.status(transient ? 503 : 502).json({
+        error: formatCleanApiError(err, 'literary'),
+        retryable: transient,
       });
     }
   });
@@ -3201,7 +3319,13 @@ async function createServer() {
   const splitServerTtsChunks = (text: string, maxLen = 185): string[] => {
     const clean = text
       .replace(/॥/g, '।')
-      .replace(/([।.?!,;:])([^\s"'”’)\]])/g, '$1 $2')
+      .replace(/([।.?!,;:])([^\s"'”’)\]])/g, (m, punc, next, offset, str) => {
+        const prev = offset > 0 ? str[offset - 1] : '';
+        if ((punc === '.' || punc === ',' || punc === ':') && /\d/.test(prev) && /\d/.test(next)) {
+          return m;
+        }
+        return `${punc} ${next}`;
+      })
       .replace(/\s*[—–]+\s*/g, ', ')
       .replace(/\s+/g, ' ')
       .trim();
@@ -3317,53 +3441,88 @@ async function createServer() {
     return { primary: core, fallback: fallbackCore };
   };
 
-  const PERSONA_EXPLANATORY_STYLE: Record<string, string> = {
+  const toBcp47ServerTtsLang = (tlCode: string): string => {
+    const clean = (tlCode || 'en').trim().toLowerCase();
+    const map: Record<string, string> = {
+      hi: 'hi-IN',
+      mr: 'mr-IN',
+      ne: 'ne-NP',
+      sa: 'hi-IN',
+      ur: 'ur-PK',
+      ar: 'ar-SA',
+      fa: 'fa-IR',
+      bn: 'bn-IN',
+      as: 'as-IN',
+      pa: 'pa-IN',
+      gu: 'gu-IN',
+      ta: 'ta-IN',
+      te: 'te-IN',
+      kn: 'kn-IN',
+      ml: 'ml-IN',
+      or: 'or-IN',
+      si: 'si-LK',
+      en: 'en-US',
+      fr: 'fr-FR',
+      de: 'de-DE',
+      es: 'es-ES',
+      it: 'it-IT',
+      pt: 'pt-BR',
+      ru: 'ru-RU',
+      ja: 'ja-JP',
+      ko: 'ko-KR',
+      'zh-cn': 'cmn-CN',
+      'zh-tw': 'cmn-TW',
+    };
+    return map[clean] || map[clean.split(/[-_]/)[0]] || tlCode || 'en-US';
+  };
+
+  const PERSONA_VERBATIM_DELIVERY_STYLE: Record<string, string> = {
     antariksh:
-      'Speak as Antariksh, a deep, calm, genuine Indian teacher who explains every concept patiently in clear everyday language with natural breaths and warm reassurance.',
+      'Use Antariksh’s deep, calm, warm Indian voice to read every visible word strictly verbatim with natural breaths and steady clarity.',
     ashlesha:
-      'Speak as Ashlesha, an empathetic, gentle, patient mentor explaining clearly for children and elders with soft clarity, brief comma pauses, and natural warmth.',
+      'Use Ashlesha’s empathetic, gentle, soothing voice to read every visible word strictly verbatim with soft clarity and brief comma pauses.',
     ruchir:
-      'Speak as Ruchir, a bright, cheerful, genuine human guide who explains ideas with lively enthusiasm, clear emphasis, and natural conversational ease.',
+      'Use Ruchir’s bright, clear, warm voice to read every visible word strictly verbatim with crisp pronunciation and lively natural cadence.',
     tapan:
-      'Speak as Tapan, a warm, steady, confident educator explaining step by step with crisp pronunciation, calm authority, and human phrasing.',
+      'Use Tapan’s warm, steady, confident voice to read every visible word strictly verbatim with crisp pronunciation and calm poise.',
     chitra:
-      'Speak as Chitra, a vivid, crystal-clear storyteller and teacher with expressive human intonation and natural rhythm.',
+      'Use Chitra’s vivid, crystal-clear narrator voice to read every visible word strictly verbatim with natural intonation and smooth rhythm.',
     ambar:
-      'Speak as Ambar, a serene, unhurried, soothing narrator who speaks softly and clearly for peaceful, effortless listening.',
+      'Use Ambar’s serene, unhurried, soothing narrator voice to read every visible word strictly verbatim at a calm, effortless pace.',
     swarit:
-      'Speak as Swarit, a melodic, rhythmic explainer with natural Indian cadence, warm modulation, and effortless clarity.',
+      'Use Swarit’s melodic, clear Indian narrator voice to read every visible word strictly verbatim with warm modulation and natural rhythm.',
     aabhas:
-      'Speak as Aabhas, a thoughtful, deep-voiced narrator who reads calmly and deliberately, making every meaning clear and grounded.',
+      'Use Aabhas’s thoughtful, deep baritone narrator voice to read every visible word strictly verbatim with calm, deliberate clarity.',
     archis:
-      'Speak as Archis, a poised, radiant, clear narrator with crisp articulation and warm, natural conversational flow.',
+      'Use Archis’s poised, radiant, clear voice to read every visible word strictly verbatim with crisp articulation and smooth flow.',
     pratyaksh:
-      'Speak as Pratyaksh, a direct, honest, approachable human guide explaining clearly in plain natural speech with zero stiffness.',
+      'Use Pratyaksh’s direct, clear, grounded voice to read every visible word strictly verbatim in natural speech with zero stiffness.',
     dipper:
-      'Speak as Dipper, a friendly, genuine conversational companion with relaxed storytelling rhythm and clear, helpful emphasis.',
+      'Use Dipper’s friendly, relaxed narrator voice to read every visible word strictly verbatim with steady rhythm and clear emphasis.',
     zainab:
-      'Speak as Zainab, an authentic Urdu narrator and translator with graceful Fasih pronunciation, warm intonation, and natural literary poise.',
+      'Use Zainab’s authentic Urdu narrator voice to read every visible word strictly verbatim with graceful pronunciation and warm poise.',
     tariq:
-      'Speak as Tariq, a dignified, deep-voiced Urdu scholar with refined literary diction, unhurried cadence, and respectful clarity.',
+      'Use Tariq’s dignified, deep literary voice to read every visible word strictly verbatim with refined diction and unhurried cadence.',
     layla:
-      'Speak as Layla, an authentic Arabic narrator with crisp Fusha makharij, poised rhythm, and warm human clarity.',
+      'Use Layla’s authentic, crisp narrator voice to read every visible word strictly verbatim with poised rhythm and warm clarity.',
     umar:
-      'Speak as Umar, a resonant Arabic scholar and broadcaster with exact Fusha phonetics, calm authority, and steady, soothing pacing.',
+      'Use Umar’s resonant broadcaster voice to read every visible word strictly verbatim with exact phonetics and calm, steady pacing.',
     meera:
-      'Speak as Meera, a warm, patient teacher guiding learners clearly at a relaxed pace with gentle breaths and encouraging modulation.',
+      'Use Meera’s warm, calm, clear narrator voice to read every visible word strictly verbatim at a gentle pace with natural punctuation pauses.',
     aarav:
-      'Speak as Aarav, an approachable, patient male teacher explaining thoughtfully with expressive pitch, steady cadence, and clear diction.',
+      'Use Aarav’s calm, clear male narrator voice to read every visible word strictly verbatim with expressive pitch, steady cadence, and crisp diction.',
     zephyr:
-      'Speak as Zephyr, a vibrant, engaging storyteller bringing characters and ideas alive with warm emotional phrasing.',
+      'Use Zephyr’s vibrant, clear narrator voice to read every visible word strictly verbatim with warm natural phrasing.',
     puck:
-      'Speak as Puck, a lively, charismatic mentor reading with crisp energy, vivid emphasis, and smooth conversational rhythm.',
+      'Use Puck’s lively, crisp voice to read every visible word strictly verbatim with clear emphasis and smooth rhythm.',
     kore:
-      'Speak as Kore, a balanced, warm conversational narrator with organic human cadence built for long, effortless listening.',
+      'Use Kore’s balanced, warm narrator voice to read every visible word strictly verbatim with organic cadence.',
     fenrir:
-      'Speak as Fenrir, an articulate, balanced narrator with natural clause pauses, crisp diction, and warm human presence.',
+      'Use Fenrir’s articulate, balanced voice to read every visible word strictly verbatim with natural clause pauses and crisp diction.',
     aria:
-      'Speak as Aria, a gentle, soothing evening narrator with soft melodic phrasing and calm, reassuring breaths.',
+      'Use Aria’s gentle, soothing narrator voice to read every visible word strictly verbatim with calm, reassuring breaths.',
     charon:
-      'Speak as Charon, a resonant documentary baritone with deliberate rhetorical cadence, deep warmth, and calm composure.',
+      'Use Charon’s resonant baritone narrator voice to read every visible word strictly verbatim with deliberate cadence and calm composure.',
   };
 
   const buildGeminiTtsStyle = (
@@ -3376,7 +3535,7 @@ async function createServer() {
     cue?: string
   ): string => {
     if (customStyle && customStyle.trim()) {
-      return customStyle.trim().slice(0, 360);
+      return buildVerbatimTtsStyleInstruction('', tl, customStyle);
     }
     const pKey = (persona || '').toLowerCase().trim();
     const cat = (category || 'teacher').toLowerCase().trim();
@@ -3385,51 +3544,49 @@ async function createServer() {
     const cueKey = (cue || 'statement').toLowerCase().trim();
 
     const modulationCue =
-      'Use organic pitch modulation—rising gently on questions, emphasizing key ideas warmly, softening slightly on asides, and never sounding flat or robotic.';
+      'Articulate the exact written text with natural intonation—rising gently at question marks and pausing strictly at written commas, semicolons, colons, and periods/danda—without adding, changing, or omitting any word.';
 
     let structuralCue = '';
     if (autoToneEnabled) {
       if (cueKey === 'heading') {
-        structuralCue = 'Announce this heading/title clearly with poised confidence and a relaxed pause afterward.';
+        structuralCue = 'Read this heading verbatim with clear vocal poise and a pause afterward.';
       } else if (cueKey === 'question') {
-        structuralCue = 'Deliver this question with natural upward inquisitive inflection and a thoughtful pause.';
+        structuralCue = 'Read this question verbatim with natural upward inflection at the question mark.';
       } else if (cueKey === 'list') {
-        structuralCue = 'Read this list item with crisp enumerative clarity and balanced rhythmic pacing.';
+        structuralCue = 'Read this list item verbatim with crisp, clear articulation.';
       } else if (cueKey === 'explanation') {
-        structuralCue = 'Explain this point warmly like a patient mentor, emphasizing key terms smoothly.';
+        structuralCue = 'Read every visible word verbatim with warm, steady articulation.';
       }
     }
 
     let baseStyle: string;
-    if (PERSONA_EXPLANATORY_STYLE[pKey]) {
+    if (PERSONA_VERBATIM_DELIVERY_STYLE[pKey]) {
       const paceHint =
         cat === 'teacher' || t === 'teacher'
-          ? `Maintain a calm, natural everyday conversational teaching pace with brief pauses at commas, reflective beats at colons and semicolons, and natural relaxed breaths at each period. ${modulationCue}`
+          ? `Maintain a calm, unhurried verbatim reading pace with brief pauses at commas, beats at colons and semicolons, and natural breaths at each period. ${modulationCue}`
           : t === 'calm'
-          ? `Keep a serene, calm, unhurried audiobook reading rhythm with gentle comma pauses and soft natural breaths at each period. ${modulationCue}`
+          ? `Keep a serene, calm, unhurried verbatim audiobook pace with gentle comma pauses and natural breaths at each period. ${modulationCue}`
           : cat === 'energetic'
-          ? `Keep an engaging, lively, expressive storytelling rhythm with vibrant emphasis, crisp comma pauses, and natural breaths. ${modulationCue}`
-          : `Keep a balanced, warm, natural conversational reading rhythm with steady pacing, clear comma pauses, and natural breaths at each period. ${modulationCue}`;
-      baseStyle = `${PERSONA_EXPLANATORY_STYLE[pKey]} ${paceHint}`;
+          ? `Keep an engaging, lively, crystal-clear verbatim reading pace with crisp comma pauses and natural breaths. ${modulationCue}`
+          : `Keep a balanced, warm, natural verbatim reading pace with steady articulation, clear comma pauses, and natural breaths at each period. ${modulationCue}`;
+      baseStyle = `${PERSONA_VERBATIM_DELIVERY_STYLE[pKey]} ${paceHint}`;
     } else if (cat === 'teacher' || t === 'teacher') {
-      baseStyle = `Speak in a warm, natural, conversational tone, like a patient teacher explaining thoughtfully to a learner. Maintain a calm, natural everyday pace, pause briefly at commas and semicolons, and take a relaxed breath at each period. ${modulationCue}`;
+      baseStyle = `Read the text strictly verbatim in a warm, natural, calm narrator voice. Pause briefly at written commas and semicolons, and take a relaxed breath at each period or danda. ${modulationCue}`;
     } else if (t === 'calm') {
-      baseStyle = `Speak in a calm, soothing, conversational audiobook narrator tone with serene unhurried phrasing, brief comma pauses, and a relaxed breath at each period. ${modulationCue}`;
+      baseStyle = `Read the text strictly verbatim in a calm, soothing audiobook narrator tone with serene phrasing, brief comma pauses, and a relaxed breath at each period. ${modulationCue}`;
     } else if (cat === 'energetic') {
-      baseStyle = `Speak in a bright, engaging, conversational storytelling tone with lively emphasis, brief comma pauses, and a natural breath at each period. ${modulationCue}`;
+      baseStyle = `Read the text strictly verbatim in a bright, clear narrator tone with crisp articulation, brief comma pauses, and a natural breath at each period. ${modulationCue}`;
     } else {
-      baseStyle = `Speak in a balanced, warm, natural conversational narrator tone with steady measured pacing, clear articulation, brief comma pauses, and a relaxed breath at each period. ${modulationCue}`;
+      baseStyle = `Read the text strictly verbatim in a balanced, warm narrator tone with steady pacing, clear articulation, brief comma pauses, and a relaxed breath at each period. ${modulationCue}`;
     }
 
     const withStructural = structuralCue ? `${baseStyle} ${structuralCue}` : baseStyle;
+    const langHint =
+      langLower === 'ur' || langLower === 'ar'
+        ? `${withStructural} Articulate every visible word strictly verbatim with crisp, accurate pronunciation.`
+        : withStructural;
 
-    if (langLower === 'hi') {
-      return `${withStructural} Pronounce Hindi Devanagari naturally with genuine Indian warmth and clear diction.`;
-    }
-    if (langLower === 'ur' || langLower === 'ar') {
-      return `${withStructural} Articulate words with crisp, respectful classical pronunciation.`;
-    }
-    return withStructural;
+    return buildVerbatimTtsStyleInstruction(langHint, tl);
   };
 
   let geminiTtsCooldownUntil = 0;
@@ -3474,7 +3631,7 @@ async function createServer() {
       cue
     );
 
-    const cacheKey = `${tl}::${persona}::${voiceTarget.primary}::${category}::${tone}::${autoToneEnabled ? cue : 'flat'}::${opts?.style || ''}::${q}`;
+    const cacheKey = `verbatim-v2::${tl}::${persona}::${voiceTarget.primary}::${category}::${tone}::${autoToneEnabled ? cue : 'flat'}::${opts?.style || ''}::${q}`;
     const cached = ttsAudioCache.get(cacheKey);
     if (cached) {
       // Refresh LRU entry on cache hit for instant repeated previews & sentences
@@ -3505,32 +3662,37 @@ async function createServer() {
           const ttsAi = getServerTtsGeminiClient();
           const synthesizeGeminiSpeech = async (voiceName: string) => {
             if (!ttsAi) return null;
-            const gemTts = await ttsAi.models.generateContent({
-              model: 'gemini-3.8-flash-lite-tts',
-              contents: [
-                {
-                  role: 'user',
-                  parts: [
-                    {
-                      text: q,
-                      speechMetadata: {
+            const interaction = await ttsAi.interactions.create(
+              {
+                model: 'gemini-3.8-flash-lite-tts',
+                input: [
+                  {
+                    type: 'text',
+                    text: q,
+                    annotations: [
+                      {
+                        type: 'speech_metadata',
                         style: resolvedStyle,
                       },
+                    ],
+                  },
+                ],
+                response_format: { type: 'audio' },
+                generation_config: {
+                  speech_config: [
+                    {
+                      language: toBcp47ServerTtsLang(tl),
+                      voice: voiceName,
                     },
                   ],
                 },
-              ],
-              config: {
-                responseModalities: ['AUDIO'],
-                speechConfig: {
-                  voiceConfig: {
-                    prebuiltVoiceConfig: { voiceName },
-                  },
-                },
-                abortSignal: AbortSignal.timeout(14000),
+                store: false,
               },
-            });
-            const b64 = gemTts.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+              {
+                signal: AbortSignal.any([controller.signal, AbortSignal.timeout(14000)]),
+              }
+            );
+            const b64 = interaction.output_audio?.data;
             if (b64) {
               const wav = Buffer.from(b64, 'base64');
               if (wav.length > 64) return wav;
@@ -3633,7 +3795,7 @@ async function createServer() {
             return {
               ok: false as const,
               status: lastStatus >= 400 ? lastStatus : 502,
-              error: `TTS upstream HTTP ${lastStatus}`,
+              error: formatCleanApiError(`TTS upstream HTTP ${lastStatus}`, 'tts'),
             };
           }
 
@@ -3645,8 +3807,11 @@ async function createServer() {
 
           return { ok: true as const, buf: finalBuf, mime: finalMime, engine: finalEngine };
         } catch (err) {
-          const message = err instanceof Error ? err.message : 'TTS audio fetch failed';
-          return { ok: false as const, status: 502, error: message };
+          return {
+            ok: false as const,
+            status: isTransientAiError(err) ? 503 : 502,
+            error: formatCleanApiError(err, 'tts'),
+          };
         } finally {
           clearTimeout(timeout);
           inFlightTtsRequests.delete(cacheKey);
@@ -3787,34 +3952,46 @@ async function createServer() {
       return;
     }
 
-    try {
-      const response = await ai.models.generateContent({
-        model: 'gemini-3.5-transcribe',
-        contents: {
-          parts: [
-            {
-              inlineData: {
-                mimeType,
-                data: cleanBase64,
+    let lastTranscribeErr: unknown = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (attempt > 0) {
+        if (!isTransientAiError(lastTranscribeErr)) break;
+        await waitTransientBackoff(700);
+      }
+      try {
+        const response = await ai.models.generateContent({
+          model: 'gemini-3.5-transcribe',
+          contents: {
+            parts: [
+              {
+                inlineData: {
+                  mimeType,
+                  data: cleanBase64,
+                },
               },
-            },
-            {
-              text: `Transcribe the spoken audio cleanly as plain text only (no timestamps, labels, or commentary).${
-                langHint && langHint !== 'auto' ? ` Expected language: ${langHint}.` : ''
-              }`,
-            },
-          ],
-        },
-        config: {
-          abortSignal: AbortSignal.timeout(25000),
-        },
-      });
-      const text = (response.text || '').trim();
-      res.json({ text, empty: !text });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Unable to transcribe audio.';
-      res.status(502).json({ error: msg });
+              {
+                text: `Transcribe the spoken audio cleanly as plain text only (no timestamps, labels, or commentary).${
+                  langHint && langHint !== 'auto' ? ` Expected language: ${langHint}.` : ''
+                }`,
+              },
+            ],
+          },
+          config: {
+            abortSignal: AbortSignal.timeout(25000),
+          },
+        });
+        const text = (response.text || '').trim();
+        res.json({ text, empty: !text });
+        return;
+      } catch (err) {
+        lastTranscribeErr = err;
+      }
     }
+    const transient = isTransientAiError(lastTranscribeErr);
+    res.status(transient ? 503 : 502).json({
+      error: formatCleanApiError(lastTranscribeErr, 'transcribe'),
+      retryable: transient,
+    });
   });
 
   app.post('/api/ocr-layout', async (req, res) => {
@@ -3843,7 +4020,7 @@ async function createServer() {
     }
 
     const imgHash = crypto.createHash('sha256').update(cleanBase64).digest('hex').slice(0, 32);
-    const ocrCacheKey = `${imgHash}::${sourceLang}::${targetLang}::${mode}::${simple ? '1' : '0'}`;
+    const ocrCacheKey = `v3::${imgHash}::${sourceLang}::${targetLang}::${mode}::${simple ? '1' : '0'}`;
     const cachedOcr = getCached<{ blocks: unknown[] }>(ocrLayoutCache, ocrCacheKey);
     if (cachedOcr) {
       res.setHeader('X-BhashaBook-OCR-Cache', 'HIT');
@@ -3866,28 +4043,36 @@ async function createServer() {
       const systemInstruction = isTransliterate
         ? [
             'You are a universal multilingual document OCR and phonetic script transliteration engine.',
-            'Inspect the scanned document page image carefully (supporting ALL world scripts: Arabic, Urdu Nastaliq/Naskh, Persian, Hindi/Devanagari, Bengali, Tamil, Telugu, Gujarati, Punjabi, Kannada, Malayalam, Odia, Latin/English/European, Cyrillic, Greek, Hebrew, CJK, Japanese, Korean, Southeast Asian) and identify every readable text block/paragraph in natural reading order.',
-            'Return bounding boxes normalized to a 0-1000 coordinate grid: ymin, xmin, ymax, xmax. If the image is blank or contains no readable text, return [] without inventing text.',
-            'For each block, extract the exact original text verbatim into "text" in whatever script appears on the page.',
+            'Inspect the scanned document page image carefully (supporting ALL world scripts: Arabic, Urdu Nastaliq/Naskh, Persian, Hindi/Devanagari, Bengali, Tamil, Telugu, Gujarati, Punjabi, Kannada, Malayalam, Odia, Latin/English/European, Cyrillic, Greek, Hebrew, CJK, Japanese, Korean, Southeast Asian) and group wrapped lines belonging to the same paragraph or heading into clean, coherent paragraph blocks in natural reading order.',
+            'Fix line-break hyphenations cleanly and skip blurry ink smudges, marginal stains, or decorative rules instead of inventing gibberish characters.',
+            'Return bounding boxes covering the entire merged paragraph normalized to a 0-1000 coordinate grid: ymin, xmin, ymax, xmax. If the image is blank or contains no readable text, return [] without inventing text.',
+            'For each block, extract the exact clean paragraph text into "text" in whatever script appears on the page.',
             isHindi
               ? 'For "translatedText", phonetically transliterate EVERY extracted word verbatim into Devanagari script sound-for-sound — do NOT translate meaning or swap words for synonyms. For Arabic/Urdu/Persian words use proper nukta consonants (क़, ख़, ग़, ज़, ड़, ढ़, फ़), sun-letter assimilation, matras, nasalization, and izafat (-ए-). For Latin/European/Indian/Cyrillic/CJK words render crisp phonetic Devanagari.'
               : `For "translatedText", phonetically transliterate the extracted text verbatim into the target script (${targetDesc}) without meaning translation.`,
+            BACKSTAGE_SILENT_TRANSLATION_RULE,
+            STRICT_JSON_ONLY_INSTRUCTION,
           ]
             .filter(Boolean)
             .join(' ')
         : [
-            'You are a universal multilingual document layout OCR & translation engine.',
-            'Inspect the scanned document page image carefully (supporting ALL world scripts including Latin, Devanagari, Arabic, Urdu Nastaliq/Naskh, Persian, Bengali, Tamil, Telugu, Gujarati, Punjabi, Kannada, Malayalam, Odia, Cyrillic, Greek, Hebrew, CJK, Japanese, Korean, etc.) and identify every readable text block/paragraph (headings, body paragraphs, captions, list items).',
+            'You are a precision multilingual document layout OCR & translation engine.',
+            'Inspect the scanned document page image carefully (supporting ALL world scripts including Latin, Devanagari, Arabic, Urdu Nastaliq/Naskh, Persian, Bengali, Tamil, Telugu, Gujarati, Punjabi, Kannada, Malayalam, Odia, Cyrillic, Greek, Hebrew, CJK, Japanese, Korean, etc.).',
+            'PARAGRAPH MERGING RULE: Always group consecutive wrapped lines belonging to the same paragraph, heading, caption, or list item into a SINGLE coherent paragraph block with one unified bounding box enclosing the entire paragraph (never emit fragmented line-by-line scraps). Join broken end-of-line hyphens cleanly into complete words.',
+            'NO-GIBBERISH RULE: Skip unreadable stains, specks, margin borders, or blurred marks completely. Never invent corrupted strings, random symbols, or phonetic nonsense.',
             'Return bounding boxes normalized to a 0-1000 coordinate grid: ymin, xmin, ymax, xmax. If the image is blank or contains no readable text, return [] without inventing text.',
-            `Auto-detect the page language and extract exact original text for each block AND translate it cleanly into ${targetDesc}.`,
+            `Auto-detect the page language backstage, put clean complete paragraph prose into "text", and put only the final formatted fluent semantic translation in ${targetDesc} into "translatedText" without exposing intermediate steps or detection tags.`,
+            'CRITICAL ACCURACY RULE: Never output phonetic transliteration of English/foreign prose in Devanagari or leave untranslated OCR fragments inline — translate actual meaning idiomatically.',
             isLiterary
-              ? 'Analyze the original tone, sentence structure, and emotional depth, then render each block in the exact same literary style and author voice so it flows like the original book without changing or simplifying the meaning.'
+              ? 'Analyze the original tone, sentence structure, and emotional depth silently backstage, then render each block in the exact same literary style and author voice so it flows like the original book without changing or simplifying the meaning.'
               : isStrictLiteral
               ? 'Provide a strictly literal word-for-word translation without interpretation or commentary.'
               : 'Provide an accurate, natural translation preserving exact meaning without commentary or summaries.',
             simpleOcrRule,
-            isHindi ? 'Write Hindi translation strictly in Devanagari script.' : '',
+            isHindi ? 'Write Hindi translation strictly in natural Devanagari script.' : '',
             islamicRule,
+            BACKSTAGE_SILENT_TRANSLATION_RULE,
+            STRICT_JSON_ONLY_INSTRUCTION,
           ]
             .filter(Boolean)
             .join(' ');
@@ -3896,13 +4081,20 @@ async function createServer() {
         model: string;
         thinkingLevel: ThinkingLevel;
         timeoutMs: number;
+        waitBeforeMs: number;
       }> = [
-        { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW, timeoutMs: 30000 },
-        { model: 'gemini-3.5-flash-lite', thinkingLevel: ThinkingLevel.MINIMAL, timeoutMs: 22000 },
+        { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW, timeoutMs: 28000, waitBeforeMs: 0 },
+        { model: 'gemini-3.5-flash-lite', thinkingLevel: ThinkingLevel.MINIMAL, timeoutMs: 20000, waitBeforeMs: 450 },
+        { model: 'gemini-3.5-flash-lite', thinkingLevel: ThinkingLevel.LOW, timeoutMs: 22000, waitBeforeMs: 1100 },
+        { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.MINIMAL, timeoutMs: 24000, waitBeforeMs: 900 },
       ];
 
       let lastErr: unknown = null;
-      for (const attempt of ocrModelAttempts) {
+      for (let attemptIdx = 0; attemptIdx < ocrModelAttempts.length; attemptIdx++) {
+        const attempt = ocrModelAttempts[attemptIdx];
+        if (attemptIdx > 0 && attempt.waitBeforeMs > 0) {
+          await waitTransientBackoff(isTransientAiError(lastErr) ? attempt.waitBeforeMs : 180);
+        }
         try {
           const response = await ai.models.generateContent({
             model: attempt.model,
@@ -3918,10 +4110,10 @@ async function createServer() {
                   text: isTransliterate
                     ? `Source language hint: ${
                         !sourceLang || sourceLang === 'auto' ? 'auto-detect any language and script on the page' : sourceLang
-                      }. Target script language: ${targetDesc}. Extract all text regions in reading order with 0-1000 bounding boxes [ymin, xmin, ymax, xmax], put exact OCR text in "text", and put exact phonetic transliteration in "translatedText".`
+                      }. Target script language: ${targetDesc}. Group lines into clean coherent paragraphs in reading order with 0-1000 bounding boxes [ymin, xmin, ymax, xmax], put clean OCR paragraph text in "text", and put exact phonetic transliteration in "translatedText".`
                     : `Source language hint: ${
                         !sourceLang || sourceLang === 'auto' ? 'auto-detect any language and script on the page' : sourceLang
-                      }. Target language: ${targetDesc}. Extract all text regions in reading order with 0-1000 bounding boxes [ymin, xmin, ymax, xmax], original text, and translatedText${simple ? ' (in clear simple everyday words for children and elderly readers)' : ''}.`,
+                      }. Target language: ${targetDesc}. Group wrapped lines into complete coherent paragraphs in reading order with tight 0-1000 bounding boxes [ymin, xmin, ymax, xmax], put clean de-hyphenated original paragraphs in "text", and put accurate semantic ${targetDesc} translation (never phonetic transliteration) in "translatedText"${simple ? ' (in clear simple everyday words for children and elderly readers)' : ''}.`,
                 },
               ],
             },
@@ -3962,23 +4154,24 @@ async function createServer() {
               } =>
                 Boolean(b) &&
                 typeof (b as { text?: unknown }).text === 'string' &&
-                (b as { text: string }).text.trim().length > 0 &&
+                cleanServerParagraphText((b as { text: string }).text).length > 0 &&
                 typeof (b as { ymin?: unknown }).ymin === 'number' &&
                 typeof (b as { xmin?: unknown }).xmin === 'number' &&
                 typeof (b as { ymax?: unknown }).ymax === 'number' &&
                 typeof (b as { xmax?: unknown }).xmax === 'number'
             )
             .map((b) => {
+              const cleanSrc = cleanServerParagraphText(b.text);
               const ymin = Math.max(0, Math.min(990, Math.round(b.ymin)));
               const xmin = Math.max(0, Math.min(990, Math.round(b.xmin)));
               const ymax = Math.max(ymin + 8, Math.min(1000, Math.round(b.ymax)));
               const xmax = Math.max(xmin + 12, Math.min(1000, Math.round(b.xmax)));
               let rawOut =
-                typeof b.translatedText === 'string' && b.translatedText.trim().length > 0
-                  ? b.translatedText
+                typeof b.translatedText === 'string' && cleanServerParagraphText(b.translatedText).length > 0
+                  ? cleanServerParagraphText(b.translatedText)
                   : isTransliterate
-                  ? transliterateTextLocally(b.text, sourceLang, targetLang)
-                  : b.text;
+                  ? transliterateTextLocally(cleanSrc, sourceLang, targetLang)
+                  : cleanSrc;
               if (
                 isTransliterate &&
                 isHindi &&
@@ -3991,14 +4184,14 @@ async function createServer() {
                 xmin,
                 ymax,
                 xmax,
-                text: b.text,
+                text: cleanSrc,
                 translatedText: isTransliterate
                   ? rawOut
-                  : enforceIslamicHindiLexiconFallback(rawOut, sourceLang, targetLang, b.text),
+                  : enforceIslamicHindiLexiconFallback(rawOut, sourceLang, targetLang, cleanSrc),
               };
             });
 
-          // Verify translation happened when target language differs from detected source text
+          // Verify translation happened cleanly when target language differs from detected source text
           if (!isTransliterate && blocks.length > 0) {
             const normTl = normalizeServerLangForGtx(targetLang, 'hi');
             const needFallbackIdx: number[] = [];
@@ -4008,7 +4201,10 @@ async function createServer() {
               const trimmedOut = (b.translatedText || '').trim();
               const sameText = trimmedOut === trimmedIn;
               const letterCount = (trimmedIn.match(/\p{L}/gu) || []).length;
-              if (letterCount >= 6 && sameText && (detectedSrc === 'auto' || detectedSrc !== normTl)) {
+              if (
+                (letterCount >= 6 && sameText && (detectedSrc === 'auto' || detectedSrc !== normTl)) ||
+                looksSuspiciousServerTranslation(trimmedIn, trimmedOut, normTl, mode)
+              ) {
                 needFallbackIdx.push(idx);
               }
             });
@@ -4021,11 +4217,15 @@ async function createServer() {
                 needFallbackIdx.map(async (idx) => {
                   const raced = await fetchGtxRace(gtxHosts, blocks[idx].text, 4500);
                   if (raced.data && Array.isArray(raced.data) && Array.isArray(raced.data[0])) {
-                    const joined = (raced.data[0] as Array<[string, ...unknown[]]>)
-                      .map((seg) => (typeof seg?.[0] === 'string' ? seg[0] : ''))
-                      .join('')
-                      .trim();
-                    if (joined) {
+                    const joined = cleanServerParagraphText(
+                      (raced.data[0] as Array<[string, ...unknown[]]>)
+                        .map((seg) => (typeof seg?.[0] === 'string' ? seg[0] : ''))
+                        .join('')
+                    );
+                    if (
+                      joined &&
+                      !looksSuspiciousServerTranslation(blocks[idx].text, joined, normTl, mode)
+                    ) {
                       blocks[idx].translatedText = enforceIslamicHindiLexiconFallback(
                         joined,
                         'auto',
@@ -4063,8 +4263,11 @@ async function createServer() {
       res.setHeader('X-BhashaBook-OCR-Cache', 'MISS');
       res.json(ocrPayload);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Unable to extract layout text from scanned page.';
-      res.status(502).json({ error: msg });
+      const transient = isTransientAiError(err);
+      res.status(transient ? 503 : 502).json({
+        error: formatCleanApiError(err, 'ocr'),
+        retryable: transient,
+      });
     }
   });
 

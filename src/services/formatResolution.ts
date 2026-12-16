@@ -61,10 +61,11 @@ export async function resolveVerifiedFormatsDetailed(
         const controller = new AbortController();
         const abortListener = () => controller.abort();
         signal?.addEventListener('abort', abortListener, { once: true });
-        // Apply a bounded timeout when we already have candidate URLs so slow upstream metadata never stalls clicks
-        const softTimer = hasAnyExistingFormat
-          ? setTimeout(() => controller.abort(), 2600)
-          : null;
+        // Always enforce a bounded AbortController timeout (max 6s) so slow upstream metadata never stalls clicks
+        const softTimer = setTimeout(
+          () => controller.abort(),
+          hasAnyExistingFormat ? 2600 : 6000
+        );
 
         try {
           const res = await fetch(`/api/resolve-book-formats?${params.toString()}`, {

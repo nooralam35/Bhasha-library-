@@ -1,4 +1,5 @@
 import { generateTypographicCoverSvg } from './coverCropper';
+import { safeStorage } from './safeStorage';
 import {
   extractAndReconcileBookMetadata,
   isBookMetadataIncomplete,
@@ -14,7 +15,14 @@ import type {
 } from '../types';
 
 const DB_NAME = 'BhashaBook_Master_DB';
-const DB_VERSION = 4;
+export const DB_VERSION = 5;
+
+export const CACHE_STORES = {
+  TRANSLATIONS: 'translations',
+  SEARCH_CACHE: 'search_cache',
+  PAGE_BITMAPS: 'page_bitmaps',
+  OCR_CACHE: 'ocr_cache',
+} as const;
 
 const STORES = {
   BOOKS: 'books',
@@ -24,6 +32,9 @@ const STORES = {
   TRANSLATIONS: 'translations',
   AUDIO_CACHE: 'audio_cache',
   FONTS: 'fonts',
+  SEARCH_CACHE: 'search_cache',
+  PAGE_BITMAPS: 'page_bitmaps',
+  OCR_CACHE: 'ocr_cache',
 } as const;
 
 export interface PersistedFontCacheEntry {
@@ -58,31 +69,19 @@ const memVocab = new Map<string, VocabularyRecord>();
 const memTranslations = new Map<string, PersistedTranslationEntry>();
 const memAudioCache = new Map<string, PersistedAudioCacheEntry>();
 const memFonts = new Map<string, PersistedFontCacheEntry>();
+const memGenericCaches = new Map<string, Map<string, unknown>>();
 const memFlags = new Map<string, string>();
 
 let indexedDbBlocked = false;
 let dbPromise: Promise<IDBDatabase> | null = null;
 
 function safeStorageGet(key: string): string | null {
-  try {
-    if (typeof window !== 'undefined' && window.localStorage) {
-      return window.localStorage.getItem(key);
-    }
-  } catch {
-    // Fallback to in-memory flag store if localStorage is blocked by iframe sandbox
-  }
-  return memFlags.get(key) ?? null;
+  return safeStorage.getItem(key) ?? memFlags.get(key) ?? null;
 }
 
 function safeStorageSet(key: string, value: string): void {
   memFlags.set(key, value);
-  try {
-    if (typeof window !== 'undefined' && window.localStorage) {
-      window.localStorage.setItem(key, value);
-    }
-  } catch {
-    // Ignore SecurityError / QuotaExceededError in restricted iframes
-  }
+  safeStorage.setItem(key, value);
 }
 
 function isIndexedDbUsable(): boolean {
@@ -95,6 +94,12 @@ function isIndexedDbUsable(): boolean {
   }
 }
 
+export function isIndexedDbUsingFallback(): boolean {
+  return !isIndexedDbUsable();
+}
+
+const IDB_OPEN_TIMEOUT_MS = 1500;
+
 function openMasterDb(): Promise<IDBDatabase> {
   if (!isIndexedDbUsable()) {
     return Promise.reject(new Error('IndexedDB unavailable'));
@@ -102,54 +107,117 @@ function openMasterDb(): Promise<IDBDatabase> {
   if (dbPromise) return dbPromise;
 
   dbPromise = new Promise((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      dbPromise = null;
+      indexedDbBlocked = true;
+      reject(new Error('IndexedDB open timed out'));
+    }, IDB_OPEN_TIMEOUT_MS);
+
+    const finishResolve = (db: IDBDatabase) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(db);
+    };
+
+    const finishReject = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(err);
+    };
+
     try {
       const req = indexedDB.open(DB_NAME, DB_VERSION);
 
       req.onupgradeneeded = () => {
-        const db = req.result;
-        if (!db.objectStoreNames.contains(STORES.BOOKS)) {
-          db.createObjectStore(STORES.BOOKS, { keyPath: 'id' });
-        }
-        if (!db.objectStoreNames.contains(STORES.PROGRESS)) {
-          db.createObjectStore(STORES.PROGRESS, { keyPath: 'bookId' });
-        }
-        if (!db.objectStoreNames.contains(STORES.BOOKMARKS)) {
-          const bmStore = db.createObjectStore(STORES.BOOKMARKS, { keyPath: 'id' });
-          bmStore.createIndex('bookId', 'bookId', { unique: false });
-        }
-        if (!db.objectStoreNames.contains(STORES.VOCABULARY)) {
-          const vocabStore = db.createObjectStore(STORES.VOCABULARY, { keyPath: 'id' });
-          vocabStore.createIndex('bookId', 'bookId', { unique: false });
-        }
-        if (!db.objectStoreNames.contains(STORES.TRANSLATIONS)) {
-          const transStore = db.createObjectStore(STORES.TRANSLATIONS, { keyPath: 'key' });
-          transStore.createIndex('bookId', 'bookId', { unique: false });
-        }
-        if (!db.objectStoreNames.contains(STORES.AUDIO_CACHE)) {
-          const audioStore = db.createObjectStore(STORES.AUDIO_CACHE, { keyPath: 'key' });
-          audioStore.createIndex('updatedAt', 'updatedAt', { unique: false });
-        }
-        if (!db.objectStoreNames.contains(STORES.FONTS)) {
-          const fontStore = db.createObjectStore(STORES.FONTS, { keyPath: 'key' });
-          fontStore.createIndex('updatedAt', 'updatedAt', { unique: false });
+        try {
+          const db = req.result;
+          if (!db.objectStoreNames.contains(STORES.BOOKS)) {
+            db.createObjectStore(STORES.BOOKS, { keyPath: 'id' });
+          }
+          if (!db.objectStoreNames.contains(STORES.PROGRESS)) {
+            db.createObjectStore(STORES.PROGRESS, { keyPath: 'bookId' });
+          }
+          if (!db.objectStoreNames.contains(STORES.BOOKMARKS)) {
+            const bmStore = db.createObjectStore(STORES.BOOKMARKS, { keyPath: 'id' });
+            bmStore.createIndex('bookId', 'bookId', { unique: false });
+          }
+          if (!db.objectStoreNames.contains(STORES.VOCABULARY)) {
+            const vocabStore = db.createObjectStore(STORES.VOCABULARY, { keyPath: 'id' });
+            vocabStore.createIndex('bookId', 'bookId', { unique: false });
+          }
+          if (!db.objectStoreNames.contains(STORES.TRANSLATIONS)) {
+            const transStore = db.createObjectStore(STORES.TRANSLATIONS, { keyPath: 'key' });
+            transStore.createIndex('bookId', 'bookId', { unique: false });
+          }
+          if (!db.objectStoreNames.contains(STORES.AUDIO_CACHE)) {
+            const audioStore = db.createObjectStore(STORES.AUDIO_CACHE, { keyPath: 'key' });
+            audioStore.createIndex('updatedAt', 'updatedAt', { unique: false });
+          }
+          if (!db.objectStoreNames.contains(STORES.FONTS)) {
+            const fontStore = db.createObjectStore(STORES.FONTS, { keyPath: 'key' });
+            fontStore.createIndex('updatedAt', 'updatedAt', { unique: false });
+          }
+          if (!db.objectStoreNames.contains(STORES.SEARCH_CACHE)) {
+            const searchStore = db.createObjectStore(STORES.SEARCH_CACHE, { keyPath: 'key' });
+            searchStore.createIndex('updatedAt', 'updatedAt', { unique: false });
+          }
+          if (!db.objectStoreNames.contains(STORES.PAGE_BITMAPS)) {
+            const bitmapStore = db.createObjectStore(STORES.PAGE_BITMAPS, { keyPath: 'key' });
+            bitmapStore.createIndex('updatedAt', 'updatedAt', { unique: false });
+          }
+          if (!db.objectStoreNames.contains(STORES.OCR_CACHE)) {
+            const ocrStore = db.createObjectStore(STORES.OCR_CACHE, { keyPath: 'key' });
+            ocrStore.createIndex('updatedAt', 'updatedAt', { unique: false });
+          }
+        } catch (err) {
+          dbPromise = null;
+          indexedDbBlocked = true;
+          finishReject(err instanceof Error ? err : new Error('IndexedDB upgrade failed'));
         }
       };
 
-      req.onsuccess = () => resolve(req.result);
+      req.onsuccess = () => {
+        try {
+          const db = req.result;
+          db.onversionchange = () => {
+            try {
+              db.close();
+            } catch {
+              // ignore close errors
+            }
+            dbPromise = null;
+          };
+          db.onclose = () => {
+            dbPromise = null;
+          };
+          finishResolve(db);
+        } catch (err) {
+          dbPromise = null;
+          indexedDbBlocked = true;
+          finishReject(err instanceof Error ? err : new Error('IndexedDB connection error'));
+        }
+      };
       req.onerror = () => {
         dbPromise = null;
         if (req.error && /SecurityError|UnknownError|InvalidStateError/i.test(req.error.name)) {
           indexedDbBlocked = true;
         }
-        reject(req.error || new Error('Failed to open BhashaBook_Master_DB'));
+        finishReject(req.error || new Error('Failed to open BhashaBook_Master_DB'));
       };
       req.onblocked = () => {
         dbPromise = null;
+        indexedDbBlocked = true;
+        finishReject(new Error('IndexedDB open blocked'));
       };
     } catch (err) {
       dbPromise = null;
       indexedDbBlocked = true;
-      reject(err instanceof Error ? err : new Error('IndexedDB open threw'));
+      finishReject(err instanceof Error ? err : new Error('IndexedDB open threw'));
     }
   });
 
@@ -169,7 +237,8 @@ function runTx<T>(
           const store = tx.objectStore(storeName);
           const req = operation(store);
           req.onsuccess = () => resolve(req.result);
-          req.onerror = () => reject(req.error);
+          req.onerror = () => reject(req.error || new Error('IndexedDB request failed'));
+          tx.onabort = () => reject(tx.error || new Error('IndexedDB transaction aborted'));
         } catch (err) {
           reject(err);
         }
@@ -244,34 +313,39 @@ export async function deleteBook(bookId: string): Promise<void> {
       stores.push(STORES.TRANSLATIONS);
     }
     await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(stores, 'readwrite');
-      tx.objectStore(STORES.BOOKS).delete(bookId);
-      tx.objectStore(STORES.PROGRESS).delete(bookId);
+      try {
+        const tx = db.transaction(stores, 'readwrite');
+        tx.objectStore(STORES.BOOKS).delete(bookId);
+        tx.objectStore(STORES.PROGRESS).delete(bookId);
 
-      const bmStore = tx.objectStore(STORES.BOOKMARKS);
-      const bmReq = bmStore.index('bookId').openCursor(IDBKeyRange.only(bookId));
-      bmReq.onsuccess = () => {
-        const cursor = bmReq.result;
-        if (cursor) {
-          cursor.delete();
-          cursor.continue();
-        }
-      };
-
-      if (stores.includes(STORES.TRANSLATIONS)) {
-        const transStore = tx.objectStore(STORES.TRANSLATIONS);
-        const transReq = transStore.index('bookId').openCursor(IDBKeyRange.only(bookId));
-        transReq.onsuccess = () => {
-          const cursor = transReq.result;
+        const bmStore = tx.objectStore(STORES.BOOKMARKS);
+        const bmReq = bmStore.index('bookId').openCursor(IDBKeyRange.only(bookId));
+        bmReq.onsuccess = () => {
+          const cursor = bmReq.result;
           if (cursor) {
             cursor.delete();
             cursor.continue();
           }
         };
-      }
 
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
+        if (stores.includes(STORES.TRANSLATIONS)) {
+          const transStore = tx.objectStore(STORES.TRANSLATIONS);
+          const transReq = transStore.index('bookId').openCursor(IDBKeyRange.only(bookId));
+          transReq.onsuccess = () => {
+            const cursor = transReq.result;
+            if (cursor) {
+              cursor.delete();
+              cursor.continue();
+            }
+          };
+        }
+
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+        tx.onabort = () => reject(tx.error || new Error('Transaction aborted'));
+      } catch (err) {
+        reject(err);
+      }
     });
   } catch {
     // Fallback memory stores already updated
@@ -442,21 +516,26 @@ export async function saveTranslatedCacheBatch(
     const db = await openMasterDb();
     if (!db.objectStoreNames.contains(STORES.TRANSLATIONS)) return;
     await new Promise<void>((resolve) => {
-      const tx = db.transaction(STORES.TRANSLATIONS, 'readwrite');
-      const store = tx.objectStore(STORES.TRANSLATIONS);
-      for (const entry of entries) {
-        if (!entry.key || !Array.isArray(entry.paragraphs) || entry.paragraphs.length === 0) {
-          continue;
+      try {
+        const tx = db.transaction(STORES.TRANSLATIONS, 'readwrite');
+        const store = tx.objectStore(STORES.TRANSLATIONS);
+        for (const entry of entries) {
+          if (!entry.key || !Array.isArray(entry.paragraphs) || entry.paragraphs.length === 0) {
+            continue;
+          }
+          store.put({
+            key: entry.key,
+            bookId: entry.bookId,
+            paragraphs: entry.paragraphs,
+            updatedAt: now,
+          } satisfies PersistedTranslationEntry);
         }
-        store.put({
-          key: entry.key,
-          bookId: entry.bookId,
-          paragraphs: entry.paragraphs,
-          updatedAt: now,
-        } satisfies PersistedTranslationEntry);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+        tx.onabort = () => resolve();
+      } catch {
+        resolve();
       }
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => resolve();
     });
   } catch {
     // Non-fatal
@@ -548,20 +627,25 @@ export async function saveCachedNeuralAudioEntry(
     if (count > MAX_INDEXEDDB_AUDIO_ENTRIES) {
       const toRemove = count - MAX_INDEXEDDB_AUDIO_ENTRIES;
       await new Promise<void>((resolve) => {
-        const tx = db.transaction(STORES.AUDIO_CACHE, 'readwrite');
-        const index = tx.objectStore(STORES.AUDIO_CACHE).index('updatedAt');
-        let removed = 0;
-        const req = index.openCursor();
-        req.onsuccess = () => {
-          const cursor = req.result;
-          if (cursor && removed < toRemove) {
-            cursor.delete();
-            removed++;
-            cursor.continue();
-          }
-        };
-        tx.oncomplete = () => resolve();
-        tx.onerror = () => resolve();
+        try {
+          const tx = db.transaction(STORES.AUDIO_CACHE, 'readwrite');
+          const index = tx.objectStore(STORES.AUDIO_CACHE).index('updatedAt');
+          let removed = 0;
+          const req = index.openCursor();
+          req.onsuccess = () => {
+            const cursor = req.result;
+            if (cursor && removed < toRemove) {
+              cursor.delete();
+              removed++;
+              cursor.continue();
+            }
+          };
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => resolve();
+          tx.onabort = () => resolve();
+        } catch {
+          resolve();
+        }
       });
     }
   } catch {
@@ -603,6 +687,90 @@ export async function getCachedFontTtf(key: string): Promise<ArrayBuffer | null>
     return entry.bytes.slice(0);
   } catch {
     return memHit ? memHit.bytes.slice(0) : null;
+  }
+}
+
+export async function getGenericIdbRecord<T extends { key: string }>(
+  storeName: (typeof CACHE_STORES)[keyof typeof CACHE_STORES],
+  key: string
+): Promise<T | null> {
+  if (!key) return null;
+  let memBucket = memGenericCaches.get(storeName);
+  if (!memBucket) {
+    memBucket = new Map<string, unknown>();
+    memGenericCaches.set(storeName, memBucket);
+  }
+  const memHit = memBucket.get(key) as T | undefined;
+
+  if (!isIndexedDbUsable()) {
+    return memHit ?? null;
+  }
+  try {
+    const db = await openMasterDb();
+    if (!db.objectStoreNames.contains(storeName)) {
+      return memHit ?? null;
+    }
+    const found = await runTx<T | undefined>(storeName, 'readonly', (s) => s.get(key));
+    if (found) {
+      memBucket.set(key, found);
+      return found;
+    }
+    return memHit ?? null;
+  } catch {
+    return memHit ?? null;
+  }
+}
+
+export async function putGenericIdbRecord<T extends { key: string; updatedAt: number }>(
+  storeName: (typeof CACHE_STORES)[keyof typeof CACHE_STORES],
+  record: T,
+  maxEntries = 180
+): Promise<void> {
+  if (!record?.key) return;
+  let memBucket = memGenericCaches.get(storeName);
+  if (!memBucket) {
+    memBucket = new Map<string, unknown>();
+    memGenericCaches.set(storeName, memBucket);
+  }
+  memBucket.delete(record.key);
+  memBucket.set(record.key, record);
+  while (memBucket.size > maxEntries) {
+    const oldest = memBucket.keys().next().value;
+    if (!oldest) break;
+    memBucket.delete(oldest);
+  }
+
+  if (!isIndexedDbUsable()) return;
+  try {
+    const db = await openMasterDb();
+    if (!db.objectStoreNames.contains(storeName)) return;
+    await runTx(storeName, 'readwrite', (s) => s.put(record));
+
+    const total = await runTx<number>(storeName, 'readonly', (s) => s.count());
+    if (total > maxEntries) {
+      await new Promise<void>((resolve) => {
+        try {
+          const tx = db.transaction(storeName, 'readwrite');
+          const store = tx.objectStore(storeName);
+          const idx = store.indexNames.contains('updatedAt') ? store.index('updatedAt') : null;
+          let toDelete = total - maxEntries;
+          const req = idx ? idx.openCursor() : store.openCursor();
+          req.onsuccess = () => {
+            const cursor = req.result;
+            if (!cursor || toDelete <= 0) return;
+            cursor.delete();
+            toDelete--;
+            cursor.continue();
+          };
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => resolve();
+        } catch {
+          resolve();
+        }
+      });
+    }
+  } catch {
+    // Non-fatal IndexedDB quota or sandbox error; preserved in memGenericCaches
   }
 }
 
@@ -687,23 +855,28 @@ export async function importBackupJson(jsonText: string): Promise<{
   try {
     const db = await openMasterDb();
     await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction([STORES.PROGRESS, STORES.BOOKMARKS, STORES.VOCABULARY], 'readwrite');
-      const progStore = tx.objectStore(STORES.PROGRESS);
-      const bmStore = tx.objectStore(STORES.BOOKMARKS);
-      const vocabStore = tx.objectStore(STORES.VOCABULARY);
+      try {
+        const tx = db.transaction([STORES.PROGRESS, STORES.BOOKMARKS, STORES.VOCABULARY], 'readwrite');
+        const progStore = tx.objectStore(STORES.PROGRESS);
+        const bmStore = tx.objectStore(STORES.BOOKMARKS);
+        const vocabStore = tx.objectStore(STORES.VOCABULARY);
 
-      for (const p of progress) {
-        if (p && typeof p.bookId === 'string') progStore.put(p);
-      }
-      for (const b of bookmarks) {
-        if (b && typeof b.id === 'string') bmStore.put(b);
-      }
-      for (const v of vocabulary) {
-        if (v && typeof v.id === 'string') vocabStore.put(v);
-      }
+        for (const p of progress) {
+          if (p && typeof p.bookId === 'string') progStore.put(p);
+        }
+        for (const b of bookmarks) {
+          if (b && typeof b.id === 'string') bmStore.put(b);
+        }
+        for (const v of vocabulary) {
+          if (v && typeof v.id === 'string') vocabStore.put(v);
+        }
 
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+        tx.onabort = () => reject(tx.error || new Error('Transaction aborted'));
+      } catch (err) {
+        reject(err);
+      }
     });
   } catch {
     // Memory backup still succeeded
@@ -718,40 +891,62 @@ export async function importBackupJson(jsonText: string): Promise<{
 
 const SEED_FLAG_KEY = 'bhashabook_seeded_v1';
 
-export async function seedInitialBooksIfEmpty(): Promise<void> {
+function yieldToMainThread(): Promise<void> {
+  return new Promise((resolve) => {
+    if (typeof window !== 'undefined' && typeof (window as unknown as { requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number }).requestIdleCallback === 'function') {
+      (window as unknown as { requestIdleCallback: (cb: () => void, opts?: { timeout: number }) => number }).requestIdleCallback(() => resolve(), { timeout: 120 });
+    } else {
+      setTimeout(resolve, 0);
+    }
+  });
+}
+
+export async function reconcileAndUpgradeStoredBooksInBackground(): Promise<boolean> {
   const existing = await getAllBooks();
+  let changed = false;
   for (const book of existing) {
-    let working = book;
-    const isPlaceholderOnly = isDirectPrintPlaceholderBook(working);
-    const hasMissingOrTinyBlob = !working.rawPdfBlob || working.rawPdfBlob.size < 64;
-    const isLegacySynthetic =
-      working.rawPdfBlob !== undefined &&
-      working.rawPdfBlob.size >= 64 &&
-      (await isLegacySyntheticBookPdf(working.rawPdfBlob));
+    await yieldToMainThread();
+    try {
+      let working = book;
+      const isPlaceholderOnly = isDirectPrintPlaceholderBook(working);
+      const hasMissingOrTinyBlob = !working.rawPdfBlob || working.rawPdfBlob.size < 64;
+      const isLegacySynthetic =
+        working.rawPdfBlob !== undefined &&
+        working.rawPdfBlob.size >= 64 &&
+        (await isLegacySyntheticBookPdf(working.rawPdfBlob));
 
-    if (isPlaceholderOnly && (hasMissingOrTinyBlob || isLegacySynthetic) && working.sourceUrl) {
-      // Never synthesize a fake 1-sentence stub PDF for quota-stripped direct print scans
-      if (working.rawPdfBlob) {
-        working = { ...working, rawPdfBlob: undefined };
+      if (isPlaceholderOnly && (hasMissingOrTinyBlob || isLegacySynthetic) && working.sourceUrl) {
+        if (working.rawPdfBlob) {
+          working = { ...working, rawPdfBlob: undefined };
+          await saveBook(working);
+          changed = true;
+        }
+        continue;
+      }
+
+      const needsUpgrade = hasMissingOrTinyBlob || isLegacySynthetic;
+      if (needsUpgrade && !isPlaceholderOnly) {
+        working = ensureBookHasOriginalPdf({ ...working, rawPdfBlob: undefined });
         await saveBook(working);
+        changed = true;
       }
-      continue;
-    }
-
-    const needsUpgrade = hasMissingOrTinyBlob || isLegacySynthetic;
-    if (needsUpgrade && !isPlaceholderOnly) {
-      working = ensureBookHasOriginalPdf({ ...working, rawPdfBlob: undefined });
-      await saveBook(working);
-    }
-    if (isBookMetadataIncomplete(working)) {
-      const reconciled = await extractAndReconcileBookMetadata(working);
-      if (reconciled.changed) {
-        await saveBook(reconciled.book);
+      if (isBookMetadataIncomplete(working)) {
+        const reconciled = await extractAndReconcileBookMetadata(working);
+        if (reconciled.changed) {
+          await saveBook(reconciled.book);
+          changed = true;
+        }
       }
+    } catch {
+      // Never let one corrupted cached book block starter library maintenance
     }
   }
+  return changed;
+}
 
-  if (existing.length > 0 || safeStorageGet(SEED_FLAG_KEY) === '1') {
+export async function seedInitialBooksIfEmpty(): Promise<void> {
+  const existing = await getAllBooks();
+  if (existing.length > 0 || (!indexedDbBlocked && safeStorageGet(SEED_FLAG_KEY) === '1')) {
     return;
   }
 

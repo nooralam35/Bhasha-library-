@@ -1,10 +1,13 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { BookOpen, Columns2, Download, Headphones, Search, Trash2, Upload, X } from 'lucide-react';
+import { BookOpen, Columns2, Download, Headphones, Loader2, Search, Trash2, Upload, X } from 'lucide-react';
 import { findWorldLanguage, normalizeWorldLanguageCode, WORLD_LANGUAGES } from '../data/languages';
 import { generateTypographicCoverSvg } from '../services/coverCropper';
 import { matchesBookFilterQuery, type BookSearchScope } from '../services/searchRelevance';
 import type { BookRecord, ReaderSubTab, ReadingProgress } from '../types';
 import { CatalogPagination } from './CatalogPagination';
+import { ReadingStatsWidget } from './ReadingStatsWidget';
+import { SEARCH_DEBOUNCE_MS, useDebouncedValue } from '../utils/debounce';
+import { useAsyncActionLock } from '../utils/actionLock';
 
 function renderMatchedText(text: string, query: string): React.ReactNode {
   const cleanQ = query.trim();
@@ -50,6 +53,11 @@ interface LibraryViewProps {
   onImportJson: (file: File) => void;
   onOpenWorldBooks: () => void;
   onOpenConverter: () => void;
+  statsRevision?: number;
+  onOpenReader?: () => void;
+  onStatsReset?: () => void;
+  isActive?: boolean;
+  isLoading?: boolean;
 }
 
 const BookCoverImage: React.FC<{ book: BookRecord }> = ({ book }) => {
@@ -103,16 +111,34 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   onImportJson,
   onOpenWorldBooks,
   onOpenConverter,
+  statsRevision = 0,
+  onOpenReader,
+  onStatsReset,
+  isActive = true,
+  isLoading = false,
 }) => {
   const jsonInputRef = useRef<HTMLInputElement>(null);
   const bookInputRef = useRef<HTMLInputElement>(null);
   const libraryTopRef = useRef<HTMLDivElement>(null);
+  const filterAbortRef = useRef<AbortController | null>(null);
+  const { runLocked, isPending } = useAsyncActionLock();
   const [isDragging, setIsDragging] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
+  const debouncedSearchQuery = useDebouncedValue(searchQuery, SEARCH_DEBOUNCE_MS);
   const [searchScope, setSearchScope] = useState<BookSearchScope>('all');
   const [langFilter, setLangFilter] = useState('all');
   const [currentPage, setCurrentPage] = useState(1);
   const [pageSize, setPageSize] = useState(10);
+
+  useEffect(() => {
+    filterAbortRef.current?.abort();
+    if (!isActive) return;
+    const controller = new AbortController();
+    filterAbortRef.current = controller;
+    return () => {
+      controller.abort();
+    };
+  }, [isActive, searchQuery, searchScope, langFilter]);
 
   const filteredBooks = useMemo(() => {
     const normLangFilter =
@@ -132,18 +158,18 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
           category: book.category,
           chapterTitles: book.chapters.slice(0, 12).map((c) => c.title),
         },
-        searchQuery,
+        debouncedSearchQuery,
         searchScope
       );
     });
-  }, [books, searchQuery, searchScope, langFilter]);
+  }, [books, debouncedSearchQuery, searchScope, langFilter]);
 
   const totalPages = Math.max(1, Math.ceil(filteredBooks.length / Math.max(1, pageSize)));
   const safePage = Math.max(1, Math.min(currentPage, totalPages));
 
   useEffect(() => {
     setCurrentPage(1);
-  }, [searchQuery, searchScope, langFilter]);
+  }, [debouncedSearchQuery, searchScope, langFilter]);
 
   useEffect(() => {
     if (currentPage > totalPages) {
@@ -189,11 +215,17 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
 
           <button
             type="button"
-            onClick={onExportJson}
-            className="h-[38px] px-3 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#201D1A] hover:bg-[#EBE6DF] text-xs font-medium text-[#1C1917] dark:text-[#F5F2EB] flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
+            disabled={isPending('export-json')}
+            aria-busy={isPending('export-json')}
+            onClick={() => void runLocked('export-json', onExportJson, { cooldownMs: 300 })}
+            className="h-[38px] px-3 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#201D1A] hover:bg-[#EBE6DF] disabled:opacity-60 text-xs font-medium text-[#1C1917] dark:text-[#F5F2EB] flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
           >
-            <Download className="w-3.5 h-3.5" />
-            Export JSON
+            {isPending('export-json') ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <Download className="w-3.5 h-3.5" />
+            )}
+            {isPending('export-json') ? 'Exporting…' : 'Export JSON'}
           </button>
 
           <input
@@ -204,15 +236,16 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
             onChange={(e) => {
               const file = e.target.files?.[0];
               if (file) {
-                onImportJson(file);
+                void runLocked('import-json', () => onImportJson(file), { cooldownMs: 300 });
                 e.target.value = '';
               }
             }}
           />
           <button
             type="button"
+            disabled={isPending('import-json')}
             onClick={() => jsonInputRef.current?.click()}
-            className="h-[38px] px-3 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#201D1A] hover:bg-[#EBE6DF] dark:hover:bg-[#2A2622] text-xs font-medium text-[#1C1917] dark:text-[#F5F2EB] flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
+            className="h-[38px] px-3 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#201D1A] hover:bg-[#EBE6DF] dark:hover:bg-[#2A2622] disabled:opacity-60 text-xs font-medium text-[#1C1917] dark:text-[#F5F2EB] flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
           >
             <Upload className="w-3.5 h-3.5" />
             Import JSON
@@ -235,6 +268,23 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
           </div>
         </div>
       )}
+
+      {/* Weekly Reading Statistics Dashboard Widget */}
+      <ReadingStatsWidget
+        statsRevision={statsRevision}
+        hasReadableBook={Boolean(activeBookId || books.length > 0)}
+        onOpenReader={() => {
+          if (onOpenReader) {
+            onOpenReader();
+          } else if (activeBookId) {
+            onOpenBook(activeBookId, 'reader');
+          } else if (books[0]) {
+            onOpenBook(books[0].id, 'reader');
+          }
+        }}
+        onOpenWorldBooks={onOpenWorldBooks}
+        onStatsReset={onStatsReset}
+      />
 
       {/* Drag & Drop Import Strip */}
       <div
@@ -296,7 +346,35 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
       </div>
 
       {/* Books Grid */}
-      {books.length === 0 ? (
+      {isLoading && books.length === 0 ? (
+        <div
+          aria-busy="true"
+          aria-label="Loading saved books"
+          className="grid grid-cols-1 md:grid-cols-2 gap-4"
+        >
+          {[0, 1, 2, 3].map((idx) => (
+            <div
+              key={idx}
+              className="p-4 rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] flex gap-4"
+            >
+              <div className="w-24 h-34 shrink-0 rounded bb-skeleton" />
+              <div className="min-w-0 flex-1 flex flex-col justify-between py-0.5">
+                <div className="space-y-2.5">
+                  <div className="h-3 w-36 rounded bb-skeleton" />
+                  <div className="h-4 w-4/5 rounded bb-skeleton" />
+                  <div className="h-3 w-1/2 rounded bb-skeleton" />
+                  <div className="h-1.5 w-full rounded-full bb-skeleton mt-2" />
+                </div>
+                <div className="flex items-center gap-1.5 pt-2">
+                  <div className="h-[34px] w-18 rounded bb-skeleton" />
+                  <div className="h-[34px] w-24 rounded bb-skeleton" />
+                  <div className="h-[34px] w-20 rounded bb-skeleton" />
+                </div>
+              </div>
+            </div>
+          ))}
+        </div>
+      ) : books.length === 0 ? (
         <div className="py-16 text-center border border-[#D6CEBE] dark:border-[#3A342E] rounded-lg bg-[#F3EFE6]/50 dark:bg-[#201D1A]">
           <p className="font-serif text-xl text-[#1C1917] dark:text-[#F5F2EB]">Your shelf is empty</p>
           <p className="text-sm text-[#57534E] dark:text-[#B8B0A4] mt-1 max-w-md mx-auto">
@@ -471,25 +549,39 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                       </span>
                       <button
                         type="button"
-                        onClick={() => onDeleteBook(book.id)}
+                        disabled={isPending(`delete:${book.id}`)}
+                        aria-busy={isPending(`delete:${book.id}`)}
+                        onClick={() =>
+                          void runLocked(`delete:${book.id}`, () => onDeleteBook(book.id))
+                        }
                         aria-label={`Delete ${book.title}`}
-                        className="p-1.5 rounded text-[#78716C] hover:text-[#9A3412] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2622] transition-colors cursor-pointer shrink-0"
+                        className="p-1.5 rounded text-[#78716C] hover:text-[#9A3412] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2622] disabled:opacity-50 transition-colors cursor-pointer shrink-0"
                       >
-                        <Trash2 className="w-3.5 h-3.5" />
+                        {isPending(`delete:${book.id}`) ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Trash2 className="w-3.5 h-3.5" />
+                        )}
                       </button>
                     </div>
 
                     <h2
-                      onClick={() => (hasSavedState ? onResumeBook(book.id) : onOpenBook(book.id, 'reader'))}
+                      onClick={() =>
+                        void runLocked(
+                          `open:${book.id}`,
+                          () => (hasSavedState ? onResumeBook(book.id) : onOpenBook(book.id, 'reader')),
+                          { cooldownMs: 300 }
+                        )
+                      }
                       className="font-serif text-base font-semibold text-[#1C1917] dark:text-[#F5F2EB] leading-snug line-clamp-2 mt-1 cursor-pointer hover:text-[#9A3412]"
                     >
                       {searchScope === 'all' || searchScope === 'title'
-                        ? renderMatchedText(book.title, searchQuery)
+                        ? renderMatchedText(book.title, debouncedSearchQuery)
                         : book.title}
                     </h2>
                     <p className="text-xs text-[#57534E] dark:text-[#B8B0A4] truncate mt-0.5">
                       {searchScope === 'all' || searchScope === 'author'
-                        ? renderMatchedText(book.author, searchQuery)
+                        ? renderMatchedText(book.author, debouncedSearchQuery)
                         : book.author}
                     </p>
 
@@ -516,24 +608,45 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                   <div className="flex flex-wrap items-center gap-1.5 mt-3 pt-2 border-t border-[#EBE6DF] dark:border-[#2E2924]">
                     <button
                       type="button"
-                      onClick={() => (hasSavedState ? onResumeBook(book.id) : onOpenBook(book.id, 'reader'))}
-                      className="h-[34px] px-2.5 rounded bg-[#1C1917] dark:bg-[#F5F2EB] hover:bg-[#292524] dark:hover:bg-[#E7E1D6] text-[#FBF9F5] dark:text-[#161412] text-xs font-medium flex items-center gap-1 whitespace-nowrap cursor-pointer transition-colors"
+                      disabled={isPending(`open:${book.id}`)}
+                      onClick={() =>
+                        void runLocked(
+                          `open:${book.id}`,
+                          () => (hasSavedState ? onResumeBook(book.id) : onOpenBook(book.id, 'reader')),
+                          { cooldownMs: 300 }
+                        )
+                      }
+                      className="h-[34px] px-2.5 rounded bg-[#1C1917] dark:bg-[#F5F2EB] hover:bg-[#292524] dark:hover:bg-[#E7E1D6] disabled:opacity-60 text-[#FBF9F5] dark:text-[#161412] text-xs font-medium flex items-center gap-1 whitespace-nowrap cursor-pointer transition-colors"
                     >
                       <BookOpen className="w-3.5 h-3.5" />
                       Read
                     </button>
                     <button
                       type="button"
-                      onClick={() => onOpenBook(book.id, 'dual')}
-                      className="h-[34px] px-2.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#161412] hover:bg-[#EBE6DF] dark:hover:bg-[#2A2622] text-[#1C1917] dark:text-[#F5F2EB] text-xs font-medium flex items-center gap-1 whitespace-nowrap cursor-pointer transition-colors"
+                      disabled={isPending(`dual:${book.id}`)}
+                      onClick={() =>
+                        void runLocked(
+                          `dual:${book.id}`,
+                          () => onOpenBook(book.id, 'dual'),
+                          { cooldownMs: 300 }
+                        )
+                      }
+                      className="h-[34px] px-2.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#161412] hover:bg-[#EBE6DF] dark:hover:bg-[#2A2622] disabled:opacity-60 text-[#1C1917] dark:text-[#F5F2EB] text-xs font-medium flex items-center gap-1 whitespace-nowrap cursor-pointer transition-colors"
                     >
                       <Columns2 className="w-3.5 h-3.5" />
                       Dual-Pane
                     </button>
                     <button
                       type="button"
-                      onClick={() => onListenBook(book.id)}
-                      className="h-[34px] px-2.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2622] text-[#9A3412] dark:text-[#FDBA74] text-xs font-medium flex items-center gap-1 whitespace-nowrap cursor-pointer transition-colors"
+                      disabled={isPending(`listen:${book.id}`)}
+                      onClick={() =>
+                        void runLocked(
+                          `listen:${book.id}`,
+                          () => onListenBook(book.id),
+                          { cooldownMs: 350 }
+                        )
+                      }
+                      className="h-[34px] px-2.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2622] disabled:opacity-60 text-[#9A3412] dark:text-[#FDBA74] text-xs font-medium flex items-center gap-1 whitespace-nowrap cursor-pointer transition-colors"
                     >
                       <Headphones className="w-3.5 h-3.5" />
                       Listen

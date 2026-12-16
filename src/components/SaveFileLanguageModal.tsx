@@ -5,6 +5,7 @@ import { useAppCustomization } from '../services/customizationStore';
 import type { TranslatedSaveFormat } from '../services/worldBooks';
 import type { TranslationMode, WorldBookResult } from '../types';
 import { BookCoverImage } from './BookCoverImage';
+import { useAsyncActionLock } from '../utils/actionLock';
 
 export interface SaveFileModalConfirmPayload {
   targetLang: string;
@@ -49,6 +50,7 @@ export const SaveFileLanguageModal: React.FC<SaveFileLanguageModalProps> = ({
   const [simpleOutput, setSimpleOutput] = useState<boolean>(defaultSimpleOutput);
   const [preserveVisualLayout, setPreserveVisualLayout] = useState<boolean>(true);
   const { activeLanguages } = useAppCustomization();
+  const { runLocked, isPending } = useAsyncActionLock();
 
   useEffect(() => {
     if (book) {
@@ -158,17 +160,20 @@ export const SaveFileLanguageModal: React.FC<SaveFileLanguageModalProps> = ({
             </div>
             <button
               type="button"
-              disabled={isProcessing}
+              disabled={isProcessing || isPending('confirm-save')}
+              aria-busy={isProcessing || isPending('confirm-save')}
               onClick={(e) => {
                 e.stopPropagation();
-                onConfirm({
-                  targetLang: 'original',
-                  outputFormat: 'pdf',
-                  translationMode,
-                  keepTechTerms,
-                  simpleOutput,
-                  preserveVisualLayout,
-                });
+                void runLocked('confirm-save', () =>
+                  onConfirm({
+                    targetLang: 'original',
+                    outputFormat: 'pdf',
+                    translationMode,
+                    keepTechTerms,
+                    simpleOutput,
+                    preserveVisualLayout,
+                  })
+                );
               }}
               className="h-[34px] px-3 rounded-md bg-[#1C1917] hover:bg-[#292524] dark:bg-[#F5F2EB] dark:hover:bg-[#E7E1D6] disabled:opacity-50 text-[#FBF9F5] dark:text-[#161412] text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
             >
@@ -418,25 +423,28 @@ export const SaveFileLanguageModal: React.FC<SaveFileLanguageModalProps> = ({
 
           <button
             type="button"
-            disabled={isProcessing}
+            disabled={isProcessing || isPending('confirm-save')}
+            aria-busy={isProcessing || isPending('confirm-save')}
             onClick={() =>
-              onConfirm({
-                targetLang: selectedLang,
-                outputFormat,
-                translationMode,
-                keepTechTerms,
-                simpleOutput,
-                preserveVisualLayout,
-              })
+              void runLocked('confirm-save', () =>
+                onConfirm({
+                  targetLang: selectedLang,
+                  outputFormat,
+                  translationMode,
+                  keepTechTerms,
+                  simpleOutput,
+                  preserveVisualLayout,
+                })
+              )
             }
             className="h-[40px] px-4 rounded-md bg-[#B45309] hover:bg-[#9A3412] disabled:opacity-60 text-[#FBF9F5] text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
           >
-            {isProcessing ? (
+            {isProcessing || isPending('confirm-save') ? (
               <Loader2 className="w-3.5 h-3.5 animate-spin" />
             ) : (
               <Download className="w-3.5 h-3.5" />
             )}
-            {isProcessing
+            {isProcessing || isPending('confirm-save')
               ? 'Preparing File…'
               : selectedLang === 'original'
               ? `Save Original ${originalFormatLabel === 'File' ? 'PDF' : originalFormatLabel}`

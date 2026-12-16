@@ -180,7 +180,7 @@ export async function searchArchiveGutenbergMirror(
 
 export async function searchGutendex(
   ctx: LibraryQueryContext,
-  timeoutMs = 7000
+  timeoutMs = 6000
 ): Promise<WorldBookResult[]> {
   try {
     const data = await fetchJsonWithTimeout<GutendexApiResponse>(
@@ -199,7 +199,7 @@ export const gutendexAdapter: DigitalLibraryAdapter = {
   id: 'gutendex',
   sourceName: 'Gutendex',
   supportsEmptyBrowse: true,
-  search: (ctx) => searchGutendex(ctx, 7000),
+  search: (ctx) => searchGutendex(ctx, 6000),
   suggest: async (ctx): Promise<UnifiedBookSuggestionCandidate[]> => {
     const books = await searchGutendex(ctx, 3200);
     return books.slice(0, 8).map((b) => ({

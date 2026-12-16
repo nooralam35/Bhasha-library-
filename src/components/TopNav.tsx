@@ -1,6 +1,7 @@
 import React, { useRef } from 'react';
-import { Upload } from 'lucide-react';
+import { Loader2, Upload } from 'lucide-react';
 import type { AppTab } from '../types';
+import { useAsyncActionLock } from '../utils/actionLock';
 import { PWAInstallButton } from './PWAInstallButton';
 
 interface TopNavProps {
@@ -88,25 +89,22 @@ export const TopNav: React.FC<TopNavProps> = ({
   onSelectTab,
   onImportFiles,
   isImporting,
-  canResume = false,
-  resumeTitle,
-  resumeLangLabel,
-  isResumeTranslating = false,
-  onResume,
 }) => {
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const { runLocked, isPending } = useAsyncActionLock();
+  const busy = isImporting || isPending('upload-files');
 
   return (
-    <header className="h-[54px] shrink-0 w-full bg-[#FBF9F5] dark:bg-[#161412] border-b border-[#D6CEBE] dark:border-[#3A342E] px-3 sm:px-6 flex items-center justify-between gap-4 sm:gap-8 z-30">
+    <header className="h-[44px] shrink-0 w-full bg-[#FBF9F5] dark:bg-[#161412] border-b border-[#D6CEBE] dark:border-[#3A342E] px-3 sm:px-5 flex items-center justify-between gap-3 sm:gap-6 z-30">
       {/* Zone 1: Custom Bhasha Library Logo Mark + Single-Line Editorial Wordmark */}
       <button
         type="button"
         onClick={() => onSelectTab('reader')}
         aria-label="Bhasha Library home"
-        className="flex items-center gap-2.5 shrink-0 cursor-pointer text-left rounded-md focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#9A3412] dark:focus-visible:outline-[#EA580C]"
+        className="flex items-center gap-2 shrink-0 cursor-pointer text-left rounded-md focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#9A3412] dark:focus-visible:outline-[#EA580C]"
       >
-        <BhashaLibraryMark className="w-7 h-7 shrink-0" />
-        <span className="font-serif text-[17px] sm:text-[18px] font-semibold tracking-tight text-[#1C1917] dark:text-[#F5F2EB] whitespace-nowrap shrink-0">
+        <BhashaLibraryMark className="w-6 h-6 shrink-0" />
+        <span className="font-serif text-[15px] sm:text-[16px] font-semibold tracking-tight text-[#1C1917] dark:text-[#F5F2EB] whitespace-nowrap shrink-0">
           Bhasha Library
         </span>
       </button>
@@ -114,7 +112,7 @@ export const TopNav: React.FC<TopNavProps> = ({
       {/* Zone 2: Clean Single-Line Navigation Links */}
       <nav
         aria-label="Primary navigation"
-        className="flex items-center gap-3.5 sm:gap-6 h-full overflow-x-auto no-scrollbar min-w-0"
+        className="flex items-center gap-3 sm:gap-5 h-full overflow-x-auto no-scrollbar min-w-0"
       >
         {TABS.map((tab) => {
           const isActive = activeTab === tab.id;
@@ -124,7 +122,7 @@ export const TopNav: React.FC<TopNavProps> = ({
               type="button"
               onClick={() => onSelectTab(tab.id)}
               aria-current={isActive ? 'page' : undefined}
-              className={`h-full px-1 text-[13px] font-medium whitespace-nowrap shrink-0 border-b-2 transition-colors duration-150 cursor-pointer flex items-center focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#9A3412] dark:focus-visible:outline-[#EA580C] ${
+              className={`h-full px-1 text-[12.5px] font-medium whitespace-nowrap shrink-0 border-b-2 transition-colors duration-150 cursor-pointer flex items-center focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#9A3412] dark:focus-visible:outline-[#EA580C] ${
                 isActive
                   ? 'border-[#9A3412] dark:border-[#EA580C] text-[#1C1917] dark:text-[#F5F2EB]'
                   : 'border-transparent text-[#57534E] dark:text-[#B8B0A4] hover:text-[#1C1917] dark:hover:text-[#F5F2EB]'
@@ -137,7 +135,7 @@ export const TopNav: React.FC<TopNavProps> = ({
       </nav>
 
       {/* Zone 3: Install & Upload PDF */}
-      <div className="flex items-center gap-2 shrink-0">
+      <div className="flex items-center gap-1.5 shrink-0">
         <PWAInstallButton />
 
         <input
@@ -147,21 +145,31 @@ export const TopNav: React.FC<TopNavProps> = ({
           multiple
           className="hidden"
           onChange={(e) => {
-            if (e.target.files && e.target.files.length > 0) {
-              onImportFiles(e.target.files);
+            const files = e.target.files;
+            if (files && files.length > 0) {
+              void runLocked(
+                'upload-files',
+                () => onImportFiles(files),
+                { cooldownMs: 350 }
+              );
               e.target.value = '';
             }
           }}
         />
         <button
           type="button"
-          disabled={isImporting}
+          disabled={busy}
+          aria-busy={busy}
           onClick={() => fileInputRef.current?.click()}
-          className="h-[36px] px-3 sm:px-4 rounded-md bg-[#1C1917] hover:bg-[#292524] dark:bg-[#F5F2EB] dark:hover:bg-[#E5DEC9] dark:text-[#161412] disabled:opacity-50 text-[#FBF9F5] text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors duration-150 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#9A3412] dark:focus-visible:outline-[#EA580C]"
+          className="h-[30px] px-2.5 sm:px-3 rounded-md bg-[#1C1917] hover:bg-[#292524] dark:bg-[#F5F2EB] dark:hover:bg-[#E5DEC9] dark:text-[#161412] disabled:opacity-50 text-[#FBF9F5] text-[11.5px] font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors duration-150 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#9A3412] dark:focus-visible:outline-[#EA580C]"
         >
-          <Upload className="w-3.5 h-3.5" aria-hidden="true" />
+          {busy ? (
+            <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+          ) : (
+            <Upload className="w-3.5 h-3.5" aria-hidden="true" />
+          )}
           <span className="hidden min-[440px]:inline">
-            {isImporting ? 'Uploading…' : 'Upload PDF'}
+            {busy ? 'Uploading…' : 'Upload PDF'}
           </span>
         </button>
       </div>

@@ -3,6 +3,7 @@ import {
   BookOpen,
   Check,
   ChevronDown,
+  ChevronUp,
   Clock,
   CloudRain,
   Download,
@@ -10,6 +11,7 @@ import {
   Languages,
   Loader2,
   Mic,
+  Minimize2,
   Pause,
   Play,
   RotateCcw,
@@ -29,6 +31,7 @@ import {
   type BrowserVoiceInfo,
 } from '../services/audiobookEngine';
 import { formatPitchDisplay } from '../services/pitchShiftProcessor';
+import { useAsyncActionLock } from '../utils/actionLock';
 import type {
   AmbientSoundSettings,
   DockModuleConfig,
@@ -200,7 +203,7 @@ export const AudiobookDock: React.FC<AudiobookDockProps> = ({
   onChangeRate,
   onChangePitch,
   onChangeVolume,
-  onChangePersona,
+  onChangePersona: _onChangePersona,
   onChangeVoiceMode,
   onChangeVoiceURI,
   onChangeSleepOption,
@@ -211,23 +214,44 @@ export const AudiobookDock: React.FC<AudiobookDockProps> = ({
   onOpenCustomize,
 }) => {
   const [ambientOpen, setAmbientOpen] = useState(false);
+  const [studioExpanded, setStudioExpanded] = useState(false);
+  const [dockCollapsed, setDockCollapsed] = useState(false);
   const ambientPopoverRef = useRef<HTMLDivElement | null>(null);
   const ambientTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const studioDrawerRef = useRef<HTMLDivElement | null>(null);
+  const studioTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const { runLocked, isPending } = useAsyncActionLock();
 
   useEffect(() => {
-    if (!ambientOpen) return;
+    if (!ambientOpen && !studioExpanded) return;
     const handlePointerDown = (e: MouseEvent) => {
       const target = e.target as Node;
-      if (
-        ambientPopoverRef.current?.contains(target) ||
-        ambientTriggerRef.current?.contains(target)
-      ) {
+      if (ambientOpen) {
+        if (
+          ambientPopoverRef.current?.contains(target) ||
+          ambientTriggerRef.current?.contains(target)
+        ) {
+          return;
+        }
+        setAmbientOpen(false);
         return;
       }
-      setAmbientOpen(false);
+      if (
+        studioExpanded &&
+        !studioDrawerRef.current?.contains(target) &&
+        !studioTriggerRef.current?.contains(target)
+      ) {
+        setStudioExpanded(false);
+      }
     };
     const handleKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setAmbientOpen(false);
+      if (e.key === 'Escape') {
+        if (ambientOpen) {
+          setAmbientOpen(false);
+        } else if (studioExpanded) {
+          setStudioExpanded(false);
+        }
+      }
     };
     document.addEventListener('mousedown', handlePointerDown);
     window.addEventListener('keydown', handleKey);
@@ -235,7 +259,7 @@ export const AudiobookDock: React.FC<AudiobookDockProps> = ({
       document.removeEventListener('mousedown', handlePointerDown);
       window.removeEventListener('keydown', handleKey);
     };
-  }, [ambientOpen]);
+  }, [ambientOpen, studioExpanded]);
 
   const activePersona = personas.find((p) => p.id === personaId) || personas[0];
   const totalSentences = sentences.length;
@@ -267,8 +291,6 @@ export const AudiobookDock: React.FC<AudiobookDockProps> = ({
   const showSlidersRow =
     dockModules.showSpeed || dockModules.showPitch || dockModules.showVolume;
   const showAmbientBtn = dockModules.showAmbientMixer !== false;
-  const showUtilityRow =
-    dockModules.showSleepTimer || dockModules.showVoiceTranslator || showAmbientBtn;
 
   const hasAmbientLevels =
     ambientSettings.rain > 0.01 ||
@@ -301,9 +323,349 @@ export const AudiobookDock: React.FC<AudiobookDockProps> = ({
     onChangeAmbientSettings(updated);
   };
 
+  if (dockCollapsed) {
+    return (
+      <footer className="relative shrink-0 w-full bg-[#FBF9F5] dark:bg-[#1B1815] border-t border-[#D6CEBE] dark:border-[#3A342E] px-3 sm:px-5 py-1.5 z-30">
+        <div className="w-full max-w-[1160px] mx-auto flex items-center justify-between gap-2.5 text-xs">
+          <div className="flex items-center gap-2 min-w-0">
+            <button
+              type="button"
+              disabled={disabled}
+              onClick={onTogglePlay}
+              aria-label={isPlaying ? 'Pause audiobook' : 'Play audiobook'}
+              className="w-8 h-8 rounded-md bg-[#9A3412] hover:bg-[#7C2D12] disabled:opacity-45 text-[#FBF9F5] flex items-center justify-center shrink-0 cursor-pointer"
+            >
+              {isPlaying ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5 ml-0.5" />}
+            </button>
+            <span className="truncate font-serif font-medium text-[#1C1917] dark:text-[#F5F2EB]">
+              {chapterTitle || 'Audiobook Ready'}
+            </span>
+            <span className="font-mono tabular-nums text-[11px] text-[#57534E] dark:text-[#B8B0A4] shrink-0">
+              {displayCurrent}/{totalSentences}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setDockCollapsed(false)}
+            aria-label="Expand audiobook controls"
+            className="h-[30px] px-2.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#201D1A] text-[11px] font-medium text-[#1C1917] dark:text-[#F5F2EB] inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <ChevronUp className="w-3.5 h-3.5 text-[#9A3412] dark:text-[#EA580C]" />
+            Audio Bar
+          </button>
+        </div>
+      </footer>
+    );
+  }
+
   return (
     <footer className="relative shrink-0 w-full bg-[#FBF9F5] dark:bg-[#1B1815] border-t border-[#D6CEBE] dark:border-[#3A342E] px-3 sm:px-5 py-2 space-y-1.5 z-30">
-      {/* Row 1: Elapsed + Title + Segmented Scrubber + Remaining / Total · % */}
+      {/* Collapsible Neural Voice Studio Drawer (expands cleanly above the pinned dock) */}
+      {studioExpanded && (
+        <div
+          id="audiobook-studio-drawer"
+          ref={studioDrawerRef}
+          className="absolute bottom-full left-1/2 -translate-x-1/2 mb-2 w-[calc(100%-24px)] max-w-[920px] rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#1B1815] shadow-xl p-3 space-y-2.5 z-40"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[#E5DEC9] dark:border-[#2E2924]">
+            <div className="flex flex-wrap items-center gap-2 min-w-0">
+              <button
+                type="button"
+                onClick={() => {
+                  setStudioExpanded(false);
+                  onOpenVoiceStudio();
+                }}
+                className="h-[28px] px-2.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#201D1A] hover:bg-[#EBE6DF] dark:hover:bg-[#2A2622] text-[11px] font-semibold text-[#9A3412] dark:text-[#EA580C] inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                Neural Voice Studio
+              </button>
+
+              {dockModules.showVoiceModeToggle && (
+                <div className="flex items-center rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#201D1A] p-0.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => onChangeVoiceMode('neural')}
+                    className={`h-[24px] px-2 rounded text-[11px] font-medium whitespace-nowrap cursor-pointer transition-colors ${
+                      voiceMode === 'neural'
+                        ? 'bg-[#1C1917] dark:bg-[#F5F2EB] text-[#FBF9F5] dark:text-[#161412]'
+                        : 'text-[#57534E] dark:text-[#B8B0A4]'
+                    }`}
+                  >
+                    Neural
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onChangeVoiceMode('system')}
+                    className={`h-[24px] px-2 rounded text-[11px] font-medium whitespace-nowrap cursor-pointer transition-colors ${
+                      voiceMode === 'system'
+                        ? 'bg-[#1C1917] dark:bg-[#F5F2EB] text-[#FBF9F5] dark:text-[#161412]'
+                        : 'text-[#57534E] dark:text-[#B8B0A4]'
+                    }`}
+                  >
+                    System
+                  </button>
+                </div>
+              )}
+
+              {dockModules.showVoiceSelector && (
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <Mic className="w-3.5 h-3.5 text-[#78716C] shrink-0" />
+                  <select
+                    aria-label="Natural voice or local speech voice"
+                    value={selectedVoiceURI}
+                    onChange={(e) => onChangeVoiceURI(e.target.value)}
+                    className="h-[28px] max-w-[205px] px-2 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] text-xs text-[#1C1917] dark:text-[#F5F2EB] cursor-pointer truncate"
+                  >
+                    <option value="">
+                      {voiceMode === 'neural'
+                        ? `${langMeta.name} (${langMeta.speechLang.replace('-', '_')}) · Neural`
+                        : `${langMeta.name} (${langMeta.speechLang.replace('-', '_')}) · Local`}
+                    </option>
+                    {availableVoices.map((v, idx) => (
+                      <option key={`${v.voiceURI}::${v.lang}::${idx}`} value={v.voiceURI}>
+                        {v.displayLabel}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setStudioExpanded(false)}
+              aria-label="Close voice studio controls"
+              className="h-[28px] w-[28px] rounded flex items-center justify-center text-[#57534E] dark:text-[#B8B0A4] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2622] cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          {showSlidersRow && (
+            <div className="flex flex-wrap items-center gap-x-4 sm:gap-x-5 gap-y-2">
+              {dockModules.showSpeed && (
+                <div className="flex items-center gap-1.5 shrink-0" title="Adjusts reading pace only without changing voice pitch">
+                  <span className="text-[10px] uppercase tracking-wider text-[#78716C] dark:text-[#B8B0A4] font-medium">
+                    Speed
+                  </span>
+                  <AmberSlider
+                    min={0.75}
+                    max={1.3}
+                    step={0.05}
+                    value={Math.max(0.75, Math.min(1.3, rate))}
+                    ariaLabel="Narration speed"
+                    widthClass="w-20 sm:w-24"
+                    onChange={onChangeRate}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => onChangeRate(1.0)}
+                    title="Reset Speed to 1.0x Normal"
+                    className={`text-[11px] font-mono tabular-nums w-10 text-left cursor-pointer hover:underline ${
+                      Math.abs(rate - 1.0) >= 0.02
+                        ? 'text-[#9A3412] dark:text-[#FDBA74] font-semibold'
+                        : 'text-[#1C1917] dark:text-[#F5F2EB]'
+                    }`}
+                  >
+                    {Math.max(0.75, Math.min(1.3, rate)).toFixed(2).replace(/0$/, '')}x
+                  </button>
+                </div>
+              )}
+
+              {dockModules.showPitch && (
+                <div className="flex items-center gap-1.5 shrink-0" title="Adjusts voice depth & tone only without changing speed">
+                  <span className="text-[10px] uppercase tracking-wider text-[#78716C] dark:text-[#B8B0A4] font-medium">
+                    Pitch
+                  </span>
+                  <AmberSlider
+                    min={0.8}
+                    max={1.2}
+                    step={0.02}
+                    value={Math.max(0.8, Math.min(1.2, pitch))}
+                    ariaLabel="Voice pitch"
+                    widthClass="w-20 sm:w-24"
+                    onChange={onChangePitch}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => onChangePitch(1.0)}
+                    title="Reset Pitch to Normal"
+                    className={`text-[11px] font-mono tabular-nums min-w-[46px] text-left cursor-pointer hover:underline ${
+                      Math.abs(pitch - 1.0) >= 0.02
+                        ? 'text-[#9A3412] dark:text-[#FDBA74] font-semibold'
+                        : 'text-[#1C1917] dark:text-[#F5F2EB]'
+                    }`}
+                  >
+                    {formatPitchDisplay(pitch)}
+                  </button>
+                </div>
+              )}
+
+              {dockModules.showVolume && (
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => onChangeVolume(volume > 0 ? 0 : 1)}
+                    aria-label={volume > 0 ? 'Mute audio' : 'Unmute audio'}
+                    className="text-[#57534E] dark:text-[#B8B0A4] hover:text-[#1C1917] dark:hover:text-[#F5F2EB] cursor-pointer"
+                  >
+                    {volume === 0 ? (
+                      <VolumeX className="w-3.5 h-3.5" />
+                    ) : (
+                      <Volume2 className="w-3.5 h-3.5" />
+                    )}
+                  </button>
+                  <AmberSlider
+                    min={0}
+                    max={1}
+                    step={0.05}
+                    value={volume}
+                    ariaLabel="Narration volume"
+                    widthClass="w-20 sm:w-24"
+                    onChange={onChangeVolume}
+                  />
+                  <span className="text-[11px] font-mono tabular-nums text-[#1C1917] dark:text-[#F5F2EB] w-9">
+                    {Math.round(volume * 100)}%
+                  </span>
+                </div>
+              )}
+
+              {(dockModules.showSpeed || dockModules.showPitch) &&
+                (Math.abs(rate - 1.0) >= 0.02 || Math.abs(pitch - 1.0) >= 0.02) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onChangeRate(1.0);
+                      onChangePitch(1.0);
+                    }}
+                    title="Reset Speed & Pitch to Normal natural voice"
+                    className="h-[24px] px-2 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#201D1A] hover:bg-[#EBE6DF] dark:hover:bg-[#2A2622] text-[10px] font-medium text-[#1C1917] dark:text-[#F5F2EB] inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
+                  >
+                    <RotateCcw className="w-2.5 h-2.5 text-[#9A3412] dark:text-[#EA580C]" />
+                    Normal
+                  </button>
+                )}
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-[#E5DEC9] dark:border-[#2E2924] text-[11px] text-[#57534E] dark:text-[#B8B0A4]">
+            {dockModules.showSleepTimer && (
+              <div className="flex items-center gap-1.5">
+                <Clock className="w-3 h-3" />
+                <select
+                  aria-label="Sleep timer"
+                  value={sleepOption}
+                  onChange={(e) => onChangeSleepOption(e.target.value as SleepTimerOption)}
+                  className="h-[28px] px-2 rounded border border-[#E5DEC9] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] text-[11px] text-[#44403C] dark:text-[#D6CEBE] cursor-pointer"
+                >
+                  <option value="off">Sleep: Off</option>
+                  {sleepMinutes.map((mins) => (
+                    <option key={mins} value={String(mins)}>
+                      Sleep: {mins} min
+                    </option>
+                  ))}
+                  <option value="chapter">Sleep: End of Chapter</option>
+                </select>
+                {sleepRemainingSeconds !== null && sleepRemainingSeconds > 0 && (
+                  <span className="font-mono tabular-nums text-[#9A3412] dark:text-[#EA580C]">
+                    ({formatClock(sleepRemainingSeconds)})
+                  </span>
+                )}
+              </div>
+            )}
+
+            {dockModules.showVoiceTranslator && (
+              <button
+                type="button"
+                onClick={() => {
+                  setStudioExpanded(false);
+                  onOpenVoiceTranslator();
+                }}
+                className="h-[28px] px-2.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2622] text-[11px] font-medium text-[#1C1917] dark:text-[#F5F2EB] inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Languages className="w-3 h-3 text-[#9A3412] dark:text-[#EA580C]" />
+                Voice Translator
+              </button>
+            )}
+
+            {showAmbientBtn && (
+              <button
+                ref={ambientTriggerRef}
+                type="button"
+                aria-expanded={ambientOpen}
+                aria-haspopup="dialog"
+                onClick={() => setAmbientOpen((v) => !v)}
+                title="Ambient sound mixer for rain, library murmur, and fireplace crackle"
+                className={`h-[28px] px-2.5 rounded border text-[11px] font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                  ambientOpen || ambientSettings.enabled
+                    ? 'border-[#9A3412] bg-[#9A3412]/10 text-[#9A3412] dark:text-[#FDBA74]'
+                    : 'border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2622] text-[#1C1917] dark:text-[#F5F2EB]'
+                }`}
+              >
+                <CloudRain className="w-3 h-3 text-[#9A3412] dark:text-[#EA580C]" />
+                <span>
+                  {ambientSettings.enabled && activeAmbientNames.length > 0
+                    ? `Ambient · ${activeAmbientNames.join(' + ')}`
+                    : 'Ambient'}
+                </span>
+                {ambientSettings.enabled && (
+                  <span
+                    aria-hidden="true"
+                    className={`w-1.5 h-1.5 rounded-full ${
+                      isAmbientAudible ? 'bg-[#15803D] dark:bg-[#22C55E]' : 'bg-[#B45309] dark:bg-[#EA580C]'
+                    }`}
+                  />
+                )}
+              </button>
+            )}
+
+            {!isOnline && (
+              <span
+                title="Offline mode active — cached Neural clips & local browser voice keep playing continuously"
+                className="h-[28px] px-2 rounded border border-[#9A3412]/40 dark:border-[#EA580C]/50 bg-[#9A3412]/10 text-[11px] font-medium text-[#9A3412] dark:text-[#FDBA74] inline-flex items-center gap-1 whitespace-nowrap shrink-0"
+              >
+                <WifiOff className="w-3 h-3" aria-hidden="true" />
+                <span>Offline · Local Voice</span>
+              </span>
+            )}
+
+            {onCacheChapterOffline && isOnline && totalSentences > 0 && (
+              <button
+                type="button"
+                disabled={offlineCachePct !== null || isPending('dock-offline-cache')}
+                onClick={() => void runLocked('dock-offline-cache', () => onCacheChapterOffline(), { cooldownMs: 600 })}
+                title="Pre-cache current chapter Neural Voice clips into local storage for seamless offline playback"
+                className="h-[28px] px-2.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2622] disabled:opacity-60 text-[11px] font-medium text-[#1C1917] dark:text-[#F5F2EB] inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                {offlineCachePct !== null ? (
+                  <Loader2 className="w-3 h-3 animate-spin text-[#B45309]" />
+                ) : (
+                  <Download className="w-3 h-3 text-[#9A3412] dark:text-[#EA580C]" />
+                )}
+                <span>
+                  {offlineCachePct !== null ? `Caching ${offlineCachePct}%` : 'Save Offline'}
+                </span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => {
+                setStudioExpanded(false);
+                onOpenCustomize();
+              }}
+              title="Add or remove voices, languages, sleep presets, and dock controls"
+              className="h-[28px] px-2.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2622] text-[11px] font-medium text-[#57534E] dark:text-[#D6CEBE] inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <SlidersHorizontal className="w-3 h-3" />
+              Add / Remove
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Line 1: Timeline Scrubber */}
       {dockModules.showTimeline && (
         <div className="w-full max-w-[1160px] mx-auto flex items-center gap-2 sm:gap-3 text-[11px] text-[#57534E] dark:text-[#B8B0A4]">
           <div className="flex items-center gap-2 shrink-0 max-w-[175px] sm:max-w-[260px]">
@@ -339,375 +701,144 @@ export const AudiobookDock: React.FC<AudiobookDockProps> = ({
         </div>
       )}
 
-      {/* Row 2: Neural Voice Studio · Independent Speed, Pitch & Volume Sliders */}
-      {showSlidersRow && (
-        <div className="w-full max-w-[1160px] mx-auto flex flex-wrap items-center justify-center gap-x-4 sm:gap-x-5 gap-y-1.5">
-          <button
-            type="button"
-            onClick={onOpenVoiceStudio}
-            className="text-[10px] uppercase tracking-wider font-semibold text-[#9A3412] dark:text-[#EA580C] hover:underline whitespace-nowrap cursor-pointer"
-          >
-            Neural Voice Studio
-          </button>
-
-          {dockModules.showSpeed && (
-            <div className="flex items-center gap-1.5 shrink-0" title="Adjusts reading pace only without changing voice pitch">
-              <span className="text-[10px] uppercase tracking-wider text-[#78716C] dark:text-[#B8B0A4] font-medium">
-                Speed
-              </span>
-              <AmberSlider
-                min={0.75}
-                max={1.3}
-                step={0.05}
-                value={Math.max(0.75, Math.min(1.3, rate))}
-                ariaLabel="Narration speed"
-                widthClass="w-16 sm:w-20"
-                onChange={onChangeRate}
-              />
-              <button
-                type="button"
-                onClick={() => onChangeRate(1.0)}
-                title="Reset Speed to 1.0x Normal"
-                className={`text-[11px] font-mono tabular-nums w-10 text-left cursor-pointer hover:underline ${
-                  Math.abs(rate - 1.0) >= 0.02
-                    ? 'text-[#9A3412] dark:text-[#FDBA74] font-semibold'
-                    : 'text-[#1C1917] dark:text-[#F5F2EB]'
-                }`}
-              >
-                {Math.max(0.75, Math.min(1.3, rate)).toFixed(2).replace(/0$/, '')}x
-              </button>
-            </div>
-          )}
-
-          {dockModules.showPitch && (
-            <div className="flex items-center gap-1.5 shrink-0" title="Adjusts voice depth & tone only without changing speed">
-              <span className="text-[10px] uppercase tracking-wider text-[#78716C] dark:text-[#B8B0A4] font-medium">
-                Pitch
-              </span>
-              <AmberSlider
-                min={0.8}
-                max={1.2}
-                step={0.02}
-                value={Math.max(0.8, Math.min(1.2, pitch))}
-                ariaLabel="Voice pitch"
-                widthClass="w-16 sm:w-20"
-                onChange={onChangePitch}
-              />
-              <button
-                type="button"
-                onClick={() => onChangePitch(1.0)}
-                title="Reset Pitch to Normal"
-                className={`text-[11px] font-mono tabular-nums min-w-[46px] text-left cursor-pointer hover:underline ${
-                  Math.abs(pitch - 1.0) >= 0.02
-                    ? 'text-[#9A3412] dark:text-[#FDBA74] font-semibold'
-                    : 'text-[#1C1917] dark:text-[#F5F2EB]'
-                }`}
-              >
-                {formatPitchDisplay(pitch)}
-              </button>
-            </div>
-          )}
-
-          {(dockModules.showSpeed || dockModules.showPitch) &&
-            (Math.abs(rate - 1.0) >= 0.02 || Math.abs(pitch - 1.0) >= 0.02) && (
-              <button
-                type="button"
-                onClick={() => {
-                  onChangeRate(1.0);
-                  onChangePitch(1.0);
-                }}
-                title="Reset Speed & Pitch to Normal natural voice"
-                className="h-[22px] px-2 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#201D1A] hover:bg-[#EBE6DF] dark:hover:bg-[#2A2622] text-[10px] font-medium text-[#1C1917] dark:text-[#F5F2EB] inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
-              >
-                <RotateCcw className="w-2.5 h-2.5 text-[#9A3412] dark:text-[#EA580C]" />
-                Normal
-              </button>
-            )}
-
-          {dockModules.showVolume && (
-            <div className="flex items-center gap-1.5 shrink-0">
-              <button
-                type="button"
-                onClick={() => onChangeVolume(volume > 0 ? 0 : 1)}
-                aria-label={volume > 0 ? 'Mute audio' : 'Unmute audio'}
-                className="text-[#57534E] dark:text-[#B8B0A4] hover:text-[#1C1917] dark:hover:text-[#F5F2EB] cursor-pointer"
-              >
-                {volume === 0 ? (
-                  <VolumeX className="w-3.5 h-3.5" />
-                ) : (
-                  <Volume2 className="w-3.5 h-3.5" />
-                )}
-              </button>
-              <AmberSlider
-                min={0}
-                max={1}
-                step={0.05}
-                value={volume}
-                ariaLabel="Narration volume"
-                widthClass="w-16 sm:w-20"
-                onChange={onChangeVolume}
-              />
-              <span className="text-[11px] font-mono tabular-nums text-[#1C1917] dark:text-[#F5F2EB] w-9">
-                {Math.round(volume * 100)}%
-              </span>
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* Row 3: Transport + Persona + Neural|System + Voice + Counter + Audio Download */}
-      <div className="w-full max-w-[1160px] mx-auto flex items-center justify-start sm:justify-center gap-2 sm:gap-2.5 overflow-x-auto no-scrollbar py-0.5">
-        {/* Transport Cluster */}
-        <div className="flex items-center gap-1 shrink-0">
-          <button
-            type="button"
-            disabled={disabled || totalSentences === 0}
-            onClick={onPrevSentence}
-            aria-label="Previous sentence"
-            className="h-[34px] w-[30px] flex items-center justify-center rounded text-[#44403C] dark:text-[#D6CEBE] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2622] disabled:opacity-35 cursor-pointer"
-          >
-            <SkipBack className="w-4 h-4" />
-          </button>
-
-          <button
-            type="button"
-            disabled={disabled || totalSentences === 0}
-            onClick={onTogglePlay}
-            aria-label={isPlaying ? 'Pause audiobook' : 'Play audiobook'}
-            className="h-[36px] px-4 rounded-md bg-[#B45309] hover:bg-[#9A3412] disabled:opacity-40 text-[#FBF9F5] text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
-          >
-            {isPlaying ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
-            {isPlaying ? 'Pause' : 'Play'}
-          </button>
-
-          <button
-            type="button"
-            disabled={disabled || totalSentences === 0}
-            onClick={onNextSentence}
-            aria-label="Next sentence"
-            className="h-[34px] w-[30px] flex items-center justify-center rounded text-[#44403C] dark:text-[#D6CEBE] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2622] disabled:opacity-35 cursor-pointer"
-          >
-            <SkipForward className="w-4 h-4" />
-          </button>
-
-          <button
-            type="button"
-            disabled={disabled || totalSentences === 0}
-            onClick={onStop}
-            aria-label="Stop audiobook"
-            className="h-[34px] w-[30px] flex items-center justify-center rounded text-[#44403C] dark:text-[#D6CEBE] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2622] disabled:opacity-35 cursor-pointer"
-          >
-            <Square className="w-3.5 h-3.5" />
-          </button>
-        </div>
-
-        {/* Voice Persona Selector -> Opens Neural Voice Studio */}
-        {dockModules.showPersona && activePersona && (
-          <button
-            type="button"
-            onClick={onOpenVoiceStudio}
-            aria-label="Open Neural Voice Studio"
-            className="h-[34px] px-2.5 max-w-[215px] rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2622] text-xs font-medium text-[#1C1917] dark:text-[#F5F2EB] inline-flex items-center gap-1.5 cursor-pointer shrink-0 transition-colors"
-          >
-            <Sparkles className="w-3.5 h-3.5 text-[#D97706] shrink-0" />
-            <span className="truncate">{activePersona.label}</span>
-            <ChevronDown className="w-3.5 h-3.5 text-[#78716C] shrink-0" />
-          </button>
-        )}
-
-        {/* Neural | System Toggle */}
-        {dockModules.showVoiceModeToggle && (
-          <div className="flex items-center rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#201D1A] p-0.5 shrink-0">
+      {/* Line 2: Uncluttered Pinned Transport & Neural Voice Studio Bar */}
+      <div className="w-full max-w-[1160px] mx-auto flex items-center justify-between gap-2 overflow-x-auto no-scrollbar py-0.5">
+        {/* Left/Center: Transport + Sentence Counter + Neural Voice Studio trigger */}
+        <div className="flex items-center gap-1.5 sm:gap-2 min-w-0 shrink-0">
+          <div className="flex items-center gap-0.5 shrink-0">
             <button
               type="button"
-              onClick={() => onChangeVoiceMode('neural')}
-              className={`h-[26px] px-2.5 rounded text-[11px] font-medium whitespace-nowrap cursor-pointer transition-colors ${
-                voiceMode === 'neural'
-                  ? 'bg-[#1C1917] dark:bg-[#F5F2EB] text-[#FBF9F5] dark:text-[#161412]'
-                  : 'text-[#57534E] dark:text-[#B8B0A4]'
-              }`}
+              disabled={disabled || totalSentences === 0}
+              onClick={onPrevSentence}
+              aria-label="Previous sentence"
+              className="h-[34px] w-[30px] flex items-center justify-center rounded text-[#44403C] dark:text-[#D6CEBE] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2622] disabled:opacity-35 cursor-pointer"
             >
-              Neural
+              <SkipBack className="w-4 h-4" />
             </button>
+
             <button
               type="button"
-              onClick={() => onChangeVoiceMode('system')}
-              className={`h-[26px] px-2.5 rounded text-[11px] font-medium whitespace-nowrap cursor-pointer transition-colors ${
-                voiceMode === 'system'
-                  ? 'bg-[#1C1917] dark:bg-[#F5F2EB] text-[#FBF9F5] dark:text-[#161412]'
-                  : 'text-[#57534E] dark:text-[#B8B0A4]'
-              }`}
+              disabled={disabled || totalSentences === 0}
+              onClick={onTogglePlay}
+              aria-label={isPlaying ? 'Pause audiobook' : 'Play audiobook'}
+              className="h-[34px] px-3.5 rounded-md bg-[#B45309] hover:bg-[#9A3412] disabled:opacity-40 text-[#FBF9F5] text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
             >
-              System
+              {isPlaying ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
+              {isPlaying ? 'Pause' : 'Play'}
+            </button>
+
+            <button
+              type="button"
+              disabled={disabled || totalSentences === 0}
+              onClick={onNextSentence}
+              aria-label="Next sentence"
+              className="h-[34px] w-[30px] flex items-center justify-center rounded text-[#44403C] dark:text-[#D6CEBE] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2622] disabled:opacity-35 cursor-pointer"
+            >
+              <SkipForward className="w-4 h-4" />
+            </button>
+
+            <button
+              type="button"
+              disabled={disabled || totalSentences === 0}
+              onClick={onStop}
+              aria-label="Stop audiobook"
+              className="h-[34px] w-[30px] flex items-center justify-center rounded text-[#44403C] dark:text-[#D6CEBE] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2622] disabled:opacity-35 cursor-pointer"
+            >
+              <Square className="w-3.5 h-3.5" />
             </button>
           </div>
-        )}
 
-        {/* Speech Engine / Locale Voice Dropdown */}
-        {dockModules.showVoiceSelector && (
-          <div className="flex items-center gap-1.5 shrink-0">
-            <Mic className="w-3.5 h-3.5 text-[#78716C] shrink-0" />
-            <select
-              aria-label="Natural voice or local speech voice"
-              value={selectedVoiceURI}
-              onChange={(e) => onChangeVoiceURI(e.target.value)}
-              className="h-[34px] max-w-[185px] px-2.5 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] text-xs text-[#1C1917] dark:text-[#F5F2EB] cursor-pointer truncate"
+          {dockModules.showCounter && (
+            <span className="text-xs font-mono tabular-nums text-[#57534E] dark:text-[#B8B0A4] shrink-0">
+              {displayCurrent}/{totalSentences}
+            </span>
+          )}
+
+          {hasSeparateAudioResume && onResumeAudio && (
+            <button
+              type="button"
+              onClick={onResumeAudio}
+              title={audioResumeLabel || 'Resume previous audio position'}
+              className="h-[32px] px-2.5 rounded-md border border-[#9A3412]/35 dark:border-[#EA580C]/45 bg-[#9A3412]/10 text-[11px] font-medium text-[#9A3412] dark:text-[#FDBA74] whitespace-nowrap shrink-0 cursor-pointer"
             >
-              <option value="">
-                {voiceMode === 'neural'
-                  ? `${langMeta.name} (${langMeta.speechLang.replace('-', '_')}) · Neural`
-                  : `${langMeta.name} (${langMeta.speechLang.replace('-', '_')}) · Local`}
-              </option>
-              {availableVoices.map((v, idx) => (
-                <option key={`${v.voiceURI}::${v.lang}::${idx}`} value={v.voiceURI}>
-                  {v.displayLabel}
-                </option>
-              ))}
-            </select>
-          </div>
-        )}
+              {audioResumeLabel || 'Resume Audio'}
+            </button>
+          )}
+        </div>
 
-        {/* Sentence Counter + Audio Download */}
-        {(dockModules.showCounter || dockModules.showAudioDownload) && (
-          <div className="flex items-center gap-2 shrink-0">
-            {dockModules.showCounter && (
-              <span className="text-xs font-mono tabular-nums text-[#57534E] dark:text-[#B8B0A4]">
-                {displayCurrent}/{totalSentences}
-              </span>
-            )}
-
-            {dockModules.showAudioDownload && (
-              <button
-                type="button"
-                disabled={disabled || totalSentences === 0 || downloadingAudioPct !== null}
-                onClick={onDownloadAudio}
-                className="h-[34px] px-2.5 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2622] disabled:opacity-45 text-xs font-medium text-[#1C1917] dark:text-[#F5F2EB] flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                {downloadingAudioPct !== null ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin text-[#B45309]" />
-                ) : (
-                  <Download className="w-3.5 h-3.5" />
-                )}
-                {downloadingAudioPct !== null ? `${downloadingAudioPct}%` : 'Audio'}
-              </button>
-            )}
-          </div>
-        )}
-      </div>
-
-      {/* Row 4: Centered Sleep Timer + Natural Voice Translator + Modular Customize (+/-) */}
-      <div className="w-full max-w-[1160px] mx-auto flex flex-wrap items-center justify-center gap-2.5 text-[11px] text-[#57534E] dark:text-[#B8B0A4]">
-        {dockModules.showSleepTimer && (
-          <div className="flex items-center gap-1.5">
-            <Clock className="w-3 h-3" />
-            <select
-              aria-label="Sleep timer"
-              value={sleepOption}
-              onChange={(e) => onChangeSleepOption(e.target.value as SleepTimerOption)}
-              className="h-[26px] px-2 rounded border border-[#E5DEC9] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] text-[11px] text-[#44403C] dark:text-[#D6CEBE] cursor-pointer"
+        {/* Right: Neural Voice Studio + Collapsible Studio Controls + Audio Download + Minimize */}
+        <div className="flex items-center gap-1.5 shrink-0">
+          {dockModules.showPersona && activePersona && (
+            <button
+              type="button"
+              onClick={onOpenVoiceStudio}
+              aria-label="Open Neural Voice Studio"
+              title="Open Neural Voice Studio"
+              className="h-[32px] px-2.5 max-w-[190px] rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2622] text-xs font-medium text-[#1C1917] dark:text-[#F5F2EB] inline-flex items-center gap-1.5 cursor-pointer shrink-0 transition-colors"
             >
-              <option value="off">Sleep: Off</option>
-              {sleepMinutes.map((mins) => (
-                <option key={mins} value={String(mins)}>
-                  Sleep: {mins} min
-                </option>
-              ))}
-              <option value="chapter">Sleep: End of Chapter</option>
-            </select>
-            {sleepRemainingSeconds !== null && sleepRemainingSeconds > 0 && (
-              <span className="font-mono tabular-nums text-[#9A3412] dark:text-[#EA580C]">
-                ({formatClock(sleepRemainingSeconds)})
-              </span>
-            )}
-          </div>
-        )}
+              <Sparkles className="w-3.5 h-3.5 text-[#D97706] shrink-0" />
+              <span className="truncate">{activePersona.label}</span>
+            </button>
+          )}
 
-        {dockModules.showVoiceTranslator && (
           <button
+            ref={studioTriggerRef}
             type="button"
-            onClick={onOpenVoiceTranslator}
-            className="h-[26px] px-2.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2622] text-[11px] font-medium text-[#1C1917] dark:text-[#F5F2EB] inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <Languages className="w-3 h-3 text-[#9A3412] dark:text-[#EA580C]" />
-            Voice Translator
-          </button>
-        )}
-
-        {showAmbientBtn && (
-          <button
-            ref={ambientTriggerRef}
-            type="button"
-            aria-expanded={ambientOpen}
-            aria-haspopup="dialog"
-            onClick={() => setAmbientOpen((v) => !v)}
-            title="Ambient sound mixer for rain, library murmur, and fireplace crackle"
-            className={`h-[26px] px-2.5 rounded border text-[11px] font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
-              ambientOpen || ambientSettings.enabled
+            aria-expanded={studioExpanded}
+            aria-controls="audiobook-studio-drawer"
+            onClick={() => {
+              setAmbientOpen(false);
+              setStudioExpanded((v) => !v);
+            }}
+            title="Expand Neural Voice Studio speed, voice, sleep timer & ambient controls"
+            className={`h-[32px] px-2.5 rounded-md border text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+              studioExpanded
                 ? 'border-[#9A3412] bg-[#9A3412]/10 text-[#9A3412] dark:text-[#FDBA74]'
-                : 'border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2622] text-[#1C1917] dark:text-[#F5F2EB]'
+                : 'border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#201D1A] hover:bg-[#EBE6DF] dark:hover:bg-[#2A2622] text-[#1C1917] dark:text-[#F5F2EB]'
             }`}
           >
-            <CloudRain className="w-3 h-3 text-[#9A3412] dark:text-[#EA580C]" />
-            <span>
-              {ambientSettings.enabled && activeAmbientNames.length > 0
-                ? `Ambient · ${activeAmbientNames.join(' + ')}`
-                : 'Ambient'}
-            </span>
-            {ambientSettings.enabled && (
-              <span
-                aria-hidden="true"
-                className={`w-1.5 h-1.5 rounded-full ${
-                  isAmbientAudible ? 'bg-[#15803D] dark:bg-[#22C55E]' : 'bg-[#B45309] dark:bg-[#EA580C]'
-                }`}
-              />
+            <SlidersHorizontal className="w-3.5 h-3.5 text-[#9A3412] dark:text-[#EA580C]" />
+            <span className="hidden sm:inline">Neural Voice Studio</span>
+            <span className="sm:hidden">Studio</span>
+            {studioExpanded ? (
+              <ChevronDown className="w-3 h-3" />
+            ) : (
+              <ChevronUp className="w-3 h-3" />
             )}
           </button>
-        )}
 
-        {!isOnline && (
-          <span
-            title="Offline mode active — cached Neural clips & local browser voice keep playing continuously"
-            className="h-[26px] px-2 rounded border border-[#9A3412]/40 dark:border-[#EA580C]/50 bg-[#9A3412]/10 text-[11px] font-medium text-[#9A3412] dark:text-[#FDBA74] inline-flex items-center gap-1 whitespace-nowrap shrink-0"
-          >
-            <WifiOff className="w-3 h-3" aria-hidden="true" />
-            <span>Offline · Local Voice</span>
-          </span>
-        )}
+          {dockModules.showAudioDownload && (
+            <button
+              type="button"
+              disabled={disabled || totalSentences === 0 || downloadingAudioPct !== null || isPending('dock-audio-download')}
+              onClick={() => void runLocked('dock-audio-download', () => onDownloadAudio(), { cooldownMs: 600 })}
+              aria-busy={downloadingAudioPct !== null}
+              className="h-[32px] px-2.5 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2622] disabled:opacity-45 text-xs font-medium text-[#1C1917] dark:text-[#F5F2EB] flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              {downloadingAudioPct !== null ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-[#B45309]" />
+              ) : (
+                <Download className="w-3.5 h-3.5" />
+              )}
+              <span>{downloadingAudioPct !== null ? `${downloadingAudioPct}%` : 'Audio'}</span>
+            </button>
+          )}
 
-        {onCacheChapterOffline && isOnline && totalSentences > 0 && (
           <button
             type="button"
-            disabled={offlineCachePct !== null}
-            onClick={onCacheChapterOffline}
-            title="Pre-cache current chapter Neural Voice clips into local storage for seamless offline playback"
-            className="h-[26px] px-2.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2622] disabled:opacity-60 text-[11px] font-medium text-[#1C1917] dark:text-[#F5F2EB] inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
+            onClick={() => {
+              setStudioExpanded(false);
+              setAmbientOpen(false);
+              setDockCollapsed(true);
+            }}
+            aria-label="Minimize audiobook bar for more reading space"
+            title="Minimize audiobook bar"
+            className="h-[32px] px-2 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2622] text-xs font-medium text-[#57534E] dark:text-[#D6CEBE] inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
           >
-            {offlineCachePct !== null ? (
-              <Loader2 className="w-3 h-3 animate-spin text-[#B45309]" />
-            ) : (
-              <Download className="w-3 h-3 text-[#9A3412] dark:text-[#EA580C]" />
-            )}
-            <span>
-              {offlineCachePct !== null ? `Caching ${offlineCachePct}%` : 'Save Offline'}
-            </span>
+            <Minimize2 className="w-3.5 h-3.5" />
+            <span className="hidden md:inline">Minimize</span>
           </button>
-        )}
-
-        {showUtilityRow && (
-          <span aria-hidden="true" className="text-[#D6CEBE] dark:text-[#3A342E]">
-            ·
-          </span>
-        )}
-
-        <button
-          type="button"
-          onClick={onOpenCustomize}
-          title="Add or remove voices, languages, sleep presets, and dock controls"
-          className="h-[26px] px-2.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2622] text-[11px] font-medium text-[#57534E] dark:text-[#D6CEBE] inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
-        >
-          <SlidersHorizontal className="w-3 h-3" />
-          Add / Remove
-        </button>
+        </div>
       </div>
 
       {/* Ambient Sound Mixer Popover */}

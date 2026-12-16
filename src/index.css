@@ -113,8 +113,6 @@ body,
 
 .bb-page-stage {
   position: relative;
-  perspective: 1800px;
-  transform-style: preserve-3d;
   overflow-x: clip;
 }
 
@@ -152,50 +150,50 @@ body,
 
 @keyframes bbPageTurnNext {
   0% {
-    opacity: 0.38;
-    transform: perspective(1800px) rotateY(-18deg) rotateZ(-0.5deg) translate3d(28px, 6px, 0) scale(0.982);
-    box-shadow: -18px 14px 36px rgba(28, 25, 23, 0.22);
+    opacity: 0.45;
+    transform: translate3d(24px, 4px, 0) scale(0.988);
+    box-shadow: -14px 10px 28px rgba(28, 25, 23, 0.16);
   }
-  45% {
+  50% {
     opacity: 0.96;
-    transform: perspective(1800px) rotateY(-5deg) rotateZ(-0.12deg) translate3d(7px, 1px, 0) scale(0.996);
-    box-shadow: -8px 8px 20px rgba(28, 25, 23, 0.12);
+    transform: translate3d(6px, 1px, 0) scale(0.997);
+    box-shadow: -6px 6px 16px rgba(28, 25, 23, 0.09);
   }
   100% {
     opacity: 1;
-    transform: perspective(1800px) rotateY(0deg) rotateZ(0deg) translate3d(0, 0, 0) scale(1);
+    transform: translate3d(0, 0, 0) scale(1);
     box-shadow: 0 1px 2px rgba(28, 25, 23, 0.05);
   }
 }
 
 @keyframes bbPageTurnPrev {
   0% {
-    opacity: 0.38;
-    transform: perspective(1800px) rotateY(18deg) rotateZ(0.5deg) translate3d(-28px, 6px, 0) scale(0.982);
-    box-shadow: 18px 14px 36px rgba(28, 25, 23, 0.22);
+    opacity: 0.45;
+    transform: translate3d(-24px, 4px, 0) scale(0.988);
+    box-shadow: 14px 10px 28px rgba(28, 25, 23, 0.16);
   }
-  45% {
+  50% {
     opacity: 0.96;
-    transform: perspective(1800px) rotateY(5deg) rotateZ(0.12deg) translate3d(-7px, 1px, 0) scale(0.996);
-    box-shadow: 8px 8px 20px rgba(28, 25, 23, 0.12);
+    transform: translate3d(-6px, 1px, 0) scale(0.997);
+    box-shadow: 6px 6px 16px rgba(28, 25, 23, 0.09);
   }
   100% {
     opacity: 1;
-    transform: perspective(1800px) rotateY(0deg) rotateZ(0deg) translate3d(0, 0, 0) scale(1);
+    transform: translate3d(0, 0, 0) scale(1);
     box-shadow: 0 1px 2px rgba(28, 25, 23, 0.05);
   }
 }
 
 .bb-page-turn-next {
   transform-origin: left center;
-  will-change: transform, opacity, box-shadow;
-  animation: bbPageTurnNext 520ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  will-change: transform, opacity;
+  animation: bbPageTurnNext 360ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
 .bb-page-turn-prev {
   transform-origin: right center;
-  will-change: transform, opacity, box-shadow;
-  animation: bbPageTurnPrev 520ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  will-change: transform, opacity;
+  animation: bbPageTurnPrev 360ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
 @keyframes bbCurlStageLifecycle {
@@ -428,6 +426,54 @@ body,
   animation: bbTabFade 220ms cubic-bezier(0.16, 1, 0.3, 1) both;
 }
 
+@keyframes bbSkeletonShimmer {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+
+.bb-skeleton {
+  background-color: #ebe6df;
+  background-image: linear-gradient(
+    90deg,
+    rgba(235, 230, 223, 0.92) 0%,
+    rgba(247, 243, 236, 0.98) 50%,
+    rgba(235, 230, 223, 0.92) 100%
+  );
+  background-size: 200% 100%;
+  animation: bbSkeletonShimmer 1.45s ease-in-out infinite;
+}
+
+.dark .bb-skeleton {
+  background-color: #2a2622;
+  background-image: linear-gradient(
+    90deg,
+    rgba(42, 38, 34, 0.92) 0%,
+    rgba(58, 52, 46, 0.96) 50%,
+    rgba(42, 38, 34, 0.92) 100%
+  );
+}
+
+button:not(:disabled) {
+  transition-property: transform, background-color, border-color, color, opacity, box-shadow;
+  transition-duration: 110ms;
+  transition-timing-function: cubic-bezier(0.16, 1, 0.3, 1);
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+
+button:not(:disabled):active {
+  transform: scale(0.975);
+}
+
+button:disabled,
+button[aria-busy="true"] {
+  cursor: not-allowed;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
@@ -436,4 +482,8 @@ body,
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
   }
+  button:not(:disabled):active {
+    transform: none !important;
+  }
 }
+

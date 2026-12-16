@@ -127,7 +127,7 @@ function buildNeuralAudioCacheKey(
   const autoToneKey = styleOpts?.autoTone === false ? '0' : '1';
   const cueKey: AutoToneCue =
     styleOpts?.autoTone === false ? 'statement' : styleOpts?.cue || detectAutoToneCue(text);
-  const key = `${effectiveTl}::${personaKey}::${voiceKey}::${catKey}::${toneKey}::${autoToneKey}::${cueKey}::${text}`;
+  const key = `verbatim-v2::${effectiveTl}::${personaKey}::${voiceKey}::${catKey}::${toneKey}::${autoToneKey}::${cueKey}::${text}`;
   return { key, personaKey, catKey, toneKey, genderKey, voiceKey, autoToneKey, cueKey };
 }
 
@@ -1663,7 +1663,6 @@ export class AudiobookEngine {
 
   private startDesktopHeartbeat(): void {
     const isAndroid = typeof navigator !== 'undefined' && /Android/i.test(navigator.userAgent);
-    if (isAndroid) return;
 
     if (this.heartbeatTimer !== null) {
       window.clearInterval(this.heartbeatTimer);
@@ -1676,11 +1675,24 @@ export class AudiobookEngine {
       ) {
         return;
       }
-      if (window.speechSynthesis.speaking && !window.speechSynthesis.paused) {
-        window.speechSynthesis.pause();
-        window.speechSynthesis.resume();
+      const synth = window.speechSynthesis;
+      if (synth.paused) {
+        try {
+          synth.resume();
+        } catch {
+          // ignore
+        }
+        return;
       }
-    }, 10000);
+      if (!isAndroid && synth.speaking) {
+        try {
+          synth.pause();
+          synth.resume();
+        } catch {
+          // ignore
+        }
+      }
+    }, 9500);
   }
 
   private clearTimers(): void {
@@ -1940,40 +1952,136 @@ export async function speakPhraseOnce(
     if (activePhraseGen !== phraseGenerationId) break;
     const segment = sysSegments[i];
     const chunkText = segment.text;
-    const utterance = createSpeechUtterance(chunkText, {
-      lang: effectiveLangCode,
-      rate,
-      pitch: targetPitch + segment.speechPitchDelta,
-      volume: targetVol,
-      voice,
-      voiceMode,
-      persona,
-      studioCategory,
-      studioTone,
-      autoTone,
-    });
-    utterance.rate = Math.max(0.5, Math.min(2.0, effectiveRate * segment.rateFactor));
-    utterance.pitch = Math.max(0.65, Math.min(1.6, targetPitch + segment.speechPitchDelta));
+    const segRate = Math.max(0.5, Math.min(2.0, effectiveRate * segment.rateFactor));
+    const segPitch = Math.max(0.65, Math.min(1.6, targetPitch + segment.speechPitchDelta));
 
     await new Promise<void>((resolve) => {
       let settled = false;
+      let restartAttempts = 0;
+      let started = false;
+      let boundarySeen = false;
+      let lastActivityAt = Date.now();
+      let safetyTimer: number | null = null;
+      let watchdogTimer: number | null = null;
+
       const finish = () => {
         if (settled) return;
         settled = true;
-        window.clearTimeout(safetyTimer);
+        if (safetyTimer !== null) {
+          window.clearTimeout(safetyTimer);
+          safetyTimer = null;
+        }
+        if (watchdogTimer !== null) {
+          window.clearInterval(watchdogTimer);
+          watchdogTimer = null;
+        }
         resolve();
       };
-      const safetyTimer = window.setTimeout(finish, Math.max(6000, chunkText.length * 160));
-      utterance.onend = finish;
-      utterance.onerror = finish;
-      try {
-        if (window.speechSynthesis.paused) {
-          window.speechSynthesis.resume();
+
+      const launchUtterance = () => {
+        if (settled || activePhraseGen !== phraseGenerationId) {
+          finish();
+          return;
         }
-        window.speechSynthesis.speak(utterance);
-      } catch {
-        finish();
-      }
+        started = false;
+        boundarySeen = false;
+        lastActivityAt = Date.now();
+
+        const utterance = createSpeechUtterance(chunkText, {
+          lang: effectiveLangCode,
+          rate,
+          pitch: segPitch,
+          volume: targetVol,
+          voice,
+          voiceMode,
+          persona,
+          studioCategory,
+          studioTone,
+          autoTone,
+        });
+        utterance.rate = segRate;
+        utterance.pitch = segPitch;
+
+        utterance.onstart = () => {
+          started = true;
+          lastActivityAt = Date.now();
+        };
+        utterance.onboundary = () => {
+          boundarySeen = true;
+          lastActivityAt = Date.now();
+        };
+        utterance.onresume = () => {
+          lastActivityAt = Date.now();
+        };
+        utterance.onend = finish;
+        utterance.onerror = (ev) => {
+          const errCode = (ev as SpeechSynthesisErrorEvent | undefined)?.error || 'unknown';
+          if (errCode === 'canceled' || errCode === 'interrupted') {
+            return;
+          }
+          finish();
+        };
+
+        try {
+          if (window.speechSynthesis.paused) {
+            window.speechSynthesis.resume();
+          }
+          window.speechSynthesis.speak(utterance);
+        } catch {
+          finish();
+        }
+      };
+
+      safetyTimer = window.setTimeout(finish, Math.max(7000, chunkText.length * 180));
+      watchdogTimer = window.setInterval(() => {
+        if (settled) return;
+        if (activePhraseGen !== phraseGenerationId) {
+          finish();
+          return;
+        }
+        const synth = window.speechSynthesis;
+        const idleMs = Date.now() - lastActivityAt;
+
+        if (synth.paused) {
+          try {
+            synth.resume();
+            lastActivityAt = Date.now();
+          } catch {
+            if (restartAttempts < 2) {
+              restartAttempts++;
+              try {
+                synth.cancel();
+              } catch {
+                // ignore
+              }
+              launchUtterance();
+            } else {
+              finish();
+            }
+          }
+          return;
+        }
+
+        const droppedMidSentence = started && !synth.speaking && !synth.pending;
+        const unstartedStall = !started && idleMs >= 2600;
+        const boundaryStall = started && boundarySeen && idleMs >= 4500;
+
+        if (droppedMidSentence || unstartedStall || boundaryStall) {
+          if (restartAttempts < 2) {
+            restartAttempts++;
+            try {
+              synth.cancel();
+            } catch {
+              // ignore
+            }
+            launchUtterance();
+          } else {
+            finish();
+          }
+        }
+      }, 1000);
+
+      launchUtterance();
     });
     if (i < sysSegments.length - 1 && activePhraseGen === phraseGenerationId) {
       const pauseMs = Math.round(
