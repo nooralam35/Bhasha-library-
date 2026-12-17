@@ -215,7 +215,7 @@ export default function App() {
     initialSessionPrefs.studioCategory
   );
   const [studioTone, setStudioTone] = useState<StudioTone>(initialSessionPrefs.studioTone);
-  const [autoTone, setAutoTone] = useState<boolean>(initialSessionPrefs.autoTone);
+  const [autoTone, setAutoTone] = useState<boolean>(false);
   const [voiceMode, setVoiceMode] = useState<VoiceMode>(initialSessionPrefs.voiceMode);
   const [selectedVoiceURI, setSelectedVoiceURI] = useState<string>(
     initialSessionPrefs.selectedVoiceURI
@@ -1290,14 +1290,15 @@ export default function App() {
   useEffect(() => {
     const rawLang = isTranslatedAudio
       ? targetLang
-      : activeBook?.language === 'auto'
-      ? detectTextLanguage(activeSentences.slice(0, 3).join(' '))
-      : activeBook?.language || 'en';
+      : activeBook?.language && activeBook.language !== 'auto'
+      ? activeBook.language
+      : 'en';
     const lang = resolveSpeechLang(rawLang);
     const persona =
       activePersonas.find((p) => p.id === personaId) ||
       activePersonas.find((p) => p.id === 'meera') ||
       activePersonas[0];
+    const binding = resolveVoiceProfileBinding(persona, studioCategory, studioTone);
     engineRef.current?.setSettings({
       rate,
       pitch,
@@ -1308,7 +1309,8 @@ export default function App() {
       persona,
       studioCategory,
       studioTone,
-      autoTone,
+      autoTone: false,
+      lockedVoiceId: binding.neuralVoiceName,
     });
   }, [
     rate,
@@ -1346,7 +1348,7 @@ export default function App() {
       setPersonaId(payload.persona.id);
       setStudioCategory(binding.category);
       setStudioTone(binding.tone);
-      setAutoTone(payload.autoTone);
+      setAutoTone(false);
       setRate(nextRate);
       setPitch(nextPitch);
       setVolume(nextVol);
@@ -1360,7 +1362,8 @@ export default function App() {
         persona: payload.persona,
         studioCategory: binding.category,
         studioTone: binding.tone,
-        autoTone: payload.autoTone,
+        autoTone: false,
+        lockedVoiceId: binding.neuralVoiceName,
       });
     },
     [rate, studioCategory, voiceMode, selectedVoiceURI]
@@ -1759,7 +1762,7 @@ export default function App() {
       if (isTranslatedAudio && !forceSync) return;
       const origLang =
         !activeBook.language || activeBook.language === 'auto'
-          ? detectTextLanguage(pageSentences.slice(0, 3).join(' '))
+          ? 'en'
           : activeBook.language;
       const preservedIdx = Math.max(
         0,
@@ -2259,11 +2262,8 @@ export default function App() {
             }
           }
 
-          const rawLang = resolvedBook.language || 'auto';
-          const spokenLang =
-            rawLang === 'auto'
-              ? detectTextLanguage(listenParagraphs.slice(0, 4).join(' '))
-              : rawLang;
+          const rawLang = resolvedBook.language || 'en';
+          const spokenLang = rawLang === 'auto' ? 'en' : rawLang;
           const sents =
             listenParagraphs.length > 0
               ? buildChapterSentenceModel(listenParagraphs, spokenLang).flatSentences
@@ -3401,7 +3401,7 @@ export default function App() {
                     setCustomOriginalSentences(customSents);
                     const origLang =
                       !activeBook?.language || activeBook.language === 'auto'
-                        ? detectTextLanguage(customSents.slice(0, 3).join(' '))
+                        ? 'en'
                         : activeBook.language;
                     engineRef.current?.setQueue(
                       customSents,
@@ -3414,7 +3414,7 @@ export default function App() {
                     setCustomOriginalSentences(null);
                     const origLang =
                       !activeBook?.language || activeBook.language === 'auto'
-                        ? detectTextLanguage(originalSentenceModel.flatSentences.slice(0, 3).join(' '))
+                        ? 'en'
                         : activeBook.language;
                     engineRef.current?.setQueue(
                       originalSentenceModel.flatSentences,
@@ -3607,7 +3607,8 @@ export default function App() {
                 persona: chosen,
                 studioCategory: binding.category,
                 studioTone: binding.tone,
-                autoTone,
+                autoTone: false,
+                lockedVoiceId: binding.neuralVoiceName,
               });
               showNotice(`Voice switched to ${chosen.label}.`, 'info');
             }

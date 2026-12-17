@@ -163,3 +163,37 @@ test('ReaderView and ScanCopyQuickModal decouple view switching cleanly without 
   assert.ok(readerSrc.includes('pdfFitWidth'));
   assert.ok(scanSrc.includes('scope="Scan PDF Viewer"'));
 });
+
+test('PDF page-curl transition physics preserve mounted canvas invariants and respect reduced motion', () => {
+  const cssSrc = fs.readFileSync(path.join(process.cwd(), 'src/index.css'), 'utf8');
+  const canvasSrc = fs.readFileSync(
+    path.join(process.cwd(), 'src/components/PdfPageCanvas.tsx'),
+    'utf8'
+  );
+  const readerSrc = fs.readFileSync(
+    path.join(process.cwd(), 'src/components/ReaderView.tsx'),
+    'utf8'
+  );
+
+  // Spine-anchored curl stage, leaf keyframes, crease shading, and reduced-motion override in CSS (2D iframe-safe)
+  assert.ok(cssSrc.includes('.bb-pdf-curl-stage'));
+  assert.equal(/perspective\s*:/.test(cssSrc), false);
+  assert.equal(/rotateY\s*\(/.test(cssSrc), false);
+  assert.ok(cssSrc.includes('.bb-pdf-curl-leaf-next'));
+  assert.ok(cssSrc.includes('.bb-pdf-curl-leaf-prev'));
+  assert.ok(cssSrc.includes('.bb-pdf-curl-crease-next'));
+  assert.ok(cssSrc.includes('.bb-pdf-curl-crease-prev'));
+  assert.ok(cssSrc.includes('@media (prefers-reduced-motion: reduce)'));
+
+  // PdfPageCanvas snapshot curl leaf & crease layers without any <canvas key=...> unmounting
+  assert.equal(/<canvas[^>]*\bkey=/.test(canvasSrc), false);
+  assert.ok(canvasSrc.includes('data-layer="page-curl-leaf"'));
+  assert.ok(canvasSrc.includes('data-layer="page-curl-crease"'));
+  assert.ok(canvasSrc.includes('prefers-reduced-motion: reduce'));
+  assert.ok(canvasSrc.includes('clearCanvasBuffer(curlCanvasRef.current)'));
+
+  // ReaderView avoids stacking redundant opaque curl sheet atop live PDF bitmap viewer
+  assert.ok(readerSrc.includes('isVisualOrigPdf'));
+  assert.ok(readerSrc.includes('isVisualTransPdf'));
+});
+

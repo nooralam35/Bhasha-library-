@@ -1,5 +1,5 @@
-import { findWorldLanguage, normalizeWorldLanguageCode, WORLD_LANGUAGES } from '../data/languages';
-import type { WorldBookResult } from '../types';
+import { findWorldLanguage, normalizeWorldLanguageCode, WORLD_LANGUAGES } from '../data/languages.ts';
+import type { WorldBookResult } from '../types.ts';
 
 export interface CategorySearchSpec {
   upstreamQuery: string;

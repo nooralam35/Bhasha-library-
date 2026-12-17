@@ -14,10 +14,10 @@ import {
   computeEffectiveSpeechRate,
   detectAutoToneCue,
   estimateSentenceSeconds,
-  getNaturalPauseMs,
   inferSpeechLangCode,
   isSpeakableChunk,
   prepareTextForTts,
+  resolveFixedSpeechLangCode,
   resolveSpeechLang,
   resolveTtsQueryLang,
   splitProsodySegments,
@@ -58,6 +58,7 @@ export {
   inferSpeechLangCode,
   listBrowserVoices,
   prepareTextForTts,
+  resolveFixedSpeechLangCode,
   resolveSpeechLang,
   resolveTtsQueryLang,
   splitProsodySegments,
@@ -124,9 +125,8 @@ function buildNeuralAudioCacheKey(
   const toneKey = styleOpts?.tone || 'teacher';
   const genderKey = styleOpts?.gender || 'female';
   const voiceKey = styleOpts?.voice || 'Kore';
-  const autoToneKey = styleOpts?.autoTone === false ? '0' : '1';
-  const cueKey: AutoToneCue =
-    styleOpts?.autoTone === false ? 'statement' : styleOpts?.cue || detectAutoToneCue(text);
+  const autoToneKey = '0';
+  const cueKey: AutoToneCue = 'statement';
   const key = `verbatim-v2::${effectiveTl}::${personaKey}::${voiceKey}::${catKey}::${toneKey}::${autoToneKey}::${cueKey}::${text}`;
   return { key, personaKey, catKey, toneKey, genderKey, voiceKey, autoToneKey, cueKey };
 }
@@ -172,7 +172,7 @@ async function fetchNeuralAudioAsset(
   signal?: AbortSignal,
   styleOpts?: NeuralFetchStyleOptions
 ): Promise<CachedAudioAsset> {
-  const effectiveTl = inferSpeechLangCode(text, tl);
+  const effectiveTl = resolveFixedSpeechLangCode(tl);
   const { key, personaKey, catKey, toneKey, genderKey, voiceKey, autoToneKey, cueKey } =
     buildNeuralAudioCacheKey(effectiveTl, text, styleOpts);
 
@@ -217,16 +217,16 @@ async function fetchNeuralAudioAsset(
   const urlStr = `/api/tts?${params.toString()}`;
   let lastErr: unknown = null;
 
-  for (let attempt = 0; attempt < 2; attempt++) {
+  for (let attempt = 0; attempt < 3; attempt++) {
     if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
     if (isDeviceOffline()) {
       throw new Error('Offline mode: connection lost');
     }
     try {
-      const res = await fetchWithTimeout(urlStr, 8500, signal);
+      const res = await fetchWithTimeout(urlStr, 9500, signal);
       if (!res.ok) {
-        if (res.status >= 500 && attempt === 0) {
-          await new Promise((r) => setTimeout(r, 400));
+        if (res.status >= 500 && attempt < 2) {
+          await new Promise((r) => setTimeout(r, 350 * (attempt + 1)));
           continue;
         }
         throw new Error(`Neural TTS HTTP ${res.status}`);
@@ -252,8 +252,8 @@ async function fetchNeuralAudioAsset(
         throw err;
       }
       lastErr = err;
-      if (attempt === 0 && !isDeviceOffline()) {
-        await new Promise((r) => setTimeout(r, 420));
+      if (attempt < 2 && !isDeviceOffline()) {
+        await new Promise((r) => setTimeout(r, 350 * (attempt + 1)));
       }
     }
   }
@@ -279,17 +279,19 @@ export async function cacheChapterAudioOffline(
     options?.studioCategory,
     options?.studioTone
   );
-  const autoTone = options?.autoTone ?? true;
+  const autoTone = false;
+  const fixedTl = resolveFixedSpeechLangCode(langCode);
   const allTasks: Array<{ text: string; tl: string; opts: NeuralFetchStyleOptions }> = [];
 
   for (const s of sentences) {
     if (!isSpeakableChunk(s || '')) continue;
-    const tl = inferSpeechLangCode(s, langCode);
-    const cue = autoTone ? detectAutoToneCue(s) : 'statement';
+    const tl = fixedTl;
+    const cue: AutoToneCue = 'statement';
     const segs = splitProsodySegments(s, 165, tl, {
       finePunctuation: false,
-      expressive: binding.expressive,
+      expressive: false,
       autoTone,
+      continuous: true,
       minClauseLen: 14,
     });
     const styleOpts: NeuralFetchStyleOptions = {
@@ -576,7 +578,8 @@ export class AudiobookEngine {
 
   private studioCategory: StudioVoiceCategory = 'teacher';
   private studioTone: StudioTone = 'teacher';
-  private autoTone = true;
+  private autoTone = false;
+  private lockedVoiceId: NeuralVoiceModel = TEACHER_DEFAULT_PERSONA.neuralVoiceName || 'Kore';
 
   private callbacks: AudiobookCallbacks;
   private heartbeatTimer: number | null = null;
@@ -689,12 +692,26 @@ export class AudiobookEngine {
     return clampPitchRatio(this.pitch);
   }
 
+  public getLockedVoiceId(): NeuralVoiceModel {
+    return this.lockedVoiceId;
+  }
+
   public setQueue(sentences: string[], speechLang: string, startIndex = 0): void {
+    const targetStart = Math.max(0, Math.min(startIndex, Math.max(0, sentences.length - 1)));
+    const isSameQueue =
+      this.speechLang === speechLang &&
+      this.currentIndex === targetStart &&
+      sentences.length === this.sentences.length &&
+      sentences.every((s, idx) => s === this.sentences[idx]);
+    if (isSameQueue && (this.isPlaying || this.awaitingContinuation)) {
+      return;
+    }
+
     const wasPlaying = this.isPlaying || this.awaitingContinuation;
     this.stopInternal(false, wasPlaying);
     this.sentences = sentences;
     this.speechLang = speechLang;
-    this.currentIndex = Math.max(0, Math.min(startIndex, Math.max(0, sentences.length - 1)));
+    this.currentIndex = targetStart;
     this.callbacks.onSentenceChange(this.currentIndex);
     this.callbacks.onWordChange(-1);
     if (wasPlaying && sentences.length > 0) {
@@ -713,6 +730,7 @@ export class AudiobookEngine {
     studioCategory?: StudioVoiceCategory;
     studioTone?: StudioTone;
     autoTone?: boolean;
+    lockedVoiceId?: NeuralVoiceModel;
   }): void {
     const prevRate = this.rate;
     const prevPitch = this.pitch;
@@ -724,6 +742,7 @@ export class AudiobookEngine {
     const prevCategory = this.studioCategory;
     const prevTone = this.studioTone;
     const prevAutoTone = this.autoTone;
+    const prevLockedVoice = this.lockedVoiceId;
 
     if (typeof opts.rate === 'number') this.rate = opts.rate;
     if (typeof opts.pitch === 'number') this.pitch = clampPitchRatio(opts.pitch);
@@ -734,7 +753,17 @@ export class AudiobookEngine {
     if (opts.persona) this.persona = opts.persona;
     if (opts.studioCategory) this.studioCategory = opts.studioCategory;
     if (opts.studioTone) this.studioTone = opts.studioTone;
-    if (typeof opts.autoTone === 'boolean') this.autoTone = opts.autoTone;
+    // Always enforce single-voice continuity: lock autoTone off
+    this.autoTone = false;
+    if (opts.lockedVoiceId) {
+      this.lockedVoiceId = opts.lockedVoiceId;
+    } else if (opts.persona || opts.studioCategory || opts.studioTone) {
+      this.lockedVoiceId = resolveVoiceProfileBinding(
+        this.persona,
+        this.studioCategory,
+        this.studioTone
+      ).neuralVoiceName;
+    }
 
     const liveRate = Math.max(0.65, Math.min(1.4, this.getEffectiveRate() * this.activeAssetRateScale));
     const voiceIdentityUnchanged =
@@ -744,7 +773,8 @@ export class AudiobookEngine {
       prevPersona === this.persona.id &&
       prevCategory === this.studioCategory &&
       prevTone === this.studioTone &&
-      prevAutoTone === this.autoTone;
+      prevAutoTone === this.autoTone &&
+      prevLockedVoice === this.lockedVoiceId;
 
     // Live adjust volume & speed on active neural Web Audio or HTMLAudio without restarting
     if (this.activeBufferSource) {
@@ -1058,23 +1088,6 @@ export class AudiobookEngine {
     }, delayMs);
   }
 
-  private waitPause(ms: number, activeGen: number, signal?: AbortSignal): Promise<void> {
-    if (ms <= 0 || !this.isPlaying || activeGen !== this.generationId || signal?.aborted) {
-      return Promise.resolve();
-    }
-    return new Promise<void>((resolve) => {
-      const t = window.setTimeout(() => {
-        signal?.removeEventListener('abort', onAbort);
-        resolve();
-      }, ms);
-      const onAbort = () => {
-        window.clearTimeout(t);
-        resolve();
-      };
-      signal?.addEventListener('abort', onAbort, { once: true });
-    });
-  }
-
   private speakCurrentSentence(activeGen: number): void {
     if (!this.isPlaying || activeGen !== this.generationId) return;
 
@@ -1125,11 +1138,10 @@ export class AudiobookEngine {
     const text = this.sentences[this.currentIndex];
     this.callbacks.onSentenceChange(this.currentIndex);
 
-    // Always inspect actual text script so Hindi/Devanagari never gets routed to English TTS
-    const inferredLang = inferSpeechLangCode(text, this.speechLang);
+    const fixedLang = resolveFixedSpeechLangCode(this.speechLang);
     const useNeuralCloud = this.voiceMode === 'neural' && !this.selectedVoiceURI;
     if (useNeuralCloud) {
-      this.speakNeuralSentence(text, inferredLang, activeGen)
+      this.speakNeuralSentence(text, fixedLang, activeGen)
         .then(() => {
           if (this.inOfflineLocalFallback && !isDeviceOffline()) {
             this.inOfflineLocalFallback = false;
@@ -1142,12 +1154,12 @@ export class AudiobookEngine {
             this.inOfflineLocalFallback = true;
             this.callbacks.onFallbackNotice?.('offline-local');
           }
-          this.speakSystemSentence(text, inferredLang, activeGen);
+          this.speakSystemSentence(text, fixedLang, activeGen);
         });
       return;
     }
 
-    this.speakSystemSentence(text, inferredLang, activeGen);
+    this.speakSystemSentence(text, fixedLang, activeGen);
   }
 
   private async playChunkAsset(
@@ -1277,7 +1289,7 @@ export class AudiobookEngine {
           }, 120);
         };
 
-        // Guard against OS transient pause during screen lock or app switch
+        // Guard against OS transient pause during screen lock or app switch: resume immediately
         audio.onpause = () => {
           if (
             settled ||
@@ -1290,18 +1302,20 @@ export class AudiobookEngine {
           }
           resumeBackgroundKeepAliveIfActive();
           if (hasStarted) {
-            window.setTimeout(() => {
-              if (
-                !settled &&
-                !this.swappingActiveAudioSrc &&
-                !audio.ended &&
-                audio.paused &&
-                this.isPlaying &&
-                activeGen === this.generationId
-              ) {
-                audio.play().catch(() => {});
-              }
-            }, 80);
+            audio.play().catch(() => {
+              window.setTimeout(() => {
+                if (
+                  !settled &&
+                  !this.swappingActiveAudioSrc &&
+                  !audio.ended &&
+                  audio.paused &&
+                  this.isPlaying &&
+                  activeGen === this.generationId
+                ) {
+                  audio.play().catch(() => {});
+                }
+              }, 60);
+            });
           }
         };
 
@@ -1362,8 +1376,8 @@ export class AudiobookEngine {
         },
         {
           pitchRatio: basePitch,
-          contour: segmentProsody?.contour || 'statement',
-          dynamicPitchContour: asset.engine === 'fallback' && expressive,
+          contour: 'statement',
+          dynamicPitchContour: false,
           clauseIndex,
           onTrackGain: (g) => {
             this.activeGainNode = g;
@@ -1382,25 +1396,24 @@ export class AudiobookEngine {
   ): Promise<void> {
     const controller = new AbortController();
     this.neuralAbortController = controller;
-    const tl = inferSpeechLangCode(text, langCode);
+    const tl = resolveFixedSpeechLangCode(langCode);
     const binding = this.getResolvedBinding();
-    const expressive = this.isExpressiveModulation();
-    const useFineClauses = detectedNeuralEngine === 'fallback' && expressive;
-    const sentenceCue = this.autoTone ? detectAutoToneCue(text) : 'statement';
+    const lockedVoice = this.lockedVoiceId || binding.neuralVoiceName;
     const styleOpts: NeuralFetchStyleOptions = {
       personaId: binding.personaId,
-      voice: binding.neuralVoiceName,
+      voice: lockedVoice,
       gender: this.persona.gender,
       category: binding.category,
       tone: binding.tone,
-      autoTone: this.autoTone,
-      cue: sentenceCue,
+      autoTone: false,
+      cue: 'statement',
     };
 
     const segments = splitProsodySegments(text, 165, tl, {
-      finePunctuation: useFineClauses,
-      expressive,
-      autoTone: this.autoTone,
+      finePunctuation: false,
+      expressive: false,
+      autoTone: false,
+      continuous: true,
       minClauseLen: 14,
     });
     if (segments.length === 0) {
@@ -1408,7 +1421,7 @@ export class AudiobookEngine {
       return;
     }
 
-    // Pre-fetch next sentence silently while current one plays
+    // Pre-fetch next sentence segments silently with the locked voice & fixed language
     let nextSentenceIdx = this.currentIndex + 1;
     while (
       nextSentenceIdx < this.sentences.length &&
@@ -1418,19 +1431,15 @@ export class AudiobookEngine {
     }
     const nextSentenceText = this.sentences[nextSentenceIdx];
     if (nextSentenceText) {
-      const nextTl = inferSpeechLangCode(nextSentenceText, this.speechLang);
-      const nextFirstSeg = splitProsodySegments(nextSentenceText, 165, nextTl, {
-        finePunctuation: useFineClauses,
-        expressive,
-        autoTone: this.autoTone,
+      const nextSegs = splitProsodySegments(nextSentenceText, 165, tl, {
+        finePunctuation: false,
+        expressive: false,
+        autoTone: false,
+        continuous: true,
         minClauseLen: 14,
-      })[0];
-      if (nextFirstSeg) {
-        const nextStyleOpts: NeuralFetchStyleOptions = {
-          ...styleOpts,
-          cue: this.autoTone ? detectAutoToneCue(nextSentenceText) : 'statement',
-        };
-        fetchNeuralAudioAsset(nextFirstSeg.text, nextTl, undefined, nextStyleOpts).catch(() => {});
+      });
+      for (const nextSeg of nextSegs.slice(0, 3)) {
+        fetchNeuralAudioAsset(nextSeg.text, tl, undefined, styleOpts).catch(() => {});
       }
     }
 
@@ -1510,19 +1519,11 @@ export class AudiobookEngine {
         segment,
         cIdx
       );
-
-      // Punctuation pause between clauses within a sentence
-      if (cIdx < segments.length - 1 && this.isPlaying && activeGen === this.generationId) {
-        const clausePause = Math.round(
-          segment.pauseAfterMs / Math.max(0.75, Math.min(1.5, effectiveRate))
-        );
-        await this.waitPause(clausePause, activeGen, controller.signal);
-      }
     }
 
     if (!this.isPlaying || activeGen !== this.generationId) return;
     this.callbacks.onWordChange(-1);
-    this.scheduleAdvance(getNaturalPauseMs(text, effectiveRate, expressive), activeGen);
+    this.scheduleAdvance(0, activeGen);
   }
 
   private speakSystemSentence(text: string, langCode: string, activeGen: number): void {
@@ -1534,7 +1535,7 @@ export class AudiobookEngine {
       return;
     }
 
-    const effectiveLangCode = inferSpeechLangCode(text, langCode);
+    const effectiveLangCode = resolveFixedSpeechLangCode(langCode);
     const expressive = this.isExpressiveModulation();
     const effectiveRate = this.getEffectiveRate();
     const tokens = tokenizeSentenceWords(text);
@@ -1619,7 +1620,7 @@ export class AudiobookEngine {
         this.pausedNativeSpeech = false;
         this.consecutiveSystemFailures = 0;
         this.callbacks.onWordChange(-1);
-        this.scheduleAdvance(getNaturalPauseMs(text, effectiveRate, expressive), activeGen);
+        this.scheduleAdvance(0, activeGen);
       },
       onError: () => {
         clearWordFallback();
@@ -1642,7 +1643,7 @@ export class AudiobookEngine {
             return;
           }
         }
-        this.scheduleAdvance(180, activeGen);
+        this.scheduleAdvance(0, activeGen);
       },
     });
 
@@ -1656,14 +1657,12 @@ export class AudiobookEngine {
       persona: this.persona,
       studioCategory: this.studioCategory,
       studioTone: this.studioTone,
-      autoTone: this.autoTone,
-      finePunctuation: true,
+      autoTone: false,
+      finePunctuation: false,
     });
   }
 
   private startDesktopHeartbeat(): void {
-    const isAndroid = typeof navigator !== 'undefined' && /Android/i.test(navigator.userAgent);
-
     if (this.heartbeatTimer !== null) {
       window.clearInterval(this.heartbeatTimer);
     }
@@ -1678,15 +1677,6 @@ export class AudiobookEngine {
       const synth = window.speechSynthesis;
       if (synth.paused) {
         try {
-          synth.resume();
-        } catch {
-          // ignore
-        }
-        return;
-      }
-      if (!isAndroid && synth.speaking) {
-        try {
-          synth.pause();
           synth.resume();
         } catch {
           // ignore
@@ -1794,8 +1784,8 @@ export async function speakPhraseOnce(
   const targetPitch = Math.max(0.65, Math.min(1.6, options?.pitch ?? binding.pitch));
   const studioCategory: StudioVoiceCategory = binding.category;
   const studioTone: StudioTone = binding.tone;
-  const autoTone = options?.autoTone ?? true;
-  const expressive = binding.expressive;
+  const autoTone = false;
+  const expressive = false;
 
   const effectiveRate = computeEffectiveSpeechRate(
     rate,
@@ -1803,7 +1793,7 @@ export async function speakPhraseOnce(
     studioCategory,
     studioTone
   );
-  const effectiveLangCode = inferSpeechLangCode(trimmed, langCode);
+  const effectiveLangCode = resolveFixedSpeechLangCode(langCode);
   const styleOpts: NeuralFetchStyleOptions = {
     personaId: binding.personaId,
     voice: binding.neuralVoiceName,
@@ -1811,16 +1801,16 @@ export async function speakPhraseOnce(
     category: studioCategory,
     tone: studioTone,
     autoTone,
-    cue: autoTone ? detectAutoToneCue(trimmed) : 'statement',
+    cue: 'statement',
   };
 
   if (voiceMode === 'neural') {
     const tl = effectiveLangCode;
-    const useFineClauses = detectedNeuralEngine === 'fallback' && expressive;
     const segments = splitProsodySegments(trimmed, 165, tl, {
-      finePunctuation: useFineClauses,
-      expressive,
-      autoTone,
+      finePunctuation: false,
+      expressive: false,
+      autoTone: false,
+      continuous: true,
       minClauseLen: 14,
     });
     if (segments.length === 0) {
@@ -1846,7 +1836,7 @@ export async function speakPhraseOnce(
         const assetRateScale = asset.engine === 'fallback' ? 0.96 : 1.0;
         const playbackRate = Math.max(
           0.65,
-          Math.min(1.4, effectiveRate * assetRateScale * segment.rateFactor)
+          Math.min(1.4, effectiveRate * assetRateScale)
         );
         const safeTargetPitch = clampPitchRatio(targetPitch);
 
@@ -1906,17 +1896,10 @@ export async function speakPhraseOnce(
             },
             {
               pitchRatio: safeTargetPitch,
-              contour: segment.contour,
-              dynamicPitchContour: asset.engine === 'fallback' && expressive,
+              contour: 'statement',
+              dynamicPitchContour: false,
             }
           );
-        }
-
-        if (i < segments.length - 1 && activePhraseGen === phraseGenerationId) {
-          const pauseMs = Math.round(
-            segment.pauseAfterMs / Math.max(0.75, Math.min(1.5, effectiveRate))
-          );
-          await new Promise((r) => window.setTimeout(r, pauseMs));
         }
       }
       options?.onEnd?.();
@@ -1941,9 +1924,10 @@ export async function speakPhraseOnce(
   }
   const speechLang = resolveSpeechLang(effectiveLangCode);
   const sysSegments = splitProsodySegments(trimmed, 165, effectiveLangCode, {
-    finePunctuation: true,
-    expressive,
-    autoTone,
+    finePunctuation: false,
+    expressive: false,
+    autoTone: false,
+    continuous: true,
     minClauseLen: 8,
   });
   const voice = pickBestSpeechVoice(speechLang, voiceMode, null, persona);
@@ -2083,12 +2067,6 @@ export async function speakPhraseOnce(
 
       launchUtterance();
     });
-    if (i < sysSegments.length - 1 && activePhraseGen === phraseGenerationId) {
-      const pauseMs = Math.round(
-        segment.pauseAfterMs / Math.max(0.75, Math.min(1.5, effectiveRate))
-      );
-      await new Promise((r) => window.setTimeout(r, pauseMs));
-    }
   }
   options?.onEnd?.();
 }

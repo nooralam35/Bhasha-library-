@@ -1012,6 +1012,12 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           }::${simpleOutput ? '1' : '0'}`;
           if (translatedCache[nextKey]?.length) return;
 
+          const effOcrLang = resolveEffectiveOcrLang(
+            scriptFilter,
+            book.language,
+            translationMode,
+            targetMeta.ocrLang
+          );
           const ov = await prefetchTextLayerOverlay(
             book.rawPdfBlob,
             nextPage,
@@ -1021,7 +1027,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             translationMode,
             keepTechTerms,
             controller.signal,
-            Boolean(simpleOutput)
+            Boolean(simpleOutput),
+            effOcrLang
           );
           if (controller.signal.aborted) return;
           if (ov && ov.translatedParagraphs.length > 0) {
@@ -1877,6 +1884,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         ? 'next'
         : 'prev';
 
+      const isVisualOrigPdf = Boolean(book?.rawPdfBlob);
+      const isVisualTransPdf = Boolean(book?.rawPdfBlob && preservePdfLayout);
+
       restartDirectionalCssAnimation(
         origPaperRef.current,
         'bb-page-turn-next',
@@ -1889,30 +1899,34 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         'bb-page-turn-prev',
         dir
       );
-      restartDirectionalCssAnimation(
-        origPdfStageRef.current,
-        'bb-page-turn-next',
-        'bb-page-turn-prev',
-        dir
-      );
-      restartDirectionalCssAnimation(
-        transPdfStageRef.current,
-        'bb-page-turn-next',
-        'bb-page-turn-prev',
-        dir
-      );
-      restartDirectionalCssAnimation(
-        origCurlOverlayRef.current,
-        'bb-curl-overlay-next',
-        'bb-curl-overlay-prev',
-        dir
-      );
-      restartDirectionalCssAnimation(
-        transCurlOverlayRef.current,
-        'bb-curl-overlay-next',
-        'bb-curl-overlay-prev',
-        dir
-      );
+      if (!isVisualOrigPdf) {
+        restartDirectionalCssAnimation(
+          origPdfStageRef.current,
+          'bb-page-turn-next',
+          'bb-page-turn-prev',
+          dir
+        );
+        restartDirectionalCssAnimation(
+          origCurlOverlayRef.current,
+          'bb-curl-overlay-next',
+          'bb-curl-overlay-prev',
+          dir
+        );
+      }
+      if (!isVisualTransPdf) {
+        restartDirectionalCssAnimation(
+          transPdfStageRef.current,
+          'bb-page-turn-next',
+          'bb-page-turn-prev',
+          dir
+        );
+        restartDirectionalCssAnimation(
+          transCurlOverlayRef.current,
+          'bb-curl-overlay-next',
+          'bb-curl-overlay-prev',
+          dir
+        );
+      }
     }
 
     prevNavStateRef.current = {
@@ -1921,7 +1935,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       pdfPage,
       subTab,
     };
-  }, [book?.id, book?.rawPdfBlob, chapterIndex, pdfPage, subTab]);
+  }, [book?.id, book?.rawPdfBlob, chapterIndex, pdfPage, preservePdfLayout, subTab]);
 
   const handleStageTouchStart = useCallback(
     (e: React.TouchEvent<HTMLElement>) => {

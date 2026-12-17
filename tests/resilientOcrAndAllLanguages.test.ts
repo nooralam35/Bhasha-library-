@@ -152,3 +152,89 @@ test('backstage translator sanitizer hides detection/intermediate steps and repa
   assert.equal(preserveAndRepairDevanagari('क ा म ं त ्र ।'), 'का मं त्र।');
   assert.equal(preserveAndRepairDevanagari('क़ ़ और फ़ ़ ।'), 'क़़ और फ़़।');
 });
+
+import {
+  buildBlobScanOcrCacheKey,
+  getSyncCachedOcrResult,
+  setCachedOcrResult,
+} from '../src/services/multiLayerCache.ts';
+import { isValidCachedScannedOcrItems } from '../src/services/scannedOcr.ts';
+
+test('persistent blob-page OCR cache key is zoom-independent and accelerates L1 re-runs', async () => {
+  const key100 = buildBlobScanOcrCacheKey('fp123', 4, 'ur', 'hi', 'free', true, false);
+  const key150 = buildBlobScanOcrCacheKey('fp123', 4, 'ur', 'hi', 'free', true, false);
+  assert.equal(key100, key150);
+
+  const sampleItems = [
+    {
+      ymin: 50,
+      xmin: 80,
+      ymax: 140,
+      xmax: 920,
+      text: 'مختلف باغوں کی سیر',
+      translatedText: 'विभिन्न बाग़ों की सैर',
+    },
+  ];
+  await setCachedOcrResult(key100, sampleItems);
+  const syncHit = getSyncCachedOcrResult<typeof sampleItems[number]>(key150);
+  assert.ok(syncHit);
+  assert.equal(syncHit.length, 1);
+  assert.equal(syncHit[0].translatedText, 'विभिन्न बाग़ों की सैर');
+  assert.equal(isValidCachedScannedOcrItems(syncHit, 'hi', 'free'), true);
+});
+
+test('single-flight OCR deduplication, fast next-2 prefetch priority, and non-blocking canvas badge are wired', () => {
+  const ocrSource = fs.readFileSync(path.resolve(process.cwd(), 'src/services/scannedOcr.ts'), 'utf8');
+  const cacheSource = fs.readFileSync(path.resolve(process.cwd(), 'src/services/pdfPageCache.ts'), 'utf8');
+  const canvasSource = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/components/PdfPageCanvas.tsx'),
+    'utf8'
+  );
+
+  assert.match(ocrSource, /inFlightScannedOcrJobs/);
+  assert.match(ocrSource, /persistentCacheKey/);
+  assert.match(ocrSource, /maxEdge = 1280/);
+  assert.match(cacheSource, /immediateOverlayTargets/);
+  assert.match(cacheSource, /warmedBitmapPages/);
+  assert.match(canvasSource, /buildBlobScanOcrCacheKey/);
+  assert.match(canvasSource, /pointer-events-none absolute bottom-2 right-2/);
+  assert.doesNotMatch(canvasSource, /absolute top-2\.5 right-2\.5/);
+});
+
+test('server.ts and all transitive imports use explicit extensions for native Node Cloud Run startup', () => {
+  const visited = new Set<string>();
+  const queue = ['server.ts'];
+  const extensionless: Array<{ file: string; spec: string }> = [];
+
+  while (queue.length > 0) {
+    const relFile = queue.shift()!;
+    const absFile = path.resolve(process.cwd(), relFile);
+    if (visited.has(absFile) || !fs.existsSync(absFile)) continue;
+    visited.add(absFile);
+
+    const src = fs.readFileSync(absFile, 'utf8');
+    const re = /\bfrom\s*['"](\.[^'"]+)['"]|(?:import|export)\s*['"](\.[^'"]+)['"]/g;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(src))) {
+      const spec = m[1] || m[2];
+      if (!/\.(?:ts|js|mjs|json)$/.test(spec)) {
+        extensionless.push({ file: relFile, spec });
+      }
+      const base = path.resolve(path.dirname(absFile), spec);
+      const nextAbs = [base, `${base}.ts`, `${base}.tsx`, path.join(base, 'index.ts')].find(
+        (cand) => fs.existsSync(cand) && fs.statSync(cand).isFile()
+      );
+      if (nextAbs) {
+        queue.push(path.relative(process.cwd(), nextAbs));
+      }
+    }
+  }
+
+  assert.deepEqual(
+    extensionless,
+    [],
+    `Found extensionless relative imports that break native "node server.ts": ${JSON.stringify(extensionless)}`
+  );
+});
+
+

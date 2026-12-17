@@ -1,7 +1,6 @@
 import {
-  detectAutoToneCue,
-  inferSpeechLangCode,
   prepareTextForTts,
+  resolveFixedSpeechLangCode,
   splitSpeechChunks,
 } from './audiobookEngine';
 import { DEFAULT_VOICE_PERSONAS, resolveVoiceProfileBinding } from './customizationStore';
@@ -162,8 +161,8 @@ async function fetchTtsChunkWithRetry(
   const gender = voiceOpts?.gender || known?.gender || 'female';
   const category = binding.category;
   const tone = binding.tone;
-  const autoTone = voiceOpts?.autoTone === false ? '0' : '1';
-  const cue = voiceOpts?.autoTone === false ? 'statement' : detectAutoToneCue(text);
+  const autoTone = '0';
+  const cue = 'statement';
 
   let lastError: Error | null = null;
   for (let attempt = 0; attempt < 3; attempt++) {
@@ -227,8 +226,7 @@ export async function downloadChapterAudioMp3(
   onProgress?: (percent: number) => void,
   voiceOpts?: AudioDownloadVoiceOptions
 ): Promise<'mp3' | 'wav'> {
-  const joinedHint = sentences.slice(0, 6).join(' ');
-  const resolvedLang = inferSpeechLangCode(joinedHint, langCode);
+  const resolvedLang = resolveFixedSpeechLangCode(langCode);
   const preparedSentences = sentences
     .map((s) => prepareTextForTts(s, resolvedLang))
     .filter(Boolean);
@@ -263,8 +261,7 @@ export async function downloadChapterAudioMp3(
     while (nextIdx < bounded.length) {
       const idx = nextIdx++;
       const chunkText = bounded[idx];
-      const chunkTl = inferSpeechLangCode(chunkText, resolvedLang);
-      downloaded[idx] = await fetchTtsChunkWithRetry(chunkText, chunkTl, voiceOpts);
+      downloaded[idx] = await fetchTtsChunkWithRetry(chunkText, resolvedLang, voiceOpts);
       completed++;
       onProgress?.(Math.min(99, Math.round((completed / bounded.length) * 100)));
     }

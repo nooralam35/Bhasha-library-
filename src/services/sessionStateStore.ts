@@ -151,7 +151,7 @@ export const DEFAULT_SESSION_PREFERENCES: SessionPreferences = {
   personaId: 'meera',
   studioCategory: 'teacher',
   studioTone: 'teacher',
-  autoTone: true,
+  autoTone: false,
   voiceMode: 'neural',
   selectedVoiceURI: '',
   sleepOption: 'off',
@@ -353,10 +353,7 @@ export function sanitizeSessionPreferences(
     studioTone: isOneOf(raw.studioTone, VALID_TONES)
       ? raw.studioTone
       : DEFAULT_SESSION_PREFERENCES.studioTone,
-    autoTone:
-      typeof raw.autoTone === 'boolean'
-        ? raw.autoTone
-        : DEFAULT_SESSION_PREFERENCES.autoTone,
+    autoTone: false,
     voiceMode:
       raw.voiceMode === 'neural' || raw.voiceMode === 'system'
         ? raw.voiceMode

@@ -1,5 +1,5 @@
-import { findWorldLanguage } from '../data/languages';
-import type { StudioTone, StudioVoiceCategory } from '../types';
+import { findWorldLanguage } from '../data/languages.ts';
+import type { StudioTone, StudioVoiceCategory } from '../types.ts';
 
 export const STRICT_VERBATIM_TTS_RULE =
   'STRICT VERBATIM READING: Read ONLY the exact input text word-for-word, strictly verbatim. Do NOT interpret, explain, paraphrase, translate, summarize, add commentary or greetings, or introduce hallucinations. Only articulate the visible words and follow the written punctuation marks.';
@@ -78,6 +78,11 @@ export function resolveTtsQueryLang(langCodeOrSpeechLang: string): string {
   if (base === 'ks') return 'ur';
   if (base === 'tcy') return 'kn';
   return base;
+}
+
+export function resolveFixedSpeechLangCode(hintLangCode?: string): string {
+  const rawHint = (hintLangCode || '').trim();
+  return resolveTtsQueryLang(rawHint || 'en');
 }
 
 const DEVANAGARI_LANGS = new Set([
@@ -321,6 +326,7 @@ export interface ProsodyOptions {
   finePunctuation?: boolean;
   expressive?: boolean;
   autoTone?: boolean;
+  continuous?: boolean;
   minClauseLen?: number;
 }
 
@@ -329,8 +335,18 @@ function classifyClauseProsody(
   clauseIdx: number,
   expressive: boolean,
   autoTone = true,
-  sentenceCue?: AutoToneCue
+  sentenceCue?: AutoToneCue,
+  continuous = false
 ): Omit<ProsodySegment, 'text'> {
+  if (continuous) {
+    return {
+      pauseAfterMs: 0,
+      pitchOffsetSemitones: 0,
+      speechPitchDelta: 0,
+      rateFactor: 1.0,
+      contour: 'statement',
+    };
+  }
   const t = rawText.trim();
   const endsQuestion = /[?\u061F]["'”’)\]]*$/.test(t);
   const endsExclamation = /!["'”’)\]]*$/.test(t);
@@ -455,6 +471,7 @@ export function splitProsodySegments(
   const finePunctuation = opts.finePunctuation ?? false;
   const expressive = opts.expressive ?? true;
   const autoTone = opts.autoTone ?? true;
+  const continuous = opts.continuous ?? false;
   const minClauseLen = opts.minClauseLen ?? 12;
 
   const isCombiningMark = (ch: string) =>
@@ -565,7 +582,7 @@ export function splitProsodySegments(
 
   return rawSegments.map((segText, idx) => ({
     text: segText,
-    ...classifyClauseProsody(segText, idx, expressive, autoTone, sentenceCue),
+    ...classifyClauseProsody(segText, idx, expressive, autoTone, sentenceCue, continuous),
   }));
 }
 

@@ -1,4 +1,4 @@
-import type { BookChapter, BookRecord, DocumentMetadataStatus, WorldBookResult } from '../types';
+import type { BookChapter, BookRecord, DocumentMetadataStatus, WorldBookResult } from '../types.ts';
 
 /**
  * Extract total PDF page count directly from raw PDF bytes without booting a full worker.

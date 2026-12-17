@@ -5,7 +5,12 @@ import {
   preserveAndRepairDevanagari,
   stripBackstageTranslationArtifacts,
 } from '../utils/devanagariIntegrity';
-import { buildOcrCacheKey, getCachedOcrResult, setCachedOcrResult } from './multiLayerCache';
+import {
+  buildOcrCacheKey,
+  getCachedOcrResult,
+  getSyncCachedOcrResult,
+  setCachedOcrResult,
+} from './multiLayerCache';
 import { isReadablePdfText } from './pdfLayoutEngine';
 import { translateParagraphsAligned } from './translator';
 import type { TranslationMode } from '../types';
@@ -500,12 +505,16 @@ export function createContrastEnhancedOcrCanvas(sourceCanvas: HTMLCanvasElement)
   return out;
 }
 
-export function encodeCanvasForOcrUpload(canvas: HTMLCanvasElement, maxEdge = 1600): string {
+export function encodeCanvasForOcrUpload(
+  canvas: HTMLCanvasElement,
+  maxEdge = 1280,
+  quality = 0.78
+): string {
   const cw = Math.max(1, canvas.width);
   const ch = Math.max(1, canvas.height);
   const longest = Math.max(cw, ch);
   if (longest <= maxEdge) {
-    return canvas.toDataURL('image/jpeg', 0.86);
+    return canvas.toDataURL('image/jpeg', quality);
   }
   const ratio = maxEdge / longest;
   const scaled = document.createElement('canvas');
@@ -513,12 +522,14 @@ export function encodeCanvasForOcrUpload(canvas: HTMLCanvasElement, maxEdge = 16
   scaled.height = Math.max(1, Math.round(ch * ratio));
   const sCtx = scaled.getContext('2d');
   if (!sCtx) {
-    return canvas.toDataURL('image/jpeg', 0.82);
+    return canvas.toDataURL('image/jpeg', quality);
   }
   sCtx.fillStyle = '#FFFFFF';
   sCtx.fillRect(0, 0, scaled.width, scaled.height);
+  sCtx.imageSmoothingEnabled = true;
+  sCtx.imageSmoothingQuality = 'high';
   sCtx.drawImage(canvas, 0, 0, scaled.width, scaled.height);
-  const encoded = scaled.toDataURL('image/jpeg', 0.84);
+  const encoded = scaled.toDataURL('image/jpeg', quality);
   scaled.width = 0;
   scaled.height = 0;
   return encoded;
@@ -718,6 +729,40 @@ async function recognizeWithTesseractLang(
   );
 }
 
+export function isValidCachedScannedOcrItems(
+  items: ScannedOcrItem[] | null | undefined,
+  targetLang: string,
+  translationMode: TranslationMode
+): items is ScannedOcrItem[] {
+  return Boolean(
+    items &&
+      items.length > 0 &&
+      hasReadableOcrParagraphs(items.map((it) => it.text)) &&
+      items.every((it) =>
+        isCleanTranslatedOutput(
+          it.text,
+          it.translatedText || it.text,
+          targetLang,
+          translationMode
+        )
+      )
+  );
+}
+
+export interface ScannedOcrOutcome {
+  items: ScannedOcrItem[];
+  error?: string;
+  retryable?: boolean;
+}
+
+interface InFlightScannedOcrJob {
+  promise: Promise<ScannedOcrOutcome>;
+  controller: AbortController;
+  activeWaiters: number;
+}
+
+const inFlightScannedOcrJobs = new Map<string, InFlightScannedOcrJob>();
+
 export async function recognizeScannedLayoutWithFallback(
   canvas: HTMLCanvasElement,
   sourceLang: string,
@@ -726,310 +771,395 @@ export async function recognizeScannedLayoutWithFallback(
   translationMode: TranslationMode,
   keepTechTerms: boolean,
   signal: AbortSignal,
-  simpleOutput = false
-): Promise<{ items: ScannedOcrItem[]; error?: string; retryable?: boolean }> {
+  simpleOutput = false,
+  options?: { persistentCacheKey?: string; forceRescan?: boolean }
+): Promise<ScannedOcrOutcome> {
+  if (signal.aborted) return { items: [] };
   const effectiveSourceLang = sourceLang || 'auto';
-  let visionError: string | undefined;
-  let visionRetryable = false;
+  const persistentCacheKey = options?.persistentCacheKey?.trim() || '';
+  const forceRescan = Boolean(options?.forceRescan);
 
-  await yieldToMainThread({ timeoutMs: 24, signal });
-  const imageBase64 = encodeCanvasForOcrUpload(canvas);
-  const ocrCacheKey = buildOcrCacheKey(
-    computeImageStringHash(imageBase64),
-    effectiveSourceLang,
-    targetLang,
-    translationMode,
-    simpleOutput
-  );
-
-  const cachedOcr = await getCachedOcrResult<ScannedOcrItem>(ocrCacheKey);
-  if (
-    cachedOcr &&
-    cachedOcr.length > 0 &&
-    hasReadableOcrParagraphs(cachedOcr.map((it) => it.text)) &&
-    cachedOcr.every((it) =>
-      isCleanTranslatedOutput(
-        it.text,
-        it.translatedText || it.text,
-        targetLang,
-        translationMode
-      )
-    )
-  ) {
-    return { items: cachedOcr };
+  // Instant L1 & L2 check keyed by blob fingerprint BEFORE expensive canvas.toDataURL encoding
+  if (persistentCacheKey && !forceRescan) {
+    const syncHit = getSyncCachedOcrResult<ScannedOcrItem>(persistentCacheKey);
+    if (isValidCachedScannedOcrItems(syncHit, targetLang, translationMode)) {
+      return { items: syncHit };
+    }
+    const l2Hit = await getCachedOcrResult<ScannedOcrItem>(persistentCacheKey);
+    if (signal.aborted) return { items: [] };
+    if (isValidCachedScannedOcrItems(l2Hit, targetLang, translationMode)) {
+      return { items: l2Hit };
+    }
   }
 
-  for (let apiAttempt = 0; apiAttempt < 2; apiAttempt++) {
-    if (signal.aborted) return { items: [] };
-    if (apiAttempt > 0) {
-      await sleepOcrWithAbort(950, signal);
+  // Coalesce concurrent requests for the same persistent key (e.g., active canvas + background prefetcher)
+  if (persistentCacheKey && !forceRescan) {
+    const shared = inFlightScannedOcrJobs.get(persistentCacheKey);
+    if (shared) {
+      shared.activeWaiters += 1;
+      let callerRemoved = false;
+      const onCallerAbort = () => {
+        if (callerRemoved) return;
+        callerRemoved = true;
+        shared.activeWaiters = Math.max(0, shared.activeWaiters - 1);
+        if (shared.activeWaiters === 0) {
+          shared.controller.abort();
+        }
+      };
+      signal.addEventListener('abort', onCallerAbort, { once: true });
+      try {
+        const res = await shared.promise;
+        return signal.aborted ? { items: [] } : res;
+      } finally {
+        signal.removeEventListener('abort', onCallerAbort);
+        if (!callerRemoved) {
+          shared.activeWaiters = Math.max(0, shared.activeWaiters - 1);
+        }
+      }
     }
-    try {
-      const resp = await fetch('/api/ocr-layout', {
-        method: 'POST',
-        signal,
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          imageBase64,
-          mimeType: 'image/jpeg',
-          sourceLang: effectiveSourceLang,
-          targetLang,
-          mode: translationMode,
-          simple: simpleOutput,
-        }),
-      });
-      if (resp.ok) {
-        const data = (await resp.json()) as { blocks?: ScannedOcrItem[] };
-        if (Array.isArray(data.blocks) && data.blocks.length > 0) {
-          const sanitizedBlocks: ScannedOcrItem[] = [];
-          for (const blk of data.blocks) {
-            const cleanSrc = cleanOcrParagraphText(blk.text || '');
-            if (!cleanSrc || !isReadableOcrText(cleanSrc)) continue;
-            let cleanOut = cleanOcrParagraphText(
-              stripBackstageTranslationArtifacts(blk.translatedText || cleanSrc)
-            );
-            if (!isCleanTranslatedOutput(cleanSrc, cleanOut, targetLang, translationMode)) {
-              const repaired = await repairSingleTranslatedBlock(
-                cleanSrc,
-                effectiveSourceLang,
-                targetLang,
-                translationMode,
-                simpleOutput,
-                signal
+  }
+
+  const jobController = new AbortController();
+  const jobSignal = persistentCacheKey ? jobController.signal : signal;
+  const runJob = async (): Promise<ScannedOcrOutcome> => {
+    let visionError: string | undefined;
+    let visionRetryable = false;
+
+    await yieldToMainThread({ timeoutMs: 24, signal: jobSignal });
+    const imageBase64 = encodeCanvasForOcrUpload(canvas);
+    const ocrCacheKey = buildOcrCacheKey(
+      computeImageStringHash(imageBase64),
+      effectiveSourceLang,
+      targetLang,
+      translationMode,
+      simpleOutput
+    );
+
+    if (!forceRescan) {
+      const cachedOcr = await getCachedOcrResult<ScannedOcrItem>(ocrCacheKey);
+      if (jobSignal.aborted) return { items: [] };
+      if (isValidCachedScannedOcrItems(cachedOcr, targetLang, translationMode)) {
+        if (persistentCacheKey) {
+          void setCachedOcrResult(persistentCacheKey, cachedOcr);
+        }
+        return { items: cachedOcr };
+      }
+    }
+
+    const persistValidatedOcr = (validated: ScannedOcrItem[]) => {
+      void setCachedOcrResult(ocrCacheKey, validated);
+      if (persistentCacheKey) {
+        void setCachedOcrResult(persistentCacheKey, validated);
+      }
+    };
+
+    for (let apiAttempt = 0; apiAttempt < 2; apiAttempt++) {
+      if (jobSignal.aborted) return { items: [] };
+      if (apiAttempt > 0) {
+        await sleepOcrWithAbort(750, jobSignal);
+      }
+      try {
+        const resp = await fetch('/api/ocr-layout', {
+          method: 'POST',
+          signal: jobSignal,
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            imageBase64,
+            mimeType: 'image/jpeg',
+            sourceLang: effectiveSourceLang,
+            targetLang,
+            mode: translationMode,
+            simple: simpleOutput,
+          }),
+        });
+        if (resp.ok) {
+          const data = (await resp.json()) as { blocks?: ScannedOcrItem[] };
+          if (Array.isArray(data.blocks) && data.blocks.length > 0) {
+            const sanitizedBlocks: ScannedOcrItem[] = [];
+            for (const blk of data.blocks) {
+              const cleanSrc = cleanOcrParagraphText(blk.text || '');
+              if (!cleanSrc || !isReadableOcrText(cleanSrc)) continue;
+              let cleanOut = cleanOcrParagraphText(
+                stripBackstageTranslationArtifacts(blk.translatedText || cleanSrc)
               );
-              if (repaired) {
-                cleanOut = repaired;
-              } else {
-                try {
-                  const backup = await translateParagraphsAligned(
-                    [cleanSrc],
-                    effectiveSourceLang,
-                    targetLang,
-                    () => {},
-                    signal,
-                    { mode: translationMode, keepTechTerms, simple: simpleOutput }
-                  );
-                  const backupClean = cleanOcrParagraphText(backup[0] || '');
-                  if (backupClean && isReadablePdfText(backupClean)) {
-                    cleanOut = backupClean;
+              if (!isCleanTranslatedOutput(cleanSrc, cleanOut, targetLang, translationMode)) {
+                const repaired = await repairSingleTranslatedBlock(
+                  cleanSrc,
+                  effectiveSourceLang,
+                  targetLang,
+                  translationMode,
+                  simpleOutput,
+                  jobSignal
+                );
+                if (repaired) {
+                  cleanOut = repaired;
+                } else {
+                  try {
+                    const backup = await translateParagraphsAligned(
+                      [cleanSrc],
+                      effectiveSourceLang,
+                      targetLang,
+                      () => {},
+                      jobSignal,
+                      { mode: translationMode, keepTechTerms, simple: simpleOutput }
+                    );
+                    const backupClean = cleanOcrParagraphText(backup[0] || '');
+                    if (backupClean && isReadablePdfText(backupClean)) {
+                      cleanOut = backupClean;
+                    }
+                  } catch (backupErr) {
+                    if (backupErr instanceof DOMException && backupErr.name === 'AbortError') throw backupErr;
                   }
-                } catch (backupErr) {
-                  if (backupErr instanceof DOMException && backupErr.name === 'AbortError') throw backupErr;
                 }
               }
+              if (!cleanOut || !isReadablePdfText(cleanOut)) {
+                cleanOut = cleanSrc;
+              }
+              sanitizedBlocks.push({
+                ...blk,
+                text: cleanSrc,
+                translatedText: cleanOut,
+              });
             }
-            if (!cleanOut || !isReadablePdfText(cleanOut)) {
-              cleanOut = cleanSrc;
+            if (
+              sanitizedBlocks.length > 0 &&
+              hasReadableOcrParagraphs(sanitizedBlocks.map((b) => b.text))
+            ) {
+              persistValidatedOcr(sanitizedBlocks);
+              return { items: sanitizedBlocks };
             }
-            sanitizedBlocks.push({
-              ...blk,
-              text: cleanSrc,
-              translatedText: cleanOut,
-            });
           }
-          if (
-            sanitizedBlocks.length > 0 &&
-            hasReadableOcrParagraphs(sanitizedBlocks.map((b) => b.text))
-          ) {
-            void setCachedOcrResult(ocrCacheKey, sanitizedBlocks);
-            return { items: sanitizedBlocks };
+          break;
+        } else {
+          let rawErr = `OCR service HTTP ${resp.status}`;
+          let bodyRetryable = false;
+          try {
+            const errBody = (await resp.json()) as { error?: string; retryable?: boolean };
+            if (errBody?.error) rawErr = errBody.error;
+            bodyRetryable = Boolean(errBody?.retryable);
+          } catch {
+            // ignore JSON parse failure
           }
+          const transientStatus = [429, 502, 503, 504].includes(resp.status);
+          visionRetryable = transientStatus || bodyRetryable || isTransientAiError(rawErr);
+          visionError = formatCleanApiError(rawErr, 'ocr');
+          if (visionRetryable && apiAttempt === 0) {
+            continue;
+          }
+          break;
         }
-        break;
-      } else {
-        let rawErr = `OCR service HTTP ${resp.status}`;
-        let bodyRetryable = false;
-        try {
-          const errBody = (await resp.json()) as { error?: string; retryable?: boolean };
-          if (errBody?.error) rawErr = errBody.error;
-          bodyRetryable = Boolean(errBody?.retryable);
-        } catch {
-          // ignore JSON parse failure
-        }
-        const transientStatus = [429, 502, 503, 504].includes(resp.status);
-        visionRetryable = transientStatus || bodyRetryable || isTransientAiError(rawErr);
-        visionError = formatCleanApiError(rawErr, 'ocr');
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') throw err;
+        visionRetryable = isTransientAiError(err);
+        visionError = formatCleanApiError(err, 'ocr');
         if (visionRetryable && apiAttempt === 0) {
           continue;
         }
         break;
       }
-    } catch (err) {
-      if (err instanceof DOMException && err.name === 'AbortError') throw err;
-      visionRetryable = isTransientAiError(err);
-      visionError = formatCleanApiError(err, 'ocr');
-      if (visionRetryable && apiAttempt === 0) {
-        continue;
-      }
-      break;
-    }
-  }
-
-  // Fallback: offline client-side Tesseract OCR with contrast enhancement, paragraph grouping, & gibberish guard
-  let enhancedCanvas: HTMLCanvasElement | null = null;
-  try {
-    const tesseractMod = await loadTesseractWithFallback(signal);
-    const langCandidates = resolveOcrLanguagesForTesseract(ocrLang, effectiveSourceLang);
-    enhancedCanvas = createContrastEnhancedOcrCanvas(canvas);
-    const ocrInputCanvas = enhancedCanvas;
-
-    let result: TesseractResult | undefined;
-    let lastErr: unknown;
-    for (const langPack of langCandidates) {
-      if (signal.aborted) return { items: [] };
-      try {
-        const attempt = await recognizeWithTesseractLang(
-          tesseractMod,
-          ocrInputCanvas,
-          langPack,
-          signal
-        );
-        const attemptRegions =
-          attempt?.data?.paragraphs && attempt.data.paragraphs.length > 0
-            ? attempt.data.paragraphs
-            : attempt?.data?.lines || [];
-        const candidateTexts =
-          attemptRegions.length > 0
-            ? attemptRegions.map((r) => cleanOcrParagraphText(r.text || '')).filter(Boolean)
-            : (attempt?.data?.text || '')
-                .split(/\n{2,}|\n/)
-                .map((s) => cleanOcrParagraphText(s))
-                .filter(Boolean);
-        if (hasReadableOcrParagraphs(candidateTexts, attempt?.data?.confidence)) {
-          result = attempt;
-          break;
-        }
-        if (!result) result = attempt;
-      } catch (err) {
-        if (err instanceof DOMException && err.name === 'AbortError') throw err;
-        lastErr = err;
-      }
-    }
-    if (!result && lastErr) {
-      throw lastErr;
-    }
-    if (signal.aborted || !result) return { items: [] };
-
-    const cw = Math.max(1, ocrInputCanvas.width);
-    const ch = Math.max(1, ocrInputCanvas.height);
-    const rawRegions =
-      result?.data?.paragraphs && result.data.paragraphs.length > 0
-        ? result.data.paragraphs
-        : result?.data?.lines || [];
-
-    let candidateRegions: TesseractRegion[] = rawRegions.filter(
-      (r) => typeof r?.text === 'string' && cleanOcrParagraphText(r.text).length > 0 && r.bbox
-    );
-
-    if (candidateRegions.length === 0 && result?.data?.text?.trim()) {
-      const rawLines = result.data.text
-        .split(/\n{2,}|\n/)
-        .map((s) => cleanOcrParagraphText(s))
-        .filter(Boolean);
-      const count = Math.max(1, rawLines.length);
-      candidateRegions = rawLines.map((lineText, idx) => {
-        const y0 = Math.round(((idx / count) * 0.84 + 0.06) * ch);
-        const y1 = Math.round((((idx + 1) / count) * 0.84 + 0.06) * ch);
-        return {
-          text: lineText,
-          confidence: result?.data?.confidence,
-          bbox: { x0: Math.round(cw * 0.06), y0, x1: Math.round(cw * 0.94), y1 },
-        };
-      });
     }
 
-    const totalRawChars = candidateRegions.reduce(
-      (sum, r) => sum + cleanOcrParagraphText(r.text).length,
-      0
-    );
-    const groupedParagraphs = groupOcrRegionsToCleanParagraphs(candidateRegions, cw, ch);
-    const survivingChars = groupedParagraphs.reduce((sum, r) => sum + r.text.length, 0);
-
-    if (
-      groupedParagraphs.length === 0 ||
-      (totalRawChars > 0 && survivingChars / totalRawChars < 0.45) ||
-      !hasReadableOcrParagraphs(
-        groupedParagraphs.map((c) => c.text),
-        result?.data?.confidence
-      )
-    ) {
-      return {
-        items: [],
-        error:
-          visionError ||
-          'OCR confidence was too low for this scanned script — showing crisp original scan. Select the book language in Tools, tap Retry OCR, or Edit Text.',
-        retryable: visionRetryable,
-      };
-    }
-
-    let translated: string[] = [];
+    // Fallback: offline client-side Tesseract OCR with contrast enhancement, paragraph grouping, & gibberish guard
+    let enhancedCanvas: HTMLCanvasElement | null = null;
     try {
-      translated = await translateParagraphsAligned(
-        groupedParagraphs.map((c) => c.text),
-        effectiveSourceLang,
-        targetLang,
-        () => {},
-        signal,
-        { mode: translationMode, keepTechTerms, simple: simpleOutput }
-      );
-    } catch (transErr) {
-      if (transErr instanceof DOMException && transErr.name === 'AbortError') throw transErr;
-      translated = groupedParagraphs.map((c) => c.text);
-    }
+      const tesseractMod = await loadTesseractWithFallback(jobSignal);
+      const langCandidates = resolveOcrLanguagesForTesseract(ocrLang, effectiveSourceLang);
+      enhancedCanvas = createContrastEnhancedOcrCanvas(canvas);
+      const ocrInputCanvas = enhancedCanvas;
 
-    const builtItems: ScannedOcrItem[] = [];
-    for (let idx = 0; idx < groupedParagraphs.length; idx++) {
-      const c = groupedParagraphs[idx];
-      let outText = cleanOcrParagraphText(translated[idx] || '');
-      if (!isCleanTranslatedOutput(c.text, outText, targetLang, translationMode)) {
-        const repaired = await repairSingleTranslatedBlock(
-          c.text,
+      let result: TesseractResult | undefined;
+      let lastErr: unknown;
+      for (const langPack of langCandidates) {
+        if (jobSignal.aborted) return { items: [] };
+        try {
+          const attempt = await recognizeWithTesseractLang(
+            tesseractMod,
+            ocrInputCanvas,
+            langPack,
+            jobSignal
+          );
+          const attemptRegions =
+            attempt?.data?.paragraphs && attempt.data.paragraphs.length > 0
+              ? attempt.data.paragraphs
+              : attempt?.data?.lines || [];
+          const candidateTexts =
+            attemptRegions.length > 0
+              ? attemptRegions.map((r) => cleanOcrParagraphText(r.text || '')).filter(Boolean)
+              : (attempt?.data?.text || '')
+                  .split(/\n{2,}|\n/)
+                  .map((s) => cleanOcrParagraphText(s))
+                  .filter(Boolean);
+          if (hasReadableOcrParagraphs(candidateTexts, attempt?.data?.confidence)) {
+            result = attempt;
+            break;
+          }
+          if (!result) result = attempt;
+        } catch (err) {
+          if (err instanceof DOMException && err.name === 'AbortError') throw err;
+          lastErr = err;
+        }
+      }
+      if (!result && lastErr) {
+        throw lastErr;
+      }
+      if (jobSignal.aborted || !result) return { items: [] };
+
+      const cw = Math.max(1, ocrInputCanvas.width);
+      const ch = Math.max(1, ocrInputCanvas.height);
+      const rawRegions =
+        result?.data?.paragraphs && result.data.paragraphs.length > 0
+          ? result.data.paragraphs
+          : result?.data?.lines || [];
+
+      let candidateRegions: TesseractRegion[] = rawRegions.filter(
+        (r) => typeof r?.text === 'string' && cleanOcrParagraphText(r.text).length > 0 && r.bbox
+      );
+
+      if (candidateRegions.length === 0 && result?.data?.text?.trim()) {
+        const rawLines = result.data.text
+          .split(/\n{2,}|\n/)
+          .map((s) => cleanOcrParagraphText(s))
+          .filter(Boolean);
+        const count = Math.max(1, rawLines.length);
+        candidateRegions = rawLines.map((lineText, idx) => {
+          const y0 = Math.round(((idx / count) * 0.84 + 0.06) * ch);
+          const y1 = Math.round((((idx + 1) / count) * 0.84 + 0.06) * ch);
+          return {
+            text: lineText,
+            confidence: result?.data?.confidence,
+            bbox: { x0: Math.round(cw * 0.06), y0, x1: Math.round(cw * 0.94), y1 },
+          };
+        });
+      }
+
+      const totalRawChars = candidateRegions.reduce(
+        (sum, r) => sum + cleanOcrParagraphText(r.text).length,
+        0
+      );
+      const groupedParagraphs = groupOcrRegionsToCleanParagraphs(candidateRegions, cw, ch);
+      const survivingChars = groupedParagraphs.reduce((sum, r) => sum + r.text.length, 0);
+
+      if (
+        groupedParagraphs.length === 0 ||
+        (totalRawChars > 0 && survivingChars / totalRawChars < 0.45) ||
+        !hasReadableOcrParagraphs(
+          groupedParagraphs.map((c) => c.text),
+          result?.data?.confidence
+        )
+      ) {
+        return {
+          items: [],
+          error:
+            visionError ||
+            'OCR confidence was too low for this scanned script — showing crisp original scan. Select the book language in Tools, tap Retry OCR, or Edit Text.',
+          retryable: visionRetryable,
+        };
+      }
+
+      let translated: string[] = [];
+      try {
+        translated = await translateParagraphsAligned(
+          groupedParagraphs.map((c) => c.text),
           effectiveSourceLang,
           targetLang,
-          translationMode,
-          simpleOutput,
-          signal
+          () => {},
+          jobSignal,
+          { mode: translationMode, keepTechTerms, simple: simpleOutput }
         );
-        if (repaired) {
-          outText = repaired;
-        }
+      } catch (transErr) {
+        if (transErr instanceof DOMException && transErr.name === 'AbortError') throw transErr;
+        translated = groupedParagraphs.map((c) => c.text);
       }
-      if (!outText || !isReadablePdfText(outText)) {
-        outText = c.text;
-      }
-      builtItems.push({
-        xmin: Math.max(0, Math.round((c.bbox.x0 / cw) * 1000)),
-        ymin: Math.max(0, Math.round((c.bbox.y0 / ch) * 1000)),
-        xmax: Math.min(1000, Math.round((c.bbox.x1 / cw) * 1000)),
-        ymax: Math.min(1000, Math.round((c.bbox.y1 / ch) * 1000)),
-        text: c.text,
-        translatedText: outText,
-      });
-    }
 
-    if (builtItems.length === 0) {
+      const builtItems: ScannedOcrItem[] = [];
+      for (let idx = 0; idx < groupedParagraphs.length; idx++) {
+        const c = groupedParagraphs[idx];
+        let outText = cleanOcrParagraphText(translated[idx] || '');
+        if (!isCleanTranslatedOutput(c.text, outText, targetLang, translationMode)) {
+          const repaired = await repairSingleTranslatedBlock(
+            c.text,
+            effectiveSourceLang,
+            targetLang,
+            translationMode,
+            simpleOutput,
+            jobSignal
+          );
+          if (repaired) {
+            outText = repaired;
+          }
+        }
+        if (!outText || !isReadablePdfText(outText)) {
+          outText = c.text;
+        }
+        builtItems.push({
+          xmin: Math.max(0, Math.round((c.bbox.x0 / cw) * 1000)),
+          ymin: Math.max(0, Math.round((c.bbox.y0 / ch) * 1000)),
+          xmax: Math.min(1000, Math.round((c.bbox.x1 / cw) * 1000)),
+          ymax: Math.min(1000, Math.round((c.bbox.y1 / ch) * 1000)),
+          text: c.text,
+          translatedText: outText,
+        });
+      }
+
+      if (builtItems.length === 0) {
+        return {
+          items: [],
+          error:
+            visionError ||
+            'OCR could not produce an accurate translation for this scanned page — showing crisp original scan.',
+          retryable: visionRetryable,
+        };
+      }
+
+      persistValidatedOcr(builtItems);
+      return { items: builtItems };
+    } catch (tessErr) {
+      if (tessErr instanceof DOMException && tessErr.name === 'AbortError') throw tessErr;
       return {
         items: [],
-        error:
-          visionError ||
-          'OCR could not produce an accurate translation for this scanned page — showing crisp original scan.',
-        retryable: visionRetryable,
+        error: formatCleanApiError(visionError || tessErr, 'ocr'),
+        retryable: visionRetryable || isTransientAiError(tessErr),
       };
+    } finally {
+      if (enhancedCanvas && enhancedCanvas !== canvas) {
+        enhancedCanvas.width = 0;
+        enhancedCanvas.height = 0;
+      }
     }
+  };
 
-    void setCachedOcrResult(ocrCacheKey, builtItems);
-    return { items: builtItems };
-  } catch (tessErr) {
-    if (tessErr instanceof DOMException && tessErr.name === 'AbortError') throw tessErr;
-    return {
-      items: [],
-      error: formatCleanApiError(visionError || tessErr, 'ocr'),
-      retryable: visionRetryable || isTransientAiError(tessErr),
-    };
+  if (!persistentCacheKey || forceRescan) {
+    return runJob();
+  }
+
+  const jobEntry: InFlightScannedOcrJob = {
+    controller: jobController,
+    activeWaiters: 1,
+    promise: Promise.resolve({ items: [] }),
+  };
+  let firstWaiterRemoved = false;
+  const onFirstAbort = () => {
+    if (firstWaiterRemoved) return;
+    firstWaiterRemoved = true;
+    jobEntry.activeWaiters = Math.max(0, jobEntry.activeWaiters - 1);
+    if (jobEntry.activeWaiters === 0) {
+      jobController.abort();
+    }
+  };
+  signal.addEventListener('abort', onFirstAbort, { once: true });
+
+  jobEntry.promise = runJob().finally(() => {
+    inFlightScannedOcrJobs.delete(persistentCacheKey);
+  });
+  inFlightScannedOcrJobs.set(persistentCacheKey, jobEntry);
+
+  try {
+    const res = await jobEntry.promise;
+    return signal.aborted ? { items: [] } : res;
   } finally {
-    if (enhancedCanvas && enhancedCanvas !== canvas) {
-      enhancedCanvas.width = 0;
-      enhancedCanvas.height = 0;
+    signal.removeEventListener('abort', onFirstAbort);
+    if (!firstWaiterRemoved) {
+      jobEntry.activeWaiters = Math.max(0, jobEntry.activeWaiters - 1);
     }
   }
 }

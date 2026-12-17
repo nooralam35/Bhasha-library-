@@ -221,6 +221,24 @@ export function buildOcrCacheKey(
   return `ocr::${imageSignature}::${sourceLang || 'auto'}::${targetLang}::${mode}::${simpleOutput ? '1' : '0'}::v3`;
 }
 
+export function buildBlobScanOcrCacheKey(
+  blobFingerprint: string,
+  pageNumber: number,
+  sourceLang: string,
+  targetLang: string,
+  mode: string,
+  keepTechTerms: boolean,
+  simpleOutput: boolean
+): string {
+  return `scan-blob-v4::${blobFingerprint}::p${Math.max(1, Math.round(pageNumber))}::${
+    sourceLang || 'auto'
+  }::${targetLang}::${mode}::${keepTechTerms ? '1' : '0'}::${simpleOutput ? '1' : '0'}`;
+}
+
+export function getSyncCachedOcrResult<T>(key: string): T[] | null {
+  return ocrLruCache.getSync(key) as T[] | null;
+}
+
 export async function getCachedOcrResult<T>(key: string): Promise<T[] | null> {
   return (await ocrLruCache.get(key)) as T[] | null;
 }

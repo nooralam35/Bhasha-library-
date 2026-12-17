@@ -4,8 +4,8 @@ import {
 } from './customizationStore';
 import {
   computeEffectiveSpeechRate,
-  inferSpeechLangCode,
   isSpeakableChunk,
+  resolveFixedSpeechLangCode,
   resolveSpeechLang,
   splitProsodySegments,
   type ProsodySegment,
@@ -161,7 +161,7 @@ export function pickBestSpeechVoice(
 
   if (selectedVoiceURI) {
     const chosen = voices.find((v) => v.voiceURI === selectedVoiceURI);
-    if (chosen && chosen.lang.toLowerCase().startsWith(base)) return chosen;
+    if (chosen) return chosen;
   }
 
   const langMatches = voices.filter(
@@ -233,7 +233,7 @@ export function createSpeechUtterance(
     settings.studioCategory,
     settings.studioTone
   );
-  const langCode = inferSpeechLangCode(text, settings.lang || 'en-US');
+  const langCode = resolveFixedSpeechLangCode(settings.lang || 'en-US');
   const speechLang = resolveSpeechLang(langCode);
 
   const rawRate = settings.rate ?? binding.defaultPace;
@@ -289,6 +289,7 @@ export class SpeechSynthesisService {
   private currentUtterance: SpeechSynthesisUtterance | null = null;
   private pausedBetweenChunks = false;
   private generationId = 0;
+  private lockedVoice: SpeechSynthesisVoice | null = null;
   private pauseTimer: number | null = null;
   private watchdogTimer: number | null = null;
   private watchdogIntervalTimer: number | null = null;
@@ -315,8 +316,8 @@ export class SpeechSynthesisService {
       persona: DEFAULT_PERSONA,
       studioCategory: 'teacher',
       studioTone: 'teacher',
-      autoTone: true,
-      finePunctuation: true,
+      autoTone: false,
+      finePunctuation: false,
       maxChunkLength: 165,
       ...initialSettings,
     };
@@ -426,20 +427,25 @@ export class SpeechSynthesisService {
       merged.studioCategory,
       merged.studioTone
     );
-    const expressive = binding.expressive;
-    const autoTone = merged.autoTone ?? true;
-    const finePunctuation = merged.finePunctuation ?? true;
+    const expressive = false;
+    const autoTone = false;
+    const finePunctuation = false;
     const maxLen = merged.maxChunkLength ?? 165;
+    const effectiveLang = resolveFixedSpeechLangCode(merged.lang || 'en');
+    this.lockedVoice =
+      merged.voice !== undefined
+        ? merged.voice
+        : this.selectVoice({ ...merged, lang: effectiveLang });
 
     const builtSegments: InternalSegment[] = [];
     let runningOffset = 0;
 
     for (const part of parts) {
-      const effectiveLang = inferSpeechLangCode(part, merged.lang || 'en');
       const segs = splitProsodySegments(part, maxLen, effectiveLang, {
         finePunctuation,
         expressive,
         autoTone,
+        continuous: true,
         minClauseLen: 8,
       });
       for (const seg of segs) {
@@ -449,6 +455,7 @@ export class SpeechSynthesisService {
     }
 
     if (builtSegments.length === 0) {
+      this.lockedVoice = null;
       return Promise.resolve(false);
     }
 
@@ -457,7 +464,13 @@ export class SpeechSynthesisService {
     this.segments = builtSegments;
     this.currentChunkIndex = 0;
     this.pausedBetweenChunks = false;
-    this.activeSettings = { ...merged };
+    this.activeSettings = {
+      ...merged,
+      lang: effectiveLang,
+      autoTone: false,
+      finePunctuation: false,
+      voice: this.lockedVoice ?? merged.voice,
+    };
     this.state = 'playing';
 
     this.callbacks.onStateChange?.('playing', 'manual');
@@ -604,6 +617,7 @@ export class SpeechSynthesisService {
 
     if (chunkIdx >= this.segments.length) {
       this.state = 'idle';
+      this.lockedVoice = null;
       this.clearAllTimers();
       this.currentUtterance = null;
       const doneResolve = this.activeRunResolve;
@@ -617,7 +631,11 @@ export class SpeechSynthesisService {
     this.currentChunkIndex = chunkIdx;
     const item = this.segments[chunkIdx];
     const segment = item.prosody;
-    const effective = { ...this.settings, ...this.activeSettings };
+    const effective = {
+      ...this.settings,
+      ...this.activeSettings,
+      voice: this.lockedVoice ?? this.activeSettings.voice ?? this.settings.voice,
+    };
     const persona = effective.persona || DEFAULT_PERSONA;
     const binding = resolveVoiceProfileBinding(
       persona,
@@ -632,11 +650,6 @@ export class SpeechSynthesisService {
     );
 
     const utterance = this.createUtterance(segment.text, effective);
-    utterance.rate = Math.max(0.5, Math.min(2.0, utterance.rate * segment.rateFactor));
-    utterance.pitch = Math.max(
-      0.65,
-      Math.min(1.6, utterance.pitch + segment.speechPitchDelta)
-    );
     this.currentUtterance = utterance;
 
     let settled = false;
@@ -910,10 +923,9 @@ export class SpeechSynthesisService {
         if (!this.nudgedCurrentStall) {
           this.nudgedCurrentStall = true;
           try {
-            if (!isAndroid && synth.speaking) {
-              synth.pause();
+            if (synth.paused) {
+              synth.resume();
             }
-            synth.resume();
             this.callbacks.onWatchdogRecover?.({
               chunkIndex: chunkIdx,
               action: 'resume',
@@ -932,24 +944,12 @@ export class SpeechSynthesisService {
   }
 
   private startDesktopHeartbeat(): void {
-    const isAndroid =
-      typeof navigator !== 'undefined' && /Android/i.test(navigator.userAgent);
     this.clearHeartbeat();
     this.heartbeatTimer = window.setInterval(() => {
       if (this.state !== 'playing' || !this.isSupported()) return;
       const synth = window.speechSynthesis;
       if (synth.paused) {
         try {
-          synth.resume();
-          this.lastUtteranceActivityAt = Date.now();
-        } catch {
-          // ignore
-        }
-        return;
-      }
-      if (!isAndroid && synth.speaking) {
-        try {
-          synth.pause();
           synth.resume();
           this.lastUtteranceActivityAt = Date.now();
         } catch {

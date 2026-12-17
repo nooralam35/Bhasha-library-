@@ -230,7 +230,10 @@ function resolveListenConfig() {
     }
   }
 
-  const isProd = process.env.NODE_ENV === 'production';
+  const isProd =
+    process.env.NODE_ENV === 'production' ||
+    process.env.npm_lifecycle_event === 'start' ||
+    Boolean(process.env.K_SERVICE);
   const envPort = Number(process.env.PORT);
   // In development, nginx owns container PORT=8080; prefer CLI --port or 3000
   const PORT =
@@ -3278,8 +3281,9 @@ async function createServer() {
     >
   >();
   const MAX_SERVER_TTS_CACHE = 450;
-  const detectServerTtsLang = (text: string, rawTl: string): string => {
-    const rawBase = (rawTl === 'auto' ? 'en' : rawTl || 'en').split(/[-_]/)[0].toLowerCase();
+  const resolveFixedServerTtsLang = (rawTl: string): string => {
+    const cleanRaw = !rawTl || rawTl.trim().toLowerCase() === 'auto' ? 'en' : rawTl.trim();
+    const rawBase = cleanRaw.split(/[-_]/)[0].toLowerCase();
     const ttsAlias: Record<string, string> = {
       ks: 'ur',
       brx: 'hi',
@@ -3294,26 +3298,8 @@ async function createServer() {
       mni: 'bn',
       tcy: 'kn',
     };
-    const normalized = ttsAlias[rawBase] || normalizeServerLangForGtx(rawTl === 'auto' ? 'en' : rawTl, 'en');
-    const devanagariCount = (text.match(/[\u0900-\u097F]/g) || []).length;
-    if (devanagariCount >= 2) {
-      return normalized === 'mr' || normalized === 'ne' ? normalized : 'hi';
-    }
-    const arabicScript = detectServerArabicScriptLang(text);
-    if (arabicScript) {
-      return normalized === 'ur' || normalized === 'ar' || normalized === 'fa' || normalized === 'sd'
-        ? normalized
-        : arabicScript;
-    }
-    if ((text.match(/[\u0980-\u09FF]/g) || []).length >= 2) return normalized === 'as' ? 'as' : 'bn';
-    if ((text.match(/[\u0B00-\u0B7F]/g) || []).length >= 2) return 'or';
-    if ((text.match(/[\u0B80-\u0BFF]/g) || []).length >= 2) return 'ta';
-    if ((text.match(/[\u0C00-\u0C7F]/g) || []).length >= 2) return 'te';
-    if ((text.match(/[\u0A80-\u0AFF]/g) || []).length >= 2) return 'gu';
-    if ((text.match(/[\u0A00-\u0A7F]/g) || []).length >= 2) return 'pa';
-    if ((text.match(/[\u0C80-\u0CFF]/g) || []).length >= 2) return 'kn';
-    if ((text.match(/[\u0D00-\u0D7F]/g) || []).length >= 2) return 'ml';
-    return ttsAlias[normalized.toLowerCase()] || normalized;
+    const normalized = ttsAlias[rawBase] || normalizeServerLangForGtx(cleanRaw, 'en');
+    return ttsAlias[normalized.toLowerCase()] || normalized || 'en';
   };
 
   const splitServerTtsChunks = (text: string, maxLen = 185): string[] => {
@@ -3414,17 +3400,21 @@ async function createServer() {
       ? cleanedExplicit
       : undefined;
 
-    if (p === 'antariksh') return { primary: 'Orus', fallback: 'Charon' };
-    if (p === 'ashlesha') return { primary: 'Vindemiatrix', fallback: 'Kore' };
+    if (canonicalExplicit) {
+      return { primary: canonicalExplicit, fallback: canonicalExplicit };
+    }
+
+    if (p === 'antariksh') return { primary: 'Orus', fallback: 'Orus' };
+    if (p === 'ashlesha') return { primary: 'Vindemiatrix', fallback: 'Vindemiatrix' };
     if (p === 'ruchir') return { primary: 'Puck', fallback: 'Puck' };
     if (p === 'tapan') return { primary: 'Fenrir', fallback: 'Fenrir' };
-    if (p === 'chitra') return { primary: 'Aoede', fallback: 'Zephyr' };
-    if (p === 'ambar') return { primary: 'Zephyr', fallback: 'Kore' };
+    if (p === 'chitra') return { primary: 'Aoede', fallback: 'Aoede' };
+    if (p === 'ambar') return { primary: 'Zephyr', fallback: 'Zephyr' };
     if (p === 'swarit') return { primary: 'Kore', fallback: 'Kore' };
     if (p === 'aabhas') return { primary: 'Charon', fallback: 'Charon' };
-    if (p === 'archis') return { primary: 'Aoede', fallback: 'Kore' };
-    if (p === 'pratyaksh') return { primary: 'Orus', fallback: 'Fenrir' };
-    if (p === 'dipper') return { primary: 'Fenrir', fallback: 'Puck' };
+    if (p === 'archis') return { primary: 'Aoede', fallback: 'Aoede' };
+    if (p === 'pratyaksh') return { primary: 'Orus', fallback: 'Orus' };
+    if (p === 'dipper') return { primary: 'Fenrir', fallback: 'Fenrir' };
 
     if (p === 'puck') return { primary: 'Puck', fallback: 'Puck' };
     if (p === 'zephyr') return { primary: 'Zephyr', fallback: 'Zephyr' };
@@ -3436,9 +3426,8 @@ async function createServer() {
       return { primary: 'Kore', fallback: 'Kore' };
     }
 
-    const core = canonicalExplicit || ((gender || '').toLowerCase() === 'male' ? 'Fenrir' : 'Kore');
-    const fallbackCore = (gender || '').toLowerCase() === 'male' ? 'Fenrir' : 'Kore';
-    return { primary: core, fallback: fallbackCore };
+    const core = (gender || '').toLowerCase() === 'male' ? 'Fenrir' : 'Kore';
+    return { primary: core, fallback: core };
   };
 
   const toBcp47ServerTtsLang = (tlCode: string): string => {
@@ -3613,13 +3602,14 @@ async function createServer() {
       return;
     }
 
-    const tl = detectServerTtsLang(q, rawTl);
+    const tl = resolveFixedServerTtsLang(rawTl);
     const persona = (opts?.persona || 'meera').trim().toLowerCase();
     const gender = (opts?.gender || 'female').trim().toLowerCase();
     const category = (opts?.category || 'teacher').trim().toLowerCase();
     const tone = (opts?.tone || 'teacher').trim().toLowerCase();
-    const autoToneEnabled = opts?.autoTone !== '0' && opts?.autoTone !== 'false';
-    const cue = (opts?.cue || 'statement').trim().toLowerCase();
+    // Enforce single-voice continuity: disable dynamic per-sentence tone switching
+    const autoToneEnabled = false;
+    const cue = 'statement';
     const voiceTarget = resolveGeminiTtsVoice(persona, gender, opts?.voice);
     const resolvedStyle = buildGeminiTtsStyle(
       category,
@@ -3631,7 +3621,7 @@ async function createServer() {
       cue
     );
 
-    const cacheKey = `verbatim-v2::${tl}::${persona}::${voiceTarget.primary}::${category}::${tone}::${autoToneEnabled ? cue : 'flat'}::${opts?.style || ''}::${q}`;
+    const cacheKey = `verbatim-v2::${tl}::${persona}::${voiceTarget.primary}::${category}::${tone}::locked::${opts?.style || ''}::${q}`;
     const cached = ttsAudioCache.get(cacheKey);
     if (cached) {
       // Refresh LRU entry on cache hit for instant repeated previews & sentences
@@ -3640,6 +3630,8 @@ async function createServer() {
       res.setHeader('Content-Type', cached.mime);
       res.setHeader('X-TTS-Engine', cached.engine);
       res.setHeader('X-TTS-Voice', voiceTarget.primary);
+      res.setHeader('X-TTS-Voice-Locked', '1');
+      res.setHeader('X-TTS-Lang', tl);
       res.setHeader('X-TTS-Category', category);
       res.setHeader('X-TTS-Tone', tone);
       res.setHeader('X-TTS-Cache', 'HIT');
@@ -3712,21 +3704,8 @@ async function createServer() {
               const msg = err instanceof Error ? err.message : String(err || '');
               if (/429|RESOURCE_EXHAUSTED|quota/i.test(msg)) {
                 geminiTtsCooldownUntil = Date.now() + 12_000;
-              } else if (
-                voiceTarget.fallback !== voiceTarget.primary &&
-                /400|speaker|voice/i.test(msg)
-              ) {
-                try {
-                  const fallbackWav = await synthesizeGeminiSpeech(voiceTarget.fallback);
-                  if (fallbackWav) {
-                    finalBuf = fallbackWav;
-                    finalMime = 'audio/wav';
-                    finalEngine = 'gemini';
-                  }
-                } catch {
-                  // Gracefully fall back to Google Translate TTS upstream
-                }
               }
+              // Never switch to a different voice ID mid-stream
             }
           }
 
@@ -3825,6 +3804,8 @@ async function createServer() {
       res.setHeader('Content-Type', result.mime);
       res.setHeader('X-TTS-Engine', result.engine);
       res.setHeader('X-TTS-Voice', voiceTarget.primary);
+      res.setHeader('X-TTS-Voice-Locked', '1');
+      res.setHeader('X-TTS-Lang', tl);
       res.setHeader('X-TTS-Category', category);
       res.setHeader('X-TTS-Tone', tone);
       res.setHeader('X-TTS-Cache', 'MISS');
@@ -4083,10 +4064,10 @@ async function createServer() {
         timeoutMs: number;
         waitBeforeMs: number;
       }> = [
-        { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW, timeoutMs: 28000, waitBeforeMs: 0 },
-        { model: 'gemini-3.5-flash-lite', thinkingLevel: ThinkingLevel.MINIMAL, timeoutMs: 20000, waitBeforeMs: 450 },
-        { model: 'gemini-3.5-flash-lite', thinkingLevel: ThinkingLevel.LOW, timeoutMs: 22000, waitBeforeMs: 1100 },
-        { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.MINIMAL, timeoutMs: 24000, waitBeforeMs: 900 },
+        { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.MINIMAL, timeoutMs: 16000, waitBeforeMs: 0 },
+        { model: 'gemini-3.5-flash-lite', thinkingLevel: ThinkingLevel.MINIMAL, timeoutMs: 14000, waitBeforeMs: 250 },
+        { model: 'gemini-3.5-flash-lite', thinkingLevel: ThinkingLevel.LOW, timeoutMs: 18000, waitBeforeMs: 750 },
+        { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW, timeoutMs: 20000, waitBeforeMs: 850 },
       ];
 
       let lastErr: unknown = null;

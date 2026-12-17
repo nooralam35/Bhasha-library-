@@ -139,7 +139,7 @@ export const NeuralVoiceStudioModal: React.FC<NeuralVoiceStudioModalProps> = ({
   selectedPersonaId,
   studioCategory,
   studioTone,
-  autoTone,
+  autoTone: _autoTone,
   voiceMode,
   rate,
   activeSpeechLangCode,
@@ -157,7 +157,7 @@ export const NeuralVoiceStudioModal: React.FC<NeuralVoiceStudioModalProps> = ({
   const [draftPersonaId, setDraftPersonaId] = useState<string>(selectedPersonaId);
   const [draftCategory, setDraftCategory] = useState<StudioVoiceCategory>(studioCategory);
   const [draftTone, setDraftTone] = useState<StudioTone>(studioTone);
-  const [draftAutoTone, setDraftAutoTone] = useState<boolean>(autoTone);
+  const draftAutoTone = false;
   const [draftPaceOverride, setDraftPaceOverride] = useState<number | undefined>(undefined);
   const [activeFilter, setActiveFilter] = useState<StudioFilterChip>('All');
   const [testingPersonaId, setTestingPersonaId] = useState<string | null>(null);
@@ -176,7 +176,6 @@ export const NeuralVoiceStudioModal: React.FC<NeuralVoiceStudioModalProps> = ({
       setDraftPersonaId(selectedPersonaId);
       setDraftCategory(studioCategory);
       setDraftTone(studioTone);
-      setDraftAutoTone(autoTone);
       setDraftPaceOverride(undefined);
       setConvTargetLang(targetLang || 'hi');
     } else {
@@ -185,7 +184,7 @@ export const NeuralVoiceStudioModal: React.FC<NeuralVoiceStudioModalProps> = ({
       setTestingPersonaId(null);
       setConvSpeaking(false);
     }
-  }, [open, selectedPersonaId, studioCategory, studioTone, autoTone, targetLang]);
+  }, [open, selectedPersonaId, studioCategory, studioTone, targetLang]);
 
   const filteredPersonas = useMemo(() => {
     if (activeFilter === 'All') return personas;
@@ -465,21 +464,12 @@ export const NeuralVoiceStudioModal: React.FC<NeuralVoiceStudioModalProps> = ({
                   ))}
                 </div>
 
-                <button
-                  type="button"
-                  onClick={() => setDraftAutoTone((v) => !v)}
-                  title="Adapts natural inflection for headings, questions, lists, and explanations"
-                  className={`h-[28px] px-2.5 rounded-md border text-xs font-medium cursor-pointer transition-colors ${
-                    draftAutoTone
-                      ? 'border-[#9A3412] bg-[#9A3412]/10 text-[#9A3412] dark:text-[#EA580C]'
-                      : 'border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] text-[#57534E] dark:text-[#B8B0A4]'
-                  }`}
-                >
-                  Auto-Tone: {draftAutoTone ? 'On' : 'Off'}
-                </button>
+                <span className="text-xs font-medium text-[#57534E] dark:text-[#B8B0A4]">
+                  Fixed Voice · Continuous Stream
+                </span>
               </div>
 
-              {/* Conversational Cadence & Auto-Tone Profile */}
+              {/* Conversational Cadence Profile */}
               <div className="px-2.5 py-2 rounded-md border border-[#E5DEC9] dark:border-[#2E2924] bg-[#F3EFE6]/70 dark:bg-[#141210] flex flex-wrap items-center justify-between gap-2 text-[11px]">
                 <span className="text-[#57534E] dark:text-[#B8B0A4]">
                   {draftCategory === 'teacher' || draftTone === 'teacher'
@@ -489,10 +479,8 @@ export const NeuralVoiceStudioModal: React.FC<NeuralVoiceStudioModalProps> = ({
                     : draftCategory === 'energetic'
                     ? `Energetic Story · ${effectivePreviewRate.toFixed(1)}x pace`
                     : `Balanced Narrator · ${effectivePreviewRate.toFixed(1)}x pace`}
-                  {` · Model ${activeBinding.neuralVoiceName} · Pitch ${formatPitchLabel(activeBinding.pitch)}`}
-                  {draftAutoTone
-                    ? ' · Auto-Tone adapts to headings, questions, lists & explanations'
-                    : ' · Fixed cadence'}
+                  {` · Locked Voice ${activeBinding.neuralVoiceName} · Pitch ${formatPitchLabel(activeBinding.pitch)}`}
+                  {' · Continuous stream'}
                 </span>
                 {(draftCategory !== 'teacher' ||
                   draftTone !== 'teacher' ||

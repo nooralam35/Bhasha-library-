@@ -38,6 +38,10 @@ import {
   type SegmentedParagraphLine,
 } from '../services/translator';
 import {
+  buildBlobScanOcrCacheKey,
+  computeBlobFingerprint,
+} from '../services/multiLayerCache';
+import {
   recognizeScannedLayoutWithFallback,
   type ScannedOcrItem,
 } from '../services/scannedOcr';
@@ -131,6 +135,17 @@ export async function recognizeAndCacheScannedPageOverlay(params: {
   const { entry } = await renderAndCachePdfPage(pdfBlob, pageNumber, zoomPercent);
   if (signal.aborted) return null;
 
+  const blobFp = await computeBlobFingerprint(pdfBlob);
+  if (signal.aborted) return null;
+  const persistentScanKey = buildBlobScanOcrCacheKey(
+    blobFp,
+    entry.pageNumber,
+    effectiveSourceLang,
+    translateToLang,
+    translationMode,
+    keepTechTerms,
+    simpleOutput
+  );
   const scanCacheKey = `${getPdfBlobId(pdfBlob)}::scan-v3::${entry.pageNumber}::${translateToLang}::${translationMode}::${
     keepTechTerms ? '1' : '0'
   }::${simpleOutput ? '1' : '0'}`;
@@ -144,7 +159,8 @@ export async function recognizeAndCacheScannedPageOverlay(params: {
       translationMode,
       keepTechTerms,
       signal,
-      simpleOutput
+      simpleOutput,
+      { persistentCacheKey: persistentScanKey, forceRescan }
     );
     if (signal.aborted) return null;
     scannedItems = ocrOutcome.items;
@@ -546,6 +562,10 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
   onPageTextExtracted,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const curlCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const curlLeafWrapRef = useRef<HTMLDivElement | null>(null);
+  const activeLeafWrapRef = useRef<HTMLDivElement | null>(null);
+  const curlCreaseRef = useRef<HTMLDivElement | null>(null);
   const overlayLayerRef = useRef<HTMLDivElement | null>(null);
   const [rendering, setRendering] = useState(false);
   const [hasPaintedBitmap, setHasPaintedBitmap] = useState(false);
@@ -560,6 +580,10 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
   const [isAutoRetrying, setIsAutoRetrying] = useState(false);
   const [isBlankScanPage, setIsBlankScanPage] = useState(false);
   const [overlayBlocks, setOverlayBlocks] = useState<CachedOverlayBlock[]>([]);
+  const [activePageCurl, setActivePageCurl] = useState<{
+    id: number;
+    dir: 'next' | 'prev';
+  } | null>(null);
   const [pageDims, setPageDims] = useState<{
     width: number;
     height: number;
@@ -568,6 +592,10 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
 
   const autoRetryTimerRef = useRef<number | null>(null);
   const ocrAutoRetryTimerRef = useRef<number | null>(null);
+  const curlTimerRef = useRef<number | null>(null);
+  const curlSequenceRef = useRef<number>(0);
+  const prevPageNumberRef = useRef<number>(pageNumber);
+  const prevBlobIdRef = useRef<number>(getPdfBlobId(pdfBlob));
   const ocrAutoRetryCountRef = useRef<number>(0);
   const forceRescanRef = useRef(false);
   const prevIsActiveRef = useRef<boolean>(isActive);
@@ -591,6 +619,15 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
   const isRtl = translateToLang ? Boolean(findWorldLanguage(translateToLang)?.rtl) : false;
   const pdfBlobId = getPdfBlobId(pdfBlob);
   const lastPaintedBlobIdRef = useRef<number | null>(null);
+
+  const clearPageCurl = useCallback(() => {
+    if (curlTimerRef.current !== null && typeof window !== 'undefined') {
+      window.clearTimeout(curlTimerRef.current);
+      curlTimerRef.current = null;
+    }
+    setActivePageCurl(null);
+    clearCanvasBuffer(curlCanvasRef.current);
+  }, []);
 
   const clearAutoRetryTimer = useCallback(() => {
     if (autoRetryTimerRef.current !== null && typeof window !== 'undefined') {
@@ -651,11 +688,14 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
   // Clean up GPU canvas memory and retry timers strictly on unmount
   useEffect(() => {
     const canvas = canvasRef.current;
+    const curlCanvas = curlCanvasRef.current;
     return () => {
       clearAutoRetryTimer();
+      clearPageCurl();
       clearCanvasBuffer(canvas);
+      clearCanvasBuffer(curlCanvas);
     };
-  }, [clearAutoRetryTimer]);
+  }, [clearAutoRetryTimer, clearPageCurl]);
 
   useEffect(() => {
     if (!isActive || !showOverlay || !isPlaying || activeSegmentIndex < 0) return;
@@ -676,7 +716,7 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
     };
   }, [activeSegmentIndex, isPlaying, effectiveOverlays, showOverlay, isActive]);
 
-  // Reset retry state and repaint synchronously from cache across page/zoom switches
+  // Reset retry state, capture outgoing bitmap leaf for 3D page-curl transition, and repaint synchronously from cache
   useLayoutEffect(() => {
     clearAutoRetryTimer();
     ocrAutoRetryCountRef.current = 0;
@@ -684,7 +724,48 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
     setIsAutoRetrying(false);
     setError(null);
 
+    const prevPage = prevPageNumberRef.current;
+    const prevBlob = prevBlobIdRef.current;
+    prevPageNumberRef.current = pageNumber;
+    prevBlobIdRef.current = pdfBlobId;
+
     const canvas = canvasRef.current;
+    const curlCanvas = curlCanvasRef.current;
+    const isSameDocPageTurn = prevBlob === pdfBlobId && prevPage !== pageNumber && prevPage > 0;
+    const prefersReducedMotion =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+    if (prevBlob !== pdfBlobId) {
+      clearPageCurl();
+    } else if (
+      isSameDocPageTurn &&
+      !prefersReducedMotion &&
+      canvas &&
+      canvas.width > 0 &&
+      canvas.height > 0 &&
+      curlCanvas
+    ) {
+      const dir: 'next' | 'prev' = pageNumber > prevPage ? 'next' : 'prev';
+      const captured = Boolean(paintSourceBitmapToCanvas(curlCanvas, canvas));
+      if (captured) {
+        if (curlTimerRef.current !== null && typeof window !== 'undefined') {
+          window.clearTimeout(curlTimerRef.current);
+          curlTimerRef.current = null;
+        }
+        curlSequenceRef.current += 1;
+        setActivePageCurl({ id: curlSequenceRef.current, dir });
+        if (typeof window !== 'undefined') {
+          curlTimerRef.current = window.setTimeout(() => {
+            curlTimerRef.current = null;
+            setActivePageCurl(null);
+            clearCanvasBuffer(curlCanvasRef.current);
+          }, 485);
+        }
+      }
+    }
+
     const cached = getCachedPdfPage(pdfBlob, pageNumber, zoomPercent);
 
     if (!cached || !canvas) {
@@ -720,7 +801,45 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
     });
     setRendering(false);
     onCanvasReadyRef.current?.(canvas);
-  }, [clearAutoRetryTimer, pdfBlob, pdfBlobId, pageNumber, zoomPercent]);
+  }, [clearAutoRetryTimer, clearPageCurl, pdfBlob, pdfBlobId, pageNumber, zoomPercent]);
+
+  // Synchronously restart 3D leaf-curl CSS animations on every directional turn (including rapid clicks)
+  useLayoutEffect(() => {
+    const leafEl = curlLeafWrapRef.current;
+    const activeEl = activeLeafWrapRef.current;
+    const creaseEl = curlCreaseRef.current;
+
+    const stripCurlClasses = (el: HTMLElement | null) => {
+      if (!el) return;
+      el.classList.remove(
+        'bb-pdf-curl-leaf-next',
+        'bb-pdf-curl-leaf-prev',
+        'bb-pdf-underlay-next',
+        'bb-pdf-underlay-prev',
+        'bb-pdf-curl-crease-next',
+        'bb-pdf-curl-crease-prev'
+      );
+    };
+
+    stripCurlClasses(leafEl);
+    stripCurlClasses(activeEl);
+    stripCurlClasses(creaseEl);
+
+    if (!activePageCurl) return;
+
+    void leafEl?.offsetWidth;
+    void activeEl?.offsetWidth;
+
+    if (activePageCurl.dir === 'next') {
+      leafEl?.classList.add('bb-pdf-curl-leaf-next');
+      activeEl?.classList.add('bb-pdf-underlay-next');
+      creaseEl?.classList.add('bb-pdf-curl-crease-next');
+    } else {
+      leafEl?.classList.add('bb-pdf-underlay-prev');
+      activeEl?.classList.add('bb-pdf-curl-leaf-prev');
+      creaseEl?.classList.add('bb-pdf-curl-crease-prev');
+    }
+  }, [activePageCurl]);
 
   // Hydrate cached overlay synchronously on mount and parameter changes
   useLayoutEffect(() => {
@@ -1085,7 +1204,18 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
           return;
         }
 
-        setOverlayStatusLabel('Scanning & converting page…');
+        setOverlayStatusLabel('Converting page…');
+        const blobFp = await computeBlobFingerprint(pdfBlob);
+        if (cancelled) return;
+        const persistentScanKey = buildBlobScanOcrCacheKey(
+          blobFp,
+          renderedEntry.pageNumber,
+          sourceLang || 'auto',
+          translateToLang!,
+          translationMode,
+          keepTechTerms,
+          simpleOutput
+        );
         const scanCacheKey = `${pdfBlobId}::scan-v3::${renderedEntry.pageNumber}::${translateToLang}::${translationMode}::${
           keepTechTerms ? '1' : '0'
         }::${simpleOutput ? '1' : '0'}`;
@@ -1101,7 +1231,8 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
             translationMode,
             keepTechTerms,
             controller.signal,
-            simpleOutput
+            simpleOutput,
+            { persistentCacheKey: persistentScanKey, forceRescan: shouldForceRescan }
           );
           if (cancelled) return;
           scannedItems = ocrOutcome.items;
@@ -1250,14 +1381,12 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
           width: '100%',
           maxWidth: zoomPercent > 135 ? `${Math.max(pageDims.logicalWidth, 960)}px` : '100%',
           aspectRatio: `${pageDims.width} / ${pageDims.height}`,
-          minHeight: '360px',
           containerType: 'inline-size',
         }
       : {
           width: zoomPercent > 115 ? `${pageDims.logicalWidth}px` : '100%',
           maxWidth: zoomPercent > 115 ? 'none' : `${pageDims.logicalWidth}px`,
           aspectRatio: `${pageDims.width} / ${pageDims.height}`,
-          minHeight: '360px',
           containerType: 'inline-size',
         }
     : {
@@ -1288,132 +1417,176 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
     <div className="relative w-full overflow-x-auto">
       <div
         data-fallback-state={fallbackState}
-        className="relative mx-auto border border-[#D6CEBE] dark:border-[#3A342E] shadow-sm bg-[#FFFFFF] rounded overflow-hidden"
+        className="relative mx-auto min-h-[220px] sm:min-h-[340px] border border-[#D6CEBE] dark:border-[#3A342E] shadow-sm bg-[#FFFFFF] rounded overflow-hidden bb-pdf-curl-stage"
         style={containerStyle}
       >
-        <ErrorBoundary
-          scope="PDF Page Canvas"
-          compact
-          resetKeys={[pdfBlobId, pageNumber, zoomPercent, retryNonce]}
-          onReset={handleRetryPage}
-          secondaryActionLabel={onSwitchToTextViewRef.current ? 'Switch to Text View' : undefined}
-          onSecondaryAction={() => onSwitchToTextViewRef.current?.()}
+        {/* Snapshot bitmap leaf used for physical 3D spine-anchored page-curl turns */}
+        <div
+          ref={curlLeafWrapRef}
+          aria-hidden="true"
+          className={
+            activePageCurl
+              ? activePageCurl.dir === 'next'
+                ? 'pointer-events-none absolute inset-0 z-20 bg-[#FFFFFF] dark:bg-[#191613] shadow-[-12px_10px_28px_rgba(28,25,23,0.22)]'
+                : 'pointer-events-none absolute inset-0 z-[1] bg-[#FFFFFF] dark:bg-[#191613]'
+              : 'hidden'
+          }
         >
-          <RawScanLayer canvasRef={canvasRef} />
-        </ErrorBoundary>
+          <canvas
+            ref={curlCanvasRef}
+            aria-hidden="true"
+            data-layer="page-curl-leaf"
+            className="block w-full h-auto"
+          />
+        </div>
 
-        {(fallbackState === 'loading' || fallbackState === 'retrying') && (
-          <div className="absolute inset-0 z-[5] flex flex-col items-center justify-center gap-2 bg-[#FBF9F5] text-[#57534E] px-4 text-center">
-            <Loader2 className="w-5 h-5 animate-spin text-[#9A3412]" />
-            <span className="text-xs font-medium text-[#1C1917]">
-              {fallbackState === 'retrying'
-                ? `Retrying PDF Page ${pageNumber} (${Math.min(autoRetryCount + 1, MAX_CANVAS_AUTO_RETRIES)}/${MAX_CANVAS_AUTO_RETRIES})…`
-                : `Loading PDF Page ${pageNumber}…`}
-            </span>
-            <span className="text-[11px] text-[#78716C]">
-              {fallbackState === 'retrying'
-                ? 'Automatically recovering canvas bitmap to prevent blank screen'
-                : 'Preparing crisp archival scan surface'}
-            </span>
-          </div>
-        )}
+        {/* Dynamic spine & fold highlight travelling across the turning sheet */}
+        <div
+          ref={curlCreaseRef}
+          aria-hidden="true"
+          data-layer="page-curl-crease"
+          className={
+            activePageCurl
+              ? 'pointer-events-none absolute inset-y-0 left-0 w-[56%] z-[21]'
+              : 'hidden'
+          }
+        />
 
-        {fallbackState === 'render-error' && (
-          <div
-            role="alert"
-            className="absolute inset-0 z-[15] flex flex-col items-center justify-center p-6 text-center space-y-3 bg-[#FBF9F5] dark:bg-[#191613]"
+        <div
+          ref={activeLeafWrapRef}
+          className={
+            activePageCurl
+              ? 'relative w-full h-full z-[2] bg-[#FFFFFF] dark:bg-[#191613]'
+              : 'relative w-full h-full'
+          }
+        >
+          <ErrorBoundary
+            scope="PDF Page Canvas"
+            compact
+            resetKeys={[pdfBlobId, pageNumber, zoomPercent, retryNonce]}
+            onReset={handleRetryPage}
+            secondaryActionLabel={onSwitchToTextViewRef.current ? 'Switch to Text View' : undefined}
+            onSecondaryAction={() => onSwitchToTextViewRef.current?.()}
           >
-            <p className="text-sm font-semibold text-[#1C1917] dark:text-[#F5F2EB]">
-              Page {pageNumber} Preview Unavailable
-            </p>
-            <p className="text-xs text-[#9A3412] dark:text-[#FDBA74] max-w-md mx-auto break-words">
-              {error}
-            </p>
-            <p className="text-[11px] text-[#57534E] dark:text-[#B8B0A4] max-w-md mx-auto">
-              Automatic retry completed — page container dimensions remain preserved. Retry rendering or switch cleanly to Text View.
-            </p>
-            <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
-              <button
-                type="button"
-                onClick={handleRetryPage}
-                className="h-[34px] px-3.5 rounded bg-[#9A3412] hover:bg-[#7C2D12] text-[#FBF9F5] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
-              >
-                <RotateCcw className="w-3.5 h-3.5" />
-                Retry Page
-              </button>
-              <button
-                type="button"
-                onClick={handleReloadDocument}
-                className="h-[34px] px-3.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#201D1A] text-xs font-medium text-[#1C1917] dark:text-[#F5F2EB] inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
-              >
-                <RefreshCw className="w-3.5 h-3.5" />
-                Reload PDF
-              </button>
-              {onSwitchToTextViewRef.current && (
+            <RawScanLayer canvasRef={canvasRef} />
+          </ErrorBoundary>
+
+          {(fallbackState === 'loading' || fallbackState === 'retrying') && (
+            <div className="absolute inset-0 z-[5] flex flex-col items-center justify-center gap-2 bg-[#FBF9F5] text-[#57534E] px-4 text-center">
+              <Loader2 className="w-5 h-5 animate-spin text-[#9A3412]" />
+              <span className="text-xs font-medium text-[#1C1917]">
+                {fallbackState === 'retrying'
+                  ? `Retrying PDF Page ${pageNumber} (${Math.min(autoRetryCount + 1, MAX_CANVAS_AUTO_RETRIES)}/${MAX_CANVAS_AUTO_RETRIES})…`
+                  : `Loading PDF Page ${pageNumber}…`}
+              </span>
+              <span className="text-[11px] text-[#78716C]">
+                {fallbackState === 'retrying'
+                  ? 'Automatically recovering canvas bitmap to prevent blank screen'
+                  : 'Preparing crisp archival scan surface'}
+              </span>
+            </div>
+          )}
+
+          {fallbackState === 'render-error' && (
+            <div
+              role="alert"
+              className="absolute inset-0 z-[15] flex flex-col items-center justify-center p-6 text-center space-y-3 bg-[#FBF9F5] dark:bg-[#191613]"
+            >
+              <p className="text-sm font-semibold text-[#1C1917] dark:text-[#F5F2EB]">
+                Page {pageNumber} Preview Unavailable
+              </p>
+              <p className="text-xs text-[#9A3412] dark:text-[#FDBA74] max-w-md mx-auto break-words">
+                {error}
+              </p>
+              <p className="text-[11px] text-[#57534E] dark:text-[#B8B0A4] max-w-md mx-auto">
+                Automatic retry completed — page container dimensions remain preserved. Retry rendering or switch cleanly to Text View.
+              </p>
+              <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
                 <button
                   type="button"
-                  onClick={() => onSwitchToTextViewRef.current?.()}
-                  className="h-[34px] px-3.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] text-xs font-medium text-[#1C1917] dark:text-[#F5F2EB] inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                  onClick={handleRetryPage}
+                  className="h-[34px] px-3.5 rounded bg-[#9A3412] hover:bg-[#7C2D12] text-[#FBF9F5] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
                 >
-                  <FileText className="w-3.5 h-3.5 text-[#9A3412]" />
-                  Switch to Text View
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  Retry Page
                 </button>
-              )}
+                <button
+                  type="button"
+                  onClick={handleReloadDocument}
+                  className="h-[34px] px-3.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#201D1A] text-xs font-medium text-[#1C1917] dark:text-[#F5F2EB] inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  Reload PDF
+                </button>
+                {onSwitchToTextViewRef.current && (
+                  <button
+                    type="button"
+                    onClick={() => onSwitchToTextViewRef.current?.()}
+                    className="h-[34px] px-3.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] text-xs font-medium text-[#1C1917] dark:text-[#F5F2EB] inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                  >
+                    <FileText className="w-3.5 h-3.5 text-[#9A3412]" />
+                    Switch to Text View
+                  </button>
+                )}
+              </div>
             </div>
-          </div>
-        )}
-
-        {(rendering || translatingOverlay) && hasPaintedBitmap && fallbackState !== 'render-error' && (
-          <div className="absolute top-2.5 right-2.5 z-10 inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-[#FBF9F5]/95 dark:bg-[#201D1A]/95 border border-[#D6CEBE] dark:border-[#3A342E] shadow-xs text-[11px] text-[#57534E] dark:text-[#B8B0A4]">
-            <Loader2 className="w-3 h-3 animate-spin text-[#9A3412]" />
-            <span>
-              {translatingOverlay ? overlayStatusLabel : `Rendering Page ${pageNumber}…`}
-            </span>
-          </div>
-        )}
-
-        {/* Isolated, non-destructive overlay layer strictly matching canvas inset-0 bounds */}
-        {Boolean(translateToLang) &&
-          pageDims &&
-          effectiveOverlays.length > 0 &&
-          fallbackState !== 'render-error' && (
-            <ErrorBoundary
-              scope="Translation Overlay Layer"
-              compact
-              resetKeys={[
-                pdfBlobId,
-                pageNumber,
-                zoomPercent,
-                translateToLang,
-                translationMode,
-                retryNonce,
-              ]}
-              onAutoRecover={handleOverlayAutoRecover}
-              onReset={handleRetryPage}
-              secondaryActionLabel={onSwitchToTextViewRef.current ? 'Switch to Text View' : undefined}
-              onSecondaryAction={() => onSwitchToTextViewRef.current?.()}
-            >
-              <DocumentOverlayLayer
-                overlayLayerRef={overlayLayerRef}
-                visible={showOverlay}
-                isActive={isActive}
-                isRtl={isRtl}
-                effectiveOverlays={effectiveOverlays}
-                segmentedModel={segmentedModel}
-                pageWidth={pageDims.width}
-                pageHeight={pageDims.height}
-                fontScaleMultiplier={fontScaleMultiplier}
-                translateToLang={translateToLang}
-                activeSegmentIndex={activeSegmentIndex}
-                activeWordTokenIndex={activeWordTokenIndex}
-                isPlaying={isPlaying}
-                onClickSegment={(segIdx) => {
-                  onSegmentClickRef.current?.(segmentedModel.flatSentences, segIdx);
-                }}
-                onWordLookup={onWordLookupRef.current}
-              />
-            </ErrorBoundary>
           )}
+
+          {(rendering || translatingOverlay) && hasPaintedBitmap && fallbackState !== 'render-error' && (
+            <div
+              aria-live="polite"
+              className="pointer-events-none absolute bottom-2 right-2 z-10 inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-[#FBF9F5]/90 dark:bg-[#201D1A]/90 backdrop-blur-xs border border-[#D6CEBE]/80 dark:border-[#3A342E]/80 shadow-xs text-[10px] sm:text-[11px] text-[#57534E] dark:text-[#B8B0A4]"
+            >
+              <Loader2 className="w-2.5 h-2.5 sm:w-3 sm:h-3 animate-spin text-[#9A3412] shrink-0" />
+              <span className="truncate max-w-[140px] sm:max-w-none">
+                {translatingOverlay ? overlayStatusLabel : `Rendering ${pageNumber}…`}
+              </span>
+            </div>
+          )}
+
+          {/* Isolated, non-destructive overlay layer strictly matching canvas inset-0 bounds */}
+          {Boolean(translateToLang) &&
+            pageDims &&
+            effectiveOverlays.length > 0 &&
+            fallbackState !== 'render-error' && (
+              <ErrorBoundary
+                scope="Translation Overlay Layer"
+                compact
+                resetKeys={[
+                  pdfBlobId,
+                  pageNumber,
+                  zoomPercent,
+                  translateToLang,
+                  translationMode,
+                  retryNonce,
+                ]}
+                onAutoRecover={handleOverlayAutoRecover}
+                onReset={handleRetryPage}
+                secondaryActionLabel={onSwitchToTextViewRef.current ? 'Switch to Text View' : undefined}
+                onSecondaryAction={() => onSwitchToTextViewRef.current?.()}
+              >
+                <DocumentOverlayLayer
+                  overlayLayerRef={overlayLayerRef}
+                  visible={showOverlay}
+                  isActive={isActive}
+                  isRtl={isRtl}
+                  effectiveOverlays={effectiveOverlays}
+                  segmentedModel={segmentedModel}
+                  pageWidth={pageDims.width}
+                  pageHeight={pageDims.height}
+                  fontScaleMultiplier={fontScaleMultiplier}
+                  translateToLang={translateToLang}
+                  activeSegmentIndex={activeSegmentIndex}
+                  activeWordTokenIndex={activeWordTokenIndex}
+                  isPlaying={isPlaying}
+                  onClickSegment={(segIdx) => {
+                    onSegmentClickRef.current?.(segmentedModel.flatSentences, segIdx);
+                  }}
+                  onWordLookup={onWordLookupRef.current}
+                />
+              </ErrorBoundary>
+            )}
+        </div>
       </div>
 
       {/* Dimension-safe status & fallback banners placed cleanly outside the aspect-ratio canvas stage */}

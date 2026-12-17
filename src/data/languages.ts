@@ -1,4 +1,4 @@
-import type { LanguageOption } from '../types';
+import type { LanguageOption } from '../types.ts';
 
 export const WORLD_LANGUAGES: LanguageOption[] = [
   { code: 'hi', name: 'Hindi', label: 'Hindi (हिन्दी)', shortLabel: 'हिन्दी', speechLang: 'hi-IN', ocrLang: 'hin', isIndian: true },

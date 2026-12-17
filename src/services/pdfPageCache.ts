@@ -815,25 +815,26 @@ export function scheduleAdjacentPdfPrefetch(opts: PrefetchOptions): void {
       if (controller.signal.aborted) return;
 
       const queue = buildPriorityPageList(anchorPage, pdfDoc.numPages, stepSize, includeAnchor);
+      const immediateOverlayTargets =
+        translateOverlayOptions && translateOverlayOptions.translateToLang
+          ? [anchorPage + 1, anchorPage + 2, anchorPage - 1].filter(
+              (p, idx, arr) => p >= 1 && p <= pdfDoc.numPages && arr.indexOf(p) === idx
+            )
+          : [];
+      const warmedBitmapPages = new Set<number>();
 
-      // Phase 1: Visual bitmap pre-rendering across the full adjacent sliding window (+8 / -3)
-      for (const targetPage of queue) {
+      // Phase 1: Immediately render & pre-warm overlays/OCR for next 2 pages (+ previous 1) first
+      for (const targetPage of immediateOverlayTargets) {
         if (controller.signal.aborted) return;
         const alreadyCached = getCachedPdfPage(pdfBlob, targetPage, zoomPercent);
         if (!alreadyCached) {
           await renderAndCachePdfPage(pdfBlob, targetPage, zoomPercent).catch(() => null);
           if (controller.signal.aborted) return;
-          await yieldFrame(12);
+          await yieldFrame(10);
         }
-      }
+        warmedBitmapPages.add(targetPage);
 
-      // Phase 2: Pre-warm next 2 pages' text-layer / scanned OCR overlays in background
-      if (translateOverlayOptions && translateOverlayOptions.translateToLang) {
-        const overlayTargets = [anchorPage + 1, anchorPage + 2, anchorPage - 1].filter(
-          (p) => p >= 1 && p <= pdfDoc.numPages
-        );
-        for (const targetPage of overlayTargets) {
-          if (controller.signal.aborted) return;
+        if (translateOverlayOptions && translateOverlayOptions.translateToLang) {
           await prefetchTextLayerOverlay(
             pdfBlob,
             targetPage,
@@ -847,7 +848,19 @@ export function scheduleAdjacentPdfPrefetch(opts: PrefetchOptions): void {
             translateOverlayOptions.ocrLang
           ).catch(() => null);
           if (controller.signal.aborted) return;
-          await yieldFrame(18);
+          await yieldFrame(14);
+        }
+      }
+
+      // Phase 2: Visual bitmap pre-rendering across the remaining adjacent sliding window (+8 / -3)
+      for (const targetPage of queue) {
+        if (controller.signal.aborted) return;
+        if (warmedBitmapPages.has(targetPage)) continue;
+        const alreadyCached = getCachedPdfPage(pdfBlob, targetPage, zoomPercent);
+        if (!alreadyCached) {
+          await renderAndCachePdfPage(pdfBlob, targetPage, zoomPercent).catch(() => null);
+          if (controller.signal.aborted) return;
+          await yieldFrame(12);
         }
       }
     } catch {

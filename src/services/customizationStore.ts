@@ -571,13 +571,7 @@ export function resolveVoiceProfileBinding(
     }
   }
 
-  const fallbackVoiceName: NeuralVoiceModel = isValidNeuralVoiceModel(persona?.fallbackVoiceName)
-    ? persona.fallbackVoiceName
-    : known && isValidNeuralVoiceModel(known.fallbackVoiceName)
-    ? known.fallbackVoiceName
-    : gender === 'male'
-    ? 'Fenrir'
-    : 'Kore';
+  const fallbackVoiceName: NeuralVoiceModel = neuralVoiceName;
 
   const rawPitch =
     typeof persona?.defaultPitch === 'number'
