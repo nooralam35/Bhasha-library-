@@ -73,7 +73,9 @@ export function mapGutendexBook(item: GutendexRawBook): WorldBookResult {
 
 function buildGutendexSearchUrl(ctx: LibraryQueryContext): string {
   const params = new URLSearchParams();
-  const q = ctx.query.trim();
+  const q = (
+    ctx.expansion?.isExpandedEducationQuery ? ctx.expansion.coreQuery : ctx.query
+  ).trim();
   const catTopic = ctx.categoryKeywords[0] || ctx.categoryTerm.split(/\s+/)[0] || '';
   const pageNum = Math.max(1, ctx.page || 1);
 
@@ -103,7 +105,9 @@ export async function searchArchiveGutenbergMirror(
   ctx: LibraryQueryContext,
   timeoutMs = 4500
 ): Promise<WorldBookResult[]> {
-  const cleanQ = sanitizeGutendexArchiveTerm(ctx.query);
+  const cleanQ = sanitizeGutendexArchiveTerm(
+    ctx.expansion?.isExpandedEducationQuery ? ctx.expansion.coreQuery : ctx.query
+  );
   const catKeywords = (ctx.categoryKeywords || [])
     .map((k) => sanitizeGutendexArchiveTerm(k))
     .filter(Boolean)

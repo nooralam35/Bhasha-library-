@@ -191,7 +191,17 @@ export const oapenAdapter: DigitalLibraryAdapter = {
   supportsEmptyBrowse: true,
   search: async (ctx: LibraryQueryContext): Promise<WorldBookResult[]> => {
     const pageNum = Math.max(1, ctx.page || 1);
-    const term = [ctx.query.trim(), ctx.categoryTerm.trim()].filter(Boolean).join(' ').trim();
+    const cleanQuery = (
+      ctx.expansion?.isExpandedEducationQuery ? ctx.expansion.coreQuery : ctx.query
+    ).trim();
+    const catWords = ctx.categoryTerm
+      .trim()
+      .split(/\s+/)
+      .map((w) => w.trim())
+      .filter(Boolean)
+      .slice(0, 3);
+    const categoryQuery = catWords.length > 1 ? catWords.join(' OR ') : catWords[0] || '';
+    const term = [cleanQuery, cleanQuery ? '' : categoryQuery].filter(Boolean).join(' ').trim();
     const oapenTerm = term || 'open access';
     const offset = (pageNum - 1) * 14;
 
@@ -218,15 +228,23 @@ export const oapenAdapter: DigitalLibraryAdapter = {
     if (ctx.signal?.aborted) throw new DOMException('Aborted', 'AbortError');
 
     const restMerged: WorldBookResult[] = [];
-    for (const r of restSettled) {
-      if (r.status === 'fulfilled') restMerged.push(...r.value);
+    const seenRestIds = new Set<string>();
+    const perSourceLists = restSettled.map((r) => (r.status === 'fulfilled' ? r.value : []));
+    const maxLen = Math.max(0, ...perSourceLists.map((list) => list.length));
+    for (let i = 0; i < maxLen; i++) {
+      for (const list of perSourceLists) {
+        const item = list[i];
+        if (!item || seenRestIds.has(item.id)) continue;
+        seenRestIds.add(item.id);
+        restMerged.push(item);
+      }
     }
     if (restMerged.length > 0) return restMerged.filter(hasWorkingBookLink);
 
     // 2. Try OpenAlex Open Access Books (only keep results with verified direct PDF links)
     let openAlexReached = false;
     try {
-      const searchParam = ctx.query.trim() || ctx.categoryTerm.trim() || 'history science philosophy';
+      const searchParam = cleanQuery || categoryQuery || 'history science philosophy';
       const explicitLang =
         ctx.lang && ctx.lang !== 'all' && ctx.lang !== 'auto'
           ? normalizeWorldLanguageCode(ctx.lang).split('-')[0]
@@ -348,7 +366,10 @@ export function parseStandardEbooksOpdsFeed(xml: string, filterQuery = ''): Worl
 
     if (needle) {
       const hay = `${title} ${author} ${summaryMatch?.[1] || ''}`.toLowerCase();
-      if (!hay.includes(needle)) continue;
+      if (!hay.includes(needle)) {
+        const tokens = needle.split(/\s+/).filter((t) => t.length >= 3);
+        if (tokens.length <= 1 || !tokens.some((tok) => hay.includes(tok))) continue;
+      }
     }
 
     const fileSlug = epubUrl.split('/').pop()?.replace(/\.epub.*$/i, '') || title;
@@ -443,7 +464,7 @@ export const standardEbooksAdapter: DigitalLibraryAdapter = {
     try {
       const opdsXml = await fetchTextWithCorsFallback(
         'https://standardebooks.org/opds/all',
-        2600,
+        4800,
         ctx.signal,
         { Accept: 'application/atom+xml, application/xml, text/xml' }
       );
@@ -458,7 +479,7 @@ export const standardEbooksAdapter: DigitalLibraryAdapter = {
       ? `https://standardebooks.org/ebooks?query=${encodeURIComponent(term)}&page=${pageNum}`
       : `https://standardebooks.org/ebooks?page=${pageNum}`;
 
-    const html = await fetchTextWithCorsFallback(htmlUrl, 4200, ctx.signal, {
+    const html = await fetchTextWithCorsFallback(htmlUrl, DEFAULT_HTTP_TIMEOUT_MS, ctx.signal, {
       Accept: 'text/html,application/xhtml+xml',
     });
     return parseStandardEbooksHtml(html).filter(hasWorkingBookLink);
@@ -503,14 +524,16 @@ export const googleBooksAdapter: DigitalLibraryAdapter = {
     const pageNum = Math.max(1, ctx.page || 1);
     const q = ctx.query.trim();
     const cat = ctx.categoryTerm.trim();
+    const catWords = cat.split(/\s+/).filter(Boolean).slice(0, 3);
+    const catOrExpr = catWords.length > 1 ? catWords.join(' OR ') : cat;
     const hasNonAscii = /[^\x00-\x7F]/.test(q);
     const term = q
       ? cat
         ? hasNonAscii
-          ? `${q} ${cat}`
-          : `intitle:${q} ${cat}`
+          ? `${q} ${catWords[0] || cat}`
+          : `intitle:${q} ${catWords[0] || cat}`
         : q
-      : cat || 'classics';
+      : catOrExpr || 'classics';
     const explicitLang =
       ctx.lang && ctx.lang !== 'all' && ctx.lang !== 'auto'
         ? normalizeWorldLanguageCode(ctx.lang)
@@ -672,50 +695,46 @@ function buildWikisourceFormats(wikiLang: string, title: string): WorldBookResul
   };
 }
 
-export const wikisourceAdapter: DigitalLibraryAdapter = {
-  id: 'wikisource',
-  sourceName: 'Wikisource',
-  supportsEmptyBrowse: true,
-  search: async (ctx: LibraryQueryContext): Promise<WorldBookResult[]> => {
-    const pageNum = Math.max(1, ctx.page || 1);
-    const q = ctx.query.trim();
-    const cat = ctx.categoryTerm.trim();
-    const wikiLang = resolveWikisourceSubdomain(ctx.lang, q);
-    const appLang = wikiLang === 'zh' ? 'zh-CN' : wikiLang;
-    const term = q || cat;
+const CORE_MULTILINGUAL_WIKISOURCE_LANGS = ['en', 'hi', 'ur', 'sa'] as const;
 
-    if (!term && wikiLang !== 'en') {
-      const browseUrl = `https://${wikiLang}.wikisource.org/w/api.php?action=query&list=allpages&apnamespace=0&aplimit=10&format=json&origin=*`;
-      const browseData = await fetchJsonWithTimeout<WikisourceSearchResponse>(
-        browseUrl,
-        3800,
-        ctx.signal
-      );
-      return (browseData.query?.allpages || [])
-        .filter((item) => item.title && !item.title.includes('/'))
-        .map((item) => {
-          const wikiSlug = encodeURIComponent(item.title.replace(/ /g, '_'));
-          return {
-            id: `wikisource-${wikiLang}-${item.pageid}`,
-            title: item.title,
-            author: 'Wikisource Archive',
-            subjects: ['Wikisource', 'Public Domain'],
-            sources: ['Wikisource'],
-            formats: buildWikisourceFormats(wikiLang, item.title),
-            language: appLang,
-            downloadCount: 250,
-            previewUrl: `https://${wikiLang}.wikisource.org/wiki/${wikiSlug}`,
-          };
-        });
-    }
+function resolveWikisourceTargets(
+  lang?: string,
+  query?: string,
+  inferredLang?: string
+): string[] {
+  if (lang && lang !== 'all' && lang !== 'auto') {
+    return [resolveWikisourceSubdomain(lang, query)];
+  }
+  const scriptLang = detectQueryScriptLanguage(query || '') || inferredLang;
+  if (scriptLang === 'hi') {
+    return ['hi', 'sa', 'en'];
+  }
+  if (scriptLang === 'ur' || scriptLang === 'ar') {
+    return [scriptLang, 'en'];
+  }
+  if (scriptLang && SUPPORTED_WIKISOURCE_SUBDOMAINS.has(scriptLang)) {
+    return [scriptLang, 'en'];
+  }
+  return [...CORE_MULTILINGUAL_WIKISOURCE_LANGS];
+}
 
-    const effectiveTerm = term || 'literature history';
-    const url = `https://${wikiLang}.wikisource.org/w/api.php?action=query&list=search&srnamespace=0&srsearch=${encodeURIComponent(
-      effectiveTerm
-    )}&sroffset=${(pageNum - 1) * 10}&srlimit=10&format=json&origin=*`;
+async function querySingleWikisourceSubdomain(
+  wikiLang: string,
+  term: string,
+  pageNum: number,
+  perLangLimit: number,
+  signal?: AbortSignal
+): Promise<WorldBookResult[]> {
+  const appLang = wikiLang === 'zh' ? 'zh-CN' : wikiLang;
 
-    const data = await fetchJsonWithTimeout<WikisourceSearchResponse>(url, 3800, ctx.signal);
-    return (data.query?.search || [])
+  if (!term && wikiLang !== 'en') {
+    const browseUrl = `https://${wikiLang}.wikisource.org/w/api.php?action=query&list=allpages&apnamespace=0&aplimit=${perLangLimit}&format=json&origin=*`;
+    const browseData = await fetchJsonWithTimeout<WikisourceSearchResponse>(
+      browseUrl,
+      5500,
+      signal
+    );
+    return (browseData.query?.allpages || [])
       .filter((item) => item.title && !item.title.includes('/'))
       .map((item) => {
         const wikiSlug = encodeURIComponent(item.title.replace(/ /g, '_'));
@@ -727,33 +746,109 @@ export const wikisourceAdapter: DigitalLibraryAdapter = {
           sources: ['Wikisource'],
           formats: buildWikisourceFormats(wikiLang, item.title),
           language: appLang,
-          downloadCount: Math.max(120, Math.round((item.wordcount || 500) / 10)),
+          downloadCount: 250,
           previewUrl: `https://${wikiLang}.wikisource.org/wiki/${wikiSlug}`,
-          description: stripSearchHtmlTags(item.snippet),
         };
       });
+  }
+
+  const effectiveTerm = term || 'literature history';
+  const url = `https://${wikiLang}.wikisource.org/w/api.php?action=query&list=search&srnamespace=0&srsearch=${encodeURIComponent(
+    effectiveTerm
+  )}&sroffset=${(pageNum - 1) * perLangLimit}&srlimit=${perLangLimit}&format=json&origin=*`;
+
+  const data = await fetchJsonWithTimeout<WikisourceSearchResponse>(url, 5500, signal);
+  return (data.query?.search || [])
+    .filter((item) => item.title && !item.title.includes('/'))
+    .map((item) => {
+      const wikiSlug = encodeURIComponent(item.title.replace(/ /g, '_'));
+      return {
+        id: `wikisource-${wikiLang}-${item.pageid}`,
+        title: item.title,
+        author: 'Wikisource Archive',
+        subjects: ['Wikisource', 'Public Domain'],
+        sources: ['Wikisource'],
+        formats: buildWikisourceFormats(wikiLang, item.title),
+        language: appLang,
+        downloadCount: Math.max(120, Math.round((item.wordcount || 500) / 10)),
+        previewUrl: `https://${wikiLang}.wikisource.org/wiki/${wikiSlug}`,
+        description: stripSearchHtmlTags(item.snippet),
+      };
+    });
+}
+
+export const wikisourceAdapter: DigitalLibraryAdapter = {
+  id: 'wikisource',
+  sourceName: 'Wikisource',
+  supportsEmptyBrowse: true,
+  search: async (ctx: LibraryQueryContext): Promise<WorldBookResult[]> => {
+    const pageNum = Math.max(1, ctx.page || 1);
+    const q = (
+      ctx.expansion?.isExpandedEducationQuery ? ctx.expansion.coreQuery : ctx.query
+    ).trim();
+    const cat = ctx.categoryTerm.trim();
+    const targets = resolveWikisourceTargets(ctx.lang, ctx.query, ctx.expansion?.inferredLang);
+    const catWords = cat.split(/\s+/).filter(Boolean).slice(0, 3);
+    const term = q || (catWords.length > 1 ? catWords.join(' OR ') : cat);
+    const perLangLimit = targets.length > 1 ? 6 : 10;
+
+    const settled = await Promise.allSettled(
+      targets.map((wikiLang) =>
+        querySingleWikisourceSubdomain(wikiLang, term, pageNum, perLangLimit, ctx.signal)
+      )
+    );
+    if (ctx.signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+
+    const lists = settled.map((r) => (r.status === 'fulfilled' ? r.value : []));
+    if (settled.every((r) => r.status === 'rejected')) {
+      const firstErr = settled.find((r): r is PromiseRejectedResult => r.status === 'rejected')?.reason;
+      throw firstErr instanceof Error ? firstErr : new Error('Wikisource unreachable');
+    }
+
+    const interleaved: WorldBookResult[] = [];
+    const seenIds = new Set<string>();
+    const maxLen = Math.max(0, ...lists.map((l) => l.length));
+    for (let i = 0; i < maxLen; i++) {
+      for (const list of lists) {
+        const item = list[i];
+        if (!item || seenIds.has(item.id)) continue;
+        seenIds.add(item.id);
+        interleaved.push(item);
+      }
+    }
+    return interleaved.filter(hasWorkingBookLink);
   },
   suggest: async (ctx: LibraryQueryContext): Promise<UnifiedBookSuggestionCandidate[]> => {
     const q = ctx.query.trim();
     if (q.length < 2) return [];
-    const wikiLang = resolveWikisourceSubdomain(ctx.lang, q);
+    const targets = resolveWikisourceTargets(ctx.lang, q).slice(0, 3);
     const hasNonAscii = /[^\x00-\x7F]/.test(q);
     const srsearch = hasNonAscii ? q : `intitle:${q}`;
-    const url = `https://${wikiLang}.wikisource.org/w/api.php?action=query&list=search&srnamespace=0&srsearch=${encodeURIComponent(
-      srsearch
-    )}&srlimit=6&format=json&origin=*`;
 
-    const data = await fetchJsonWithTimeout<WikisourceSearchResponse>(url, 2200, ctx.signal);
-    return (data.query?.search || [])
-      .filter((item) => item.title && !item.title.includes('/'))
-      .map((item) => ({
-        id: `wikisource-${wikiLang}-${item.pageid}`,
-        title: item.title,
-        author: 'Wikisource Archive',
-        category: 'Wikisource · Public Domain',
-        subjects: ['Wikisource', 'Public Domain'],
-        source: 'Wikisource',
-        popularity: Math.max(100, Math.round((item.wordcount || 400) / 8)),
-      }));
+    const settled = await Promise.allSettled(
+      targets.map(async (wikiLang) => {
+        const url = `https://${wikiLang}.wikisource.org/w/api.php?action=query&list=search&srnamespace=0&srsearch=${encodeURIComponent(
+          srsearch
+        )}&srlimit=4&format=json&origin=*`;
+        const data = await fetchJsonWithTimeout<WikisourceSearchResponse>(url, 2400, ctx.signal);
+        return (data.query?.search || [])
+          .filter((item) => item.title && !item.title.includes('/'))
+          .map((item) => ({
+            id: `wikisource-${wikiLang}-${item.pageid}`,
+            title: item.title,
+            author: 'Wikisource Archive',
+            category: 'Wikisource · Public Domain',
+            subjects: ['Wikisource', 'Public Domain'],
+            source: 'Wikisource' as const,
+            popularity: Math.max(100, Math.round((item.wordcount || 400) / 8)),
+          }));
+      })
+    );
+
+    const out: UnifiedBookSuggestionCandidate[] = [];
+    for (const r of settled) {
+      if (r.status === 'fulfilled') out.push(...r.value);
+    }
+    return out;
   },
 };

@@ -6,7 +6,30 @@ const pitchBlobUrlCache = new Map<string, string>();
 
 export function clampPitchRatio(ratio: number): number {
   if (!Number.isFinite(ratio)) return 1.0;
-  return Math.max(0.75, Math.min(1.35, ratio));
+  return Math.max(0.5, Math.min(2.0, ratio));
+}
+
+/**
+ * Calibrates natural cloud voice acoustic pitch consistently across live playback
+ * and full-book audio export so Male vs Female and distinct personas sound clearly
+ * differentiated while preserving natural speech speed and zero AI synthesis.
+ */
+export function resolveNaturalVoicePitchRatio(options: {
+  pitch?: number;
+  gender?: 'female' | 'male';
+  engine?: 'gemini' | 'fallback';
+  isCloudNaturalVoice?: boolean;
+}): number {
+  const basePitch = clampPitchRatio(typeof options.pitch === 'number' ? options.pitch : 1.0);
+  const usesCloudBase = options.isCloudNaturalVoice !== false && options.engine !== 'gemini';
+  if (!usesCloudBase) {
+    return basePitch;
+  }
+  // Cloud fallback base voice is naturally high-register; apply a gentle, natural male
+  // vocal register shift (~-2.4 semitones) so male personas sound authentically masculine
+  // without muddiness, and preserve proportional responsiveness to user pitch adjustments.
+  const genderShift = options.gender === 'male' ? 0.87 : 1.0;
+  return clampPitchRatio(basePitch * genderShift);
 }
 
 export function pitchRatioToSemitones(ratio: number): number {
@@ -21,6 +44,23 @@ export function formatPitchDisplay(ratio: number): string {
   const rounded = Math.round(st * 10) / 10;
   if (Math.abs(rounded) < 0.1) return 'Normal';
   return `${rounded > 0 ? '+' : ''}${rounded.toFixed(1)} st`;
+}
+
+export function formatSsmlPitchAttribute(ratio: number): string {
+  const safe = clampPitchRatio(ratio);
+  const st = pitchRatioToSemitones(safe);
+  const rounded = Math.round(st * 10) / 10;
+  if (Math.abs(rounded) < 0.1) return '0st';
+  return `${rounded > 0 ? '+' : ''}${rounded.toFixed(1)}st`;
+}
+
+export function buildSsmlProsodyXml(text: string, ratio: number): string {
+  const pitchAttr = formatSsmlPitchAttribute(ratio);
+  const escaped = (text || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+  return `<prosody pitch="${pitchAttr}">${escaped}</prosody>`;
 }
 
 export interface DecodedPcm {

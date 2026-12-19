@@ -1,32 +1,74 @@
+import { normalizeWorldLanguageCode } from '../../data/languages.ts';
+import type { NormalizedWorldBook, WorldBookResult } from '../../types.ts';
+import { sanitizeBookTitle } from '../../utils/bookTitle.ts';
+
 const USER_AGENT = 'BhashaBook/2.0 (+global-open-library)';
 
 export const DEFAULT_HTTP_TIMEOUT_MS = 6000;
+export const DOWNLOAD_HTTP_TIMEOUT_MS = 35000;
 
 const MAX_ARCHIVE_CONCURRENT = 2;
 let archiveActiveCount = 0;
 const archiveWaitQueue: Array<() => void> = [];
 
+const MAX_NCBI_CONCURRENT = 2;
+let ncbiActiveCount = 0;
+const ncbiWaitQueue: Array<() => void> = [];
+
 function isArchiveSearchUrl(url: string): boolean {
   return url.includes('archive.org/advancedsearch.php');
+}
+
+function isNcbiEutilsUrl(url: string): boolean {
+  return url.includes('eutils.ncbi.nlm.nih.gov/entrez/eutils/');
 }
 
 function isBrowserRuntime(): boolean {
   return typeof window !== 'undefined' && typeof window.location !== 'undefined';
 }
 
-function isProxyUrl(url: string): boolean {
-  return (
-    url.startsWith('/api/proxy-book') ||
-    url.includes('api.allorigins.win/') ||
-    url.includes('corsproxy.io/')
-  );
+function isThirdPartyCorsProxy(url: string): boolean {
+  return url.includes('api.allorigins.win/') || url.includes('corsproxy.io/');
 }
 
-function clampTimeoutMs(timeoutMs?: number): number {
+function isProxyUrl(url: string): boolean {
+  return url.startsWith('/api/proxy-book') || isThirdPartyCorsProxy(url);
+}
+
+function clampTimeoutMs(timeoutMs?: number, maxTimeoutMs = DEFAULT_HTTP_TIMEOUT_MS): number {
   if (typeof timeoutMs !== 'number' || !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
-    return DEFAULT_HTTP_TIMEOUT_MS;
+    return Math.min(DEFAULT_HTTP_TIMEOUT_MS, maxTimeoutMs);
   }
-  return Math.min(timeoutMs, DEFAULT_HTTP_TIMEOUT_MS);
+  return Math.min(timeoutMs, maxTimeoutMs);
+}
+
+async function formatHttpResponseError(res: Response, candidateUrl: string): Promise<Error> {
+  let detail = '';
+  const ctype = (res.headers?.get?.('content-type') || '').toLowerCase();
+  if (ctype.includes('application/json') && typeof res.json === 'function') {
+    const body = (await res.json().catch(() => null)) as { error?: string } | null;
+    if (body?.error && typeof body.error === 'string') {
+      detail = body.error.trim();
+    }
+  }
+  if (detail) {
+    return new Error(detail);
+  }
+  if (res.status === 401) {
+    if (isThirdPartyCorsProxy(candidateUrl)) {
+      return new Error('Public CORS proxy rejected request (HTTP 401).');
+    }
+    return new Error(
+      'Source requires authorization (HTTP 401) — this edition may be borrow-only or restricted.'
+    );
+  }
+  if (res.status === 403) {
+    return new Error('Access denied by source archive (HTTP 403).');
+  }
+  if (res.status === 404) {
+    return new Error('Book file not found at source archive (HTTP 404).');
+  }
+  return new Error(`HTTP ${res.status}`);
 }
 
 export function buildCorsProxyUrls(
@@ -34,16 +76,20 @@ export function buildCorsProxyUrls(
   options?: { expectPdf?: boolean; includeLocalProxy?: boolean }
 ): string[] {
   const encoded = encodeURIComponent(url);
-  const urls = [
+  if (options?.expectPdf && options?.includeLocalProxy) {
+    const params = new URLSearchParams({ url, expect: 'pdf' });
+    return [`/api/proxy-book?${params.toString()}`];
+  }
+  const chain = [
     `https://api.allorigins.win/raw?url=${encoded}`,
     `https://corsproxy.io/?url=${encoded}`,
   ];
   if (options?.includeLocalProxy) {
     const params = new URLSearchParams({ url });
     if (options.expectPdf) params.set('expect', 'pdf');
-    urls.push(`/api/proxy-book?${params.toString()}`);
+    chain.push(`/api/proxy-book?${params.toString()}`);
   }
-  return urls;
+  return chain;
 }
 
 function looksLikeSpaShellHtml(bodyText: string): boolean {
@@ -97,6 +143,46 @@ async function acquireArchiveSlot(externalSignal?: AbortSignal): Promise<() => v
   });
 }
 
+async function acquireNcbiSlot(externalSignal?: AbortSignal): Promise<() => void> {
+  if (ncbiActiveCount < MAX_NCBI_CONCURRENT) {
+    ncbiActiveCount++;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      ncbiActiveCount = Math.max(0, ncbiActiveCount - 1);
+      const next = ncbiWaitQueue.shift();
+      if (next) next();
+    };
+  }
+
+  return new Promise<() => void>((resolve, reject) => {
+    if (externalSignal?.aborted) {
+      reject(new DOMException('Aborted', 'AbortError'));
+      return;
+    }
+    const onAbort = () => {
+      const idx = ncbiWaitQueue.indexOf(grant);
+      if (idx !== -1) ncbiWaitQueue.splice(idx, 1);
+      reject(new DOMException('Aborted', 'AbortError'));
+    };
+    const grant = () => {
+      externalSignal?.removeEventListener('abort', onAbort);
+      ncbiActiveCount++;
+      let released = false;
+      resolve(() => {
+        if (released) return;
+        released = true;
+        ncbiActiveCount = Math.max(0, ncbiActiveCount - 1);
+        const next = ncbiWaitQueue.shift();
+        if (next) next();
+      });
+    };
+    externalSignal?.addEventListener('abort', onAbort, { once: true });
+    ncbiWaitQueue.push(grant);
+  });
+}
+
 function createLinkedSignal(
   timeoutMs: number,
   externalSignal?: AbortSignal
@@ -127,7 +213,9 @@ function shouldRetryTransientError(url: string, err: unknown, externalSignal?: A
   if (url.includes('api.core.ac.uk')) return false;
   const msg = err instanceof Error ? err.message : String(err);
   if (/HTTP 40[0134]/i.test(msg)) return false;
-  if (/HTTP 429/i.test(msg) && !url.includes('archive.org')) return false;
+  if (/HTTP 429/i.test(msg) && !url.includes('archive.org') && !isNcbiEutilsUrl(url)) {
+    return false;
+  }
   return true;
 }
 
@@ -177,7 +265,7 @@ export async function fetchResponseWithCorsFallback(
     preferLocalProxyFirst = false,
   } = options;
 
-  const attemptTimeout = clampTimeoutMs(timeoutMs);
+  const attemptTimeout = clampTimeoutMs(timeoutMs, 45000);
   const canUseCorsProxies =
     /^https?:\/\//i.test(url) &&
     !isProxyUrl(url) &&
@@ -191,9 +279,9 @@ export async function fetchResponseWithCorsFallback(
     });
     if (preferLocalProxyFirst && includeLocalProxy && isBrowserRuntime()) {
       const localProxy = proxyList.find((u) => u.startsWith('/api/proxy-book'));
-      const publicProxies = proxyList.filter((u) => !u.startsWith('/api/proxy-book'));
+      const otherProxies = proxyList.filter((u) => !u.startsWith('/api/proxy-book'));
       if (localProxy) candidates.push(localProxy);
-      candidates.push(url, ...publicProxies);
+      candidates.push(url, ...otherProxies);
     } else {
       candidates.push(url, ...proxyList);
     }
@@ -201,7 +289,9 @@ export async function fetchResponseWithCorsFallback(
     candidates.push(url);
   }
 
-  let lastError: unknown = null;
+  let lastDirectError: unknown = null;
+  let lastLocalProxyError: unknown = null;
+  let lastFallbackError: unknown = null;
 
   for (const candidateUrl of candidates) {
     if (externalSignal?.aborted) {
@@ -223,7 +313,7 @@ export async function fetchResponseWithCorsFallback(
         headers: Object.keys(headers).length > 0 ? headers : undefined,
       });
       if (!res.ok || res.status === 204) {
-        throw new Error(`HTTP ${res.status}`);
+        throw await formatHttpResponseError(res, candidateUrl);
       }
       const len = res.headers?.get?.('content-length');
       if (len === '0') {
@@ -253,15 +343,29 @@ export async function fetchResponseWithCorsFallback(
       }
       return res;
     } catch (err) {
-      lastError = err;
+      if (candidateUrl.startsWith('/api/proxy-book')) {
+        lastLocalProxyError = err;
+      } else if (isThirdPartyCorsProxy(candidateUrl)) {
+        lastFallbackError = err;
+      } else {
+        lastDirectError = err;
+      }
       if (externalSignal?.aborted) throw err;
     } finally {
       cleanup();
     }
   }
 
-  throw lastError instanceof Error
-    ? lastError
+  const hasUsableLocalProxyError =
+    lastLocalProxyError instanceof Error &&
+    !/Local proxy unavailable/i.test(lastLocalProxyError.message);
+  const finalError =
+    (hasUsableLocalProxyError ? lastLocalProxyError : null) ??
+    lastDirectError ??
+    lastLocalProxyError ??
+    lastFallbackError;
+  throw finalError instanceof Error
+    ? finalError
     : new Error(`Failed to fetch resource after CORS fallback chain: ${url}`);
 }
 
@@ -282,7 +386,7 @@ export async function fetchVerifiedPdfWithCorsFallback(
     preferLocalProxyFirst = false,
   } = options;
 
-  const attemptTimeout = clampTimeoutMs(timeoutMs);
+  const attemptTimeout = clampTimeoutMs(timeoutMs, 45000);
   const canUseCorsProxies =
     /^https?:\/\//i.test(url) &&
     !isProxyUrl(url) &&
@@ -296,9 +400,9 @@ export async function fetchVerifiedPdfWithCorsFallback(
     });
     if (preferLocalProxyFirst && includeLocalProxy && isBrowserRuntime()) {
       const localProxy = proxyList.find((u) => u.startsWith('/api/proxy-book'));
-      const publicProxies = proxyList.filter((u) => !u.startsWith('/api/proxy-book'));
+      const otherProxies = proxyList.filter((u) => !u.startsWith('/api/proxy-book'));
       if (localProxy) candidates.push(localProxy);
-      candidates.push(url, ...publicProxies);
+      candidates.push(url, ...otherProxies);
     } else {
       candidates.push(url, ...proxyList);
     }
@@ -306,7 +410,9 @@ export async function fetchVerifiedPdfWithCorsFallback(
     candidates.push(url);
   }
 
-  let lastError: unknown = null;
+  let lastDirectError: unknown = null;
+  let lastLocalProxyError: unknown = null;
+  let lastFallbackError: unknown = null;
 
   for (const candidateUrl of candidates) {
     if (externalSignal?.aborted) {
@@ -324,7 +430,7 @@ export async function fetchVerifiedPdfWithCorsFallback(
         headers: Object.keys(headers).length > 0 ? headers : undefined,
       });
       if (!res.ok || res.status === 204) {
-        throw new Error(`HTTP ${res.status}`);
+        throw await formatHttpResponseError(res, candidateUrl);
       }
       const len = res.headers?.get?.('content-length');
       if (len === '0') {
@@ -348,15 +454,29 @@ export async function fetchVerifiedPdfWithCorsFallback(
       }
       return { arrayBuffer: buffer, resolvedUrl: candidateUrl };
     } catch (err) {
-      lastError = err;
+      if (candidateUrl.startsWith('/api/proxy-book')) {
+        lastLocalProxyError = err;
+      } else if (isThirdPartyCorsProxy(candidateUrl)) {
+        lastFallbackError = err;
+      } else {
+        lastDirectError = err;
+      }
       if (externalSignal?.aborted) throw err;
     } finally {
       cleanup();
     }
   }
 
-  throw lastError instanceof Error
-    ? lastError
+  const hasUsableLocalProxyError =
+    lastLocalProxyError instanceof Error &&
+    !/Local proxy unavailable/i.test(lastLocalProxyError.message);
+  const finalError =
+    (hasUsableLocalProxyError ? lastLocalProxyError : null) ??
+    lastDirectError ??
+    lastLocalProxyError ??
+    lastFallbackError;
+  throw finalError instanceof Error
+    ? finalError
     : new Error(`Unable to fetch verified PDF after CORS proxy retries: ${url}`);
 }
 
@@ -366,13 +486,17 @@ export async function fetchJsonWithTimeout<T>(
   externalSignal?: AbortSignal,
   extraHeaders?: Record<string, string>
 ): Promise<T> {
-  const maxAttempts = isArchiveSearchUrl(url) ? 2 : 1;
+  const isArchive = isArchiveSearchUrl(url);
+  const isNcbi = isNcbiEutilsUrl(url);
+  const maxAttempts = isArchive || isNcbi ? 2 : 1;
   const cappedTimeout = clampTimeoutMs(timeoutMs);
   let lastError: unknown;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    const releaseSlot = isArchiveSearchUrl(url)
+    const releaseSlot = isArchive
       ? await acquireArchiveSlot(externalSignal)
+      : isNcbi
+      ? await acquireNcbiSlot(externalSignal)
       : null;
     const attemptTimeout = attempt > 1 ? DEFAULT_HTTP_TIMEOUT_MS : cappedTimeout;
     const { signal, cleanup } = createLinkedSignal(attemptTimeout, externalSignal);
@@ -385,14 +509,14 @@ export async function fetchJsonWithTimeout<T>(
           ...extraHeaders,
         },
       });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (!res.ok) throw await formatHttpResponseError(res, url);
       return (await res.json()) as T;
     } catch (err) {
       lastError = err;
       cleanup();
       releaseSlot?.();
       if (attempt < maxAttempts && shouldRetryTransientError(url, err, externalSignal)) {
-        await waitBriefRetryDelay(180 * attempt, externalSignal);
+        await waitBriefRetryDelay((isNcbi ? 350 : 180) * attempt, externalSignal);
         continue;
       }
       if (
@@ -431,7 +555,7 @@ export async function fetchTextWithTimeout(
         ...extraHeaders,
       },
     });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    if (!res.ok) throw await formatHttpResponseError(res, url);
     return await res.text();
   } finally {
     cleanup();
@@ -439,13 +563,35 @@ export async function fetchTextWithTimeout(
   }
 }
 
+const BLOCKED_PLACEHOLDER_HOST_RE =
+  /^(?:localhost|127\.\d+\.\d+\.\d+|0\.0\.0\.0|\[?::1\]?|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(?:1[6-9]|2\d|3[0-1])\.\d+\.\d+|(?:placeholder|dummy|mock|fake|broken|sample)\.[a-z0-9.-]+|.*\.local|.*\.invalid)$/i;
+
+const LITERAL_JUNK_STRING_RE = /^(?:null|undefined|none|n\/a|na|false|#|placeholder|mock|dummy|fake)$/i;
+
+const SYNTHETIC_BOOK_TITLE_RE = /^(?:placeholder|mock|dummy|fake|sample|test)\s+(?:book|title|entry|result)$/i;
+
+const BLOCKED_JUNK_PATH_RE = /\/(?:null|undefined|none|placeholder|mock-book|fake-book|broken-link|404|not-found)(?:\/|$)/i;
+
 export function sanitizeExternalHttpUrl(rawUrl?: string | null): string | undefined {
   if (!rawUrl || typeof rawUrl !== 'string') return undefined;
   const trimmed = rawUrl.trim();
-  if (!trimmed) return undefined;
+  if (!trimmed || /[\u0000-\u001f\s]/.test(trimmed) || LITERAL_JUNK_STRING_RE.test(trimmed)) {
+    return undefined;
+  }
   try {
     const parsed = new URL(trimmed);
     if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return undefined;
+    }
+    if (parsed.username || parsed.password) {
+      return undefined;
+    }
+    const host = parsed.hostname.toLowerCase();
+    if (!host || !host.includes('.') || BLOCKED_PLACEHOLDER_HOST_RE.test(host)) {
+      return undefined;
+    }
+    const pathLower = parsed.pathname.toLowerCase();
+    if (BLOCKED_JUNK_PATH_RE.test(pathLower)) {
       return undefined;
     }
     return parsed.toString();
@@ -454,74 +600,294 @@ export function sanitizeExternalHttpUrl(rawUrl?: string | null): string | undefi
   }
 }
 
-export function isValidBookFormatUrl(rawUrl?: string | null): rawUrl is string {
-  return Boolean(sanitizeExternalHttpUrl(rawUrl));
+export function sanitizeBookFormatUrl(
+  rawUrl?: string | null,
+  kind?: 'pdf' | 'epub' | 'txt'
+): string | undefined {
+  const safe = sanitizeExternalHttpUrl(rawUrl);
+  if (!safe) return undefined;
+  try {
+    const parsed = new URL(safe);
+    const host = parsed.hostname.toLowerCase();
+    const pathLower = parsed.pathname.toLowerCase();
+    const fullLower = safe.toLowerCase();
+
+    // Reject HTML landing/viewer/borrow URLs disguised as downloadable files
+    if (
+      host.endsWith('archive.org') &&
+      (pathLower.startsWith('/details/') || pathLower.startsWith('/stream/'))
+    ) {
+      return undefined;
+    }
+    if (
+      host.endsWith('openlibrary.org') &&
+      (pathLower.startsWith('/works/') || pathLower.startsWith('/books/'))
+    ) {
+      return undefined;
+    }
+    if (host.endsWith('arxiv.org') && pathLower.startsWith('/abs/')) {
+      return undefined;
+    }
+    if (host.endsWith('storyweaver.org.in') && /^\/[a-z]{2}\/stories\//i.test(pathLower)) {
+      return undefined;
+    }
+    if (host.endsWith('standardebooks.org') && pathLower.startsWith('/ebooks/') && !pathLower.includes('/downloads/') && !pathLower.endsWith('.epub')) {
+      return undefined;
+    }
+    if (
+      (host.includes('books.google.') || host.includes('googleusercontent.com')) &&
+      pathLower === '/books' &&
+      !fullLower.includes('download') &&
+      !fullLower.includes('output=pdf') &&
+      !fullLower.includes('output=epub') &&
+      !fullLower.includes('output=text')
+    ) {
+      return undefined;
+    }
+    if ((pathLower === '/' || pathLower === '') && (!parsed.search || parsed.search.length <= 1)) {
+      return undefined;
+    }
+    if (/^\/(?:borrow|login|signin|signup|register|account)(?:\/|$)/i.test(pathLower)) {
+      return undefined;
+    }
+    if ((kind === 'pdf' || kind === 'epub') && /\.(?:html?|xhtml|php)(?:$|\?)/i.test(pathLower) && !fullLower.includes('download')) {
+      return undefined;
+    }
+    return safe;
+  } catch {
+    return undefined;
+  }
+}
+
+export function isValidBookFormatUrl(
+  rawUrl?: string | null,
+  kind?: 'pdf' | 'epub' | 'txt'
+): rawUrl is string {
+  return Boolean(sanitizeBookFormatUrl(rawUrl, kind));
 }
 
 export function hasWorkingBookLink(book: {
   formats?: { pdf?: string | null; epub?: string | null; txt?: string | null };
+  pdfUrl?: string | null;
+  epubUrl?: string | null;
+  textUrl?: string | null;
 }): boolean {
-  if (!book?.formats) return false;
+  const pdfCandidate = book?.formats?.pdf ?? book?.pdfUrl;
+  const epubCandidate = book?.formats?.epub ?? book?.epubUrl;
+  const txtCandidate = book?.formats?.txt ?? book?.textUrl;
   return (
-    isValidBookFormatUrl(book.formats.pdf) ||
-    isValidBookFormatUrl(book.formats.epub) ||
-    isValidBookFormatUrl(book.formats.txt)
+    isValidBookFormatUrl(pdfCandidate, 'pdf') ||
+    isValidBookFormatUrl(epubCandidate, 'epub') ||
+    isValidBookFormatUrl(txtCandidate, 'txt')
   );
 }
 
-export function toNormalizedWorldBook(book: {
-  id: string;
-  title: string;
-  author: string;
-  language?: string;
-  publishedYear?: number;
-  pageCount?: number;
-  coverUrl?: string;
-  sources?: string[];
-  formats?: { pdf?: string; epub?: string; txt?: string };
-}): {
-  id: string;
-  title: string;
-  author: string;
-  language: string;
-  year: number | null;
-  pages: number | null;
-  coverUrl: string | null;
-  sourceName: string;
-  pdfUrl: string | null;
-  epubUrl: string | null;
-  textUrl: string | null;
-} {
+export function toNormalizedWorldBook(
+  book: {
+    id: string;
+    title: string;
+    author: string;
+    language?: string;
+    publishedYear?: number;
+    year?: number | null;
+    pageCount?: number;
+    pages?: number | null;
+    coverUrl?: string | null;
+    sources?: string[];
+    sourceName?: string;
+    category?: string;
+    subjects?: string[];
+    formats?: { pdf?: string | null; epub?: string | null; txt?: string | null };
+    normalized?: NormalizedWorldBook;
+    pdfUrl?: string | null;
+    epubUrl?: string | null;
+    textUrl?: string | null;
+  },
+  preferredCategory?: string
+): NormalizedWorldBook {
+  const rawYear = book.publishedYear ?? book.year;
+  const maxValidYear = new Date().getUTCFullYear() + 1;
+  const year =
+    typeof rawYear === 'number' &&
+    Number.isFinite(rawYear) &&
+    Math.round(rawYear) >= 1000 &&
+    Math.round(rawYear) <= maxValidYear
+      ? Math.round(rawYear)
+      : null;
+
+  const rawPages = book.pageCount ?? book.pages;
+  const pages =
+    typeof rawPages === 'number' && Number.isFinite(rawPages) && rawPages > 0 && rawPages <= 50000
+      ? Math.round(rawPages)
+      : null;
+
+  const cleanPreferredCat =
+    preferredCategory && preferredCategory !== 'All Books' ? cleanWhitespace(preferredCategory) : '';
+  const firstSubject = Array.isArray(book.subjects)
+    ? book.subjects.map((s) => cleanWhitespace(s)).find(Boolean) || ''
+    : '';
+  const category = cleanWhitespace(book.category) || firstSubject || cleanPreferredCat || 'General';
+
   return {
-    id: book.id,
-    title: cleanWhitespace(book.title) || 'Untitled Book',
+    id: cleanWhitespace(book.id),
+    title: sanitizeBookTitle(cleanWhitespace(book.title)) || 'Untitled Book',
     author: cleanWhitespace(book.author) || 'Unknown Author',
-    language: cleanWhitespace(book.language) || 'en',
-    year:
-      typeof book.publishedYear === 'number' && Number.isFinite(book.publishedYear)
-        ? book.publishedYear
-        : null,
-    pages:
-      typeof book.pageCount === 'number' && Number.isFinite(book.pageCount) && book.pageCount > 0
-        ? Math.round(book.pageCount)
-        : null,
-    coverUrl: sanitizeExternalHttpUrl(book.coverUrl) ?? null,
-    sourceName: book.sources?.[0] || 'Open Archive',
-    pdfUrl: sanitizeExternalHttpUrl(book.formats?.pdf) ?? null,
-    epubUrl: sanitizeExternalHttpUrl(book.formats?.epub) ?? null,
-    textUrl: sanitizeExternalHttpUrl(book.formats?.txt) ?? null,
+    language: normalizeWorldLanguageCode(cleanWhitespace(book.language)) || 'en',
+    year,
+    pages,
+    coverUrl: sanitizeExternalHttpUrl(book.coverUrl ?? book.normalized?.coverUrl) ?? null,
+    sourceName:
+      cleanWhitespace(book.sources?.[0]) ||
+      cleanWhitespace(book.sourceName) ||
+      cleanWhitespace(book.normalized?.sourceName) ||
+      'Open Archive',
+    category,
+    pdfUrl: sanitizeBookFormatUrl(book.formats?.pdf ?? book.normalized?.pdfUrl ?? book.pdfUrl, 'pdf') ?? null,
+    epubUrl: sanitizeBookFormatUrl(book.formats?.epub ?? book.normalized?.epubUrl ?? book.epubUrl, 'epub') ?? null,
+    textUrl: sanitizeBookFormatUrl(book.formats?.txt ?? book.normalized?.textUrl ?? book.textUrl, 'txt') ?? null,
   };
 }
 
-export function filterVerifiedWorkingResults<
-  T extends { formats?: { pdf?: string | null; epub?: string | null; txt?: string | null } }
->(items: T[]): T[] {
-  return items.filter(hasWorkingBookLink);
+export function normalizeAndValidateWorldBook(
+  book: WorldBookResult,
+  preferredCategory?: string
+): WorldBookResult | null {
+  if (!book || typeof book !== 'object') return null;
+  const cleanId = cleanWhitespace(book.id);
+  const rawTitle = cleanWhitespace(book.title);
+  if (!cleanId || !rawTitle || LITERAL_JUNK_STRING_RE.test(rawTitle) || SYNTHETIC_BOOK_TITLE_RE.test(rawTitle)) {
+    return null;
+  }
+
+  const normalized = toNormalizedWorldBook(book, preferredCategory);
+  if (!normalized.pdfUrl && !normalized.epubUrl && !normalized.textUrl) {
+    return null;
+  }
+  if (!normalized.title || normalized.title === 'Untitled Book') {
+    return null;
+  }
+
+  const cleanSubjects = Array.from(
+    new Set(
+      (book.subjects || [])
+        .map((s) => cleanWhitespace(s))
+        .filter((s) => s.length > 0 && !LITERAL_JUNK_STRING_RE.test(s))
+    )
+  ).slice(0, 8);
+
+  return {
+    ...book,
+    id: normalized.id,
+    title: normalized.title,
+    author: normalized.author,
+    language: normalized.language,
+    publishedYear: normalized.year ?? undefined,
+    pageCount: normalized.pages ?? undefined,
+    coverUrl: normalized.coverUrl ?? undefined,
+    category: normalized.category,
+    subjects: cleanSubjects.length > 0 ? cleanSubjects : [normalized.category],
+    sources: book.sources?.length ? [...book.sources] : ['Direct Web'],
+    formats: {
+      ...(normalized.pdfUrl ? { pdf: normalized.pdfUrl } : {}),
+      ...(normalized.epubUrl ? { epub: normalized.epubUrl } : {}),
+      ...(normalized.textUrl ? { txt: normalized.textUrl } : {}),
+    },
+    previewUrl: sanitizeExternalHttpUrl(book.previewUrl),
+    downloadCount:
+      typeof book.downloadCount === 'number' && Number.isFinite(book.downloadCount) && book.downloadCount >= 0
+        ? book.downloadCount
+        : 0,
+    normalized,
+  };
+}
+
+export function prepareNormalizedBookHandoff(
+  book: WorldBookResult,
+  preferredCategory?: string,
+  enrichedPageCount?: number
+): WorldBookResult {
+  const withPages: WorldBookResult =
+    enrichedPageCount && enrichedPageCount > 0
+      ? {
+          ...book,
+          pageCount: enrichedPageCount,
+          pageCountSource: 'pdf-header',
+        }
+      : book;
+  const validated = normalizeAndValidateWorldBook(withPages, preferredCategory);
+  if (validated) return validated;
+
+  const normalized = toNormalizedWorldBook(withPages, preferredCategory);
+  return {
+    ...withPages,
+    category: withPages.category || normalized.category,
+    formats: {
+      ...(normalized.pdfUrl ? { pdf: normalized.pdfUrl } : withPages.formats?.pdf ? { pdf: withPages.formats.pdf } : {}),
+      ...(normalized.epubUrl ? { epub: normalized.epubUrl } : withPages.formats?.epub ? { epub: withPages.formats.epub } : {}),
+      ...(normalized.textUrl
+        ? { txt: normalized.textUrl }
+        : withPages.formats?.txt
+        ? { txt: withPages.formats.txt }
+        : {}),
+    },
+    normalized,
+  };
+}
+
+export function filterVerifiedWorkingResults<T extends WorldBookResult>(
+  items: T[],
+  preferredCategory?: string
+): WorldBookResult[] {
+  const out: WorldBookResult[] = [];
+  for (const item of items) {
+    const normalizedItem = normalizeAndValidateWorldBook(item, preferredCategory);
+    if (normalizedItem) out.push(normalizedItem);
+  }
+  return out;
+}
+
+function isPermanentClientHttpError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /HTTP 40[0134]\b|does not start with|authori[sz]ation|access denied|not found/i.test(msg);
+}
+
+async function runCorsAttemptWithBackoff<T>(
+  fn: () => Promise<T>,
+  options: {
+    url: string;
+    maxAttempts?: number;
+    baseDelayMs?: number;
+    externalSignal?: AbortSignal;
+  }
+): Promise<T> {
+  const { url, maxAttempts = 2, baseDelayMs = 150, externalSignal } = options;
+  let lastErr: unknown;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    if (externalSignal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
+    try {
+      return await fn();
+    } catch (err) {
+      lastErr = err;
+      if (
+        externalSignal?.aborted ||
+        attempt >= maxAttempts ||
+        isPermanentClientHttpError(err) ||
+        url.startsWith('/api/proxy-book')
+      ) {
+        throw err;
+      }
+      const backoffMs = Math.min(800, baseDelayMs * Math.pow(2, attempt - 1));
+      await waitBriefRetryDelay(backoffMs, externalSignal);
+    }
+  }
+  throw lastErr;
 }
 
 /**
  * Fetches text/XML/OPDS feeds directly first (6s timeout limit), falling back cleanly
- * through api.allorigins.win -> corsproxy.io -> same-origin /api/proxy-book.
+ * through api.allorigins.win -> corsproxy.io (-> same-origin /api/proxy-book) with exponential backoff retry.
  */
 export async function fetchTextWithCorsFallback(
   url: string,
@@ -531,6 +897,7 @@ export async function fetchTextWithCorsFallback(
   options?: { allowProxyInNonBrowser?: boolean; includeLocalProxy?: boolean }
 ): Promise<string> {
   const cappedTimeout = clampTimeoutMs(timeoutMs);
+  const perAttemptTimeout = Math.min(cappedTimeout, 2600);
   try {
     const text = await fetchTextWithTimeout(url, cappedTimeout, externalSignal, extraHeaders);
     if (!looksLikeSpaShellHtml(text)) {
@@ -546,18 +913,33 @@ export async function fetchTextWithCorsFallback(
       includeLocalProxy: options?.includeLocalProxy ?? isBrowser,
     });
 
+    let lastLocalProxyError: unknown = null;
     for (const proxyUrl of candidates) {
       if (externalSignal?.aborted) throw primaryErr;
       try {
-        const text = await fetchTextWithTimeout(proxyUrl, cappedTimeout, externalSignal, extraHeaders);
-        if (text && text.trim().length > 0 && !looksLikeSpaShellHtml(text)) {
-          return text;
+        const text = await runCorsAttemptWithBackoff(
+          async () => {
+            const payload = await fetchTextWithTimeout(
+              proxyUrl,
+              perAttemptTimeout,
+              externalSignal,
+              extraHeaders
+            );
+            if (!payload || !payload.trim() || looksLikeSpaShellHtml(payload)) {
+              throw new Error('Empty or SPA shell response from CORS proxy');
+            }
+            return payload;
+          },
+          { url: proxyUrl, maxAttempts: 2, baseDelayMs: 150, externalSignal }
+        );
+        return text;
+      } catch (proxyErr) {
+        if (proxyUrl.startsWith('/api/proxy-book')) {
+          lastLocalProxyError = proxyErr;
         }
-      } catch {
-        // Try next CORS fallback
       }
     }
-    throw primaryErr;
+    throw lastLocalProxyError ?? primaryErr;
   }
 }
 
@@ -569,6 +951,7 @@ export async function fetchJsonWithCorsFallback<T>(
   options?: { allowProxyInNonBrowser?: boolean; includeLocalProxy?: boolean }
 ): Promise<T> {
   const cappedTimeout = clampTimeoutMs(timeoutMs);
+  const perAttemptTimeout = Math.min(cappedTimeout, 2600);
   const { signal, cleanup } = createLinkedSignal(cappedTimeout, externalSignal);
   try {
     const res = await fetch(url, {
@@ -579,7 +962,7 @@ export async function fetchJsonWithCorsFallback<T>(
         ...extraHeaders,
       },
     });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    if (!res.ok) throw await formatHttpResponseError(res, url);
     return (await res.json()) as T;
   } catch (primaryErr) {
     if (externalSignal?.aborted) throw primaryErr;
@@ -590,20 +973,31 @@ export async function fetchJsonWithCorsFallback<T>(
       includeLocalProxy: options?.includeLocalProxy ?? isBrowser,
     });
 
+    let lastLocalProxyError: unknown = null;
     for (const proxyUrl of candidates) {
       if (externalSignal?.aborted) throw primaryErr;
       try {
-        const raw = await fetchTextWithTimeout(proxyUrl, cappedTimeout, externalSignal, {
-          Accept: 'application/json, text/plain;q=0.9, */*;q=0.8',
-          ...extraHeaders,
-        });
-        if (!raw || !raw.trim() || looksLikeSpaShellHtml(raw)) continue;
-        return JSON.parse(raw) as T;
-      } catch {
-        // Try next CORS fallback
+        const parsed = await runCorsAttemptWithBackoff(
+          async () => {
+            const raw = await fetchTextWithTimeout(proxyUrl, perAttemptTimeout, externalSignal, {
+              Accept: 'application/json, text/plain;q=0.9, */*;q=0.8',
+              ...extraHeaders,
+            });
+            if (!raw || !raw.trim() || looksLikeSpaShellHtml(raw)) {
+              throw new Error('Empty or SPA shell JSON response from CORS proxy');
+            }
+            return JSON.parse(raw) as T;
+          },
+          { url: proxyUrl, maxAttempts: 2, baseDelayMs: 150, externalSignal }
+        );
+        return parsed;
+      } catch (proxyErr) {
+        if (proxyUrl.startsWith('/api/proxy-book')) {
+          lastLocalProxyError = proxyErr;
+        }
       }
     }
-    throw primaryErr;
+    throw lastLocalProxyError ?? primaryErr;
   } finally {
     cleanup();
   }

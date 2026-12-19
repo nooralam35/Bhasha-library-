@@ -832,12 +832,13 @@ export async function exportScanImagesToPdfBlob(
 
   const pages: Array<{ bytes: Uint8Array; width: number; height: number }> = [];
   for (const blob of imageBlobs) {
+    let bitmap: ImageBitmap | null = null;
+    const canvas = document.createElement('canvas');
     try {
-      const bitmap = await createImageBitmap(blob);
+      bitmap = await createImageBitmap(blob);
       const srcW = Math.max(1, bitmap.width);
       const srcH = Math.max(1, bitmap.height);
       const minScale = srcW < 200 ? 200 / srcW : 1;
-      const canvas = document.createElement('canvas');
       canvas.width = Math.round(srcW * minScale);
       canvas.height = Math.round(srcH * minScale);
       const ctx = canvas.getContext('2d');
@@ -852,9 +853,12 @@ export async function exportScanImagesToPdfBlob(
           height: canvas.height,
         });
       }
-      bitmap.close?.();
     } catch {
       // Skip unreadable scan frame
+    } finally {
+      bitmap?.close?.();
+      canvas.width = 0;
+      canvas.height = 0;
     }
   }
 
@@ -1110,6 +1114,8 @@ export async function exportLayoutPreservedPdfBlob(
         width: canvas.width,
         height: canvas.height,
       });
+      canvas.width = 0;
+      canvas.height = 0;
 
       await new Promise((r) => setTimeout(r, 0));
     }
@@ -1254,7 +1260,8 @@ function createUnicodeBookPdfWithMapping(
   const MARGIN_X = 78;
   const CONTENT_W = PAGE_W - MARGIN_X * 2;
 
-  const renderedPages: Array<{ canvas: HTMLCanvasElement; ctx: CanvasRenderingContext2D; paragraphs: string[] }> = [];
+  const jpegPages: Array<{ bytes: Uint8Array; width: number; height: number }> = [];
+  const pageParagraphs: string[][] = [];
   const chapterRanges: Array<{ startPage: number; endPage: number }> = [];
 
   const startNewPage = () => {
@@ -1283,24 +1290,46 @@ function createUnicodeBookPdfWithMapping(
     return { canvas, ctx, paragraphs: [] as string[], y: 128 };
   };
 
+  // Finalize each canvas directly to JPEG bytes and release GPU canvas backing store immediately
+  // so multi-hundred and multi-thousand page Unicode books never truncate or exhaust memory.
+  const finalizePage = (pg: ReturnType<typeof startNewPage>) => {
+    const pageNum = jpegPages.length + 1;
+    pg.ctx.strokeStyle = '#D6CEBE';
+    pg.ctx.lineWidth = 1;
+    pg.ctx.beginPath();
+    pg.ctx.moveTo(MARGIN_X, PAGE_H - 86);
+    pg.ctx.lineTo(PAGE_W - MARGIN_X, PAGE_H - 86);
+    pg.ctx.stroke();
+
+    pg.ctx.direction = 'ltr';
+    pg.ctx.font = '400 14px "Noto Sans", "Plus Jakarta Sans", system-ui, sans-serif';
+    pg.ctx.fillStyle = '#57534E';
+    pg.ctx.textAlign = 'center';
+    pg.ctx.fillText(`Page ${pageNum}`, PAGE_W / 2, PAGE_H - 58);
+    pg.ctx.textAlign = 'left';
+
+    const jpgUrl = pg.canvas.toDataURL('image/jpeg', 0.85);
+    jpegPages.push({
+      bytes: dataUrlToUint8Array(jpgUrl),
+      width: PAGE_W,
+      height: PAGE_H,
+    });
+    pageParagraphs.push(pg.paragraphs.length > 0 ? pg.paragraphs : ['']);
+    pg.canvas.width = 0;
+    pg.canvas.height = 0;
+  };
+
   let cur = startNewPage();
   let isFirstPage = true;
-  const MAX_CANVAS_PAGES = 600;
 
   for (let cIdx = 0; cIdx < chapters.length; cIdx++) {
-    if (renderedPages.length >= MAX_CANVAS_PAGES) {
-      const lastPage = Math.max(1, renderedPages.length);
-      chapterRanges.push({ startPage: lastPage, endPage: lastPage });
-      continue;
-    }
-
     if (cIdx > 0 && cur.paragraphs.length > 0) {
-      renderedPages.push({ canvas: cur.canvas, ctx: cur.ctx, paragraphs: cur.paragraphs });
+      finalizePage(cur);
       cur = startNewPage();
       isFirstPage = false;
     }
 
-    const startPage = renderedPages.length + 1;
+    const startPage = jpegPages.length + 1;
 
     if (isFirstPage) {
       const titleRtl = hasRtlScript(bookTitle);
@@ -1329,6 +1358,14 @@ function createUnicodeBookPdfWithMapping(
     cur.ctx.font = buildUnicodeCanvasFont(700, 21, chapters[cIdx].title);
     cur.ctx.fillStyle = '#1C1917';
     for (const ln of wrapCanvasLines(cur.ctx, chapters[cIdx].title, CONTENT_W)) {
+      if (cur.y > PAGE_H - 110) {
+        finalizePage(cur);
+        cur = startNewPage();
+        cur.ctx.direction = chTitleRtl ? 'rtl' : 'ltr';
+        cur.ctx.textAlign = chTitleRtl ? 'right' : 'left';
+        cur.ctx.font = buildUnicodeCanvasFont(700, 21, chapters[cIdx].title);
+        cur.ctx.fillStyle = '#1C1917';
+      }
       cur.ctx.fillText(ln, chTitleRtl ? PAGE_W - MARGIN_X : MARGIN_X, cur.y);
       cur.y += hasUrduSpecificScript(chapters[cIdx].title) ? 38 : 28;
     }
@@ -1345,8 +1382,7 @@ function createUnicodeBookPdfWithMapping(
       let pushedPara = false;
       for (const ln of lines) {
         if (cur.y > PAGE_H - 110) {
-          if (renderedPages.length + 1 >= MAX_CANVAS_PAGES) break;
-          renderedPages.push({ canvas: cur.canvas, ctx: cur.ctx, paragraphs: cur.paragraphs });
+          finalizePage(cur);
           cur = startNewPage();
           pushedPara = false;
         }
@@ -1364,45 +1400,23 @@ function createUnicodeBookPdfWithMapping(
         cur.y += stepY;
       }
       cur.y += 12;
-      if (renderedPages.length >= MAX_CANVAS_PAGES) break;
     }
 
-    const endPage = renderedPages.length + 1;
+    const endPage = jpegPages.length + 1;
     chapterRanges.push({ startPage, endPage });
   }
 
-  if (cur.paragraphs.length > 0 || renderedPages.length === 0) {
-    renderedPages.push({ canvas: cur.canvas, ctx: cur.ctx, paragraphs: cur.paragraphs });
+  if (cur.paragraphs.length > 0 || jpegPages.length === 0) {
+    finalizePage(cur);
+  } else {
+    cur.canvas.width = 0;
+    cur.canvas.height = 0;
   }
-
-  const totalPages = renderedPages.length;
-  const jpegPages = renderedPages.map((pg, idx) => {
-    pg.ctx.strokeStyle = '#D6CEBE';
-    pg.ctx.lineWidth = 1;
-    pg.ctx.beginPath();
-    pg.ctx.moveTo(MARGIN_X, PAGE_H - 86);
-    pg.ctx.lineTo(PAGE_W - MARGIN_X, PAGE_H - 86);
-    pg.ctx.stroke();
-
-    pg.ctx.direction = 'ltr';
-    pg.ctx.font = '400 14px "Noto Sans", "Plus Jakarta Sans", system-ui, sans-serif';
-    pg.ctx.fillStyle = '#57534E';
-    pg.ctx.textAlign = 'center';
-    pg.ctx.fillText(`Page ${idx + 1} of ${totalPages}`, PAGE_W / 2, PAGE_H - 58);
-    pg.ctx.textAlign = 'left';
-
-    const jpgUrl = pg.canvas.toDataURL('image/jpeg', 0.85);
-    return {
-      bytes: dataUrlToUint8Array(jpgUrl),
-      width: PAGE_W,
-      height: PAGE_H,
-    };
-  });
 
   return {
     pdfBlob: assemblePdfFromJpegs(jpegPages),
-    totalPages,
-    pageParagraphs: renderedPages.map((p) => (p.paragraphs.length > 0 ? p.paragraphs : [''])),
+    totalPages: jpegPages.length,
+    pageParagraphs,
     chapterRanges,
   };
 }

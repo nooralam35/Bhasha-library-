@@ -87,6 +87,46 @@ export function isSpeechSynthesisSupported(): boolean {
   );
 }
 
+export const ROBOTIC_VOICE_REGEX = /espeak|mbrola|festival|flite|pico|rhvoice|sapi4/i;
+
+export function isRoboticSpeechVoice(name: string): boolean {
+  return ROBOTIC_VOICE_REGEX.test(name || '');
+}
+
+const FEMALE_VOICE_HINT_REGEX =
+  /\b(female|woman|girl)\b|zainab|layla|meera|kavya|ananya|diya|tara|naina|zephyr|kore|aoede|vindemiatrix|aria|swara|neerja|kalpana|lekha|heera|jenny|samantha|zira|hazel|susan|karen|moira|tessa|serena|victoria|kate|emma|salli|joanna|kendra|kimberly|ivy|uzma|salma|fatima|zariyah|google हिन्दी/i;
+
+const MALE_VOICE_HINT_REGEX =
+  /\b(male|man|boy)\b|tariq|umar|aarav|kabir|rohan|vihaan|antariksh|puck|fenrir|charon|orus|hemant|prabhat|madhur|ravi|david|daniel|mark|guy|george|arthur|alex|oliver|brian|matthew|joey|justin|asad|faiz|hamed|majed|hamza/i;
+
+const INDIC_BASE_LANGS = new Set([
+  'hi',
+  'mr',
+  'ne',
+  'bn',
+  'gu',
+  'pa',
+  'ta',
+  'te',
+  'kn',
+  'ml',
+  'or',
+  'as',
+  'sa',
+  'sd',
+]);
+
+function detectSpeechVoiceGender(name: string): 'female' | 'male' | 'unknown' {
+  const clean = name || '';
+  if (FEMALE_VOICE_HINT_REGEX.test(clean) && !/\b(male|man|boy)\b/i.test(clean)) {
+    return 'female';
+  }
+  if (MALE_VOICE_HINT_REGEX.test(clean)) {
+    return 'male';
+  }
+  return 'unknown';
+}
+
 export function listBrowserVoices(
   preferredLangCode?: string,
   voiceMode: VoiceMode = 'neural'
@@ -100,20 +140,23 @@ export function listBrowserVoices(
     : '';
   const targetBase = targetSpeechLang.split('-')[0];
 
+  const hasAnyNonRobotic = voices.some((v) => !isRoboticSpeechVoice(v.name));
   const seen = new Set<string>();
   const mapped: BrowserVoiceInfo[] = [];
 
   for (const v of voices) {
+    if (hasAnyNonRobotic && isRoboticSpeechVoice(v.name)) continue;
     const dedupKey = `${v.voiceURI}::${v.lang.toLowerCase()}`;
     if (seen.has(dedupKey)) continue;
     seen.add(dedupKey);
 
     const isNeural =
-      !v.localService || /natural|neural|online|google|wavenet|studio/i.test(v.name);
-    const regionTag = v.localService ? 'Local' : 'Neural';
+      !v.localService || /natural|online|google|wavenet|studio|swara|madhur|prabhat|neerja|lekha|jenny|aria/i.test(v.name);
+    const regionTag = v.localService ? 'Device' : 'Natural';
     const cleanLang = v.lang.replace('-', '_');
     const shortName = v.name
       .replace(/Microsoft |Google |Apple /i, '')
+      .replace(/Online \(Natural\)/i, 'Natural')
       .split(' - ')[0]
       .trim();
     mapped.push({
@@ -151,49 +194,133 @@ export function pickBestSpeechVoice(
   speechLang: string,
   voiceMode: VoiceMode = 'neural',
   selectedVoiceURI: string | null = null,
-  persona: VoicePersona = DEFAULT_PERSONA
+  persona: VoicePersona = DEFAULT_PERSONA,
+  studioCategory?: StudioVoiceCategory,
+  studioTone?: StudioTone
 ): SpeechSynthesisVoice | null {
   if (!isSpeechSynthesisSupported()) return null;
   const voices = window.speechSynthesis.getVoices();
   if (!voices.length) return null;
 
-  const base = speechLang.split('-')[0].toLowerCase();
-
+  // 1. Honor explicit locked voiceURI / voiceName when present on device
   if (selectedVoiceURI) {
-    const chosen = voices.find((v) => v.voiceURI === selectedVoiceURI);
+    const normalizedUri = selectedVoiceURI.trim();
+    const chosen =
+      voices.find((v) => v.voiceURI === normalizedUri) ||
+      voices.find((v) => v.name === normalizedUri);
     if (chosen) return chosen;
   }
 
-  const langMatches = voices.filter(
-    (v) =>
-      v.lang.toLowerCase() === speechLang.toLowerCase() ||
-      v.lang.toLowerCase().startsWith(`${base}-`) ||
-      v.lang.toLowerCase() === base
-  );
-  // Never force a mismatched language voice (e.g. English voice for Hindi text)
-  if (langMatches.length === 0) return null;
+  // 2. Globally exclude robotic engines whenever any human/natural voice exists
+  const nonRobotic = voices.filter((v) => !isRoboticSpeechVoice(v.name));
+  const eligible = nonRobotic.length > 0 ? nonRobotic : voices;
+  if (eligible.length === 0) return null;
 
-  const modeFiltered = langMatches.filter((v) => {
-    const neural =
-      !v.localService || /natural|neural|online|google|swara|madhur|lekha/i.test(v.name);
-    return voiceMode === 'neural' ? neural : v.localService;
+  const targetLangLower = (speechLang || 'en-US').toLowerCase();
+  const targetBase = targetLangLower.split(/[-_]/)[0] || 'en';
+  const binding = resolveVoiceProfileBinding(persona, studioCategory, studioTone);
+  const escapeRegExp = (str: string) => str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+  const exactVoiceRegex = new RegExp(
+    `\\b(${[binding.voiceName, binding.neuralVoiceName]
+      .filter((s) => Boolean(s && s.trim()))
+      .map((s) => escapeRegExp(s.trim()))
+      .join('|')})\\b`,
+    'i'
+  );
+
+  const scoreVoice = (v: SpeechSynthesisVoice): number => {
+    const vLang = (v.lang || '').toLowerCase();
+    const vBase = vLang.split(/[-_]/)[0] || '';
+    const vName = v.name || '';
+    const vNameLower = vName.toLowerCase();
+    const vUriLower = (v.voiceURI || '').toLowerCase();
+
+    let score = 0;
+
+    // Language closeness tier (primary deterministic axis)
+    if (vLang === targetLangLower) {
+      score += 3000;
+    } else if (vBase === targetBase) {
+      score += 2200;
+    } else if (INDIC_BASE_LANGS.has(targetBase)) {
+      if (vLang === 'hi-in' || vBase === 'hi') score += 950;
+      else if (vLang === 'en-in') score += 800;
+      else if (vBase === 'en') score += 550;
+    } else if (targetBase === 'ur') {
+      if (vLang === 'hi-in' || vBase === 'hi') score += 1100;
+      else if (vBase === 'ar') score += 750;
+      else if (vBase === 'en') score += 550;
+    } else if (targetBase === 'ar' || targetBase === 'fa') {
+      if (vBase === 'ur' || vBase === 'ar' || vBase === 'fa') score += 900;
+      else if (vBase === 'en') score += 500;
+    } else if (vBase === 'en') {
+      score += 550;
+    }
+
+    // Strict persona/neural name match
+    if (exactVoiceRegex.test(vNameLower) || exactVoiceRegex.test(vUriLower)) {
+      score += 1200;
+    }
+
+    // Role preference list order (e.g. Swara/Neerja/Jenny for Female Teacher, Daniel/Prabhat for Narrator)
+    for (let idx = 0; idx < binding.preferredSystemVoiceNames.length; idx++) {
+      const hint = binding.preferredSystemVoiceNames[idx].toLowerCase();
+      if (hint && (vNameLower.includes(hint) || vUriLower.includes(hint))) {
+        score += Math.max(80, 480 - idx * 35);
+        break;
+      }
+    }
+
+    // Strict gender alignment (never pick opposite gender unless no choice exists)
+    const detectedGender = detectSpeechVoiceGender(vName);
+    if (detectedGender === binding.gender) {
+      score += 700;
+    } else if (detectedGender !== 'unknown' && detectedGender !== binding.gender) {
+      score -= 900;
+    }
+
+    // Natural & voice mode fidelity
+    const isNatural =
+      !v.localService ||
+      /natural|online|google|apple|microsoft|wavenet|studio|neural|swara|madhur|prabhat|neerja|lekha|jenny|aria|guy|daniel|samantha/i.test(
+        vName
+      );
+    if (voiceMode === 'neural') {
+      if (isNatural) score += 260;
+    } else {
+      if (v.localService) score += 220;
+      if (isNatural) score += 100;
+    }
+
+    // Subtle role cadence affinity
+    if (binding.roleProfile === 'narrator') {
+      if (/aria|charon|daniel|george|arthur|prabhat|samantha|moira|tessa|deep|narrator/i.test(vName)) {
+        score += 90;
+      }
+    } else if (binding.roleProfile === 'teacher') {
+      if (/swara|neerja|jenny|orus|prabhat|madhur|samantha|karen|zira|teacher/i.test(vName)) {
+        score += 90;
+      }
+    } else if (/kore|neerja|jenny|guy|mark|google|balanced/i.test(vName)) {
+      score += 90;
+    }
+
+    if (v.default) score += 40;
+
+    return score;
+  };
+
+  const ranked = [...eligible].sort((a, b) => {
+    const scoreDiff = scoreVoice(b) - scoreVoice(a);
+    if (scoreDiff !== 0) return scoreDiff;
+    if (a.localService !== b.localService) return a.localService ? 1 : -1;
+    const uriCmp = (a.voiceURI || '').localeCompare(b.voiceURI || '');
+    if (uriCmp !== 0) return uriCmp;
+    return (a.name || '').localeCompare(b.name || '');
   });
-  const candidates = modeFiltered.length > 0 ? modeFiltered : langMatches;
 
-  const genderHint =
-    persona.gender === 'female'
-      ? /female|woman|zainab|layla|meera|zephyr|kore|aria|kalpana|lekha|heera|swara|jenny|samantha|zira|salma|fatima|google हिन्दी/i
-      : /male|man|tariq|umar|aarav|puck|fenrir|charon|kabir|hemant|prabhat|madhur|david|daniel|mark|guy|majed|hamza/i;
-
-  return (
-    candidates.find(
-      (v) => /natural|neural|google|swara|madhur/i.test(v.name) && genderHint.test(v.name)
-    ) ||
-    candidates.find((v) => genderHint.test(v.name)) ||
-    candidates.find((v) => /natural|neural|google|swara|madhur/i.test(v.name)) ||
-    candidates[0] ||
-    null
-  );
+  return ranked[0] || null;
 }
 
 export async function waitForSpeechVoices(timeoutMs = 1500): Promise<SpeechSynthesisVoice[]> {
@@ -244,7 +371,7 @@ export function createSpeechUtterance(
     binding.tone
   );
   const basePitch = settings.pitch ?? binding.pitch ?? 1.0;
-  const effectivePitch = Math.max(0.65, Math.min(1.6, basePitch));
+  const effectivePitch = Math.max(0.5, Math.min(2.0, basePitch));
   const effectiveVolume = Math.max(
     0,
     Math.min(1, settings.volume ?? binding.volume ?? 1.0)
@@ -263,7 +390,9 @@ export function createSpeechUtterance(
           speechLang,
           settings.voiceMode || 'neural',
           settings.voiceURI ?? null,
-          persona
+          persona,
+          binding.category,
+          binding.tone
         );
   if (selectedVoice) {
     utterance.voice = selectedVoice;
@@ -341,6 +470,9 @@ export class SpeechSynthesisService {
 
   public configure(settings: SpeechSynthesisSettings): void {
     this.settings = { ...this.settings, ...settings };
+    if (this.state !== 'idle') {
+      this.activeSettings = { ...this.activeSettings, ...settings };
+    }
   }
 
   public getSettings(): Readonly<SpeechSynthesisSettings> {
@@ -376,7 +508,9 @@ export class SpeechSynthesisService {
       speechLang,
       merged.voiceMode || 'neural',
       merged.voiceURI ?? null,
-      merged.persona || DEFAULT_PERSONA
+      merged.persona || DEFAULT_PERSONA,
+      merged.studioCategory,
+      merged.studioTone
     );
   }
 

@@ -94,6 +94,7 @@ import { TextConverterView } from './TextConverterView';
 import { useAsyncActionLock } from '../utils/actionLock';
 import type {
   BookRecord,
+  BookmarkRecord,
   ReaderSubTab,
   StudioTone,
   StudioVoiceCategory,
@@ -175,6 +176,7 @@ export interface ReaderViewProps {
   onToggleDarkMode: () => void;
   onChangeSubTab: (tab: ReaderSubTab) => void;
   onOpenDrawer: () => void;
+  bookmarks?: BookmarkRecord[];
   onSaveBookToDb: () => void;
   onBookmarkPageOrSentence: (pageNumber: number, sentenceIdx: number, excerpt: string) => void;
   onTranslateFullBook: () => void;
@@ -250,6 +252,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   onToggleDarkMode,
   onChangeSubTab,
   onOpenDrawer,
+  bookmarks = [],
   onSaveBookToDb,
   onBookmarkPageOrSentence,
   onTranslateFullBook,
@@ -2376,6 +2379,17 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     ? Math.max(1, effectivePdfTotalPages)
     : Math.max(totalChapters, book.totalPages || totalChapters || 1);
   const currentPageDisplay = book.rawPdfBlob ? pdfPage : chapterIndex + 1;
+  const isCurrentPageBookmarked = useMemo(
+    () =>
+      bookmarks.some(
+        (bm) =>
+          bm.bookId === book.id &&
+          (bm.pageNumber
+            ? bm.pageNumber === currentPageDisplay
+            : bm.chapterIndex === chapterIndex)
+      ),
+    [bookmarks, book.id, currentPageDisplay, chapterIndex]
+  );
   const visibleOriginalPdfPages = book.rawPdfBlob
     ? getSinglePageViewportPages(pdfPage, effectivePdfTotalPages)
     : [1];
@@ -2811,6 +2825,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 <button
                   type="button"
                   disabled={isPending('bookmark-page')}
+                  aria-pressed={isCurrentPageBookmarked}
                   onClick={() =>
                     void runLocked(
                       'bookmark-page',
@@ -2823,10 +2838,18 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                       { cooldownMs: 400 }
                     )
                   }
-                  className="h-[32px] px-2.5 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] hover:bg-[#F3EFE6] text-xs font-medium font-mono tabular-nums text-[#1C1917] dark:text-[#F5F2EB] inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                  className={`h-[32px] px-2.5 rounded-md border text-xs font-medium font-mono tabular-nums inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors ${
+                    isCurrentPageBookmarked
+                      ? 'border-[#B45309] bg-[#FEF3C7]/60 dark:bg-[#2D2016] text-[#9A3412] dark:text-[#FDBA74]'
+                      : 'border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] hover:bg-[#F3EFE6] text-[#1C1917] dark:text-[#F5F2EB]'
+                  }`}
                 >
-                  <Bookmark className="w-3.5 h-3.5 text-[#9A3412]" />
-                  Mark p.{currentPageDisplay}
+                  <Bookmark
+                    className={`w-3.5 h-3.5 text-[#9A3412] ${
+                      isCurrentPageBookmarked ? 'fill-current' : ''
+                    }`}
+                  />
+                  {isCurrentPageBookmarked ? `Marked p.${currentPageDisplay}` : `Mark p.${currentPageDisplay}`}
                 </button>
 
                 <button

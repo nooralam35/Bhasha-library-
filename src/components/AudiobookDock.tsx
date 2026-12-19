@@ -30,12 +30,15 @@ import {
   estimateSentenceSeconds,
   type BrowserVoiceInfo,
 } from '../services/audiobookEngine';
+import { resolveVoiceProfileBinding } from '../services/customizationStore';
 import { formatPitchDisplay } from '../services/pitchShiftProcessor';
 import { useAsyncActionLock } from '../utils/actionLock';
 import type {
   AmbientSoundSettings,
   DockModuleConfig,
   SleepTimerOption,
+  StudioTone,
+  StudioVoiceCategory,
   VoiceMode,
   VoicePersona,
 } from '../types';
@@ -125,6 +128,8 @@ interface AudiobookDockProps {
   volume: number;
   personaId: string;
   personas: VoicePersona[];
+  studioCategory?: StudioVoiceCategory;
+  studioTone?: StudioTone;
   voiceMode: VoiceMode;
   selectedVoiceURI: string;
   availableVoices: BrowserVoiceInfo[];
@@ -179,6 +184,8 @@ export const AudiobookDock: React.FC<AudiobookDockProps> = ({
   volume,
   personaId,
   personas,
+  studioCategory,
+  studioTone,
   voiceMode,
   selectedVoiceURI,
   availableVoices,
@@ -203,7 +210,7 @@ export const AudiobookDock: React.FC<AudiobookDockProps> = ({
   onChangeRate,
   onChangePitch,
   onChangeVolume,
-  onChangePersona: _onChangePersona,
+  onChangePersona,
   onChangeVoiceMode,
   onChangeVoiceURI,
   onChangeSleepOption,
@@ -262,6 +269,10 @@ export const AudiobookDock: React.FC<AudiobookDockProps> = ({
   }, [ambientOpen, studioExpanded]);
 
   const activePersona = personas.find((p) => p.id === personaId) || personas[0];
+  const activeVoiceBinding = useMemo(
+    () => (activePersona ? resolveVoiceProfileBinding(activePersona, studioCategory, studioTone) : null),
+    [activePersona, studioCategory, studioTone]
+  );
   const totalSentences = sentences.length;
   const maxVal = Math.max(0, totalSentences - 1);
   const safeIndex = Math.max(0, Math.min(sentenceIndex, maxVal));
@@ -378,7 +389,7 @@ export const AudiobookDock: React.FC<AudiobookDockProps> = ({
                 className="h-[28px] px-2.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#201D1A] hover:bg-[#EBE6DF] dark:hover:bg-[#2A2622] text-[11px] font-semibold text-[#9A3412] dark:text-[#EA580C] inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
               >
                 <Sparkles className="w-3.5 h-3.5" />
-                Neural Voice Studio
+                Natural Voice Studio
               </button>
 
               {dockModules.showVoiceModeToggle && (
@@ -392,7 +403,7 @@ export const AudiobookDock: React.FC<AudiobookDockProps> = ({
                         : 'text-[#57534E] dark:text-[#B8B0A4]'
                     }`}
                   >
-                    Neural
+                    Natural
                   </button>
                   <button
                     type="button"
@@ -403,31 +414,56 @@ export const AudiobookDock: React.FC<AudiobookDockProps> = ({
                         : 'text-[#57534E] dark:text-[#B8B0A4]'
                     }`}
                   >
-                    System
+                    Device
                   </button>
                 </div>
               )}
 
               {dockModules.showVoiceSelector && (
-                <div className="flex items-center gap-1.5 shrink-0">
+                <div className="flex flex-wrap items-center gap-1.5 shrink-0">
                   <Mic className="w-3.5 h-3.5 text-[#78716C] shrink-0" />
-                  <select
-                    aria-label="Natural voice or local speech voice"
-                    value={selectedVoiceURI}
-                    onChange={(e) => onChangeVoiceURI(e.target.value)}
-                    className="h-[28px] max-w-[205px] px-2 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] text-xs text-[#1C1917] dark:text-[#F5F2EB] cursor-pointer truncate"
-                  >
-                    <option value="">
-                      {voiceMode === 'neural'
-                        ? `${langMeta.name} (${langMeta.speechLang.replace('-', '_')}) · Neural`
-                        : `${langMeta.name} (${langMeta.speechLang.replace('-', '_')}) · Local`}
-                    </option>
-                    {availableVoices.map((v, idx) => (
-                      <option key={`${v.voiceURI}::${v.lang}::${idx}`} value={v.voiceURI}>
-                        {v.displayLabel}
+                  {voiceMode === 'neural' ? (
+                    <>
+                      <select
+                        aria-label="Select Natural Voice profile"
+                        value={personaId}
+                        onChange={(e) => onChangePersona(e.target.value)}
+                        className="h-[28px] max-w-[225px] px-2 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] text-xs text-[#1C1917] dark:text-[#F5F2EB] cursor-pointer truncate"
+                      >
+                        {personas.map((p) => (
+                          <option key={p.id} value={p.id}>
+                            {p.label}
+                          </option>
+                        ))}
+                      </select>
+                      {activeVoiceBinding && (
+                        <span className="text-[11px] font-medium text-[#78716C] dark:text-[#B8B0A4] whitespace-nowrap">
+                          {activeVoiceBinding.roleProfile === 'teacher'
+                            ? 'Teacher · Breaths'
+                            : activeVoiceBinding.roleProfile === 'narrator'
+                            ? 'Narrator · Deep'
+                            : 'Balanced · Steady'}{' '}
+                          · ID {activeVoiceBinding.neuralVoiceName}
+                        </span>
+                      )}
+                    </>
+                  ) : (
+                    <select
+                      aria-label="Device speech voice"
+                      value={selectedVoiceURI}
+                      onChange={(e) => onChangeVoiceURI(e.target.value)}
+                      className="h-[28px] max-w-[205px] px-2 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] text-xs text-[#1C1917] dark:text-[#F5F2EB] cursor-pointer truncate"
+                    >
+                      <option value="">
+                        {`${langMeta.name} (${langMeta.speechLang.replace('-', '_')}) · Device`}
                       </option>
-                    ))}
-                  </select>
+                      {availableVoices.map((v, idx) => (
+                        <option key={`${v.voiceURI}::${v.lang}::${idx}`} value={v.voiceURI}>
+                          {v.displayLabel}
+                        </option>
+                      ))}
+                    </select>
+                  )}
                 </div>
               )}
             </div>
@@ -450,10 +486,10 @@ export const AudiobookDock: React.FC<AudiobookDockProps> = ({
                     Speed
                   </span>
                   <AmberSlider
-                    min={0.75}
-                    max={1.3}
+                    min={0.7}
+                    max={1.35}
                     step={0.05}
-                    value={Math.max(0.75, Math.min(1.3, rate))}
+                    value={Math.max(0.7, Math.min(1.35, rate))}
                     ariaLabel="Narration speed"
                     widthClass="w-20 sm:w-24"
                     onChange={onChangeRate}
@@ -462,13 +498,13 @@ export const AudiobookDock: React.FC<AudiobookDockProps> = ({
                     type="button"
                     onClick={() => onChangeRate(1.0)}
                     title="Reset Speed to 1.0x Normal"
-                    className={`text-[11px] font-mono tabular-nums w-10 text-left cursor-pointer hover:underline ${
+                    className={`text-[11px] font-mono tabular-nums w-11 text-left cursor-pointer hover:underline ${
                       Math.abs(rate - 1.0) >= 0.02
                         ? 'text-[#9A3412] dark:text-[#FDBA74] font-semibold'
                         : 'text-[#1C1917] dark:text-[#F5F2EB]'
                     }`}
                   >
-                    {Math.max(0.75, Math.min(1.3, rate)).toFixed(2).replace(/0$/, '')}x
+                    {Math.max(0.7, Math.min(1.35, rate)).toFixed(2).replace(/0$/, '')}x
                   </button>
                 </div>
               )}
@@ -479,10 +515,10 @@ export const AudiobookDock: React.FC<AudiobookDockProps> = ({
                     Pitch
                   </span>
                   <AmberSlider
-                    min={0.8}
-                    max={1.2}
+                    min={0.75}
+                    max={1.25}
                     step={0.02}
-                    value={Math.max(0.8, Math.min(1.2, pitch))}
+                    value={Math.max(0.75, Math.min(1.25, pitch))}
                     ariaLabel="Voice pitch"
                     widthClass="w-20 sm:w-24"
                     onChange={onChangePitch}
@@ -491,7 +527,7 @@ export const AudiobookDock: React.FC<AudiobookDockProps> = ({
                     type="button"
                     onClick={() => onChangePitch(1.0)}
                     title="Reset Pitch to Normal"
-                    className={`text-[11px] font-mono tabular-nums min-w-[46px] text-left cursor-pointer hover:underline ${
+                    className={`text-[11px] font-mono tabular-nums min-w-[48px] text-left cursor-pointer hover:underline ${
                       Math.abs(pitch - 1.0) >= 0.02
                         ? 'text-[#9A3412] dark:text-[#FDBA74] font-semibold'
                         : 'text-[#1C1917] dark:text-[#F5F2EB]'
@@ -622,11 +658,11 @@ export const AudiobookDock: React.FC<AudiobookDockProps> = ({
 
             {!isOnline && (
               <span
-                title="Offline mode active — cached Neural clips & local browser voice keep playing continuously"
+                title="Offline mode active — cached Natural Voice clips & device voice keep playing continuously"
                 className="h-[28px] px-2 rounded border border-[#9A3412]/40 dark:border-[#EA580C]/50 bg-[#9A3412]/10 text-[11px] font-medium text-[#9A3412] dark:text-[#FDBA74] inline-flex items-center gap-1 whitespace-nowrap shrink-0"
               >
                 <WifiOff className="w-3 h-3" aria-hidden="true" />
-                <span>Offline · Local Voice</span>
+                <span>Offline · Device Voice</span>
               </span>
             )}
 
@@ -635,7 +671,7 @@ export const AudiobookDock: React.FC<AudiobookDockProps> = ({
                 type="button"
                 disabled={offlineCachePct !== null || isPending('dock-offline-cache')}
                 onClick={() => void runLocked('dock-offline-cache', () => onCacheChapterOffline(), { cooldownMs: 600 })}
-                title="Pre-cache current chapter Neural Voice clips into local storage for seamless offline playback"
+                title="Pre-cache current chapter Natural Voice clips into local storage for seamless offline playback"
                 className="h-[28px] px-2.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2622] disabled:opacity-60 text-[11px] font-medium text-[#1C1917] dark:text-[#F5F2EB] inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
               >
                 {offlineCachePct !== null ? (
@@ -772,8 +808,8 @@ export const AudiobookDock: React.FC<AudiobookDockProps> = ({
             <button
               type="button"
               onClick={onOpenVoiceStudio}
-              aria-label="Open Neural Voice Studio"
-              title="Open Neural Voice Studio"
+              aria-label="Open Natural Voice Studio"
+              title="Open Natural Voice Studio"
               className="h-[32px] px-2.5 max-w-[190px] rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2622] text-xs font-medium text-[#1C1917] dark:text-[#F5F2EB] inline-flex items-center gap-1.5 cursor-pointer shrink-0 transition-colors"
             >
               <Sparkles className="w-3.5 h-3.5 text-[#D97706] shrink-0" />
@@ -790,7 +826,7 @@ export const AudiobookDock: React.FC<AudiobookDockProps> = ({
               setAmbientOpen(false);
               setStudioExpanded((v) => !v);
             }}
-            title="Expand Neural Voice Studio speed, voice, sleep timer & ambient controls"
+            title="Expand Natural Voice Studio speed, voice, sleep timer & ambient controls"
             className={`h-[32px] px-2.5 rounded-md border text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
               studioExpanded
                 ? 'border-[#9A3412] bg-[#9A3412]/10 text-[#9A3412] dark:text-[#FDBA74]'
@@ -798,7 +834,7 @@ export const AudiobookDock: React.FC<AudiobookDockProps> = ({
             }`}
           >
             <SlidersHorizontal className="w-3.5 h-3.5 text-[#9A3412] dark:text-[#EA580C]" />
-            <span className="hidden sm:inline">Neural Voice Studio</span>
+            <span className="hidden sm:inline">Natural Voice Studio</span>
             <span className="sm:hidden">Studio</span>
             {studioExpanded ? (
               <ChevronDown className="w-3 h-3" />

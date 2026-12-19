@@ -34,6 +34,7 @@ import {
   identifyPrimaryGenre,
   matchesBookFilterQuery,
   normalizeSearchText,
+  resolveGenreTabCategory,
   resolveLanguageCodeFromQuery,
   resolveMatchingCategories,
   scoreWorldBookRelevance,
@@ -42,6 +43,9 @@ import {
 import type { ExternalLibraryId } from '../services/libraryAdapters/types';
 import {
   fetchBookTitleSuggestions,
+  filterVerifiedWorkingResults,
+  getSyncCachedWorldBookSearch,
+  prepareNormalizedBookHandoff,
   prewarmWorldBookFormats,
   retryFailedWorldBookSources,
   searchWorldBooks,
@@ -189,7 +193,13 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
   );
 
   const initialCachedFeed = useMemo(() => loadWorldFeedSnapshot(), []);
-  const [results, setResults] = useState<WorldBookResult[]>(() => initialCachedFeed?.results || []);
+  const [results, setResults] = useState<WorldBookResult[]>(() =>
+    initialCachedFeed?.results
+      ? filterVerifiedWorkingResults(initialCachedFeed.results, 'All Books')
+      : []
+  );
+  const resultsRef = useRef<WorldBookResult[]>(results);
+  resultsRef.current = results;
   const resultsCountRef = useRef(results.length);
   resultsCountRef.current = results.length;
   const [recommendedResults, setRecommendedResults] = useState<WorldBookResult[]>([]);
@@ -221,7 +231,10 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
   const [currentPage, setCurrentPage] = useState(1);
-  const [pageSize, setPageSize] = useState(10);
+  const [pageSize, setPageSize] = useState(20);
+  const [streamedExtraCount, setStreamedExtraCount] = useState(0);
+  const consecutiveEmptyBatchesRef = useRef(0);
+  const loadMoreSentinelRef = useRef<HTMLDivElement | null>(null);
   const [enrichedPageCounts, setEnrichedPageCounts] = useState<Record<string, number>>({});
   const probedIdsRef = useRef<Set<string>>(new Set());
 
@@ -242,6 +255,7 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
   const abortRef = useRef<AbortController | null>(null);
   const suggestAbortRef = useRef<AbortController | null>(null);
   const loadMoreAbortRef = useRef<AbortController | null>(null);
+  const retryAbortRef = useRef<AbortController | null>(null);
   const searchContainerRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const skipNextSuggestRef = useRef(false);
@@ -257,12 +271,13 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
     importingBookId || downloadingFileId || downloadingOriginalId || isAnyPending
   );
 
-  // Abort all in-flight search, autocomplete, and pagination requests on tab switch or unmount
+  // Abort all in-flight search, autocomplete, retry, and pagination requests on tab switch or unmount
   useEffect(() => {
     if (isActive) return;
     abortRef.current?.abort();
     suggestAbortRef.current?.abort();
     loadMoreAbortRef.current?.abort();
+    retryAbortRef.current?.abort();
     if (searchDebounceTimerRef.current !== null) {
       window.clearTimeout(searchDebounceTimerRef.current);
       searchDebounceTimerRef.current = null;
@@ -274,6 +289,7 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
       abortRef.current?.abort();
       suggestAbortRef.current?.abort();
       loadMoreAbortRef.current?.abort();
+      retryAbortRef.current?.abort();
       if (searchDebounceTimerRef.current !== null) {
         window.clearTimeout(searchDebounceTimerRef.current);
         searchDebounceTimerRef.current = null;
@@ -312,6 +328,7 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
 
     abortRef.current?.abort();
     loadMoreAbortRef.current?.abort();
+    retryAbortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
 
@@ -328,6 +345,31 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
     setLoadMoreError(null);
     setUpstreamPage(1);
     setCurrentPage(1);
+    setStreamedExtraCount(0);
+    consecutiveEmptyBatchesRef.current = 0;
+
+    const applyRecommendedResults = (
+      primaryItems: WorldBookResult[],
+      recommendedData: FederatedSearchResponse | null
+    ) => {
+      if (controller.signal.aborted) return;
+      if (recommendedData && recommendedData.results.length > 0) {
+        const primaryIds = new Set(primaryItems.map((b) => b.id));
+        const primaryTitleAuthors = new Set(
+          primaryItems.map(
+            (b) => `${normalizeSearchText(b.title)}::${normalizeSearchText(b.author)}`
+          )
+        );
+        const dedupedRecs = recommendedData.results.filter((item) => {
+          const taKey = `${normalizeSearchText(item.title)}::${normalizeSearchText(item.author)}`;
+          return !primaryIds.has(item.id) && !primaryTitleAuthors.has(taKey);
+        });
+        setRecommendedResults(dedupedRecs);
+      } else {
+        setRecommendedResults([]);
+      }
+      setRecommendedLoading(false);
+    };
 
     try {
       let effectiveQuery = rawTrimmed;
@@ -359,43 +401,110 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
         setRecommendedResults([]);
       }
 
-      const primaryPromise = searchWorldBooks(
+      const syncCached = getSyncCachedWorldBookSearch(
+        effectiveQuery,
+        primaryGenre,
+        1,
+        effectiveLang,
+        { strictGenre: primaryGenre !== 'All Books' }
+      );
+      if (syncCached) {
+        const strictCached =
+          primaryGenre !== 'All Books'
+            ? filterBooksStrictlyByGenre(syncCached.results, primaryGenre)
+            : syncCached.results;
+        if (strictCached.length > 0) {
+          setResults(strictCached);
+          setSettledQuery(rawTrimmed);
+          setSourceCounts(syncCached.sourceCounts);
+          setFailedSources(syncCached.failedSources || []);
+          setFailedSourceIds(syncCached.failedSourceIds || []);
+          setHasMoreUpstream(Boolean(syncCached.hasMore));
+          setUpstreamPage(syncCached.page || 1);
+          setLoading(false);
+          setIsBackgroundRefreshing(false);
+          if (needsSecondaryDiscovery) {
+            void searchWorldBooks(
+              '',
+              'All Books',
+              controller.signal,
+              1,
+              effectiveLang,
+              { disableAutoGenre: true, strictGenre: false }
+            )
+              .then((recData) => applyRecommendedResults(strictCached, recData))
+              .catch(() => {
+                if (!controller.signal.aborted) {
+                  setRecommendedResults([]);
+                  setRecommendedLoading(false);
+                }
+              });
+          }
+          return;
+        }
+      }
+
+      let latestPrimaryForRecs: WorldBookResult[] = [];
+      let pendingRecommendedData: FederatedSearchResponse | null | undefined = undefined;
+
+      if (needsSecondaryDiscovery) {
+        void searchWorldBooks(
+          '',
+          'All Books',
+          controller.signal,
+          1,
+          effectiveLang,
+          { disableAutoGenre: true, strictGenre: false }
+        )
+          .then((recData) => {
+            pendingRecommendedData = recData;
+            if (latestPrimaryForRecs.length > 0) {
+              applyRecommendedResults(latestPrimaryForRecs, recData);
+            }
+          })
+          .catch(() => {
+            pendingRecommendedData = null;
+            if (!controller.signal.aborted) {
+              setRecommendedResults([]);
+              setRecommendedLoading(false);
+            }
+          });
+      }
+
+      const response = await searchWorldBooks(
         effectiveQuery,
         primaryGenre,
         controller.signal,
         1,
         effectiveLang,
-        { strictGenre: primaryGenre !== 'All Books' }
+        {
+          strictGenre: primaryGenre !== 'All Books',
+          onPartialResults: (partial) => {
+            if (controller.signal.aborted) return;
+            const strictPartial =
+              primaryGenre !== 'All Books'
+                ? filterBooksStrictlyByGenre(partial.results, primaryGenre)
+                : partial.results;
+            if (strictPartial.length === 0) return;
+            latestPrimaryForRecs = strictPartial;
+            setResults(strictPartial);
+            setSettledQuery(rawTrimmed);
+            setSourceCounts(partial.sourceCounts);
+            setHasMoreUpstream(Boolean(partial.hasMore));
+            setLoading(false);
+            setIsBackgroundRefreshing(true);
+          },
+        }
       );
-
-      const recommendedPromise = needsSecondaryDiscovery
-        ? searchWorldBooks(
-            '',
-            'All Books',
-            controller.signal,
-            1,
-            effectiveLang,
-            { disableAutoGenre: true, strictGenre: false }
-          )
-        : Promise.resolve(null);
-
-      const [primarySettled, recommendedSettled] = await Promise.allSettled([
-        primaryPromise,
-        recommendedPromise,
-      ]);
 
       if (controller.signal.aborted) return;
 
-      if (primarySettled.status === 'rejected') {
-        throw primarySettled.reason;
-      }
-
-      const response = primarySettled.value;
       // Strictly filter primary results by the identified primary genre before populating UI
       const strictPrimaryResults =
         primaryGenre !== 'All Books'
           ? filterBooksStrictlyByGenre(response.results, primaryGenre)
           : response.results;
+      latestPrimaryForRecs = strictPrimaryResults;
 
       setResults(strictPrimaryResults);
       setSettledQuery(rawTrimmed);
@@ -414,24 +523,8 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
         });
       }
 
-      if (
-        needsSecondaryDiscovery &&
-        recommendedSettled.status === 'fulfilled' &&
-        recommendedSettled.value
-      ) {
-        const primaryIds = new Set(strictPrimaryResults.map((b) => b.id));
-        const primaryTitleAuthors = new Set(
-          strictPrimaryResults.map(
-            (b) => `${normalizeSearchText(b.title)}::${normalizeSearchText(b.author)}`
-          )
-        );
-        const dedupedRecs = recommendedSettled.value.results.filter((item) => {
-          const taKey = `${normalizeSearchText(item.title)}::${normalizeSearchText(item.author)}`;
-          return !primaryIds.has(item.id) && !primaryTitleAuthors.has(taKey);
-        });
-        setRecommendedResults(dedupedRecs);
-      } else if (needsSecondaryDiscovery) {
-        setRecommendedResults([]);
+      if (needsSecondaryDiscovery && pendingRecommendedData !== undefined) {
+        applyRecommendedResults(strictPrimaryResults, pendingRecommendedData);
       }
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') return;
@@ -439,12 +532,12 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
       setFailedSourceIds([]);
       setHasMoreUpstream(false);
       setRecommendedResults([]);
+      setRecommendedLoading(false);
       setError(err instanceof Error ? err.message : 'Unable to query global archives.');
     } finally {
       if (!controller.signal.aborted) {
         setLoading(false);
         setIsBackgroundRefreshing(false);
-        setRecommendedLoading(false);
       }
     }
   };
@@ -452,6 +545,9 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
   const handleRetryFailedSources = async () => {
     if (loading || retryingFailed || failedSources.length === 0) return;
     await runLocked('retry-failed', async () => {
+      retryAbortRef.current?.abort();
+      const controller = new AbortController();
+      retryAbortRef.current = controller;
       setRetryingFailed(true);
       try {
         const merged = await retryFailedWorldBookSources({
@@ -463,15 +559,19 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
           existingCounts: sourceCounts,
           failedSources,
           failedSourceIds,
+          signal: controller.signal,
         });
+        if (controller.signal.aborted) return;
         setResults(merged.results);
         setSourceCounts(merged.sourceCounts);
         setFailedSources(merged.failedSources);
         setFailedSourceIds(merged.failedSourceIds);
       } catch {
-        // Preserve existing live results if retry fails
+        // Preserve existing live results if retry fails or aborts
       } finally {
-        setRetryingFailed(false);
+        if (!controller.signal.aborted) {
+          setRetryingFailed(false);
+        }
       }
     });
   };
@@ -499,20 +599,21 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
       loadMoreAbortRef.current = controller;
       setLoadingMore(true);
       setLoadMoreError(null);
-    try {
-      const response = await searchWorldBooks(
-        query,
-        activeCategory,
-        controller.signal,
-        nextPage,
-        languageFilter
-      );
-      if (controller.signal.aborted) return;
-      let addedCount = 0;
-      setResults((prev) => {
-        const seenIds = new Set(prev.map((b) => b.id));
+      try {
+        const response = await searchWorldBooks(
+          query,
+          activeCategory,
+          controller.signal,
+          nextPage,
+          languageFilter,
+          { strictGenre: activeCategory !== 'All Books' }
+        );
+        if (controller.signal.aborted) return;
+
+        const currentItems = resultsRef.current;
+        const seenIds = new Set(currentItems.map((b) => b.id));
         const seenTitleAuthor = new Set(
-          prev.map((b) => `${normalizeSearchText(b.title)}::${normalizeSearchText(b.author)}`)
+          currentItems.map((b) => `${normalizeSearchText(b.title)}::${normalizeSearchText(b.author)}`)
         );
         const uniqueAdditions = response.results.filter((item) => {
           const taKey = `${normalizeSearchText(item.title)}::${normalizeSearchText(item.author)}`;
@@ -521,37 +622,48 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
           seenTitleAuthor.add(taKey);
           return true;
         });
-        addedCount = uniqueAdditions.length;
-        return [...prev, ...uniqueAdditions];
-      });
-      setSourceCounts((prev) => ({
-        archive: prev.archive + (response.sourceCounts.archive || 0),
-        openLibrary: prev.openLibrary + (response.sourceCounts.openLibrary || 0),
-        gutenberg: prev.gutenberg + (response.sourceCounts.gutenberg || 0),
-        arxiv: prev.arxiv + (response.sourceCounts.arxiv || 0),
-        oapen: prev.oapen + (response.sourceCounts.oapen || 0),
-        standardEbooks: prev.standardEbooks + (response.sourceCounts.standardEbooks || 0),
-        googleBooks: prev.googleBooks + (response.sourceCounts.googleBooks || 0),
-        wikisource: prev.wikisource + (response.sourceCounts.wikisource || 0),
-        openStax: (prev.openStax || 0) + (response.sourceCounts.openStax || 0),
-        libreTexts: (prev.libreTexts || 0) + (response.sourceCounts.libreTexts || 0),
-        ncert: (prev.ncert || 0) + (response.sourceCounts.ncert || 0),
-        ncbi: (prev.ncbi || 0) + (response.sourceCounts.ncbi || 0),
-        core: (prev.core || 0) + (response.sourceCounts.core || 0),
-        storyWeaver: (prev.storyWeaver || 0) + (response.sourceCounts.storyWeaver || 0),
-      }));
-      setUpstreamPage(nextPage);
-      setHasMoreUpstream(Boolean(response.hasMore) && addedCount > 0);
-    } catch (err) {
-      if (err instanceof DOMException && err.name === 'AbortError') return;
-      setLoadMoreError(
-        err instanceof Error ? err.message : 'Unable to fetch the next batch of books.'
-      );
-    } finally {
-      if (!controller.signal.aborted) {
-        setLoadingMore(false);
+        const addedCount = uniqueAdditions.length;
+
+        if (addedCount > 0) {
+          consecutiveEmptyBatchesRef.current = 0;
+          setResults((prev) => [...prev, ...uniqueAdditions]);
+          if (safePage >= totalPages) {
+            setStreamedExtraCount((prev) => prev + addedCount);
+          }
+        } else {
+          consecutiveEmptyBatchesRef.current += 1;
+        }
+
+        setSourceCounts((prev) => ({
+          archive: prev.archive + (response.sourceCounts.archive || 0),
+          openLibrary: prev.openLibrary + (response.sourceCounts.openLibrary || 0),
+          gutenberg: prev.gutenberg + (response.sourceCounts.gutenberg || 0),
+          arxiv: prev.arxiv + (response.sourceCounts.arxiv || 0),
+          oapen: prev.oapen + (response.sourceCounts.oapen || 0),
+          standardEbooks: prev.standardEbooks + (response.sourceCounts.standardEbooks || 0),
+          googleBooks: prev.googleBooks + (response.sourceCounts.googleBooks || 0),
+          wikisource: prev.wikisource + (response.sourceCounts.wikisource || 0),
+          openStax: (prev.openStax || 0) + (response.sourceCounts.openStax || 0),
+          libreTexts: (prev.libreTexts || 0) + (response.sourceCounts.libreTexts || 0),
+          ncert: (prev.ncert || 0) + (response.sourceCounts.ncert || 0),
+          ncbi: (prev.ncbi || 0) + (response.sourceCounts.ncbi || 0),
+          core: (prev.core || 0) + (response.sourceCounts.core || 0),
+          storyWeaver: (prev.storyWeaver || 0) + (response.sourceCounts.storyWeaver || 0),
+        }));
+        setUpstreamPage(nextPage);
+        setHasMoreUpstream(
+          Boolean(response.hasMore) && consecutiveEmptyBatchesRef.current < 2
+        );
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') return;
+        setLoadMoreError(
+          err instanceof Error ? err.message : 'Unable to fetch the next batch of books.'
+        );
+      } finally {
+        if (!controller.signal.aborted) {
+          setLoadingMore(false);
+        }
       }
-    }
     });
   };
 
@@ -562,10 +674,11 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
       skipNextCategoryEffectRef.current = false;
       return;
     }
-    runSearch(query, activeCategory, languageFilter);
+    runSearch(query, activeCategory, languageFilter, searchScope);
     return () => {
       abortRef.current?.abort();
       loadMoreAbortRef.current?.abort();
+      retryAbortRef.current?.abort();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeCategory, languageFilter, isActive]);
@@ -638,15 +751,18 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
       return;
     }
     const trimmed = query.trim();
-    if (trimmed.length === 1 || detectDirectBookUrl(trimmed)) return;
-
-    // Cancel any outdated in-flight search or pagination request immediately when the user updates query/scope
-    abortRef.current?.abort();
-    loadMoreAbortRef.current?.abort();
-
     if (searchDebounceTimerRef.current !== null) {
       window.clearTimeout(searchDebounceTimerRef.current);
+      searchDebounceTimerRef.current = null;
     }
+
+    // Cancel any outdated in-flight search, retry, or pagination request immediately when query/scope changes
+    abortRef.current?.abort();
+    loadMoreAbortRef.current?.abort();
+    retryAbortRef.current?.abort();
+
+    if (trimmed.length === 1 || detectDirectBookUrl(trimmed)) return;
+
     searchDebounceTimerRef.current = window.setTimeout(() => {
       searchDebounceTimerRef.current = null;
       setSortBy('relevance');
@@ -705,17 +821,33 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
     const queryAutoGenre = identifyPrimaryGenre(query, 'All Books', WORLD_BOOK_CATEGORIES);
     const queryWasGenrePhrase =
       queryAutoGenre !== 'All Books' && queryAutoGenre !== nextCategory;
+    let nextQuery = query;
     if (queryWasGenrePhrase) {
       skipNextSuggestRef.current = true;
       skipNextDebouncedSearchRef.current = true;
       setQuery('');
+      nextQuery = '';
     }
     setResolvedPrimaryGenre(nextCategory);
+    if (nextCategory === activeCategory) {
+      runSearch(nextQuery, nextCategory, languageFilter, searchScope);
+      return;
+    }
     setActiveCategory(nextCategory);
     if (queryWasGenrePhrase) {
       skipNextCategoryEffectRef.current = true;
       runSearch('', nextCategory, languageFilter, searchScope);
     }
+  };
+
+  const handleGenreGroupSelect = (
+    groupId: string,
+    options?: { preserveCategory?: boolean }
+  ) => {
+    setActiveGenreGroup(groupId);
+    if (options?.preserveCategory) return;
+    const curatedCategory = resolveGenreTabCategory(groupId);
+    handleCategorySelect(curatedCategory);
   };
 
   const handleSubmitSearch = async (e: React.FormEvent) => {
@@ -812,8 +944,8 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
     return [...filtered].sort((a, b) => {
       if (sortBy === 'relevance') {
         const relDiff =
-          scoreWorldBookRelevance(b, activeFilterText, effectivePrimaryGenre) -
-          scoreWorldBookRelevance(a, activeFilterText, effectivePrimaryGenre);
+          scoreWorldBookRelevance(b, activeFilterText, effectivePrimaryGenre, languageFilter) -
+          scoreWorldBookRelevance(a, activeFilterText, effectivePrimaryGenre, languageFilter);
         if (relDiff !== 0) return relDiff;
         return b.downloadCount - a.downloadCount;
       }
@@ -884,6 +1016,7 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
 
   useEffect(() => {
     setCurrentPage(1);
+    setStreamedExtraCount(0);
   }, [
     query,
     activeCategory,
@@ -894,13 +1027,15 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
     searchScope,
   ]);
 
-  const totalPages = Math.max(1, Math.ceil(displayedResults.length / Math.max(1, pageSize)));
+  const unstreamedCount = Math.max(0, displayedResults.length - streamedExtraCount);
+  const totalPages = Math.max(1, Math.ceil(unstreamedCount / Math.max(1, pageSize)));
   const safePage = Math.max(1, Math.min(currentPage, totalPages));
 
   const paginatedResults = useMemo(() => {
     const start = (safePage - 1) * pageSize;
-    return displayedResults.slice(start, start + pageSize);
-  }, [displayedResults, safePage, pageSize]);
+    const extraWindow = safePage >= totalPages ? streamedExtraCount : 0;
+    return displayedResults.slice(start, start + pageSize + extraWindow);
+  }, [displayedResults, safePage, totalPages, pageSize, streamedExtraCount]);
 
   // Non-blocking metadata extraction for visible paginated search results missing or estimating pageCount
   useEffect(() => {
@@ -939,9 +1074,30 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
 
   const handlePageChange = (nextPage: number) => {
     const clamped = Math.max(1, Math.min(nextPage, totalPages));
+    setStreamedExtraCount(0);
     setCurrentPage(clamped);
     catalogTopRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   };
+
+  // Infinite Discovery: automatically stream next upstream API batch when student scrolls to bottom of last page
+  useEffect(() => {
+    if (!isActive || loading || loadingMore || !hasMoreUpstream || loadMoreError) return;
+    if (safePage < totalPages) return;
+    const sentinel = loadMoreSentinelRef.current;
+    if (!sentinel || typeof IntersectionObserver === 'undefined') return;
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          void handleLoadMoreBooks();
+        }
+      },
+      { rootMargin: '260px 0px' }
+    );
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isActive, loading, loadingMore, hasMoreUpstream, loadMoreError, safePage, totalPages, upstreamPage]);
 
   return (
     <section className="px-4 sm:px-6 py-5 sm:py-7 space-y-5">
@@ -963,7 +1119,7 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
       {/* Editorial Discovery Hero Header matching screenshot */}
       <div className="space-y-3">
         <p className="text-[11px] uppercase tracking-[0.14em] font-medium text-[#78716C] dark:text-[#A8A095]">
-          World Books Search Engine · Full Books · 40 Categories
+          World Books Search Engine · Full Books · {WORLD_BOOK_CATEGORIES.length} Categories
         </p>
 
         <h1 className="font-serif text-2xl sm:text-4xl font-bold tracking-tight text-[#1C1917] dark:text-[#F5F2EB] leading-tight">
@@ -974,7 +1130,7 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
           Search full books with covers across Gutendex (Project Gutenberg), Open Library, Internet
           Archive, OAPEN/DOAB, arXiv Open, Standard Ebooks, and Google Books. Every result opens
           directly for online reading, {targetLangLabel} translation, audiobook narration,
-          bookmarking, and instant 1-click PDF/file download (up to 150 MB).
+          bookmarking, and instant 1-click unlimited PDF/file download.
         </p>
 
         <div className="flex flex-wrap items-center gap-2 pt-0.5">
@@ -1401,7 +1557,7 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
         showAllGenres={showAll40}
         matchedCategories={matchedGenresFromQuery}
         onSelectCategory={handleCategorySelect}
-        onSelectGenreGroup={(groupId) => setActiveGenreGroup(groupId)}
+        onSelectGenreGroup={handleGenreGroupSelect}
         onToggleShowAll={() => setShowAll40((v) => !v)}
       />
 
@@ -1551,6 +1707,33 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
         </div>
       )}
 
+      {/* Non-blocking Timed-Out Sources Bar with Retry All Sources (preserves live results) */}
+      {!loading && (retryingFailed || failedSources.length > 0) && (
+        <div className="px-3.5 py-2 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] flex flex-wrap items-center justify-between gap-2 text-xs text-[#57534E] dark:text-[#B8B0A4]">
+          <span className="inline-flex items-center gap-2 min-w-0">
+            {retryingFailed ? (
+              <>
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-[#B45309] shrink-0" />
+                <span>Retrying timed-out libraries without clearing live results…</span>
+              </>
+            ) : (
+              <span className="truncate">
+                Timed out: {failedSources.join(', ')}
+              </span>
+            )}
+          </span>
+          <button
+            type="button"
+            disabled={retryingFailed || failedSources.length === 0}
+            onClick={handleRetryFailedSources}
+            className="h-[28px] px-2.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#2A2622] hover:bg-[#EBE6DF] dark:hover:bg-[#35302A] disabled:opacity-50 text-[#1C1917] dark:text-[#F5F2EB] text-[11px] font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors shrink-0"
+          >
+            <RotateCcw className="w-3 h-3" />
+            Retry All Sources
+          </button>
+        </div>
+      )}
+
       {/* Loading Skeleton Grid */}
       {loading && (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4" aria-busy="true">
@@ -1643,46 +1826,61 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
       {/* 2-Column Editorial Book Discovery Cards (Primary Strict Genre + Secondary Popular/Recommended Discovery) */}
       {(() => {
         const renderBookCard = (book: WorldBookResult, cardCategory: string) => {
+          const handoffBook = prepareNormalizedBookHandoff(
+            book,
+            cardCategory,
+            enrichedPageCounts[book.id]
+          );
           const coverCategory =
             cardCategory === 'All Books'
-              ? book.subjects[0] || 'Public Domain'
+              ? handoffBook.subjects[0] || 'Public Domain'
               : cardCategory;
+          const effPdf = handoffBook.normalized?.pdfUrl || handoffBook.formats.pdf;
+          const effEpub = handoffBook.normalized?.epubUrl || handoffBook.formats.epub;
+          const effTxt = handoffBook.normalized?.textUrl || handoffBook.formats.txt;
           const isStreamable = Boolean(
-            book.formats.pdf || book.formats.epub || book.formats.txt || book.iaIdentifier
+            effPdf || effEpub || effTxt || handoffBook.iaIdentifier
           );
-          const isImportingThis = importingBookId === book.id;
-          const isDownloadingThis = downloadingFileId === book.id;
-          const isSavingOriginalThis = downloadingOriginalId === book.id;
+          const isImportingThis = importingBookId === handoffBook.id;
+          const isDownloadingThis = downloadingFileId === handoffBook.id;
+          const isSavingOriginalThis = downloadingOriginalId === handoffBook.id;
           const bookPrimaryUrl =
-            book.formats.pdf || book.formats.epub || book.formats.txt || book.previewUrl || '';
+            effPdf || effEpub || effTxt || handoffBook.previewUrl || '';
+          const titleAuthorKey = `${handoffBook.title.trim().toLowerCase()}::${handoffBook.author.trim().toLowerCase()}`;
           const isBookmarked = Boolean(
-            (bookPrimaryUrl && savedBookUrls.has(bookPrimaryUrl)) || savedBookUrls.has(book.id)
+            savedBookUrls.has(handoffBook.id) ||
+              savedBookUrls.has(titleAuthorKey) ||
+              (effPdf && savedBookUrls.has(effPdf)) ||
+              (effEpub && savedBookUrls.has(effEpub)) ||
+              (effTxt && savedBookUrls.has(effTxt)) ||
+              (handoffBook.previewUrl && savedBookUrls.has(handoffBook.previewUrl)) ||
+              (bookPrimaryUrl && savedBookUrls.has(bookPrimaryUrl))
           );
-          const originalExtLabel = book.formats.pdf
+          const originalExtLabel = effPdf
             ? 'PDF'
-            : book.formats.epub
+            : effEpub
             ? 'EPUB'
-            : book.formats.txt
+            : effTxt
             ? 'TXT'
             : 'File';
 
           return (
             <article
-              key={book.id}
-              onMouseEnter={() => prewarmWorldBookFormats(book)}
-              onFocus={() => prewarmWorldBookFormats(book)}
+              key={handoffBook.id}
+              onMouseEnter={() => prewarmWorldBookFormats(handoffBook)}
+              onFocus={() => prewarmWorldBookFormats(handoffBook)}
               className="p-4 rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] flex flex-col justify-between"
             >
               {/* Top Info Section: Cover + Title/Author/Stats + Bookmark Icon */}
               <div className="flex gap-3.5 items-start">
                 <div className="w-[76px] h-[110px] shrink-0 rounded overflow-hidden border border-[#D6CEBE] dark:border-[#3A342E] bg-[#EBE6DF] dark:bg-[#2A2622]">
                   <BookCoverImage
-                    title={book.title}
-                    author={book.author}
+                    title={handoffBook.title}
+                    author={handoffBook.author}
                     category={coverCategory}
-                    coverUrl={book.coverUrl}
-                    iaIdentifier={book.iaIdentifier}
-                    alt={`Cover of ${book.title}`}
+                    coverUrl={handoffBook.coverUrl}
+                    iaIdentifier={handoffBook.iaIdentifier}
+                    alt={`Cover of ${handoffBook.title}`}
                     className="w-full h-full object-cover"
                   />
                 </div>
@@ -1692,10 +1890,10 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
                     <div className="flex items-start justify-between gap-2">
                       <div className="flex items-center gap-1.5 min-w-0">
                         <p className="text-[11px] text-[#78716C] dark:text-[#A8A095] truncate">
-                          {getSourceAndFormatLabel(book)}
+                          {getSourceAndFormatLabel(handoffBook)}
                         </p>
                         {query.trim().length >= 2 &&
-                          classifyTitleMatch(book.title, book.author, query).matchType ===
+                          classifyTitleMatch(handoffBook.title, handoffBook.author, query).matchType ===
                             'exact' && (
                             <span className="px-1.5 py-0.5 rounded bg-[#B45309]/15 text-[#9A3412] dark:text-[#FDBA74] text-[10px] font-semibold uppercase tracking-wide shrink-0">
                               Exact Title
@@ -1705,13 +1903,13 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
                       <button
                         type="button"
                         disabled={isAnyTransferActive}
-                        aria-busy={isPending(`bookmark:${book.id}`)}
+                        aria-busy={isPending(`bookmark:${handoffBook.id}`)}
                         onClick={() =>
-                          void runLocked(`bookmark:${book.id}`, () =>
-                            onBookmarkWorldBook(book, cardCategory)
+                          void runLocked(`bookmark:${handoffBook.id}`, () =>
+                            onBookmarkWorldBook(handoffBook, cardCategory)
                           )
                         }
-                        aria-label={`Bookmark ${book.title}`}
+                        aria-label={`Bookmark ${handoffBook.title}`}
                         title="Save & bookmark to Library"
                         className={`w-7 h-7 rounded border flex items-center justify-center shrink-0 cursor-pointer transition-colors ${
                           isBookmarked
@@ -1786,33 +1984,23 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
                       <button
                         type="button"
                         disabled={isAnyTransferActive}
-                        aria-busy={scanLoadingBookId === book.id}
+                        aria-busy={scanLoadingBookId === handoffBook.id}
                         onClick={() =>
                           void runLocked(
-                            `quickview:${book.id}`,
-                            () =>
-                              onOpenScanCopy(
-                                enrichedPageCounts[book.id]
-                                  ? {
-                                      ...book,
-                                      pageCount: enrichedPageCounts[book.id],
-                                      pageCountSource: 'pdf-header',
-                                    }
-                                  : book,
-                                cardCategory
-                              ),
+                            `quickview:${handoffBook.id}`,
+                            () => onOpenScanCopy(handoffBook, cardCategory),
                             { cooldownMs: 350 }
                           )
                         }
                         title="Quick View: inspect summary, table of contents & opening pages before initiating a full scan"
                         className="h-[36px] px-2.5 rounded-md bg-[#1C1917] hover:bg-[#292524] dark:bg-[#F5F2EB] dark:hover:bg-[#E7E1D6] disabled:opacity-50 text-[#FBF9F5] dark:text-[#161412] text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
                       >
-                        {scanLoadingBookId === book.id ? (
+                        {scanLoadingBookId === handoffBook.id ? (
                           <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
                         ) : (
                           <Eye className="w-3.5 h-3.5 shrink-0" />
                         )}
-                        {scanLoadingBookId === book.id ? 'Loading…' : 'Quick View'}
+                        {scanLoadingBookId === handoffBook.id ? 'Loading…' : 'Quick View'}
                       </button>
 
                       <button
@@ -1821,8 +2009,8 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
                         aria-busy={isSavingOriginalThis}
                         onClick={() =>
                           void runLocked(
-                            `save-menu:${book.id}`,
-                            () => onOpenSaveFileMenu(book, cardCategory),
+                            `save-menu:${handoffBook.id}`,
+                            () => onOpenSaveFileMenu(handoffBook, cardCategory),
                             { cooldownMs: 300 }
                           )
                         }
@@ -1846,8 +2034,8 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
                             disabled={isAnyTransferActive}
                             aria-busy={isImportingThis && importingActionMode === 'read'}
                             onClick={() =>
-                              void runLocked(`read:${book.id}`, () =>
-                                onImportWorldBook(book, cardCategory, 'read')
+                              void runLocked(`read:${handoffBook.id}`, () =>
+                                onImportWorldBook(handoffBook, cardCategory, 'read')
                               )
                             }
                             title="Import & Read Offline"
@@ -1868,8 +2056,8 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
                             disabled={isAnyTransferActive}
                             aria-busy={isImportingThis && importingActionMode === 'translate'}
                             onClick={() =>
-                              void runLocked(`translate:${book.id}`, () =>
-                                onImportWorldBook(book, cardCategory, 'translate')
+                              void runLocked(`translate:${handoffBook.id}`, () =>
+                                onImportWorldBook(handoffBook, cardCategory, 'translate')
                               )
                             }
                             className="h-[34px] px-2.5 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2622] disabled:opacity-50 text-[#1C1917] dark:text-[#F5F2EB] text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
@@ -1889,8 +2077,8 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
                             disabled={isAnyTransferActive}
                             aria-busy={isImportingThis && importingActionMode === 'listen'}
                             onClick={() =>
-                              void runLocked(`listen:${book.id}`, () =>
-                                onImportWorldBook(book, cardCategory, 'listen')
+                              void runLocked(`listen:${handoffBook.id}`, () =>
+                                onImportWorldBook(handoffBook, cardCategory, 'listen')
                               )
                             }
                             className="h-[34px] px-2.5 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2622] disabled:opacity-50 text-[#1C1917] dark:text-[#F5F2EB] text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
@@ -1910,8 +2098,8 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
                             disabled={isAnyTransferActive}
                             aria-busy={isDownloadingThis}
                             onClick={() =>
-                              void runLocked(`pdf:${book.id}`, () =>
-                                onDownloadWorldBookFile(book)
+                              void runLocked(`pdf:${handoffBook.id}`, () =>
+                                onDownloadWorldBookFile(handoffBook)
                               )
                             }
                             className="h-[34px] px-2.5 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6]/70 dark:bg-[#2A2622] hover:bg-[#EBE6DF] dark:hover:bg-[#35302A] disabled:opacity-50 text-[#1C1917] dark:text-[#F5F2EB] text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
@@ -1931,8 +2119,8 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
                             disabled={isAnyTransferActive}
                             aria-busy={isDownloadingThis}
                             onClick={() =>
-                              void runLocked(`pdf:${book.id}`, () =>
-                                onDownloadWorldBookFile(book)
+                              void runLocked(`pdf:${handoffBook.id}`, () =>
+                                onDownloadWorldBookFile(handoffBook)
                               )
                             }
                             className="h-[34px] px-2.5 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6]/70 dark:bg-[#2A2622] hover:bg-[#EBE6DF] dark:hover:bg-[#35302A] disabled:opacity-50 text-[#1C1917] dark:text-[#F5F2EB] text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
@@ -1950,8 +2138,8 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
                             disabled={isAnyTransferActive}
                             aria-busy={isImportingThis && importingActionMode === 'read'}
                             onClick={() =>
-                              void runLocked(`read:${book.id}`, () =>
-                                onImportWorldBook(book, cardCategory, 'read')
+                              void runLocked(`read:${handoffBook.id}`, () =>
+                                onImportWorldBook(handoffBook, cardCategory, 'read')
                               )
                             }
                             className="h-[34px] px-2.5 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2622] disabled:opacity-50 text-[#1C1917] dark:text-[#F5F2EB] text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
@@ -2009,6 +2197,7 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
                   pageSize={pageSize}
                   onPageChange={handlePageChange}
                   onPageSizeChange={(nextSize) => {
+                    setStreamedExtraCount(0);
                     setPageSize(nextSize);
                     setCurrentPage(1);
                   }}
@@ -2016,7 +2205,10 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
                 />
 
                 {(hasMoreUpstream || loadMoreError) && (
-                  <div className="flex flex-col items-center gap-2 pt-1">
+                  <div
+                    ref={loadMoreSentinelRef}
+                    className="flex flex-col items-center gap-2 pt-1"
+                  >
                     {loadMoreError && (
                       <p className="text-xs text-[#9A3412] dark:text-[#FCA5A5]">{loadMoreError}</p>
                     )}

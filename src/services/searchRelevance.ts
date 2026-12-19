@@ -8,6 +8,194 @@ export interface CategorySearchSpec {
 
 export const CATEGORY_SEARCH_CONFIG: Record<string, CategorySearchSpec> = {
   'All Books': { upstreamQuery: '', keywords: [] },
+  'Junior & Primary (Class 1–5)': {
+    upstreamQuery: 'children story phonics elementary math evs primary',
+    keywords: [
+      'class 1',
+      'class 2',
+      'class 3',
+      'class 4',
+      'class 5',
+      'primary',
+      'junior',
+      'kids',
+      'children',
+      'phonics',
+      'evs',
+      'alphabet',
+      'counting',
+      'illustrated',
+      'story',
+      'stories',
+      'storyweaver',
+      'picture book',
+      'elementary',
+      'fables',
+      'nursery',
+      'early reader',
+      'math',
+      'primer',
+    ],
+  },
+  'Middle & High School (Class 6–10)': {
+    upstreamQuery: 'ncert science social studies grammar mathematics school',
+    keywords: [
+      'ncert',
+      'class 6',
+      'class 7',
+      'class 8',
+      'class 9',
+      'class 10',
+      'middle school',
+      'high school',
+      'foundation',
+      'social studies',
+      'social science',
+      'civics',
+      'grammar',
+      'state board',
+      'cbse',
+      'school',
+      'textbook',
+      'science',
+      'mathematics',
+      'history',
+      'geography',
+      'english',
+      'hindi',
+    ],
+  },
+  'Senior Secondary (Class 11–12)': {
+    upstreamQuery: 'physics chemistry biology mathematics accountancy economics',
+    keywords: [
+      'class 11',
+      'class 12',
+      'senior secondary',
+      'higher secondary',
+      'physics',
+      'chemistry',
+      'biology',
+      'mathematics',
+      'calculus',
+      'accountancy',
+      'accounting',
+      'economics',
+      'history',
+      'computer science',
+      'ncert',
+      'organic',
+      'business studies',
+      'textbook',
+      'science',
+      'bhautik',
+      'rasayan',
+      'ganit',
+    ],
+  },
+  'Undergraduate & Postgraduate': {
+    upstreamQuery: 'university textbook engineering commerce economics humanities',
+    keywords: [
+      'undergraduate',
+      'postgraduate',
+      'university',
+      'college',
+      'btech',
+      'bsc',
+      'bcom',
+      'msc',
+      'mba',
+      'engineering',
+      'manual',
+      'humanities',
+      'commerce',
+      'economics',
+      'accounting',
+      'management',
+      'law',
+      'textbook',
+      'openstax',
+      'libretexts',
+      'oapen',
+      'doab',
+      'ignou',
+      'epgpathshala',
+      'algorithms',
+      'data structures',
+      'dsa',
+      'computer science',
+      'programming',
+      'database',
+      'dbms',
+      'operating systems',
+      'networks',
+      'circuits',
+      'physics',
+      'chemistry',
+      'mathematics',
+      'calculus',
+      'biology',
+    ],
+  },
+  'Research, PhD & Theses': {
+    upstreamQuery: 'monograph thesis dissertation research methodology scholarly',
+    keywords: [
+      'research',
+      'phd',
+      'thesis',
+      'dissertation',
+      'monograph',
+      'peer-reviewed',
+      'preprint',
+      'methodology',
+      'symposium',
+      'proceedings',
+      'journal',
+      'scholarly',
+      'doctoral',
+      'arxiv',
+      'open access',
+      'doab',
+      'oapen',
+      'core open',
+      'theory',
+      'analysis',
+      'study',
+    ],
+  },
+  'Competitive Exams & GK': {
+    upstreamQuery: 'general knowledge aptitude upsc jee neet banking exam',
+    keywords: [
+      'jee',
+      'neet',
+      'upsc',
+      'ssc',
+      'banking',
+      'competitive',
+      'aptitude',
+      'reasoning',
+      'general knowledge',
+      'current affairs',
+      'exam',
+      'preparation',
+      'objective',
+      'handbook',
+      'guide',
+      'polity',
+      'constitution',
+      'geography',
+      'economy',
+      'arithmetic',
+      'quiz',
+      'test',
+      'indian history',
+      'modern history',
+      'world history',
+      'history',
+      'grammar',
+      'science',
+      'ncert',
+    ],
+  },
   'Tech & Programming': {
     upstreamQuery: 'programming computer software',
     keywords: [
@@ -55,7 +243,7 @@ export const CATEGORY_SEARCH_CONFIG: Record<string, CategorySearchSpec> = {
     ],
   },
   Science: {
-    upstreamQuery: 'science',
+    upstreamQuery: 'science physics biology chemistry astronomy',
     keywords: [
       'science',
       'scientific',
@@ -657,6 +845,21 @@ export const CATEGORY_SEARCH_CONFIG: Record<string, CategorySearchSpec> = {
   },
 };
 
+export const GENRE_GROUP_LEAD_CATEGORY: Record<string, string> = {
+  all: 'All Books',
+  education: 'Middle & High School (Class 6–10)',
+  fiction: 'Classic Fiction',
+  textbooks: 'School Textbooks',
+  science: 'Science',
+  history: 'World History',
+  business: 'Business & Finance',
+};
+
+export function resolveGenreTabCategory(groupId: string): string {
+  const cleanId = (groupId || 'all').trim().toLowerCase();
+  return GENRE_GROUP_LEAD_CATEGORY[cleanId] || 'All Books';
+}
+
 export function getCategoryUpstreamTerm(category: string): string {
   if (!category || category === 'All Books') return '';
   const spec = CATEGORY_SEARCH_CONFIG[category];
@@ -781,6 +984,386 @@ export function parseBookSearchQuery(raw: string): ParsedBookQuery {
   }
 
   return { cleaned, titleQuery: cleaned, authorQuery: '' };
+}
+
+export type SearchIntentBucket =
+  | 'school'
+  | 'college'
+  | 'stem'
+  | 'exams'
+  | 'languages'
+  | 'general';
+
+export interface ExpandedSearchPlan {
+  rawQuery: string;
+  cleanedQuery: string;
+  coreQuery: string;
+  expandedQueries: string[];
+  expandedTerms: string[];
+  inferredCategory?: string;
+  inferredLang?: string;
+  gradeLevel?: number;
+  intentBuckets: SearchIntentBucket[];
+  isExpandedEducationQuery: boolean;
+}
+
+const EDUCATION_DEGREE_RE =
+  /\b(?:b\.?tech|b\.?e|b\.?sc|b\.?a|b\.?com|bca|bba|mca|m\.?sc|m\.?a|m\.?tech|mba|llb|mbbs|engineering|polytechnic|university|college|semester|sem\s*\d+|ignou|undergraduate|postgraduate)\b/i;
+const EDUCATION_RESEARCH_RE =
+  /\b(?:phd|ph\.?d|thesis|dissertation|monograph|doctoral|research methodology|peer[- ]reviewed|preprint)\b/i;
+const EDUCATION_EXAM_RE =
+  /\b(?:upsc|ias|ips|cse|pcs|ssc|cgl|chsl|jee|iit|neet|gate|cat|cuet|nda|cds|banking|ibps|sbi|rrb|ctet|uptet|tet|general knowledge|gk|aptitude|reasoning)\b/i;
+const EDUCATION_CLASS_RE =
+  /\b(?:class|std|standard|grade|kaksha)\s*[-:]?\s*(\d{1,2})\b|\b(\d{1,2})(?:st|nd|rd|th)(?!\s+century\b)\s*(?:class|std|standard|grade|ncert|cbse|icse|board|science|math|maths|physics|chemistry|biology|history|english|hindi|urdu|evs|sst|social|geography|economics|accountancy|accounts|computer)?\b/i;
+const EDUCATION_BOARD_OR_STUDY_RE =
+  /\b(?:ncert|cbse|icse|state board|epgpathshala|openstax|libretexts|textbook|syllabus|notes|study guide|solved|mcq|mcqs|phonics|grammar|evs|dsa|dbms|oops|basic)\b/i;
+
+const QUERY_LANGUAGE_SYNONYMS: Array<{ re: RegExp; code: string; tokenRe: RegExp }> = [
+  { re: /\bhindi(?:\s+medium)?\b/i, code: 'hi', tokenRe: /\bhindi(?:\s+medium)?\b/gi },
+  { re: /\burdu(?:\s+medium)?\b/i, code: 'ur', tokenRe: /\burdu(?:\s+medium)?\b/gi },
+  { re: /\bsanskrit\b/i, code: 'sa', tokenRe: /\bsanskrit\b/gi },
+  { re: /\b(?:bengali|bangla)\b/i, code: 'bn', tokenRe: /\b(?:bengali|bangla)\b/gi },
+  { re: /\btamil\b/i, code: 'ta', tokenRe: /\btamil\b/gi },
+  { re: /\btelugu\b/i, code: 'te', tokenRe: /\btelugu\b/gi },
+  { re: /\bmarathi\b/i, code: 'mr', tokenRe: /\bmarathi\b/gi },
+  { re: /\bgujarati\b/i, code: 'gu', tokenRe: /\bgujarati\b/gi },
+  { re: /\bpunjabi\b/i, code: 'pa', tokenRe: /\bpunjabi\b/gi },
+  { re: /\bkannada\b/i, code: 'kn', tokenRe: /\bkannada\b/gi },
+  { re: /\bmalayalam\b/i, code: 'ml', tokenRe: /\bmalayalam\b/gi },
+  { re: /\bodia\b/i, code: 'or', tokenRe: /\bodia\b/gi },
+  { re: /\barabic\b/i, code: 'ar', tokenRe: /\barabic\b/gi },
+  { re: /\bfrench\b/i, code: 'fr', tokenRe: /\bfrench\b/gi },
+  { re: /\bgerman\b/i, code: 'de', tokenRe: /\bgerman\b/gi },
+  { re: /\bspanish\b/i, code: 'es', tokenRe: /\bspanish\b/gi },
+];
+
+const SUBJECT_EXPANSION_RULES: Array<{
+  re: RegExp;
+  replacement?: string;
+  expansions: string[];
+  buckets: SearchIntentBucket[];
+}> = [
+  {
+    re: /\bdsa\b/i,
+    replacement: 'data structures algorithms',
+    expansions: [
+      'data structures algorithms textbook',
+      'algorithms computer science',
+      'open data structures',
+    ],
+    buckets: ['college', 'stem'],
+  },
+  {
+    re: /\bdbms\b/i,
+    replacement: 'database management systems',
+    expansions: ['database systems textbook', 'sql relational databases'],
+    buckets: ['college', 'stem'],
+  },
+  {
+    re: /\boops?\b/i,
+    replacement: 'object oriented programming',
+    expansions: ['object oriented programming textbook', 'java python programming'],
+    buckets: ['college', 'stem'],
+  },
+  {
+    re: /\bevs\b/i,
+    replacement: 'environmental studies',
+    expansions: ['environmental studies', 'environmental science primary', 'NCERT EVS'],
+    buckets: ['school'],
+  },
+  {
+    re: /\bsst\b/i,
+    replacement: 'social studies',
+    expansions: ['social science textbook', 'NCERT social studies', 'history civics geography'],
+    buckets: ['school'],
+  },
+  {
+    re: /\bphysics\b|\bphys\b/i,
+    expansions: ['introduction to physics', 'physics textbook', 'NCERT physics', 'mechanics optics'],
+    buckets: ['stem', 'college', 'school'],
+  },
+  {
+    re: /\bchemistry\b|\bchem\b/i,
+    expansions: ['chemistry textbook', 'general chemistry', 'organic chemistry', 'NCERT chemistry'],
+    buckets: ['stem', 'college', 'school'],
+  },
+  {
+    re: /\bbiology\b|\bbio\b/i,
+    expansions: ['biology textbook', 'human anatomy physiology', 'NCERT biology', 'life sciences'],
+    buckets: ['stem', 'college', 'school'],
+  },
+  {
+    re: /\bmath(?:ematics|s)?\b/i,
+    expansions: ['mathematics textbook', 'algebra geometry calculus', 'NCERT mathematics'],
+    buckets: ['stem', 'school', 'college'],
+  },
+  {
+    re: /\bscience\b/i,
+    expansions: ['science textbook', 'NCERT science', 'general science'],
+    buckets: ['school', 'stem'],
+  },
+  {
+    re: /\bgrammar\b/i,
+    expansions: [
+      'english grammar composition',
+      'fundamentals of english grammar',
+      'syntax usage textbook',
+    ],
+    buckets: ['school', 'languages'],
+  },
+  {
+    re: /\bphonics\b/i,
+    expansions: ['phonics reading primer', 'alphabet early reader', 'illustrated children'],
+    buckets: ['school', 'languages'],
+  },
+  {
+    re: /\bhistory\b/i,
+    expansions: ['indian history textbook', 'modern indian history', 'NCERT history', 'world history'],
+    buckets: ['school', 'college', 'exams'],
+  },
+  {
+    re: /\bpolity\b/i,
+    expansions: ['indian constitution polity', 'political science textbook', 'NCERT political science'],
+    buckets: ['exams', 'college'],
+  },
+  {
+    re: /\bgeography\b/i,
+    expansions: ['geography textbook', 'physical geography india', 'NCERT geography'],
+    buckets: ['school', 'exams'],
+  },
+  {
+    re: /\beconomics?\b|\becon\b|\beconomy\b/i,
+    expansions: ['principles of economics', 'indian economy textbook', 'NCERT economics'],
+    buckets: ['college', 'exams', 'school'],
+  },
+  {
+    re: /\baccount(?:ancy|ing|s)\b/i,
+    expansions: ['principles of accounting', 'financial accountancy textbook', 'NCERT accountancy'],
+    buckets: ['college', 'school'],
+  },
+  {
+    re: /\b(?:computer|programming|coding|python|java|algorithms?|data structures)\b/i,
+    expansions: ['computer science textbook', 'programming algorithms', 'OpenStax'],
+    buckets: ['stem', 'college'],
+  },
+];
+
+const CASUAL_STUDY_STRIP_RE =
+  /\b(?:notes|note|handwritten|solved|mcq|mcqs|syllabus|question paper|sample paper|important questions|summary|revision|chapter wise|chapterwise|basic|basics|b\.?tech|b\.?e|b\.?sc|b\.?a|b\.?com|bca|bba|mca|m\.?sc|m\.?a|m\.?tech|mba|ncert|cbse|icse|class\s*\d{1,2}|grade\s*\d{1,2}|std\s*\d{1,2}|standard\s*\d{1,2}|kaksha\s*\d{1,2}|\d{1,2}(?:st|nd|rd|th)(?!\s+century)|upsc|ias|ips|ssc|cgl|jee|iit|neet|banking|ibps)\b/gi;
+
+function inferEducationCategoryIntents(category?: string): SearchIntentBucket[] {
+  const cat = (category || '').toLowerCase();
+  if (!cat || cat === 'all books') return [];
+  if (cat.includes('junior') || cat.includes('primary') || cat.includes('kids') || cat.includes('middle') || cat.includes('high school') || cat.includes('school textbooks')) {
+    return ['school', 'languages'];
+  }
+  if (cat.includes('senior secondary')) return ['school', 'college', 'stem'];
+  if (cat.includes('undergraduate') || cat.includes('postgraduate')) return ['college', 'stem'];
+  if (cat.includes('research') || cat.includes('phd')) return ['college', 'stem'];
+  if (cat.includes('competitive') || cat.includes('exam')) return ['exams', 'school', 'college'];
+  if (cat.includes('science') || cat.includes('physics') || cat.includes('math') || cat.includes('medical') || cat.includes('tech') || cat.includes('computer')) {
+    return ['stem', 'college'];
+  }
+  if (cat.includes('indian') || cat.includes('language') || cat.includes('sanskrit') || cat.includes('poetry')) {
+    return ['languages'];
+  }
+  return [];
+}
+
+export function expandStudentSearchQuery(
+  rawQuery: string,
+  selectedCategory = 'All Books'
+): ExpandedSearchPlan {
+  const cleaned = cleanBookSearchInput(rawQuery);
+  const categoryBuckets = inferEducationCategoryIntents(selectedCategory);
+
+  if (!cleaned) {
+    return {
+      rawQuery,
+      cleanedQuery: '',
+      coreQuery: '',
+      expandedQueries: [],
+      expandedTerms: [],
+      intentBuckets: categoryBuckets.length > 0 ? categoryBuckets : ['general'],
+      isExpandedEducationQuery: false,
+    };
+  }
+
+  const classMatch = cleaned.match(EDUCATION_CLASS_RE);
+  const gradeNumRaw = classMatch?.[1] || classMatch?.[2];
+  const gradeLevel = gradeNumRaw ? Number(gradeNumRaw) : undefined;
+  const hasValidGrade = typeof gradeLevel === 'number' && gradeLevel >= 1 && gradeLevel <= 12;
+
+  const isDegree = EDUCATION_DEGREE_RE.test(cleaned);
+  const isResearch = EDUCATION_RESEARCH_RE.test(cleaned);
+  const isExam = EDUCATION_EXAM_RE.test(cleaned);
+  const hasStudyCue = EDUCATION_BOARD_OR_STUDY_RE.test(cleaned);
+
+  let inferredCategory: string | undefined;
+  const bucketSet = new Set<SearchIntentBucket>(categoryBuckets);
+
+  if (hasValidGrade && gradeLevel) {
+    if (gradeLevel <= 5) {
+      inferredCategory = 'Junior & Primary (Class 1–5)';
+      bucketSet.add('school');
+      bucketSet.add('languages');
+    } else if (gradeLevel <= 10) {
+      inferredCategory = 'Middle & High School (Class 6–10)';
+      bucketSet.add('school');
+    } else {
+      inferredCategory = 'Senior Secondary (Class 11–12)';
+      bucketSet.add('school');
+      bucketSet.add('college');
+      bucketSet.add('stem');
+    }
+  } else if (isResearch) {
+    inferredCategory = 'Research, PhD & Theses';
+    bucketSet.add('college');
+    bucketSet.add('stem');
+  } else if (isExam) {
+    inferredCategory = 'Competitive Exams & GK';
+    bucketSet.add('exams');
+    bucketSet.add('school');
+    bucketSet.add('college');
+  } else if (isDegree) {
+    inferredCategory = 'Undergraduate & Postgraduate';
+    bucketSet.add('college');
+    bucketSet.add('stem');
+  }
+
+  // Extract optional spoken language hints (e.g. "12th physics hindi", "urdu grammar")
+  let inferredLang: string | undefined;
+  let workingText = cleaned;
+  for (const langRule of QUERY_LANGUAGE_SYNONYMS) {
+    if (langRule.re.test(workingText)) {
+      inferredLang = langRule.code;
+      bucketSet.add('languages');
+      if (hasValidGrade || isDegree || isExam || isResearch || hasStudyCue) {
+        workingText = workingText.replace(langRule.tokenRe, ' ').replace(/\s+/g, ' ').trim();
+      }
+      break;
+    }
+  }
+
+  // Check if a study category OR any student/subject cue warrants query expansion
+  const isEduCategoryActive = categoryBuckets.length > 0;
+  let matchedRuleCount = 0;
+  const expansionCandidates: string[] = [];
+
+  for (const rule of SUBJECT_EXPANSION_RULES) {
+    if (rule.re.test(workingText)) {
+      matchedRuleCount++;
+      for (const b of rule.buckets) bucketSet.add(b);
+      if (rule.replacement) {
+        workingText = workingText.replace(rule.re, rule.replacement);
+      }
+      expansionCandidates.push(...rule.expansions);
+    }
+  }
+
+  // Determine whether Think & Search academic expansion should activate
+  const isExpandedEducationQuery = Boolean(
+    hasValidGrade ||
+      isDegree ||
+      isResearch ||
+      isExam ||
+      hasStudyCue ||
+      inferredLang ||
+      (isEduCategoryActive && matchedRuleCount > 0) ||
+      /\b(?:grammar|phonics|dsa|dbms|evs|sst|calculus|algebra)\b/i.test(cleaned)
+  );
+
+  if (!isExpandedEducationQuery) {
+    return {
+      rawQuery,
+      cleanedQuery: cleaned,
+      coreQuery: cleaned,
+      expandedQueries: [],
+      expandedTerms: [],
+      inferredCategory,
+      inferredLang,
+      gradeLevel: hasValidGrade ? gradeLevel : undefined,
+      intentBuckets: bucketSet.size > 0 ? Array.from(bucketSet) : ['general'],
+      isExpandedEducationQuery: false,
+    };
+  }
+
+  // Distill core subject query by stripping casual student wrappers ("BTech", "12th", "notes", "basic")
+  const strippedCore = workingText
+    .replace(CASUAL_STUDY_STRIP_RE, ' ')
+    .replace(/\b(?:for|in|of|and|medium)\b/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  let coreQuery = strippedCore.length >= 2 ? strippedCore : workingText.trim();
+  if (isExam && /^history$/i.test(coreQuery) && /\bupsc\b|\bias\b|\bssc\b/i.test(cleaned)) {
+    coreQuery = 'indian history';
+  }
+
+  const orderedExpandedQueries: string[] = [];
+  const seenQueries = new Set<string>();
+  const pushQueryVariant = (val: string) => {
+    const cleanVal = val.replace(/\s+/g, ' ').trim();
+    if (!cleanVal) return;
+    const key = cleanVal.toLowerCase();
+    if (seenQueries.has(key)) return;
+    seenQueries.add(key);
+    orderedExpandedQueries.push(cleanVal);
+  };
+
+  if (hasValidGrade && gradeLevel) {
+    pushQueryVariant(`"${coreQuery} textbook" grade ${gradeLevel}`);
+    pushQueryVariant(`NCERT ${coreQuery} class ${gradeLevel}`);
+    pushQueryVariant(`NCERT ${coreQuery}`);
+  }
+  if (isDegree) {
+    pushQueryVariant(`${coreQuery} textbook`);
+    pushQueryVariant(`introduction to ${coreQuery}`);
+    pushQueryVariant(`${coreQuery} engineering university`);
+  }
+  if (isExam) {
+    pushQueryVariant(`${coreQuery} textbook`);
+    pushQueryVariant(`NCERT ${coreQuery}`);
+  }
+  for (const cand of expansionCandidates) {
+    pushQueryVariant(cand);
+  }
+  pushQueryVariant(`${coreQuery} textbook`);
+  pushQueryVariant(`NCERT ${coreQuery}`);
+  pushQueryVariant(coreQuery);
+
+  const termSet = new Set<string>();
+  for (const token of coreQuery.toLowerCase().split(/\s+/)) {
+    if (token.length >= 2) termSet.add(token);
+  }
+  for (const qv of orderedExpandedQueries) {
+    const noQuotes = qv.replace(/"/g, '').trim();
+    if (noQuotes) termSet.add(noQuotes.toLowerCase());
+    for (const token of noQuotes.toLowerCase().split(/\s+/)) {
+      if (token.length >= 3 && !QUERY_STOPWORDS.has(token)) {
+        termSet.add(token);
+      }
+    }
+  }
+  if (inferredLang === 'hi') {
+    termSet.add('hindi');
+    if (/\bphysics\b/i.test(coreQuery)) termSet.add('bhautik');
+    if (/\bchemistry\b/i.test(coreQuery)) termSet.add('rasayan');
+    if (/\bmath/i.test(coreQuery)) termSet.add('ganit');
+  }
+
+  return {
+    rawQuery,
+    cleanedQuery: cleaned,
+    coreQuery,
+    expandedQueries: orderedExpandedQueries.slice(0, 6),
+    expandedTerms: Array.from(termSet).slice(0, 20),
+    inferredCategory,
+    inferredLang,
+    gradeLevel: hasValidGrade ? gradeLevel : undefined,
+    intentBuckets: bucketSet.size > 0 ? Array.from(bucketSet) : ['school', 'college'],
+    isExpandedEducationQuery: true,
+  };
 }
 
 function getSignificantTokens(tokens: string[]): string[] {
@@ -1060,12 +1643,71 @@ export function isWeakExternalPdfUrl(url?: string): boolean {
   }
 }
 
+export function scoreDirectFormatLinkQuality(
+  url?: string,
+  kind: 'pdf' | 'epub' | 'txt' = 'pdf'
+): number {
+  if (!url) return -50_000;
+  try {
+    const parsed = new URL(url);
+    const host = parsed.hostname.toLowerCase();
+    const pathLower = parsed.pathname.toLowerCase();
+    let score = 0;
+
+    score += parsed.protocol === 'https:' ? 600 : 100;
+
+    // Fast, direct, unthrottled open-access CDNs
+    if (
+      host.includes('standardebooks.org') ||
+      host.includes('assets.openstax.org') ||
+      host.includes('gutenberg.org') ||
+      host.includes('arxiv.org')
+    ) {
+      score += 1_200;
+    } else if (
+      host.includes('downloads.libretexts.org') ||
+      host.includes('library.oapen.org') ||
+      host.includes('directory.doabooks.org') ||
+      host.includes('storyweaver.org.in') ||
+      host.includes('core.ac.uk') ||
+      host.includes('archives-ouvertes.fr')
+    ) {
+      score += 1_050;
+    } else if (host.includes('archive.org') && pathLower.startsWith('/download/')) {
+      score += 950;
+    } else if (host.includes('ncbi.nlm.nih.gov') || host.includes('ebi.ac.uk')) {
+      score += 800;
+    } else if (host.includes('books.google.') || host.includes('googleusercontent.com')) {
+      score -= 8_000;
+    }
+
+    if (kind === 'pdf' && /\.pdf(?:$|\?)/i.test(pathLower)) {
+      score += 800;
+    } else if (kind === 'epub' && /\.epub(?:\.|$)/i.test(pathLower)) {
+      score += 800;
+    } else if (kind === 'txt' && /(?:\.txt|_djvu\.txt|\.utf-8)(?:$|\?)/i.test(pathLower)) {
+      score += 650;
+    }
+
+    if (parsed.search && !host.includes('wikisource.org') && !host.includes('ncbi.nlm.nih.gov')) {
+      score -= 150;
+    }
+
+    return score;
+  } catch {
+    return -50_000;
+  }
+}
+
 export function scorePdfEditionQuality(book: WorldBookResult, query = ''): number {
   const hasPdf = Boolean(book.formats?.pdf);
   const hasIa = Boolean(book.iaIdentifier);
   if (!hasPdf && !hasIa) return -50_000;
 
   let score = hasPdf ? 4_000 : 1_500;
+  if (hasPdf) {
+    score += Math.round(scoreDirectFormatLinkQuality(book.formats.pdf, 'pdf') * 0.45);
+  }
   if (isWeakExternalPdfUrl(book.formats?.pdf)) {
     score -= 8_000;
   }
@@ -1092,13 +1734,28 @@ export function scorePdfEditionQuality(book: WorldBookResult, query = ''): numbe
   return score;
 }
 
+const EDUCATION_TIER_SOURCE_AFFINITY: Record<string, readonly string[]> = {
+  'Junior & Primary (Class 1–5)': ['StoryWeaver', 'NCERT Books', 'Internet Archive', 'Wikisource'],
+  'Middle & High School (Class 6–10)': ['NCERT Books', 'Internet Archive', 'Open Library', 'Wikisource', 'StoryWeaver'],
+  'Senior Secondary (Class 11–12)': ['NCERT Books', 'OpenStax', 'LibreTexts', 'Internet Archive'],
+  'Undergraduate & Postgraduate': ['OpenStax', 'LibreTexts', 'OAPEN / DOAB', 'CORE Open', 'Internet Archive'],
+  'Research, PhD & Theses': ['arXiv Open', 'CORE Open', 'OAPEN / DOAB', 'NCBI / Europe PMC'],
+  'Competitive Exams & GK': ['NCERT Books', 'Internet Archive', 'Open Library', 'Wikisource'],
+};
+
+const CORE_EDUCATION_LANGUAGES = new Set(['hi', 'ur', 'sa', 'en']);
+
 export function scoreWorldBookRelevance(
   book: WorldBookResult,
   query: string,
-  category: string
+  category: string,
+  preferredLang = 'all'
 ): number {
-  const { score: titleScore } = classifyTitleMatch(book.title, book.author, query);
-  const { score: categoryScore } = computeCategoryScore(book, category);
+  const expansion = expandStudentSearchQuery(query, category);
+  const scoringQuery = expansion.isExpandedEducationQuery ? expansion.coreQuery : query;
+  const { score: titleScore } = classifyTitleMatch(book.title, book.author, scoringQuery);
+  const catEval = computeCategoryScore(book, category);
+  const categoryScore = catEval.score;
   const isStreamable = Boolean(
     book.formats.pdf || book.formats.epub || book.formats.txt || book.iaIdentifier
   );
@@ -1107,7 +1764,7 @@ export function scoreWorldBookRelevance(
     (book.formats.pdf && !isWeakExternalPdfUrl(book.formats.pdf) ? 450 : book.formats.pdf ? 50 : 0) +
     (book.formats.epub ? 300 : 0) +
     (book.formats.txt ? 150 : 0);
-  const partialPenalty = isPartialVolumeBook(book, query) ? -4_500 : 0;
+  const partialPenalty = isPartialVolumeBook(book, scoringQuery) ? -4_500 : 0;
   const popularityScore = Math.min(
     3_500,
     Math.round(Math.log10(1 + Math.max(0, book.downloadCount)) * 600)
@@ -1122,9 +1779,75 @@ export function scoreWorldBookRelevance(
   const nonBookPenalty = isNonBookArchiveNoise ? -45_000 : 0;
   const sourceCountBonus = Math.min(1_200, (book.sources?.length || 1) * 300);
 
+  // Boost books matching Think & Search expanded textbook/subject concepts
+  let expansionBonus = 0;
+  if (expansion.isExpandedEducationQuery) {
+    const titleLower = normalizeSearchText(book.title || '');
+    const subjLower = normalizeSearchText((book.subjects || []).join(' '));
+    const descLower = normalizeSearchText((book.description || '').slice(0, 300));
+    const hay = `${titleLower} ${subjLower} ${descLower}`;
+    for (const term of expansion.expandedTerms.slice(0, 10)) {
+      const nt = normalizeSearchText(term);
+      if (!nt) continue;
+      if (titleLower.includes(nt)) expansionBonus += 3_200;
+      else if (subjLower.includes(nt)) expansionBonus += 1_800;
+      else if (hay.includes(nt)) expansionBonus += 600;
+    }
+    expansionBonus = Math.min(24_000, expansionBonus);
+  }
+
+  // Boost results matching selected Education Level & high-yield educational repositories
+  let educationLevelBonus = 0;
+  const activeEduTier =
+    category && EDUCATION_TIER_SOURCE_AFFINITY[category]
+      ? category
+      : expansion.inferredCategory && EDUCATION_TIER_SOURCE_AFFINITY[expansion.inferredCategory]
+      ? expansion.inferredCategory
+      : '';
+  if (activeEduTier) {
+    const tierCatMatches =
+      activeEduTier === category
+        ? catEval.matches
+        : computeCategoryScore(book, activeEduTier).matches;
+    const bookTagsTier =
+      book.category === activeEduTier ||
+      (book.subjects || []).some((s) => normalizeSearchText(s) === normalizeSearchText(activeEduTier));
+    if (tierCatMatches || bookTagsTier) {
+      educationLevelBonus += 6_500;
+    }
+    const preferredSources = EDUCATION_TIER_SOURCE_AFFINITY[activeEduTier] || [];
+    if ((book.sources || []).some((s) => preferredSources.includes(s))) {
+      educationLevelBonus += 2_200;
+    }
+  }
+
+  // Boost results matching explicitly selected or query-inferred Language (Hindi, English, Urdu, Sanskrit, etc.)
+  let languageBonus = 0;
+  const bookLang = normalizeWorldLanguageCode(book.language || '');
+  const rawPreferred = (preferredLang || 'all').trim().toLowerCase();
+  const explicitLang = rawPreferred && rawPreferred !== 'all' ? normalizeWorldLanguageCode(rawPreferred) : '';
+  const inferredLang = expansion.inferredLang ? normalizeWorldLanguageCode(expansion.inferredLang) : '';
+
+  if (explicitLang && explicitLang !== 'all') {
+    const langMatches =
+      bookLang === explicitLang ||
+      (explicitLang.startsWith('zh') && bookLang.startsWith('zh'));
+    languageBonus += langMatches ? 8_500 : -1_500;
+  } else if (inferredLang && inferredLang !== 'all') {
+    const inferredMatches =
+      bookLang === inferredLang ||
+      (inferredLang.startsWith('zh') && bookLang.startsWith('zh'));
+    languageBonus += inferredMatches ? 7_500 : 0;
+  } else if (CORE_EDUCATION_LANGUAGES.has(bookLang)) {
+    languageBonus += bookLang === 'en' ? 350 : activeEduTier ? 650 : 450;
+  }
+
   return (
     titleScore +
     categoryScore +
+    expansionBonus +
+    educationLevelBonus +
+    languageBonus +
     formatScore +
     partialPenalty +
     authorScore +
@@ -1325,12 +2048,15 @@ export function identifyPrimaryGenreDetails(
   if (cleanQuery && !detectDirectBookUrl(cleanQuery)) {
     const scored = scoreMatchingCategories(cleanQuery, categories);
     const top = scored[0];
-    if (top) {
-      // Exact or multi-word category phrase overrides default 'All Books' (or switches if query explicitly names another genre)
-      if (top.score >= 900) {
-        return { primaryGenre: top.category, source: 'query' };
+    if (top && top.score >= 900) {
+      return { primaryGenre: top.category, source: 'query' };
+    }
+    if (!hasValidSelected) {
+      const expanded = expandStudentSearchQuery(cleanQuery, 'All Books');
+      if (expanded.inferredCategory && categories.includes(expanded.inferredCategory)) {
+        return { primaryGenre: expanded.inferredCategory, source: 'query' };
       }
-      if (!hasValidSelected && top.score >= 450) {
+      if (top && top.score >= 450) {
         return { primaryGenre: top.category, source: 'query' };
       }
     }

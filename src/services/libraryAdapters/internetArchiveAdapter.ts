@@ -109,11 +109,52 @@ const IA_STOPWORDS = new Set([
   'from',
 ]);
 
-function buildArchiveTitleClause(rawQuery: string): {
+function buildArchiveTitleClause(
+  rawQuery: string,
+  ctx?: LibraryQueryContext
+): {
   strictClause: string;
   broadClause: string;
   wantsArchiveNoise: boolean;
 } {
+  const expansion = ctx?.expansion;
+  if (expansion?.isExpandedEducationQuery && expansion.coreQuery) {
+    const safeCore = sanitizeLuceneTerm(expansion.coreQuery);
+    const wantsArchiveNoise = /\b(?:cia|cbfc|censor|reading room|dtic|nasa)\b/i.test(safeCore);
+    const coreTokens = safeCore
+      .split(/\s+/)
+      .filter((w) => w.length >= 2 && !IA_STOPWORDS.has(w.toLowerCase()));
+
+    const clauses: string[] = [];
+    if (safeCore) {
+      clauses.push(`title:("${safeCore}")^14`);
+      clauses.push(`subject:("${safeCore}")^10`);
+    }
+    if (coreTokens.length >= 2) {
+      clauses.push(`(${coreTokens.map((t) => `title:(${t})`).join(' AND ')})^8`);
+      clauses.push(`(${coreTokens.map((t) => `subject:(${t})`).join(' AND ')})^6`);
+    } else if (coreTokens.length === 1) {
+      clauses.push(`title:(${coreTokens[0]})^8`);
+      clauses.push(`subject:(${coreTokens[0]})^6`);
+    }
+
+    for (const variant of expansion.expandedQueries.slice(0, 3)) {
+      const safeVar = sanitizeLuceneTerm(variant);
+      if (!safeVar || safeVar.toLowerCase() === safeCore.toLowerCase()) continue;
+      clauses.push(`title:("${safeVar}")^6`);
+      clauses.push(`subject:("${safeVar}")^4`);
+    }
+
+    const eduTag =
+      expansion.gradeLevel && expansion.gradeLevel <= 12
+        ? `(subject:(textbook OR NCERT OR school OR "grade ${expansion.gradeLevel}") OR title:(NCERT OR textbook OR class))`
+        : `(subject:(textbook OR curriculum OR university OR lecture OR handbook) OR title:(textbook OR introduction OR handbook))`;
+
+    const strictClause = `((${clauses.join(' OR ')}) AND (${eduTag} OR ${clauses[0] || `(${safeCore})`}))`;
+    const broadClause = `(${clauses.join(' OR ')})`;
+    return { strictClause, broadClause, wantsArchiveNoise };
+  }
+
   const parsed = parseBookSearchQuery(rawQuery);
   const safeTitle = sanitizeLuceneTerm(parsed.titleQuery || parsed.cleaned);
   const safeAuthor = sanitizeLuceneTerm(parsed.authorQuery);
@@ -190,8 +231,8 @@ export const internetArchiveAdapter: DigitalLibraryAdapter = {
   sourceName: 'Internet Archive',
   supportsEmptyBrowse: true,
   search: async (ctx: LibraryQueryContext): Promise<WorldBookResult[]> => {
-    const { strictClause, broadClause, wantsArchiveNoise } = buildArchiveTitleClause(ctx.query);
-    const catClause = buildArchiveCategoryOrClause(ctx);
+    const { strictClause, broadClause, wantsArchiveNoise } = buildArchiveTitleClause(ctx.query, ctx);
+    const catClause = ctx.expansion?.isExpandedEducationQuery ? '' : buildArchiveCategoryOrClause(ctx);
     const langClause = buildArchiveLanguageClause(ctx.lang);
     const noiseFilter = wantsArchiveNoise
       ? ''

@@ -816,6 +816,7 @@ export const VoiceTranslatorModal: React.FC<VoiceTranslatorModalProps> = ({
           gender: persona?.gender || 'female',
           category: voiceBinding.category,
           tone: voiceBinding.tone,
+          pitch: pitch ?? voiceBinding.pitch,
           autoTone,
         }
       );
@@ -863,7 +864,7 @@ export const VoiceTranslatorModal: React.FC<VoiceTranslatorModalProps> = ({
                     : 'text-[#57534E] dark:text-[#B8B0A4]'
                 }`}
               >
-                Neural
+                Natural
               </button>
               <button
                 type="button"
@@ -874,7 +875,7 @@ export const VoiceTranslatorModal: React.FC<VoiceTranslatorModalProps> = ({
                     : 'text-[#57534E] dark:text-[#B8B0A4]'
                 }`}
               >
-                System
+                Device
               </button>
             </div>
 

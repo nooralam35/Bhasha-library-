@@ -402,9 +402,50 @@ async function createServer() {
       }
     }
 
+    const streamMode = req.query.stream === '1' || req.query.stream === 'true';
     const flightKey = isSelectiveRetry
       ? `${cacheKey}::retry=${Array.from(requestedAdapterIds!).sort().join(',')}`
       : cacheKey;
+
+    if (streamMode && !isSelectiveRetry) {
+      const streamAbort = new AbortController();
+      req.on('close', () => streamAbort.abort());
+
+      res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('X-BhashaBook-Search-Cache', 'STREAM');
+      if (typeof res.flushHeaders === 'function') {
+        res.flushHeaders();
+      }
+
+      const payload = await aggregateWorldBookSearch(
+        query,
+        resolvedCat,
+        streamAbort.signal,
+        selectedAdapters,
+        page,
+        lang,
+        undefined,
+        (partial) => {
+          if (streamAbort.signal.aborted || res.writableEnded) return;
+          try {
+            res.write(`${JSON.stringify({ type: 'partial', ...formatStrictPayload(partial) })}\n`);
+          } catch {
+            streamAbort.abort();
+          }
+        }
+      );
+
+      if (!streamAbort.signal.aborted && !res.writableEnded) {
+        const hasAnyError = Object.values(payload.sourceStatus).includes('error');
+        if (payload.results.length > 0 && !hasAnyError) {
+          setCached(worldSearchCache, cacheKey, payload);
+        }
+        res.write(`${JSON.stringify({ type: 'done', ...formatStrictPayload(payload) })}\n`);
+        res.end();
+      }
+      return;
+    }
 
     let pending = inFlightWorldSearch.get(flightKey) as Promise<WorldSearchPayload> | undefined;
     if (!pending) {
@@ -533,7 +574,7 @@ async function createServer() {
             pages?: string | number;
             num_pages?: string | number;
           };
-          files?: Array<{ name: string; format?: string; size?: string | number }>;
+          files?: Array<{ name: string; format?: string; size?: string | number; private?: string | boolean }>;
         }>(`https://archive.org/metadata/${encodeURIComponent(id)}`, 3800);
 
         const rawItemTitle = Array.isArray(meta.metadata?.title)
@@ -549,8 +590,12 @@ async function createServer() {
         const files = meta.files || [];
         const base = `https://archive.org/download/${encodeURIComponent(id)}`;
 
+        const isPrivateFile = (f: { private?: string | boolean }) =>
+          f.private === true || String(f.private || '').toLowerCase() === 'true';
+
         const pickBest = (predicate: (name: string, fmt: string) => boolean) => {
           const matches = files.filter((f) => {
+            if (isPrivateFile(f)) return false;
             const lower = (f.name || '').toLowerCase();
             if (lower.includes('_encrypted') || lower.endsWith('.lcpdf')) return false;
             if (f.size !== undefined && Number(f.size) === 0) return false;
@@ -563,6 +608,7 @@ async function createServer() {
 
         const pickBestPdf = () => {
           const matches = files.filter((f) => {
+            if (isPrivateFile(f)) return false;
             const lower = (f.name || '').toLowerCase();
             const fmt = (f.format || '').toLowerCase();
             if (lower.includes('_encrypted') || lower.endsWith('.lcpdf')) return false;
@@ -618,7 +664,7 @@ async function createServer() {
           metaAny?.imagecount || metaAny?.pages || metaAny?.num_pages || 0
         );
         const exactPageCount =
-          Number.isFinite(rawImgCount) && rawImgCount > 0 ? Math.min(2500, Math.round(rawImgCount)) : undefined;
+          Number.isFinite(rawImgCount) && rawImgCount > 0 ? Math.round(rawImgCount) : undefined;
         const totalScanPages = exactPageCount ?? 24;
 
         const scanPageUrls = !restricted
@@ -1981,14 +2027,20 @@ async function createServer() {
   });
 
   /**
-   * High-speed streaming public book proxy (up to 150MB) with:
-   * - Server-side disk cache for rapid reload & zero external repo timeouts
-   * - Strict DNS SSRF protection, 0-byte & HTML rejection, and activity-aware timeout
+   * High-speed streaming public book proxy (unlimited file size) with:
+   * - Direct chunked piping + backpressure (zero full-file RAM buffering for huge files)
+   * - Optional attachment Content-Disposition streaming via ?download=1&filename=...
+   * - Server-side disk cache for files <= 50MB
+   * - Strict DNS SSRF protection, 0-byte & HTML rejection, and activity-aware idle timeout
    */
   app.get('/api/proxy-book', async (req, res) => {
     const rawUrl = typeof req.query.url === 'string' ? req.query.url : '';
     const expectPdf =
       req.query.expect === 'pdf' || /\.pdf(\?|$)/i.test(rawUrl);
+    const wantsAttachment =
+      req.query.download === '1' || req.query.download === 'true';
+    const rawDownloadName =
+      typeof req.query.filename === 'string' ? req.query.filename.trim() : '';
     if (!rawUrl) {
       res.status(400).json({ error: 'Missing url parameter' });
       return;
@@ -2001,6 +2053,34 @@ async function createServer() {
       res.status(403).json({ error: err instanceof Error ? err.message : 'URL not permitted' });
       return;
     }
+
+    const fallbackBaseName = (() => {
+      try {
+        const lastSeg = decodeURIComponent(parsed.pathname.split('/').pop() || '');
+        return lastSeg || (expectPdf ? 'book.pdf' : 'book-download');
+      } catch {
+        return expectPdf ? 'book.pdf' : 'book-download';
+      }
+    })();
+    const safeDownloadName =
+      (rawDownloadName || fallbackBaseName)
+        .replace(/[<>:"/\\|?*\r\n\u0000-\u001f]+/g, '-')
+        .replace(/\s+/g, ' ')
+        .trim() || (expectPdf ? 'book.pdf' : 'book-download');
+    const asciiFallbackName =
+      safeDownloadName.replace(/[^\x20-\x7E]/g, '_').replace(/["\\]/g, '') ||
+      (expectPdf ? 'book.pdf' : 'book-download');
+    const applyDownloadHeaders = () => {
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      if (wantsAttachment) {
+        res.setHeader(
+          'Content-Disposition',
+          `attachment; filename="${asciiFallbackName}"; filename*=UTF-8''${encodeURIComponent(
+            safeDownloadName
+          )}`
+        );
+      }
+    };
 
     const cacheKey = hashProxyKey(parsed.toString());
     const cachedEntry = proxyDiskCache.get(cacheKey);
@@ -2015,6 +2095,7 @@ async function createServer() {
           res.setHeader('Content-Type', cachedEntry.contentType);
           res.setHeader('Cache-Control', 'public, max-age=3600');
           res.setHeader('X-BhashaBook-Cache', 'HIT');
+          applyDownloadHeaders();
 
           const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range : '';
           const rangeMatch = rangeHeader.match(/^bytes=(\d+)-(\d*)$/);
@@ -2054,12 +2135,11 @@ async function createServer() {
 
     const controller = new AbortController();
     let idleTimeout: ReturnType<typeof setTimeout> | null = null;
-    const armIdleTimeout = (ms = 60000) => {
+    const armIdleTimeout = (ms = 90000) => {
       if (idleTimeout) clearTimeout(idleTimeout);
       idleTimeout = setTimeout(() => controller.abort(), ms);
     };
     armIdleTimeout(45000);
-    const hardTimeout = setTimeout(() => controller.abort(), 180000);
 
     req.on('close', () => {
       if (!res.writableEnded) controller.abort();
@@ -2103,8 +2183,16 @@ async function createServer() {
       });
 
       if (!upstream.ok || upstream.status === 204) {
+        const msg =
+          upstream.status === 401
+            ? 'Source requires authorization (HTTP 401) — this edition may be borrow-only or restricted.'
+            : upstream.status === 403
+            ? 'Access restricted by source archive (HTTP 403).'
+            : upstream.status === 404
+            ? 'Book file not found at source archive (HTTP 404).'
+            : `Upstream HTTP ${upstream.status}`;
         res.status(upstream.status === 204 ? 502 : upstream.status).json({
-          error: `Upstream HTTP ${upstream.status}`,
+          error: msg,
         });
         return;
       }
@@ -2147,10 +2235,6 @@ async function createServer() {
       const contentLength = contentLengthHeader !== null ? Number(contentLengthHeader) : -1;
       if (contentLength === 0) {
         res.status(502).json({ error: 'Upstream returned an empty (0-byte) file.' });
-        return;
-      }
-      if (contentLength > 150 * 1024 * 1024) {
-        res.status(413).json({ error: 'Book exceeds 150MB limit' });
         return;
       }
 
@@ -2206,10 +2290,11 @@ async function createServer() {
         }
         res.setHeader('Cache-Control', 'public, max-age=3600');
         res.setHeader('X-BhashaBook-Cache', isPartial206 ? 'RANGE' : 'MISS');
+        applyDownloadHeaders();
       };
 
       nodeStream.on('data', (chunk: Buffer) => {
-        armIdleTimeout(60000);
+        armIdleTimeout(90000);
         if (!headersWritten) {
           if (expectPdf && !isOffsetRange) {
             const head = chunk.subarray(0, 256).toString('latin1').trimStart();
@@ -2296,7 +2381,6 @@ async function createServer() {
       }
     } finally {
       if (idleTimeout) clearTimeout(idleTimeout);
-      clearTimeout(hardTimeout);
     }
   });
 
@@ -3514,6 +3598,44 @@ async function createServer() {
       'Use Charon’s resonant baritone narrator voice to read every visible word strictly verbatim with deliberate cadence and calm composure.',
   };
 
+  const buildServerSsmlProsody = (
+    text: string,
+    rawPitch?: string | number,
+    rawPitchSt?: string
+  ): { pitchRatio: number; pitchSt: string; ssml: string } => {
+    const parsedNum =
+      typeof rawPitch === 'number'
+        ? rawPitch
+        : typeof rawPitch === 'string' && rawPitch.trim()
+        ? Number.parseFloat(rawPitch)
+        : NaN;
+    let pitchRatio = Number.isFinite(parsedNum)
+      ? Math.max(0.5, Math.min(2.0, parsedNum))
+      : 1.0;
+
+    let pitchSt = '';
+    if (typeof rawPitchSt === 'string' && /^[+-]?\d+(?:\.\d+)?st$/i.test(rawPitchSt.trim())) {
+      pitchSt = rawPitchSt.trim();
+      if (!Number.isFinite(parsedNum)) {
+        const stVal = Number.parseFloat(pitchSt.replace(/st$/i, ''));
+        if (Number.isFinite(stVal)) {
+          pitchRatio = Math.max(0.5, Math.min(2.0, Math.pow(2, stVal / 12)));
+        }
+      }
+    } else {
+      const semitones = 12 * Math.log2(pitchRatio);
+      const roundedSt = Math.round(semitones * 10) / 10;
+      pitchSt = Math.abs(roundedSt) < 0.1 ? '0st' : `${roundedSt > 0 ? '+' : ''}${roundedSt.toFixed(1)}st`;
+    }
+
+    const escaped = (text || '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;');
+    const ssml = `<prosody pitch="${pitchSt}">${escaped}</prosody>`;
+    return { pitchRatio, pitchSt, ssml };
+  };
+
   const buildGeminiTtsStyle = (
     category: string,
     tone: string,
@@ -3579,6 +3701,22 @@ async function createServer() {
   };
 
   let geminiTtsCooldownUntil = 0;
+  let geminiTtsQueue: Promise<void> = Promise.resolve();
+
+  const enqueueGeminiTtsCall = async <T>(fn: () => Promise<T>): Promise<T> => {
+    let release!: () => void;
+    const nextTurn = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const prevTurn = geminiTtsQueue;
+    geminiTtsQueue = nextTurn;
+    await prevTurn.catch(() => {});
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  };
 
   const handleTtsRequest = async (
     rawTl: string,
@@ -3593,6 +3731,9 @@ async function createServer() {
       style?: string;
       autoTone?: string;
       cue?: string;
+      engineLock?: string;
+      pitch?: string | number;
+      pitchSt?: string;
     }
   ): Promise<void> => {
     const q = rawQ.replace(/\s+/g, ' ').trim().slice(0, 4000).trim();
@@ -3607,11 +3748,15 @@ async function createServer() {
     const gender = (opts?.gender || 'female').trim().toLowerCase();
     const category = (opts?.category || 'teacher').trim().toLowerCase();
     const tone = (opts?.tone || 'teacher').trim().toLowerCase();
+    const rawEngineLock = (opts?.engineLock || 'fallback').trim().toLowerCase();
+    const engineLock: 'gemini' | 'fallback' =
+      rawEngineLock === 'gemini' ? 'gemini' : 'fallback';
     // Enforce single-voice continuity: disable dynamic per-sentence tone switching
     const autoToneEnabled = false;
     const cue = 'statement';
     const voiceTarget = resolveGeminiTtsVoice(persona, gender, opts?.voice);
-    const resolvedStyle = buildGeminiTtsStyle(
+    const prosody = buildServerSsmlProsody(q, opts?.pitch, opts?.pitchSt);
+    const baseStyle = buildGeminiTtsStyle(
       category,
       tone,
       tl,
@@ -3620,8 +3765,13 @@ async function createServer() {
       autoToneEnabled,
       cue
     );
+    const resolvedStyle =
+      engineLock === 'gemini' && prosody.pitchSt !== '0st'
+        ? `${baseStyle} Match target pitch prosody ${prosody.ssml} naturally without altering pacing.`
+        : baseStyle;
 
-    const cacheKey = `verbatim-v2::${tl}::${persona}::${voiceTarget.primary}::${category}::${tone}::locked::${opts?.style || ''}::${q}`;
+    const pitchCacheSuffix = engineLock === 'gemini' ? `::${prosody.pitchSt}` : '';
+    const cacheKey = `verbatim-v2::${tl}::${persona}::${voiceTarget.primary}::${category}::${tone}::locked-v4::${engineLock}${pitchCacheSuffix}::${opts?.style || ''}::${q}`;
     const cached = ttsAudioCache.get(cacheKey);
     if (cached) {
       // Refresh LRU entry on cache hit for instant repeated previews & sentences
@@ -3631,9 +3781,13 @@ async function createServer() {
       res.setHeader('X-TTS-Engine', cached.engine);
       res.setHeader('X-TTS-Voice', voiceTarget.primary);
       res.setHeader('X-TTS-Voice-Locked', '1');
+      res.setHeader('X-TTS-Engine-Lock', cached.engine);
       res.setHeader('X-TTS-Lang', tl);
       res.setHeader('X-TTS-Category', category);
       res.setHeader('X-TTS-Tone', tone);
+      res.setHeader('X-TTS-Pitch', prosody.pitchRatio.toFixed(2));
+      res.setHeader('X-TTS-Pitch-St', prosody.pitchSt);
+      res.setHeader('X-TTS-Ssml-Prosody', `<prosody pitch="${prosody.pitchSt}" />`);
       res.setHeader('X-TTS-Cache', 'HIT');
       res.setHeader('Cache-Control', 'public, max-age=86400');
       res.send(cached.buf);
@@ -3652,65 +3806,73 @@ async function createServer() {
           let finalEngine: 'gemini' | 'fallback' = 'fallback';
 
           const ttsAi = getServerTtsGeminiClient();
-          const synthesizeGeminiSpeech = async (voiceName: string) => {
+          const synthesizeGeminiSpeech = async (voiceName: string, callTimeoutMs: number) => {
             if (!ttsAi) return null;
-            const interaction = await ttsAi.interactions.create(
-              {
-                model: 'gemini-3.8-flash-lite-tts',
-                input: [
-                  {
-                    type: 'text',
-                    text: q,
-                    annotations: [
+            return enqueueGeminiTtsCall(async () => {
+              const interaction = await ttsAi.interactions.create(
+                {
+                  model: 'gemini-3.8-flash-lite-tts',
+                  input: [
+                    {
+                      type: 'text',
+                      text: q,
+                      annotations: [
+                        {
+                          type: 'speech_metadata',
+                          style: resolvedStyle,
+                        },
+                      ],
+                    },
+                  ],
+                  response_format: { type: 'audio' },
+                  generation_config: {
+                    speech_config: [
                       {
-                        type: 'speech_metadata',
-                        style: resolvedStyle,
+                        language: toBcp47ServerTtsLang(tl),
+                        voice: voiceName,
                       },
                     ],
                   },
-                ],
-                response_format: { type: 'audio' },
-                generation_config: {
-                  speech_config: [
-                    {
-                      language: toBcp47ServerTtsLang(tl),
-                      voice: voiceName,
-                    },
-                  ],
+                  store: false,
                 },
-                store: false,
-              },
-              {
-                signal: AbortSignal.any([controller.signal, AbortSignal.timeout(14000)]),
+                {
+                  signal: AbortSignal.any([controller.signal, AbortSignal.timeout(callTimeoutMs)]),
+                }
+              );
+              const b64 = interaction.output_audio?.data;
+              if (b64) {
+                const wav = Buffer.from(b64, 'base64');
+                if (wav.length > 64) return wav;
               }
-            );
-            const b64 = interaction.output_audio?.data;
-            if (b64) {
-              const wav = Buffer.from(b64, 'base64');
-              if (wav.length > 64) return wav;
-            }
-            return null;
+              return null;
+            });
           };
 
-          if (ttsAi && q.length <= 1600 && Date.now() >= geminiTtsCooldownUntil) {
+          // Strictly exclude AI/Gemini synthesis unless explicitly requested by engineLock='gemini'.
+          // Default streams use the consistent Natural cloud engine with zero AI-voice mixing.
+          const shouldTryGemini =
+            engineLock === 'gemini' &&
+            Boolean(ttsAi) &&
+            q.length <= 1600 &&
+            Date.now() >= geminiTtsCooldownUntil;
+
+          if (shouldTryGemini) {
             try {
-              const wav = await synthesizeGeminiSpeech(voiceTarget.primary);
+              const wav = await synthesizeGeminiSpeech(voiceTarget.primary, 12000);
               if (wav) {
                 finalBuf = wav;
                 finalMime = 'audio/wav';
                 finalEngine = 'gemini';
+              } else {
+                geminiTtsCooldownUntil = Date.now() + 300_000;
               }
-            } catch (err) {
-              const msg = err instanceof Error ? err.message : String(err || '');
-              if (/429|RESOURCE_EXHAUSTED|quota/i.test(msg)) {
-                geminiTtsCooldownUntil = Date.now() + 12_000;
-              }
-              // Never switch to a different voice ID mid-stream
+            } catch {
+              geminiTtsCooldownUntil = Date.now() + 300_000;
             }
           }
 
           let lastStatus = 502;
-          if (!finalBuf) {
+          if (!finalBuf && engineLock !== 'gemini') {
             const segments = splitServerTtsChunks(q, 185);
             if (segments.length === 0) {
               return { ok: false as const, status: 400, error: 'No speakable text found for TTS.' };
@@ -3805,9 +3967,13 @@ async function createServer() {
       res.setHeader('X-TTS-Engine', result.engine);
       res.setHeader('X-TTS-Voice', voiceTarget.primary);
       res.setHeader('X-TTS-Voice-Locked', '1');
+      res.setHeader('X-TTS-Engine-Lock', result.engine);
       res.setHeader('X-TTS-Lang', tl);
       res.setHeader('X-TTS-Category', category);
       res.setHeader('X-TTS-Tone', tone);
+      res.setHeader('X-TTS-Pitch', prosody.pitchRatio.toFixed(2));
+      res.setHeader('X-TTS-Pitch-St', prosody.pitchSt);
+      res.setHeader('X-TTS-Ssml-Prosody', `<prosody pitch="${prosody.pitchSt}" />`);
       res.setHeader('X-TTS-Cache', 'MISS');
       res.setHeader('Cache-Control', 'public, max-age=86400');
       res.send(result.buf);
@@ -3827,6 +3993,9 @@ async function createServer() {
     const style = typeof req.query.style === 'string' ? req.query.style : undefined;
     const autoTone = typeof req.query.autoTone === 'string' ? req.query.autoTone : undefined;
     const cue = typeof req.query.cue === 'string' ? req.query.cue : undefined;
+    const engineLock = typeof req.query.engineLock === 'string' ? req.query.engineLock : undefined;
+    const pitch = typeof req.query.pitch === 'string' ? req.query.pitch : undefined;
+    const pitchSt = typeof req.query.pitchSt === 'string' ? req.query.pitchSt : undefined;
     await handleTtsRequest(rawTl, rawQ, res, {
       persona,
       voice,
@@ -3836,6 +4005,9 @@ async function createServer() {
       style,
       autoTone,
       cue,
+      engineLock,
+      pitch,
+      pitchSt,
     });
   });
 
@@ -3857,6 +4029,13 @@ async function createServer() {
           : '0'
         : undefined;
     const cue = typeof req.body?.cue === 'string' ? req.body.cue : undefined;
+    const engineLock =
+      typeof req.body?.engineLock === 'string' ? req.body.engineLock : undefined;
+    const pitch =
+      typeof req.body?.pitch === 'string' || typeof req.body?.pitch === 'number'
+        ? req.body.pitch
+        : undefined;
+    const pitchSt = typeof req.body?.pitchSt === 'string' ? req.body.pitchSt : undefined;
     await handleTtsRequest(rawTl, rawQ, res, {
       persona,
       voice,
@@ -3866,6 +4045,9 @@ async function createServer() {
       style,
       autoTone,
       cue,
+      engineLock,
+      pitch,
+      pitchSt,
     });
   });
 

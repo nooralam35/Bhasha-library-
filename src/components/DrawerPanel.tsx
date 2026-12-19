@@ -198,7 +198,7 @@ export const DrawerPanel: React.FC<DrawerPanelProps> = ({
                         “{bm.excerpt}”
                       </p>
                       <span className="text-[10px] font-mono text-[#57534E] dark:text-[#B8B0A4] mt-1 inline-block">
-                        Sentence #{bm.sentenceIndex + 1} · Jump to passage
+                        {bm.pageNumber ? `Page ${bm.pageNumber} · ` : ''}Sentence #{bm.sentenceIndex + 1} · Jump to passage
                       </span>
                     </button>
                   </div>

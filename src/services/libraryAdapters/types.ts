@@ -1,4 +1,5 @@
 import type { WorldBookResult, WorldBookSource } from '../../types.ts';
+import type { ExpandedSearchPlan } from '../searchRelevance.ts';
 
 export type ExternalLibraryId =
   | 'gutendex'
@@ -21,6 +22,7 @@ export interface LibraryQueryContext {
   category: string;
   categoryTerm: string;
   categoryKeywords: string[];
+  expansion?: ExpandedSearchPlan;
   lang?: string;
   page?: number;
   signal?: AbortSignal;

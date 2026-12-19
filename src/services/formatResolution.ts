@@ -20,32 +20,43 @@ export async function resolveVerifiedFormatsDetailed(
   const cached = resolvedFormatsCache.get(fullKey) || resolvedFormatsCache.get(modeKey);
   if (cached) return cached;
 
+  const itemPdf = item.formats?.pdf || item.normalized?.pdfUrl || undefined;
+  const itemEpub = item.formats?.epub || item.normalized?.epubUrl || undefined;
+  const itemTxt = item.formats?.txt || item.normalized?.textUrl || undefined;
+  const itemCover = item.coverUrl || item.normalized?.coverUrl || undefined;
+
   // Instant 0ms fast path: non-IA items with direct PDF URL (arXiv, OAPEN, etc.)
-  if (item.formats.pdf && !item.iaIdentifier) {
+  if (itemPdf && !item.iaIdentifier) {
     const quick: ResolvedWorldFormats = {
-      ...item.formats,
-      coverUrl: item.coverUrl,
+      pdf: itemPdf,
+      epub: itemEpub,
+      txt: itemTxt,
+      coverUrl: itemCover,
     };
     resolvedFormatsCache.set(fullKey, quick);
     return quick;
   }
 
   // Instant 0ms fast path for Read/Translate/Listen when non-IA open EPUB/TXT URL already exists
-  if (fastMode && !item.iaIdentifier && (item.formats.epub || item.formats.txt)) {
+  if (fastMode && !item.iaIdentifier && (itemEpub || itemTxt)) {
     const quick: ResolvedWorldFormats = {
-      ...item.formats,
-      coverUrl: item.coverUrl,
+      pdf: itemPdf,
+      epub: itemEpub,
+      txt: itemTxt,
+      coverUrl: itemCover,
     };
     resolvedFormatsCache.set(modeKey, quick);
     return quick;
   }
 
   const fallbackResult: ResolvedWorldFormats = {
-    ...item.formats,
+    pdf: itemPdf,
+    epub: itemEpub,
+    txt: itemTxt,
     iaIdentifier: item.iaIdentifier,
-    coverUrl: item.coverUrl,
+    coverUrl: itemCover,
   };
-  const hasAnyExistingFormat = Boolean(item.formats.pdf || item.formats.epub || item.formats.txt);
+  const hasAnyExistingFormat = Boolean(itemPdf || itemEpub || itemTxt);
 
   let pending = resolvedFormatsInFlight.get(modeKey) || resolvedFormatsInFlight.get(fullKey);
   if (!pending) {
@@ -74,11 +85,11 @@ export async function resolveVerifiedFormatsDetailed(
           if (res.ok) {
             const resolved = (await res.json()) as ResolvedWorldFormats;
             const merged: ResolvedWorldFormats = {
-              epub: resolved.epub || item.formats.epub,
-              txt: resolved.txt || item.formats.txt,
-              pdf: resolved.pdf || item.formats.pdf,
+              epub: resolved.epub || itemEpub,
+              txt: resolved.txt || itemTxt,
+              pdf: resolved.pdf || itemPdf,
               iaIdentifier: resolved.iaIdentifier || item.iaIdentifier,
-              coverUrl: resolved.coverUrl || item.coverUrl,
+              coverUrl: resolved.coverUrl || itemCover,
               scanPageUrls: resolved.scanPageUrls,
             };
             resolvedFormatsCache.set(modeKey, merged);
@@ -111,7 +122,7 @@ export function prewarmWorldBookFormats(item: WorldBookResult): void {
   if (resolvedFormatsCache.has(fullKey) || resolvedFormatsInFlight.has(fullKey)) {
     return;
   }
-  if (!item.iaIdentifier && item.formats.pdf) {
+  if (!item.iaIdentifier && (item.formats?.pdf || item.normalized?.pdfUrl)) {
     return;
   }
   void resolveVerifiedFormatsDetailed(item, undefined, false).catch(() => {});

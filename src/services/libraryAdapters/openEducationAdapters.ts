@@ -1,6 +1,7 @@
 import { normalizeWorldLanguageCode } from '../../data/languages.ts';
 import type { WorldBookResult } from '../../types.ts';
 import {
+  DEFAULT_HTTP_TIMEOUT_MS,
   cleanWhitespace,
   decodeBasicEntities,
   fetchJsonWithCorsFallback,
@@ -75,6 +76,9 @@ function mapOpenStaxItem(item: OpenStaxCmsBook): WorldBookResult | null {
 }
 
 async function getOpenStaxCatalog(signal?: AbortSignal): Promise<WorldBookResult[]> {
+  if (signal?.aborted) {
+    throw new DOMException('Aborted', 'AbortError');
+  }
   if (openStaxCache && Date.now() - openStaxCache.timestamp < OPENSTAX_CATALOG_TTL_MS) {
     return openStaxCache.books;
   }
@@ -83,8 +87,7 @@ async function getOpenStaxCatalog(signal?: AbortSignal): Promise<WorldBookResult
       'https://openstax.org/apps/cms/api/v2/pages/?type=books.Book&fields=title,slug,book_subjects,high_resolution_pdf_url,pdf_url,webview_rex_link,cover_url,authors,publish_date,description&limit=130';
     openStaxInFlight = fetchJsonWithCorsFallback<{ items?: OpenStaxCmsBook[] }>(
       url,
-      4600,
-      signal
+      DEFAULT_HTTP_TIMEOUT_MS
     )
       .then((data) => {
         const mapped = (data.items || [])
@@ -100,7 +103,19 @@ async function getOpenStaxCatalog(signal?: AbortSignal): Promise<WorldBookResult
         openStaxInFlight = null;
       });
   }
-  return openStaxInFlight;
+  if (!signal) {
+    return openStaxInFlight;
+  }
+  let onAbort: (() => void) | undefined;
+  const abortPromise = new Promise<never>((_resolve, reject) => {
+    onAbort = () => reject(new DOMException('Aborted', 'AbortError'));
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([openStaxInFlight, abortPromise]);
+  } finally {
+    if (onAbort) signal.removeEventListener('abort', onAbort);
+  }
 }
 
 const OPENSTAX_STOPWORDS = new Set([
@@ -121,8 +136,12 @@ const OPENSTAX_STOPWORDS = new Set([
 ]);
 
 function filterOpenStaxBooks(books: WorldBookResult[], ctx: LibraryQueryContext): WorldBookResult[] {
-  const q = ctx.query.trim().toLowerCase();
+  const isExpanded = Boolean(ctx.expansion?.isExpandedEducationQuery && ctx.expansion.coreQuery);
+  const q = (isExpanded ? ctx.expansion!.coreQuery : ctx.query).trim().toLowerCase();
   const catKeywords = (ctx.categoryKeywords || []).map((k) => k.toLowerCase());
+  const expandedTerms = isExpanded
+    ? (ctx.expansion!.expandedTerms || []).map((k) => k.toLowerCase())
+    : [];
   const targetLang =
     ctx.lang && ctx.lang !== 'all' && ctx.lang !== 'auto'
       ? normalizeWorldLanguageCode(ctx.lang).split('-')[0]
@@ -145,11 +164,12 @@ function filterOpenStaxBooks(books: WorldBookResult[], ctx: LibraryQueryContext)
         if (titleLower.includes(q)) score += 160;
         const titleHits = queryTokens.filter((t) => titleLower.includes(t)).length;
         const hits = queryTokens.filter((t) => hay.includes(t)).length;
-        if (hits === 0) return { book: b, score: -1 };
-        if (sigTokens.length >= 2 && titleHits === 0 && hits < Math.ceil(queryTokens.length * 0.6)) {
+        const expandedHits = expandedTerms.filter((t) => hay.includes(t)).length;
+        if (hits === 0 && expandedHits === 0) return { book: b, score: -1 };
+        if (!isExpanded && sigTokens.length >= 2 && titleHits === 0 && hits < Math.ceil(queryTokens.length * 0.6)) {
           return { book: b, score: -1 };
         }
-        score += titleHits * 40 + hits * 20;
+        score += titleHits * 40 + hits * 20 + expandedHits * 12;
       } else if (catKeywords.length > 0) {
         const catHits = catKeywords.filter((k) => hay.includes(k)).length;
         if (catHits === 0) return { book: b, score: -1 };
@@ -222,8 +242,10 @@ export const libreTextsAdapter: DigitalLibraryAdapter = {
   supportsEmptyBrowse: true,
   search: async (ctx: LibraryQueryContext): Promise<WorldBookResult[]> => {
     const pageNum = Math.max(1, ctx.page || 1);
-    const q = ctx.query.trim();
-    const cat = ctx.categoryTerm.trim();
+    const q = (
+      ctx.expansion?.isExpandedEducationQuery ? ctx.expansion.coreQuery : ctx.query
+    ).trim();
+    const cat = ctx.categoryTerm.trim().split(/\s+/)[0] || '';
     const searchParam = q || cat || 'textbook';
 
     const url = `https://commons.libretexts.org/api/v1/commons/catalog?search=${encodeURIComponent(
@@ -231,7 +253,7 @@ export const libreTextsAdapter: DigitalLibraryAdapter = {
     )}&limit=16&page=${pageNum}`;
     const data = await fetchJsonWithCorsFallback<{ books?: LibreTextsCommonsBook[] }>(
       url,
-      4500,
+      DEFAULT_HTTP_TIMEOUT_MS,
       ctx.signal
     );
 
@@ -280,12 +302,25 @@ export const ncertAdapter: DigitalLibraryAdapter = {
   sourceName: 'NCERT Books',
   supportsEmptyBrowse: true,
   search: async (ctx: LibraryQueryContext): Promise<WorldBookResult[]> => {
-    const cleanQ = sanitizeLucene(ctx.query);
+    const rawCore = ctx.expansion?.isExpandedEducationQuery
+      ? ctx.expansion.coreQuery
+      : ctx.query;
+    const cleanQ = sanitizeLucene(rawCore);
     const catLower = ctx.category.toLowerCase();
     const isEducationCategory =
       ctx.category === 'All Books' ||
       catLower.includes('school') ||
       catLower.includes('exam') ||
+      catLower.includes('junior') ||
+      catLower.includes('primary') ||
+      catLower.includes('middle') ||
+      catLower.includes('senior') ||
+      catLower.includes('secondary') ||
+      catLower.includes('class') ||
+      catLower.includes('undergraduate') ||
+      catLower.includes('postgraduate') ||
+      catLower.includes('competitive') ||
+      catLower.includes('research') ||
       catLower.includes('indian') ||
       catLower.includes('math') ||
       catLower.includes('physics') ||
@@ -301,7 +336,7 @@ export const ncertAdapter: DigitalLibraryAdapter = {
     const catKeywords = (ctx.categoryKeywords || [])
       .map((k) => sanitizeLucene(k))
       .filter(Boolean)
-      .slice(0, 4)
+      .slice(0, 6)
       .map((k) => (/\s/.test(k) ? `"${k}"` : k));
 
     const parts = [
@@ -311,9 +346,18 @@ export const ncertAdapter: DigitalLibraryAdapter = {
       `(format:(PDF) OR format:("Text PDF") OR format:("Additional Text PDF") OR format:(EPUB))`,
     ];
 
+    const isBroadEducationTier =
+      ctx.category === 'School Textbooks' ||
+      ctx.category === 'Exam Preparation' ||
+      ctx.category === 'Junior & Primary (Class 1–5)' ||
+      ctx.category === 'Middle & High School (Class 6–10)' ||
+      ctx.category === 'Senior Secondary (Class 11–12)' ||
+      ctx.category === 'Undergraduate & Postgraduate' ||
+      ctx.category === 'Competitive Exams & GK';
+
     if (cleanQ) {
       parts.push(`(title:(${cleanQ})^4 OR ${cleanQ})`);
-    } else if (catKeywords.length > 0 && ctx.category !== 'School Textbooks' && ctx.category !== 'Exam Preparation') {
+    } else if (catKeywords.length > 0 && !isBroadEducationTier) {
       parts.push(`(${catKeywords.join(' OR ')})`);
     }
 
@@ -343,7 +387,7 @@ export const ncertAdapter: DigitalLibraryAdapter = {
           imagecount?: number;
         }>;
       };
-    }>(url, 6500, ctx.signal);
+    }>(url, DEFAULT_HTTP_TIMEOUT_MS, ctx.signal);
 
     return (data.response?.docs || [])
       .filter((d): d is Required<Pick<typeof d, 'identifier' | 'title'>> & typeof d =>

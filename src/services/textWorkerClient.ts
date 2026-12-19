@@ -236,7 +236,7 @@ function getTextWorker(): Worker | null {
 }
 
 /**
- * Offloads heavy chapter splitting & language detection of huge books (up to 150 MB) to a
+ * Offloads heavy chapter splitting & language detection of huge books of any size to a
  * self-contained Blob Web Worker, with automatic chunked non-blocking main-thread fallback if
  * Workers are blocked or unavailable.
  */

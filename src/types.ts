@@ -93,6 +93,12 @@ export interface LanguageOption {
 
 export const WORLD_BOOK_CATEGORIES: string[] = [
   'All Books',
+  'Junior & Primary (Class 1–5)',
+  'Middle & High School (Class 6–10)',
+  'Senior Secondary (Class 11–12)',
+  'Undergraduate & Postgraduate',
+  'Research, PhD & Theses',
+  'Competitive Exams & GK',
   'Tech & Programming',
   'Business & Finance',
   'Science',
@@ -143,6 +149,24 @@ export interface GenreGroup {
 export const WORLD_BOOK_GENRE_GROUPS: GenreGroup[] = [
   { id: 'all', label: 'All Genres', categories: WORLD_BOOK_CATEGORIES },
   {
+    id: 'education',
+    label: 'Education & Study',
+    categories: [
+      'Junior & Primary (Class 1–5)',
+      'Middle & High School (Class 6–10)',
+      'Senior Secondary (Class 11–12)',
+      'Undergraduate & Postgraduate',
+      'Research, PhD & Theses',
+      'Competitive Exams & GK',
+      'School Textbooks',
+      'Exam Preparation',
+      'Medical Textbooks',
+      'Law & Constitution',
+      'Mathematics',
+      'Reference & Dictionaries',
+    ],
+  },
+  {
     id: 'fiction',
     label: 'Fiction & Stories',
     categories: [
@@ -166,7 +190,11 @@ export const WORLD_BOOK_GENRE_GROUPS: GenreGroup[] = [
     label: 'Textbooks & Exams',
     categories: [
       'Exam Preparation',
+      'Competitive Exams & GK',
       'School Textbooks',
+      'Middle & High School (Class 6–10)',
+      'Senior Secondary (Class 11–12)',
+      'Undergraduate & Postgraduate',
       'Medical Textbooks',
       'Law & Constitution',
       'Reference & Dictionaries',
@@ -182,6 +210,7 @@ export const WORLD_BOOK_GENRE_GROUPS: GenreGroup[] = [
       'Computer Science & AI',
       'Physics & Astronomy',
       'Mathematics',
+      'Research, PhD & Theses',
       'Nature & Ecology',
       'Agriculture & Botany',
     ],
@@ -315,6 +344,7 @@ export interface NormalizedWorldBook {
   pages: number | null;
   coverUrl: string | null;
   sourceName: string;
+  category: string;
   pdfUrl: string | null;
   epubUrl: string | null;
   textUrl: string | null;
@@ -342,6 +372,8 @@ export interface WorldBookResult {
   publisher?: string;
   volumeInfo?: string;
   isPartialVolume?: boolean;
+  category?: string;
+  normalized?: NormalizedWorldBook;
 }
 
 export interface WordLookupState {

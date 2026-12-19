@@ -393,6 +393,7 @@ export const TextConverterView: React.FC<TextConverterViewProps> = ({
               gender: persona?.gender || 'female',
               category: binding.category,
               tone: binding.tone,
+              pitch: pitch ?? binding.pitch,
               autoTone,
             }
           );

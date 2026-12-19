@@ -480,17 +480,26 @@ export const DEFAULT_VOICE_PERSONAS: VoicePersona[] = [
   },
 ];
 
+export type RoleProfileType = 'teacher' | 'balanced' | 'narrator';
+
 export interface ResolvedVoiceProfileBinding {
   personaId: string;
+  voiceName: string;
+  gender: 'female' | 'male';
   neuralVoiceName: NeuralVoiceModel;
   fallbackVoiceName: NeuralVoiceModel;
   category: StudioVoiceCategory;
   tone: StudioTone;
+  roleProfile: RoleProfileType;
   pitch: number;
   rateMultiplier: number;
   defaultPace: number;
   volume: number;
   expressive: boolean;
+  interSentencePauseMs: number;
+  pitchModulationAmount: number;
+  preferredSystemVoiceNames: string[];
+  voiceLockKey: string;
   modulationStyle: string;
 }
 
@@ -500,6 +509,42 @@ export function isValidNeuralVoiceModel(value: unknown): value is NeuralVoiceMod
   return (
     typeof value === 'string' &&
     (VALID_NEURAL_VOICE_MODELS as readonly string[]).includes(value)
+  );
+}
+
+function buildPreferredSystemVoiceNames(
+  voiceName: string,
+  neuralVoiceName: NeuralVoiceModel,
+  gender: 'female' | 'male',
+  roleProfile: RoleProfileType,
+  preferredLangCode?: string
+): string[] {
+  const baseByGender: string[] =
+    gender === 'female'
+      ? roleProfile === 'teacher'
+        ? ['Swara', 'Neerja', 'Jenny', 'Aria', 'Samantha', 'Kalpana', 'Heera', 'Zira', 'Google US English']
+        : roleProfile === 'balanced'
+        ? ['Neerja', 'Jenny', 'Google US English', 'Samantha', 'Swara', 'Karen', 'Hazel', 'Zira']
+        : ['Aria', 'Swara', 'Samantha', 'Moira', 'Tessa', 'Kalpana', 'Serena', 'Jenny']
+      : roleProfile === 'narrator'
+      ? ['Prabhat', 'Madhur', 'Daniel', 'George', 'Arthur', 'Ravi', 'Guy', 'David']
+      : roleProfile === 'teacher'
+      ? ['Prabhat', 'Madhur', 'Guy', 'Daniel', 'Mark', 'Rishi', 'Hemant', 'David']
+      : ['Guy', 'Mark', 'Prabhat', 'Daniel', 'Alex', 'Oliver', 'Madhur', 'David'];
+
+  const langSpecific: string[] =
+    preferredLangCode === 'ur'
+      ? gender === 'female'
+        ? ['Uzma', 'Salma', 'Swara', 'Zainab']
+        : ['Asad', 'Faiz', 'Prabhat', 'Tariq']
+      : preferredLangCode === 'ar'
+      ? gender === 'female'
+        ? ['Zariyah', 'Salma', 'Fatima', 'Layla']
+        : ['Hamed', 'Majed', 'Hamza', 'Umar']
+      : [];
+
+  return Array.from(
+    new Set([voiceName, neuralVoiceName, ...langSpecific, ...baseByGender].filter(Boolean))
   );
 }
 
@@ -543,6 +588,13 @@ export function resolveVoiceProfileBinding(
       : /calm|deep|soothing|bedtime|quiet|gentle/.test(descriptorText)
       ? 'calm'
       : 'balanced');
+
+  const roleProfile: RoleProfileType =
+    category === 'teacher' || tone === 'teacher'
+      ? 'teacher'
+      : tone === 'balanced'
+      ? 'balanced'
+      : 'narrator';
 
   let neuralVoiceName: NeuralVoiceModel;
   if (isValidNeuralVoiceModel(persona?.neuralVoiceName)) {
@@ -602,7 +654,7 @@ export function resolveVoiceProfileBinding(
   );
 
   const defaultPace =
-    category === 'teacher' || tone === 'teacher' ? 0.9 : tone === 'calm' ? 0.95 : 1.0;
+    roleProfile === 'teacher' ? 0.9 : roleProfile === 'narrator' ? 0.95 : 1.0;
 
   const expressive =
     category === 'teacher' ||
@@ -610,28 +662,53 @@ export function resolveVoiceProfileBinding(
     category === 'energetic' ||
     tone === 'balanced';
 
+  const interSentencePauseMs =
+    roleProfile === 'teacher' ? 185 : roleProfile === 'narrator' ? 310 : 90;
+
+  const pitchModulationAmount =
+    roleProfile === 'teacher' ? 0.025 : roleProfile === 'narrator' ? -0.02 : 0.0;
+
+  const voiceName =
+    persona?.name?.trim() ||
+    known?.name?.trim() ||
+    (persona?.label || known?.label || rawId).split('·')[0].trim() ||
+    neuralVoiceName;
+
+  const preferredSystemVoiceNames = buildPreferredSystemVoiceNames(
+    voiceName,
+    neuralVoiceName,
+    gender,
+    roleProfile,
+    persona?.preferredLangCode || known?.preferredLangCode
+  );
+
   const modulationStyle =
     persona?.modulationStyle ||
     known?.modulationStyle ||
-    (category === 'teacher' || tone === 'teacher'
-      ? 'Patient conversational teacher cadence with gentle pauses & emphasis'
-      : tone === 'calm'
-      ? 'Soothing, unhurried narrator rhythm with soft natural breaths'
-      : category === 'energetic'
-      ? 'Vibrant, expressive storytelling modulation with dynamic clarity'
-      : 'Balanced, organic conversational cadence with crisp articulation');
+    (roleProfile === 'teacher'
+      ? 'Patient conversational teacher cadence with natural breathing pauses & gentle modulation'
+      : roleProfile === 'narrator'
+      ? 'Deeper storytelling narrator rhythm with slower pace & richer tonal pauses'
+      : 'Neutral, steady mid-range cadence ideal for long-form non-fiction reading');
 
   return {
     personaId: rawId,
+    voiceName,
+    gender,
     neuralVoiceName,
     fallbackVoiceName,
     category,
     tone,
+    roleProfile,
     pitch,
     rateMultiplier,
     defaultPace,
     volume,
     expressive,
+    interSentencePauseMs,
+    pitchModulationAmount,
+    preferredSystemVoiceNames,
+    voiceLockKey: `${rawId.toLowerCase()}::${neuralVoiceName}::${gender}`,
     modulationStyle,
   };
 }

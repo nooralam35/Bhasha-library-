@@ -9,7 +9,7 @@ interface UnifiedGenreFilterProps {
   showAllGenres: boolean;
   matchedCategories: string[];
   onSelectCategory: (category: string) => void;
-  onSelectGenreGroup: (groupId: string) => void;
+  onSelectGenreGroup: (groupId: string, options?: { preserveCategory?: boolean }) => void;
   onToggleShowAll: () => void;
 }
 
@@ -93,7 +93,7 @@ export const UnifiedGenreFilter: React.FC<UnifiedGenreFilterProps> = ({
           type="button"
           onClick={() => {
             if (activeGenreGroup !== 'all') {
-              onSelectGenreGroup('all');
+              onSelectGenreGroup('all', { preserveCategory: true });
               if (!showAllGenres) onToggleShowAll();
               return;
             }

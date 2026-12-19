@@ -51,9 +51,9 @@ test('Major modules are wrapped in isolated auto-recovering ErrorBoundaries', ()
     'scope="Reader"',
     'scope="Library"',
     'scope="Al-Quran"',
-    'scope="Neural Voice Player"',
+    'scope="Natural Voice Player"',
     'scope="OCR & Scan Copy"',
-    'scope="Neural Voice Studio"',
+    'scope="Natural Voice Studio"',
     'scope="Live Voice Translator"',
     'scope="Word Dictionary & Translation"',
     'scope="Save Translated PDF"',
@@ -589,4 +589,101 @@ test('fetchVerifiedPdfWithCorsFallback retries via api.allorigins.win on CORS/ti
     globalThis.fetch = originalFetch;
   }
 });
+
+test('Browser CORS fallback uses same-origin /api/proxy-book only and surfaces descriptive error instead of bare HTTP 401', async () => {
+  const proxies = buildCorsProxyUrls('https://archive.org/download/sample/book.pdf', {
+    expectPdf: true,
+    includeLocalProxy: true,
+  });
+  assert.deepEqual(proxies, [
+    '/api/proxy-book?url=https%3A%2F%2Farchive.org%2Fdownload%2Fsample%2Fbook.pdf&expect=pdf',
+  ]);
+  assert.ok(!proxies.some((u) => u.includes('corsproxy.io')));
+  assert.ok(!proxies.some((u) => u.includes('api.allorigins.win')));
+
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  const originalFetch = globalThis.fetch;
+  const attempts: string[] = [];
+
+  Object.defineProperty(globalThis, 'window', {
+    configurable: true,
+    value: {
+      location: { origin: 'http://localhost:3000' },
+    },
+  });
+
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = String(input);
+    attempts.push(url);
+    if (url.startsWith('/api/proxy-book?')) {
+      return new Response(
+        JSON.stringify({
+          error:
+            'Source requires authorization (HTTP 401) — this edition may be borrow-only or restricted.',
+        }),
+        {
+          status: 401,
+          headers: { 'content-type': 'application/json' },
+        }
+      );
+    }
+    throw new TypeError('Failed to fetch (CORS)');
+  }) as typeof fetch;
+
+  try {
+    await assert.rejects(
+      async () =>
+        await fetchResponseWithCorsFallback('https://archive.org/download/restricted/book.pdf', {
+          expectPdf: true,
+          includeLocalProxy: true,
+          preferLocalProxyFirst: true,
+        }),
+      (err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        assert.notEqual(msg.trim(), 'HTTP 401');
+        assert.match(msg, /borrow-only or restricted/i);
+        return true;
+      }
+    );
+    assert.ok(!attempts.some((u) => u.includes('corsproxy.io')));
+    assert.ok(attempts[0].startsWith('/api/proxy-book?'));
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (prevWindow === undefined) {
+      delete (globalThis as { window?: unknown }).window;
+    } else {
+      Object.defineProperty(globalThis, 'window', { configurable: true, value: prevWindow });
+    }
+  }
+});
+
+test('Open Library adapter excludes lending and no_ebook items from downloadable Archive URLs', async () => {
+  const { mapOpenLibraryDoc } = await import('../src/services/libraryAdapters/openLibraryAdapter.ts');
+  const lendingBook = mapOpenLibraryDoc({
+    key: '/works/OL1W',
+    title: 'Lending Only Title',
+    ia: ['sample_lending_id'],
+    ebook_access: 'lending',
+    has_fulltext: true,
+  });
+  const noEbook = mapOpenLibraryDoc({
+    key: '/works/OL2W',
+    title: 'No Ebook Title',
+    ia: ['sample_no_ebook_id'],
+    ebook_access: 'no_ebook',
+    has_fulltext: true,
+  });
+  const publicBook = mapOpenLibraryDoc({
+    key: '/works/OL3W',
+    title: 'Public Domain Title',
+    ia: ['sample_public_id'],
+    ebook_access: 'public',
+    has_fulltext: true,
+  });
+
+  assert.deepEqual(lendingBook.formats, {});
+  assert.deepEqual(noEbook.formats, {});
+  assert.ok(publicBook.formats.pdf?.includes('sample_public_id.pdf'));
+});
+
 

@@ -4,6 +4,7 @@ import {
   splitSpeechChunks,
 } from './audiobookEngine';
 import { DEFAULT_VOICE_PERSONAS, resolveVoiceProfileBinding } from './customizationStore';
+import { resolveNaturalVoicePitchRatio, shiftPitchWsolaPcm } from './pitchShiftProcessor';
 import { triggerBlobDownload } from '../utils/sandboxDownload';
 import type { NeuralVoiceModel, StudioTone, StudioVoiceCategory } from '../types';
 
@@ -13,53 +14,14 @@ export interface AudioDownloadVoiceOptions {
   gender?: 'female' | 'male';
   category?: StudioVoiceCategory;
   tone?: StudioTone;
+  pitch?: number;
   autoTone?: boolean;
 }
 
 interface DownloadedChunk {
   bytes: ArrayBuffer;
   isWav: boolean;
-}
-
-/**
- * Locate the true PCM 'data' subchunk inside a RIFF WAV buffer so concatenated chunks
- * never emit header-click artifacts even if extra RIFF metadata chunks precede 'data'.
- */
-function extractWavPcmData(wavBytes: ArrayBuffer): {
-  header: ArrayBuffer;
-  pcm: ArrayBuffer;
-} {
-  if (wavBytes.byteLength <= 44) {
-    return { header: wavBytes.slice(0, 44), pcm: new ArrayBuffer(0) };
-  }
-  const view = new DataView(wavBytes);
-  const riff =
-    String.fromCharCode(view.getUint8(0), view.getUint8(1), view.getUint8(2), view.getUint8(3));
-  if (riff !== 'RIFF') {
-    return { header: wavBytes.slice(0, 44), pcm: wavBytes.slice(44) };
-  }
-
-  let offset = 12;
-  while (offset + 8 <= wavBytes.byteLength) {
-    const id = String.fromCharCode(
-      view.getUint8(offset),
-      view.getUint8(offset + 1),
-      view.getUint8(offset + 2),
-      view.getUint8(offset + 3)
-    );
-    const size = view.getUint32(offset + 4, true);
-    const dataStart = offset + 8;
-    if (id === 'data') {
-      const dataEnd = Math.min(wavBytes.byteLength, dataStart + size);
-      return {
-        header: wavBytes.slice(0, dataStart),
-        pcm: wavBytes.slice(dataStart, dataEnd),
-      };
-    }
-    offset = dataStart + size + (size % 2);
-  }
-
-  return { header: wavBytes.slice(0, 44), pcm: wavBytes.slice(44) };
+  engine: 'gemini' | 'fallback';
 }
 
 function encodeFloat32ToWav(channels: Float32Array[], sampleRate: number): Blob {
@@ -100,7 +62,10 @@ function encodeFloat32ToWav(channels: Float32Array[], sampleRate: number): Blob 
   return new Blob([buffer], { type: 'audio/wav' });
 }
 
-async function normalizeMixedChunksToWav(chunks: DownloadedChunk[]): Promise<Blob | null> {
+async function renderUniformVoiceWav(
+  chunks: DownloadedChunk[],
+  pitchRatio: number
+): Promise<Blob | null> {
   if (typeof window === 'undefined') return null;
   const AudioCtx =
     window.AudioContext ||
@@ -117,25 +82,36 @@ async function normalizeMixedChunksToWav(chunks: DownloadedChunk[]): Promise<Blo
     if (decoded.length === 0) return null;
 
     const targetRate = decoded[0].sampleRate;
-    const totalSamples = decoded.reduce((sum, b) => {
-      const resampledLen = Math.round((b.length / b.sampleRate) * targetRate);
-      return sum + resampledLen;
-    }, 0);
-    const out = new Float32Array(totalSamples);
-    let cursor = 0;
+    const shouldShift = Math.abs(pitchRatio - 1.0) >= 0.012;
+    const processedParts: Float32Array[] = [];
+
     for (const b of decoded) {
       const src = b.getChannelData(0);
+      let mono: Float32Array;
       if (b.sampleRate === targetRate) {
-        out.set(src, cursor);
-        cursor += src.length;
+        mono = src;
       } else {
         const resampledLen = Math.round((b.length / b.sampleRate) * targetRate);
+        mono = new Float32Array(resampledLen);
         const ratio = src.length / Math.max(1, resampledLen);
         for (let i = 0; i < resampledLen; i++) {
-          out[cursor + i] = src[Math.min(src.length - 1, Math.floor(i * ratio))];
+          mono[i] = src[Math.min(src.length - 1, Math.floor(i * ratio))];
         }
-        cursor += resampledLen;
       }
+      if (shouldShift && mono.length >= 256) {
+        const shifted = shiftPitchWsolaPcm([mono], targetRate, pitchRatio);
+        processedParts.push(shifted[0]);
+      } else {
+        processedParts.push(mono);
+      }
+    }
+
+    const totalSamples = processedParts.reduce((sum, p) => sum + p.length, 0);
+    const out = new Float32Array(totalSamples);
+    let cursor = 0;
+    for (const part of processedParts) {
+      out.set(part, cursor);
+      cursor += part.length;
     }
     return encodeFloat32ToWav([out], targetRate);
   } catch {
@@ -148,7 +124,8 @@ async function normalizeMixedChunksToWav(chunks: DownloadedChunk[]): Promise<Blo
 async function fetchTtsChunkWithRetry(
   text: string,
   lang: string,
-  voiceOpts?: AudioDownloadVoiceOptions
+  voiceOpts?: AudioDownloadVoiceOptions,
+  engineLock: 'fallback' = 'fallback'
 ): Promise<DownloadedChunk> {
   const personaId = voiceOpts?.personaId || 'meera';
   const known = DEFAULT_VOICE_PERSONAS.find((p) => p.id === personaId);
@@ -187,6 +164,7 @@ async function fetchTtsChunkWithRetry(
           tone,
           autoTone,
           cue,
+          engineLock,
         }),
       });
       if (!res.ok) {
@@ -194,13 +172,16 @@ async function fetchTtsChunkWithRetry(
       }
       const ctype = (res.headers.get('content-type') || '').toLowerCase();
       const engineHeader = (res.headers.get('x-tts-engine') || '').toLowerCase();
+      const engine: 'gemini' | 'fallback' =
+        engineHeader === 'gemini' || ctype.includes('wav') ? 'gemini' : 'fallback';
       const audioData = await res.arrayBuffer();
       if (audioData.byteLength < 64) {
         throw new Error('Received empty audio segment from speech server.');
       }
       return {
         bytes: audioData,
-        isWav: engineHeader === 'gemini' || ctype.includes('wav'),
+        isWav: engine === 'gemini',
+        engine,
       };
     } catch (err) {
       lastError = err instanceof Error ? err : new Error('Audio chunk fetch failed.');
@@ -246,66 +227,70 @@ export async function downloadChapterAudioMp3(
   }
   if (buf) chunks.push(buf);
 
-  // Allow long full-page / full-chapter exports cleanly without premature 60-chunk cutoff
-  const bounded = chunks.slice(0, 360);
+  // Support complete book/chapter exports cleanly in one unified voice file
+  const bounded = chunks.slice(0, 1200);
   if (bounded.length === 0) {
     throw new Error('No text available to export as audio.');
   }
 
-  const downloaded: DownloadedChunk[] = new Array(bounded.length);
-  let completed = 0;
-  const CONCURRENCY = 3;
+  const personaId = voiceOpts?.personaId || 'meera';
+  const known = DEFAULT_VOICE_PERSONAS.find((p) => p.id === personaId);
+  const binding = resolveVoiceProfileBinding(
+    known || { id: personaId, gender: voiceOpts?.gender || 'female' },
+    voiceOpts?.category,
+    voiceOpts?.tone
+  );
+  const effectiveGender = voiceOpts?.gender || known?.gender || 'female';
 
-  let nextIdx = 0;
+  const downloaded: DownloadedChunk[] = new Array(bounded.length);
+  downloaded[0] = await fetchTtsChunkWithRetry(bounded[0], resolvedLang, voiceOpts, 'fallback');
+  let completed = 1;
+  onProgress?.(Math.min(99, Math.round((completed / bounded.length) * 100)));
+
+  const CONCURRENCY = 3;
+  let nextIdx = 1;
   const runWorker = async () => {
     while (nextIdx < bounded.length) {
       const idx = nextIdx++;
       const chunkText = bounded[idx];
-      downloaded[idx] = await fetchTtsChunkWithRetry(chunkText, resolvedLang, voiceOpts);
+      downloaded[idx] = await fetchTtsChunkWithRetry(
+        chunkText,
+        resolvedLang,
+        voiceOpts,
+        'fallback'
+      );
       completed++;
       onProgress?.(Math.min(99, Math.round((completed / bounded.length) * 100)));
     }
   };
 
-  await Promise.all(
-    Array.from({ length: Math.min(CONCURRENCY, bounded.length) }, () => runWorker())
-  );
+  if (bounded.length > 1) {
+    await Promise.all(
+      Array.from({ length: Math.min(CONCURRENCY, bounded.length - 1) }, () => runWorker())
+    );
+  }
   onProgress?.(100);
 
-  const allWav = downloaded.every((c) => c.isWav);
-  const anyWav = downloaded.some((c) => c.isWav);
+  const targetPitchRatio = resolveNaturalVoicePitchRatio({
+    pitch: voiceOpts?.pitch ?? binding.pitch,
+    gender: effectiveGender,
+    engine: downloaded[0].engine,
+    isCloudNaturalVoice: true,
+  });
 
   let outBlob: Blob;
   let ext: 'mp3' | 'wav' = 'mp3';
 
-  if (allWav) {
-    const firstParsed = extractWavPcmData(downloaded[0].bytes);
-    const pcmParts: ArrayBuffer[] = [firstParsed.pcm];
-    for (let i = 1; i < downloaded.length; i++) {
-      const parsed = extractWavPcmData(downloaded[i].bytes);
-      if (parsed.pcm.byteLength > 0) pcmParts.push(parsed.pcm);
-    }
-    const totalPcmBytes = pcmParts.reduce((sum, p) => sum + p.byteLength, 0);
-    const header = firstParsed.header.slice(0);
-    if (header.byteLength >= 44) {
-      const view = new DataView(header);
-      const dataSizeOffset = header.byteLength - 4;
-      view.setUint32(4, header.byteLength - 8 + totalPcmBytes, true);
-      view.setUint32(dataSizeOffset, totalPcmBytes, true);
-    }
-    outBlob = new Blob([header, ...pcmParts], { type: 'audio/wav' });
-    ext = 'wav';
-  } else if (anyWav) {
-    // Mixed Gemini WAV + fallback MP3 chunks: normalize cleanly into a single playable WAV file
-    const unified = await normalizeMixedChunksToWav(downloaded);
+  if (Math.abs(targetPitchRatio - 1.0) >= 0.012 || downloaded.some((d) => d.isWav)) {
+    const unified = await renderUniformVoiceWav(downloaded, targetPitchRatio);
     if (unified) {
       outBlob = unified;
       ext = 'wav';
     } else {
-      const mp3Only = downloaded.filter((d) => !d.isWav).map((d) => d.bytes);
-      outBlob = new Blob(mp3Only.length > 0 ? mp3Only : downloaded.map((d) => d.bytes), {
-        type: 'audio/mpeg',
-      });
+      outBlob = new Blob(
+        downloaded.map((d) => d.bytes),
+        { type: 'audio/mpeg' }
+      );
       ext = 'mp3';
     }
   } else {

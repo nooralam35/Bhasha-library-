@@ -47,8 +47,8 @@ const DOCK_CONTROL_LABELS: Array<{ key: keyof DockModuleConfig; label: string; d
   { key: 'showPitch', label: 'Pitch Control', desc: '0.5x – 1.5x vocal pitch slider' },
   { key: 'showVolume', label: 'Volume & Mute', desc: '0% – 100% loudness slider & mute button' },
   { key: 'showPersona', label: 'Voice Persona Picker', desc: 'Select female/male narrator style' },
-  { key: 'showVoiceModeToggle', label: 'Neural / System Switch', desc: 'Toggle cloud natural voice vs OS voice' },
-  { key: 'showVoiceSelector', label: 'Voice Engine Dropdown', desc: 'Pick local or neural voices per language' },
+  { key: 'showVoiceModeToggle', label: 'Natural / Device Switch', desc: 'Toggle cloud natural voice vs device voice' },
+  { key: 'showVoiceSelector', label: 'Voice Engine Dropdown', desc: 'Pick natural or device voices per language' },
   { key: 'showCounter', label: 'Sentence Counter', desc: 'Show active sentence index (e.g. 13/23)' },
   { key: 'showAudioDownload', label: 'Audio MP3 Download', desc: 'Download chapter narration as MP3' },
   { key: 'showSleepTimer', label: 'Sleep Timer', desc: 'Auto-pause after N minutes or chapter' },
@@ -337,15 +337,15 @@ export const CustomizeManagerModal: React.FC<CustomizeManagerModalProps> = ({
                     <option value="calm">Tone: Calm</option>
                   </select>
                   <select
-                    aria-label="Neural synthesis model"
+                    aria-label="Natural voice profile"
                     value={pNeuralVoice}
                     onChange={(e) => setPNeuralVoice(e.target.value as NeuralVoiceModel | 'auto')}
                     className="h-[34px] px-2.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] text-[#1C1917] dark:text-[#F5F2EB] text-xs"
                   >
-                    <option value="auto">Synthesis Model: Auto</option>
+                    <option value="auto">Natural Profile: Auto</option>
                     {VALID_NEURAL_VOICE_MODELS.map((model) => (
                       <option key={model} value={model}>
-                        Model: {model}
+                        Profile: {model}
                       </option>
                     ))}
                   </select>

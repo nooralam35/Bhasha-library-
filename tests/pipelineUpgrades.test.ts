@@ -1,7 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import { buildPdfRangeUrlParams } from '../src/services/pdfConfig';
-import { buildUnicodeCanvasFont } from '../src/services/pdfExporter';
+import {
+  buildUnicodeCanvasFont,
+  createNativeBookPdfWithMapping,
+} from '../src/services/pdfExporter';
+import { verifyPdfIntegrity } from '../src/services/parsers';
 import { scheduleAdjacentPdfPrefetch } from '../src/services/pdfPageCache';
 import { translateTextCascaded } from '../src/services/translator';
 import {
@@ -10,6 +16,7 @@ import {
   fetchQuickViewPreview,
   triggerBlobDownload,
 } from '../src/services/worldBooks';
+import { triggerProxyUrlDownload } from '../src/utils/sandboxDownload';
 import type { BookRecord, WorldBookResult } from '../src/types';
 
 test('buildPdfRangeUrlParams enables lazy HTTP Range loading for Quick View without full-file download', () => {
@@ -363,6 +370,127 @@ test('aborting in-flight translation and superseding scheduleAdjacentPdfPrefetch
     assert.equal(unhandled.length, 0);
   } finally {
     process.off('unhandledRejection', onUnhandled);
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('unlimited file size, >600 page PDF export, and bookmarking pipelines are wired cleanly without caps', () => {
+  const root = process.cwd();
+  const serverSrc = fs.readFileSync(path.join(root, 'server.ts'), 'utf8');
+  const worldViewSrc = fs.readFileSync(path.join(root, 'src/components/WorldBooksView.tsx'), 'utf8');
+  const pdfExporterSrc = fs.readFileSync(path.join(root, 'src/services/pdfExporter.ts'), 'utf8');
+  const drawerSrc = fs.readFileSync(path.join(root, 'src/components/DrawerPanel.tsx'), 'utf8');
+  const readerSrc = fs.readFileSync(path.join(root, 'src/components/ReaderView.tsx'), 'utf8');
+  const appSrc = fs.readFileSync(path.join(root, 'src/App.tsx'), 'utf8');
+
+  assert.ok(!serverSrc.includes('150 * 1024 * 1024'), 'server.ts must not impose 150MB proxy cap');
+  assert.ok(!serverSrc.includes('Book exceeds 150MB limit'));
+  assert.ok(serverSrc.includes("query.download === '1'"));
+  assert.ok(!serverSrc.includes('Math.min(2500,'), 'Archive scan count must not be capped at 2500');
+
+  assert.ok(!worldViewSrc.includes('up to 150 MB'), 'WorldBooksView copy should advertise unlimited downloads');
+  assert.ok(!pdfExporterSrc.includes('MAX_CANVAS_PAGES'), 'Unicode PDF exporter must not cap pages at 600');
+
+  assert.ok(drawerSrc.includes('Page ${bm.pageNumber}'), 'DrawerPanel must show page number on bookmarks');
+  assert.ok(readerSrc.includes('isCurrentPageBookmarked'), 'ReaderView must reflect active page bookmark state');
+  assert.ok(appSrc.includes('Marked') || readerSrc.includes('Marked p.'), 'ReaderView button should indicate bookmarked state');
+  assert.ok(appSrc.includes('deleteBookmark(existingMatch.id)'), 'App.tsx should toggle bookmarks instead of creating duplicates');
+});
+
+test('triggerProxyUrlDownload builds /api/proxy-book attachment link for arbitrarily large files', () => {
+  const origDocument = (globalThis as { document?: unknown }).document;
+  let clickedHref = '';
+  let clickedDownload = '';
+  let clickCount = 0;
+
+  (globalThis as { document?: unknown }).document = {
+    createElement: () => ({
+      href: '',
+      download: '',
+      rel: '',
+      style: { display: '' },
+      click() {
+        clickCount += 1;
+        clickedHref = this.href;
+        clickedDownload = this.download;
+      },
+    }),
+    body: {
+      appendChild: () => {},
+      removeChild: () => {},
+    },
+  };
+
+  try {
+    const ok = triggerProxyUrlDownload('https://archive.org/download/huge/volume.pdf', 'Huge Book.pdf', {
+      expectPdf: true,
+    });
+    assert.equal(ok, true);
+    assert.equal(clickCount, 1);
+    assert.ok(clickedHref.startsWith('/api/proxy-book?'));
+    assert.ok(clickedHref.includes('download=1'));
+    assert.ok(clickedHref.includes('expect=pdf'));
+    assert.equal(clickedDownload, 'Huge Book.pdf');
+  } finally {
+    (globalThis as { document?: unknown }).document = origDocument;
+  }
+});
+
+test('createNativeBookPdfWithMapping exports 700+ page complete books without truncation', () => {
+  const longChapters = Array.from({ length: 700 }, (_, i) => ({
+    title: `Chapter ${i + 1}`,
+    paragraphs: [`Content paragraph for full archival chapter ${i + 1}.`],
+  }));
+  const pkg = createNativeBookPdfWithMapping('Complete Epic', 'Archival Author', longChapters);
+  assert.equal(pkg.totalPages, 700);
+  assert.equal(pkg.chapterRanges.length, 700);
+  assert.ok(pkg.pdfBlob.size > 10_000);
+});
+
+test('verifyPdfIntegrity handles Blob payloads >100MB without throwing OOM or truncating valid header/trailer', async () => {
+  // Sparse Blob exceeding 100 MB (allocates minimal memory in Blob sequence)
+  const chunkZero = new Uint8Array(1024 * 1024);
+  const parts: BlobPart[] = [new TextEncoder().encode('%PDF-1.7\n')];
+  for (let i = 0; i < 105; i++) parts.push(chunkZero);
+  parts.push(new TextEncoder().encode('\nstartxref\n0\n%%EOF\n'));
+
+  const largeBlob = new Blob(parts, { type: 'application/pdf' });
+  assert.ok(largeBlob.size > 100 * 1024 * 1024);
+
+  const origCreateObj = URL.createObjectURL;
+  (URL as unknown as { createObjectURL?: unknown }).createObjectURL = undefined;
+  try {
+    const res = await verifyPdfIntegrity(largeBlob);
+    assert.equal(res.byteLength, largeBlob.size);
+    assert.equal(res.pdfBlob, largeBlob);
+  } finally {
+    URL.createObjectURL = origCreateObj;
+  }
+});
+
+test('downloadFullPdfForWorldBook surfaces real error instead of silent 1-page stub when downloadable format fails', async () => {
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = (async () => {
+    throw new Error('Upstream server unavailable');
+  }) as typeof fetch;
+
+  const downloadableBook: WorldBookResult = {
+    id: 'failing-full-pdf-book',
+    title: 'Complete Physics Compendium',
+    author: 'Prof. Scientist',
+    subjects: ['Science'],
+    sources: ['Internet Archive'],
+    formats: { pdf: 'https://archive.org/download/physics/physics.pdf' },
+    language: 'en',
+    downloadCount: 100,
+  };
+
+  try {
+    await assert.rejects(
+      downloadFullPdfForWorldBook(downloadableBook),
+      (err: unknown) => err instanceof Error && err.message.length > 0
+    );
+  } finally {
     globalThis.fetch = origFetch;
   }
 });

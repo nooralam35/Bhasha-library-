@@ -7,6 +7,7 @@ import {
 } from './documentMetadata';
 import { ensureBookHasOriginalPdf } from './parsers';
 import { isLegacySyntheticBookPdf } from './pdfExporter';
+import { sanitizeBookTitle } from '../utils/bookTitle';
 import type {
   BookmarkRecord,
   BookRecord,
@@ -249,8 +250,12 @@ function runTx<T>(
 export async function getAllBooks(): Promise<BookRecord[]> {
   try {
     const books = await runTx<BookRecord[]>(STORES.BOOKS, 'readonly', (s) => s.getAll());
-    books.forEach((b) => memBooks.set(b.id, b));
-    return books.sort((a, b) => b.createdAt - a.createdAt);
+    const cleanedBooks = books.map((b) => {
+      const cleanedTitle = sanitizeBookTitle(b.title);
+      return cleanedTitle && cleanedTitle !== b.title ? { ...b, title: cleanedTitle } : b;
+    });
+    cleanedBooks.forEach((b) => memBooks.set(b.id, b));
+    return cleanedBooks.sort((a, b) => b.createdAt - a.createdAt);
   } catch {
     return Array.from(memBooks.values()).sort((a, b) => b.createdAt - a.createdAt);
   }
@@ -259,18 +264,25 @@ export async function getAllBooks(): Promise<BookRecord[]> {
 export async function getBookById(id: string): Promise<BookRecord | undefined> {
   try {
     const found = await runTx<BookRecord | undefined>(STORES.BOOKS, 'readonly', (s) => s.get(id));
-    if (found) memBooks.set(found.id, found);
-    return found ?? memBooks.get(id);
+    if (found) {
+      const cleanedTitle = sanitizeBookTitle(found.title);
+      const normalized = cleanedTitle && cleanedTitle !== found.title ? { ...found, title: cleanedTitle } : found;
+      memBooks.set(normalized.id, normalized);
+      return normalized;
+    }
+    return memBooks.get(id);
   } catch {
     return memBooks.get(id);
   }
 }
 
 export async function saveBook(book: BookRecord): Promise<void> {
+  const cleanedTitle = sanitizeBookTitle(book.title) || book.title;
+  const titledBook = cleanedTitle !== book.title ? { ...book, title: cleanedTitle } : book;
   const sanitizedBook: BookRecord =
-    book.rawPdfBlob && book.rawPdfBlob.size < 64
-      ? { ...book, rawPdfBlob: undefined }
-      : book;
+    titledBook.rawPdfBlob && titledBook.rawPdfBlob.size < 64
+      ? { ...titledBook, rawPdfBlob: undefined }
+      : titledBook;
   memBooks.set(sanitizedBook.id, sanitizedBook);
   try {
     await runTx(STORES.BOOKS, 'readwrite', (s) => s.put(sanitizedBook));
@@ -772,6 +784,69 @@ export async function putGenericIdbRecord<T extends { key: string; updatedAt: nu
   } catch {
     // Non-fatal IndexedDB quota or sandbox error; preserved in memGenericCaches
   }
+}
+
+export const VOICE_PROFILE_PREFS_IDB_KEY = '__bhashabook_voice_profile_prefs_v1__';
+
+export interface PersistedVoicePreferences {
+  key: string;
+  personaId: string;
+  personaName: string;
+  pitch: number;
+  rate: number;
+  volume: number;
+  studioCategory: 'teacher' | 'narrator' | 'energetic';
+  studioTone: 'calm' | 'balanced' | 'teacher';
+  voiceMode: 'neural' | 'system';
+  selectedVoiceURI: string;
+  updatedAt: number;
+}
+
+export async function savePersistedVoiceProfilePrefs(
+  prefs: Omit<PersistedVoicePreferences, 'key' | 'updatedAt'>
+): Promise<void> {
+  const clampedPitch = Number.isFinite(prefs.pitch)
+    ? Math.max(0.5, Math.min(2.0, prefs.pitch))
+    : 1.0;
+  const clampedRate = Number.isFinite(prefs.rate)
+    ? Math.max(0.7, Math.min(1.35, prefs.rate))
+    : 1.0;
+  const clampedVol = Number.isFinite(prefs.volume)
+    ? Math.max(0, Math.min(1, prefs.volume))
+    : 1.0;
+  await putGenericIdbRecord<PersistedVoicePreferences>(
+    CACHE_STORES.SEARCH_CACHE,
+    {
+      key: VOICE_PROFILE_PREFS_IDB_KEY,
+      personaId: (prefs.personaId || 'meera').trim() || 'meera',
+      personaName: (prefs.personaName || 'Meera').trim() || 'Meera',
+      pitch: clampedPitch,
+      rate: clampedRate,
+      volume: clampedVol,
+      studioCategory: prefs.studioCategory || 'teacher',
+      studioTone: prefs.studioTone || 'teacher',
+      voiceMode: prefs.voiceMode === 'system' ? 'system' : 'neural',
+      selectedVoiceURI: typeof prefs.selectedVoiceURI === 'string' ? prefs.selectedVoiceURI : '',
+      updatedAt: Date.now(),
+    },
+    180
+  );
+}
+
+export async function loadPersistedVoiceProfilePrefs(): Promise<PersistedVoicePreferences | null> {
+  const found = await getGenericIdbRecord<PersistedVoicePreferences>(
+    CACHE_STORES.SEARCH_CACHE,
+    VOICE_PROFILE_PREFS_IDB_KEY
+  );
+  if (!found) return null;
+  return {
+    ...found,
+    personaId: (found.personaId || 'meera').trim() || 'meera',
+    personaName: (found.personaName || 'Meera').trim() || 'Meera',
+    pitch: Number.isFinite(found.pitch) ? Math.max(0.5, Math.min(2.0, found.pitch)) : 1.0,
+    rate: Number.isFinite(found.rate) ? Math.max(0.7, Math.min(1.35, found.rate)) : 1.0,
+    volume: Number.isFinite(found.volume) ? Math.max(0, Math.min(1, found.volume)) : 1.0,
+  };
 }
 
 export async function saveCachedFontTtf(

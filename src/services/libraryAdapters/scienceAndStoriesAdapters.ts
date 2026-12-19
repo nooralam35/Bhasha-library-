@@ -1,6 +1,7 @@
 import { detectQueryScriptLanguage, normalizeWorldLanguageCode } from '../../data/languages.ts';
 import type { WorldBookResult } from '../../types.ts';
 import {
+  DEFAULT_HTTP_TIMEOUT_MS,
   cleanWhitespace,
   decodeBasicEntities,
   fetchJsonWithCorsFallback,
@@ -53,24 +54,50 @@ interface NcbiPmcSummaryResponse {
   >;
 }
 
+interface NcbiBooksSummaryResponse {
+  result?: Record<
+    string,
+    {
+      uid?: string;
+      rid?: string;
+      rtype?: string;
+      title?: string;
+      booktitle?: string;
+      pubdate?: string;
+      publisher?: string;
+      publishername?: string;
+      authors?: Array<{ name?: string }>;
+      articleids?: Array<{ idtype?: string; value?: string }>;
+    }
+  >;
+}
+
 const MEDICAL_OR_SCIENCE_CAT_RE =
-  /medical|medicine|anatomy|biology|science|nature|botany|psychology|physics|chemistry|health/i;
+  /medical|medicine|anatomy|biology|science|nature|botany|psychology|physics|chemistry|health|senior secondary|undergraduate|postgraduate|research|phd/i;
 
 export const ncbiAdapter: DigitalLibraryAdapter = {
   id: 'ncbi',
   sourceName: 'NCBI / Europe PMC',
   supportsEmptyBrowse: true,
   search: async (ctx: LibraryQueryContext): Promise<WorldBookResult[]> => {
-    const q = ctx.query.trim();
+    const q = (
+      ctx.expansion?.isExpandedEducationQuery ? ctx.expansion.coreQuery : ctx.query
+    ).trim();
     const cat = ctx.categoryTerm.trim();
     const isBioCat = ctx.category === 'All Books' || MEDICAL_OR_SCIENCE_CAT_RE.test(ctx.category);
     if (!q && !isBioCat) return [];
 
     const pageNum = Math.max(1, ctx.page || 1);
-    const term = q || cat || 'human anatomy physiology';
+    const catWords = cat.split(/\s+/).filter(Boolean).slice(0, 3);
+    const catOrTerm = catWords.length > 1 ? catWords.join(' OR ') : cat;
+    const term = q || catOrTerm || 'human anatomy physiology';
 
-    // Query NCBI E-utilities (eutils.ncbi.nlm.nih.gov) & Europe PMC full-text API concurrently
-    const ncbiSearchUrl = `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?db=pmc&term=${encodeURIComponent(
+    // Query NCBI Bookshelf (db=books), NCBI PMC (db=pmc), and Europe PMC full-text API concurrently
+    const ncbiBooksSearchUrl = `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?db=books&term=${encodeURIComponent(
+      term
+    )}&retmode=json&retstart=${(pageNum - 1) * 8}&retmax=8`;
+
+    const ncbiPmcSearchUrl = `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?db=pmc&term=${encodeURIComponent(
       `${term} AND open access[filter]`
     )}&retmode=json&retstart=${(pageNum - 1) * 10}&retmax=10`;
 
@@ -78,11 +105,64 @@ export const ncbiAdapter: DigitalLibraryAdapter = {
       `${term} AND OPEN_ACCESS:Y`
     )}&resultType=core&page=${pageNum}&pageSize=10&format=json`;
 
-    const [ncbiRes, epmcRes] = await Promise.allSettled([
+    const [bookshelfRes, ncbiPmcRes, epmcRes] = await Promise.allSettled([
       (async (): Promise<WorldBookResult[]> => {
         const searchJson = await fetchJsonWithCorsFallback<NcbiEsearchResponse>(
-          ncbiSearchUrl,
-          3800,
+          ncbiBooksSearchUrl,
+          4800,
+          ctx.signal
+        );
+        const ids = (searchJson.esearchresult?.idlist || []).filter((id) => /^\d+$/.test(id));
+        if (ids.length === 0) return [];
+        const summaryUrl = `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi?db=books&id=${ids.join(
+          ','
+        )}&retmode=json`;
+        const summaryJson = await fetchJsonWithCorsFallback<NcbiBooksSummaryResponse>(
+          summaryUrl,
+          4800,
+          ctx.signal
+        );
+        const out: WorldBookResult[] = [];
+        for (const uid of ids) {
+          const item = summaryJson.result?.[uid];
+          if (!item) continue;
+          const hasPmcIdOnly =
+            !item.rid &&
+            !item.booktitle &&
+            !item.rtype &&
+            item.articleids?.some((a) => a.idtype === 'pmcid');
+          if (hasPmcIdOnly) continue;
+
+          const rawTitle = item.booktitle || item.title;
+          if (!rawTitle) continue;
+          const rid = cleanWhitespace(item.rid) || uid;
+          out.push({
+            id: `ncbi-book-${uid}`,
+            title: decodeBasicEntities(cleanWhitespace(rawTitle)),
+            author:
+              (item.authors || [])
+                .map((a) => a.name)
+                .filter(Boolean)
+                .slice(0, 3)
+                .join(', ') || 'NCBI Bookshelf Author',
+            subjects: ['NCBI Bookshelf', 'Medical Textbooks', 'National Library of Medicine'],
+            sources: ['NCBI / Europe PMC'],
+            formats: {
+              txt: `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi?db=books&id=${uid}&retmode=xml`,
+            },
+            language: 'en',
+            downloadCount: 380,
+            publishedYear: parsePublishedYear(item.pubdate),
+            previewUrl: `https://www.ncbi.nlm.nih.gov/books/${encodeURIComponent(rid)}/`,
+            publisher: cleanWhitespace(item.publishername || item.publisher) || 'NCBI Bookshelf (NLM)',
+          });
+        }
+        return out;
+      })(),
+      (async (): Promise<WorldBookResult[]> => {
+        const searchJson = await fetchJsonWithCorsFallback<NcbiEsearchResponse>(
+          ncbiPmcSearchUrl,
+          4800,
           ctx.signal
         );
         const ids = (searchJson.esearchresult?.idlist || []).filter((id) => /^\d+$/.test(id));
@@ -92,7 +172,7 @@ export const ncbiAdapter: DigitalLibraryAdapter = {
         )}&retmode=json`;
         const summaryJson = await fetchJsonWithCorsFallback<NcbiPmcSummaryResponse>(
           summaryUrl,
-          3800,
+          4800,
           ctx.signal
         );
         const out: WorldBookResult[] = [];
@@ -127,7 +207,7 @@ export const ncbiAdapter: DigitalLibraryAdapter = {
       (async (): Promise<WorldBookResult[]> => {
         const epmcJson = await fetchJsonWithTimeout<EuropePmcSearchResponse>(
           europePmcUrl,
-          4000,
+          5000,
           ctx.signal
         );
         return (epmcJson.resultList?.result || [])
@@ -159,8 +239,18 @@ export const ncbiAdapter: DigitalLibraryAdapter = {
     ]);
 
     const combined: WorldBookResult[] = [];
-    if (ncbiRes.status === 'fulfilled') combined.push(...ncbiRes.value);
-    if (epmcRes.status === 'fulfilled') combined.push(...epmcRes.value);
+    const seenTitles = new Set<string>();
+    const pushUnique = (items: WorldBookResult[]) => {
+      for (const b of items) {
+        const key = b.title.trim().toLowerCase();
+        if (seenTitles.has(key)) continue;
+        seenTitles.add(key);
+        combined.push(b);
+      }
+    };
+    if (bookshelfRes.status === 'fulfilled') pushUnique(bookshelfRes.value);
+    if (ncbiPmcRes.status === 'fulfilled') pushUnique(ncbiPmcRes.value);
+    if (epmcRes.status === 'fulfilled') pushUnique(epmcRes.value);
     return combined.filter(hasWorkingBookLink);
   },
 };
@@ -209,9 +299,13 @@ export const coreAdapter: DigitalLibraryAdapter = {
   sourceName: 'CORE Open',
   supportsEmptyBrowse: false,
   search: async (ctx: LibraryQueryContext): Promise<WorldBookResult[]> => {
-    const q = ctx.query.trim();
+    const q = (
+      ctx.expansion?.isExpandedEducationQuery ? ctx.expansion.coreQuery : ctx.query
+    ).trim();
     const cat = ctx.categoryTerm.trim();
-    const term = [q, cat].filter(Boolean).join(' ').trim();
+    const catWords = cat.split(/\s+/).filter(Boolean).slice(0, 3);
+    const catOrTerm = catWords.length > 1 ? catWords.join(' OR ') : cat;
+    const term = q || catOrTerm;
     if (!term) return [];
 
     const pageNum = Math.max(1, ctx.page || 1);
@@ -225,7 +319,7 @@ export const coreAdapter: DigitalLibraryAdapter = {
       )}&limit=12&offset=${(pageNum - 1) * 12}`;
       const coreData = await fetchJsonWithTimeout<CoreSearchResponse>(
         coreUrl,
-        coreKey ? 3200 : 1800,
+        coreKey ? 5000 : 3500,
         ctx.signal,
         coreHeaders
       );
@@ -265,7 +359,7 @@ export const coreAdapter: DigitalLibraryAdapter = {
       const doajUrl = `https://doaj.org/api/search/articles/${encodeURIComponent(
         term
       )}?page=${pageNum}&pageSize=8`;
-      const doajData = await fetchJsonWithTimeout<DoajSearchResponse>(doajUrl, 4200, ctx.signal);
+      const doajData = await fetchJsonWithTimeout<DoajSearchResponse>(doajUrl, 5000, ctx.signal);
       return (doajData.results || [])
         .map((r): WorldBookResult | null => {
           const bib = r.bibjson;
@@ -378,11 +472,12 @@ export const coreAdapter: DigitalLibraryAdapter = {
 
     const [coreRes, doajRes] = await Promise.allSettled([tryCore(), tryDoaj()]);
     if (ctx.signal?.aborted) throw new DOMException('Aborted', 'AbortError');
-    if (coreRes.status === 'fulfilled' && coreRes.value.length > 0) {
-      return coreRes.value;
-    }
-    if (doajRes.status === 'fulfilled' && doajRes.value.length > 0) {
-      return doajRes.value;
+    const mergedCoreAndDoaj: WorldBookResult[] = [
+      ...(coreRes.status === 'fulfilled' ? coreRes.value : []),
+      ...(doajRes.status === 'fulfilled' ? doajRes.value : []),
+    ];
+    if (mergedCoreAndDoaj.length > 0) {
+      return mergedCoreAndDoaj;
     }
     try {
       return await tryHalOpenArchive();
@@ -434,17 +529,22 @@ export const storyWeaverAdapter: DigitalLibraryAdapter = {
   sourceName: 'StoryWeaver',
   supportsEmptyBrowse: true,
   search: async (ctx: LibraryQueryContext): Promise<WorldBookResult[]> => {
-    const q = ctx.query.trim();
+    const q = (
+      ctx.expansion?.isExpandedEducationQuery ? ctx.expansion.coreQuery : ctx.query
+    ).trim();
     const isKidsOrIndian =
       ctx.category === 'All Books' ||
-      /kids|children|indian|story|short stories|language|school/i.test(ctx.category);
+      /kids|children|indian|story|short stories|language|school|junior|primary|middle|class/i.test(
+        ctx.category
+      ) ||
+      Boolean(ctx.expansion?.intentBuckets?.some((b) => b === 'school' || b === 'languages'));
     if (!q && !isKidsOrIndian) return [];
 
     const pageNum = Math.max(1, ctx.page || 1);
     const detectedLang =
       ctx.lang && ctx.lang !== 'all' && ctx.lang !== 'auto'
         ? normalizeWorldLanguageCode(ctx.lang)
-        : detectQueryScriptLanguage(q);
+        : ctx.expansion?.inferredLang || detectQueryScriptLanguage(ctx.query);
 
     // Query Archive's verified downloadable Pratham Books / StoryWeaver PDFs AND StoryWeaver catalog API concurrently
     const safeQ = q.replace(/[()":^{}[\]~*?\\]/g, ' ').replace(/\s+/g, ' ').trim();
@@ -460,7 +560,7 @@ export const storyWeaverAdapter: DigitalLibraryAdapter = {
       archParts.join(' AND ')
     )}&fl[]=identifier&fl[]=title&fl[]=creator&fl[]=subject&fl[]=language&fl[]=downloads&fl[]=format&fl[]=year&fl[]=imagecount&sort[]=downloads+desc&rows=12&page=${pageNum}&output=json`;
 
-    const swTerm = q || (detectedLang === 'hi' ? 'Hindi' : 'story');
+    const swTerm = q || (detectedLang === 'hi' ? 'Hindi' : detectedLang === 'ur' ? 'Urdu' : 'story');
     const swUrl = `https://storyweaver.org.in/api/v1/books-search?query=${encodeURIComponent(
       swTerm
     )}&per_page=10&page=${pageNum}`;
@@ -480,8 +580,8 @@ export const storyWeaverAdapter: DigitalLibraryAdapter = {
             imagecount?: number;
           }>;
         };
-      }>(archUrl, 4500, ctx.signal),
-      fetchJsonWithTimeout<StoryWeaverSearchResponse>(swUrl, 3600, ctx.signal),
+      }>(archUrl, DEFAULT_HTTP_TIMEOUT_MS, ctx.signal),
+      fetchJsonWithTimeout<StoryWeaverSearchResponse>(swUrl, 5200, ctx.signal),
     ]);
 
     const swMetaCoverByTitle = new Map<string, { cover?: string; desc?: string; lang?: string }>();

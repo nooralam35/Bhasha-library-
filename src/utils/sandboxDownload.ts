@@ -101,3 +101,47 @@ export async function fetchAndDownloadBlob(
   triggerBlobDownload(blob, filename);
   return blob;
 }
+
+/**
+ * Triggers a direct native browser attachment download through the streaming proxy
+ * (/api/proxy-book?url=...&download=1&filename=...) so files of any size save straight to disk
+ * without buffering multi-hundred-MB or gigabyte payloads in JavaScript RAM.
+ */
+export function triggerProxyUrlDownload(
+  url: string,
+  filename: string,
+  options?: { proxyEndpoint?: string; expectPdf?: boolean }
+): boolean {
+  if (typeof document === 'undefined') {
+    return false;
+  }
+
+  const safeName = sanitizeDownloadFilename(filename);
+  const params = new URLSearchParams({
+    url,
+    download: '1',
+    filename: safeName,
+  });
+  if (options?.expectPdf) {
+    params.set('expect', 'pdf');
+  }
+
+  const anchor = document.createElement('a');
+  anchor.href = `${options?.proxyEndpoint || '/api/proxy-book'}?${params.toString()}`;
+  anchor.download = safeName;
+  anchor.rel = 'noopener noreferrer';
+  anchor.style.display = 'none';
+
+  const parent = document.body || document.documentElement;
+  if (!parent) return false;
+
+  parent.appendChild(anchor);
+  try {
+    anchor.click();
+  } finally {
+    if (anchor.parentNode) {
+      anchor.parentNode.removeChild(anchor);
+    }
+  }
+  return true;
+}

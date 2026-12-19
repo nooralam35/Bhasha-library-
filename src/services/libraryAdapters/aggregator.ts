@@ -3,6 +3,7 @@ import {
   classifyTitleMatch,
   cleanBookSearchInput,
   computeCategoryScore,
+  expandStudentSearchQuery,
   getCategoryMatchKeywords,
   getCategoryUpstreamTerm,
   normalizeSearchText,
@@ -15,7 +16,7 @@ import {
 } from './academicAndCuratedAdapters.ts';
 import { arxivAdapter } from './arxivAdapter.ts';
 import { gutendexAdapter } from './gutendexAdapter.ts';
-import { hasWorkingBookLink } from './httpClient.ts';
+import { DEFAULT_HTTP_TIMEOUT_MS, filterVerifiedWorkingResults } from './httpClient.ts';
 import { internetArchiveAdapter } from './internetArchiveAdapter.ts';
 import {
   libreTextsAdapter,
@@ -82,15 +83,61 @@ function buildQueryContext(
   lang = 'all'
 ): LibraryQueryContext {
   const category = (rawCategory || 'All Books').trim() || 'All Books';
+  const cleaned = cleanBookSearchInput(query);
+  const expansion = expandStudentSearchQuery(cleaned, category);
   return {
-    query: cleanBookSearchInput(query),
+    query: cleaned,
     category,
     categoryTerm: getCategoryUpstreamTerm(category),
     categoryKeywords: getCategoryMatchKeywords(category),
+    expansion,
     lang: (lang || 'all').trim() || 'all',
     page: Math.max(1, page),
     signal,
   };
+}
+
+export const REPOSITORY_TIMEOUT_MS = DEFAULT_HTTP_TIMEOUT_MS;
+
+export async function runWithIndependentTimeout<T>(
+  task: (isolatedSignal: AbortSignal) => Promise<T>,
+  timeoutMs = REPOSITORY_TIMEOUT_MS,
+  parentSignal?: AbortSignal
+): Promise<T> {
+  if (parentSignal?.aborted) {
+    throw new DOMException('Aborted', 'AbortError');
+  }
+
+  const controller = new AbortController();
+  const effectiveMs =
+    typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? Math.min(timeoutMs, REPOSITORY_TIMEOUT_MS)
+      : REPOSITORY_TIMEOUT_MS;
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const onParentAbort = () => controller.abort();
+  parentSignal?.addEventListener('abort', onParentAbort, { once: true });
+
+  const timeoutPromise = new Promise<never>((_resolve, reject) => {
+    const onAbort = () => {
+      reject(new DOMException('Repository request timed out', 'AbortError'));
+    };
+    if (controller.signal.aborted) {
+      onAbort();
+      return;
+    }
+    controller.signal.addEventListener('abort', onAbort, { once: true });
+    timer = setTimeout(() => {
+      controller.abort();
+    }, effectiveMs);
+  });
+
+  try {
+    return await Promise.race([task(controller.signal), timeoutPromise]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    parentSignal?.removeEventListener('abort', onParentAbort);
+  }
 }
 
 export async function aggregateWorldBookSearch(
@@ -99,13 +146,11 @@ export async function aggregateWorldBookSearch(
   signal?: AbortSignal,
   adapters: readonly DigitalLibraryAdapter[] = defaultLibraryRegistry.list(),
   page = 1,
-  lang = 'all'
+  lang = 'all',
+  perAdapterTimeoutMs = REPOSITORY_TIMEOUT_MS,
+  onAdapterSettled?: (partial: AggregatedSearchPayload, adapterId: ExternalLibraryId) => void
 ): Promise<AggregatedSearchPayload> {
   const ctx = buildQueryContext(query, rawCategory, signal, page, lang);
-
-  const settled = await Promise.allSettled(
-    adapters.map((adapter) => adapter.search(ctx))
-  );
 
   const combined: WorldBookResult[] = [];
   const sourceStatus: Record<ExternalLibraryId, 'ok' | 'error'> = {
@@ -141,18 +186,36 @@ export async function aggregateWorldBookSearch(
     storyWeaver: 0,
   };
 
-  adapters.forEach((adapter, idx) => {
-    const res = settled[idx];
-    if (res && res.status === 'fulfilled') {
-      const verified = res.value.filter(hasWorkingBookLink);
-      sourceStatus[adapter.id] = 'ok';
-      sourceCounts[adapter.id] = verified.length;
-      combined.push(...verified);
-    } else {
-      sourceStatus[adapter.id] = 'error';
-      sourceCounts[adapter.id] = 0;
-    }
-  });
+  await Promise.allSettled(
+    adapters.map(async (adapter) => {
+      try {
+        const rawResults = await runWithIndependentTimeout(
+          (isolatedSignal) => adapter.search({ ...ctx, signal: isolatedSignal }),
+          perAdapterTimeoutMs,
+          signal
+        );
+        const verified = filterVerifiedWorkingResults(rawResults, ctx.category);
+        sourceStatus[adapter.id] = 'ok';
+        sourceCounts[adapter.id] = verified.length;
+        if (verified.length > 0) {
+          combined.push(...verified);
+          if (onAdapterSettled && !signal?.aborted) {
+            onAdapterSettled(
+              {
+                results: [...combined],
+                sourceStatus: { ...sourceStatus },
+                sourceCounts: { ...sourceCounts },
+              },
+              adapter.id
+            );
+          }
+        }
+      } catch {
+        sourceStatus[adapter.id] = 'error';
+        sourceCounts[adapter.id] = 0;
+      }
+    })
+  );
 
   return {
     results: combined,
@@ -253,7 +316,13 @@ export async function aggregateBookTitleSuggestions(
 
   const suggestAdapters = adapters.filter((a) => typeof a.suggest === 'function');
   const settled = await Promise.allSettled(
-    suggestAdapters.map((adapter) => adapter.suggest!(ctx))
+    suggestAdapters.map((adapter) =>
+      runWithIndependentTimeout(
+        (isolatedSignal) => adapter.suggest!({ ...ctx, signal: isolatedSignal }),
+        Math.min(3500, REPOSITORY_TIMEOUT_MS),
+        signal
+      )
+    )
   );
 
   const candidates: UnifiedBookSuggestionCandidate[] = [];

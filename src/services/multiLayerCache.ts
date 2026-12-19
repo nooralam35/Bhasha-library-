@@ -1,4 +1,5 @@
 import { CACHE_STORES, getGenericIdbRecord, putGenericIdbRecord } from './db';
+import { safeStorage } from './safeStorage';
 
 /**
  * High-speed generic in-memory O(1) LRU cache with optional per-entry TTL.
@@ -69,6 +70,7 @@ export class MemoryLruCache<V> {
 
 export interface PersistentLayerAdapter<T> {
   get: (key: string) => Promise<{ data: T; expiresAt?: number } | null>;
+  getSync?: (key: string) => { data: T; expiresAt?: number } | null;
   set: (key: string, data: T, expiresAt?: number) => Promise<void>;
 }
 
@@ -93,7 +95,24 @@ export class MultiLayerCache<T> {
   }
 
   getSync(key: string): T | null {
-    return this.memory.get(key);
+    const l1 = this.memory.get(key);
+    if (l1 !== null) return l1;
+    if (typeof this.l2.getSync === 'function') {
+      try {
+        const l2Sync = this.l2.getSync(key);
+        if (!l2Sync) return null;
+        if (l2Sync.expiresAt !== undefined && Date.now() > l2Sync.expiresAt) {
+          return null;
+        }
+        const remainingTtl =
+          l2Sync.expiresAt !== undefined ? Math.max(1000, l2Sync.expiresAt - Date.now()) : this.defaultTtlMs;
+        this.memory.set(key, l2Sync.data, remainingTtl);
+        return l2Sync.data;
+      } catch {
+        return null;
+      }
+    }
+    return null;
   }
 
   async get(key: string): Promise<T | null> {
@@ -158,7 +177,7 @@ export async function computeBlobFingerprint(blob: Blob): Promise<string> {
   return fp;
 }
 
-// 1. Search Results Multi-Layer Cache (L1 Memory LRU + L2 IndexedDB)
+// 1. Search Results Multi-Layer Cache (L1 Memory LRU + L2 IndexedDB / SafeStorage fallback)
 interface IdSearchRecord<T> {
   key: string;
   data: T;
@@ -166,21 +185,92 @@ interface IdSearchRecord<T> {
   expiresAt?: number;
 }
 
-export function createSearchMultiLayerCache<T>(ttlMs = 300_000): MultiLayerCache<T> {
+const SEARCH_CACHE_SAFESTORAGE_KEY = 'bhashabook_world_search_cache_v2';
+const MAX_SAFESTORAGE_SEARCH_ENTRIES = 24;
+
+function compactSearchRecordForSafeStorage<T>(data: T): T {
+  if (!data || typeof data !== 'object') return data;
+  const candidate = data as Record<string, unknown>;
+  if (!Array.isArray(candidate.results) || candidate.results.length <= 24) {
+    return data;
+  }
+  return {
+    ...candidate,
+    results: candidate.results.slice(0, 24),
+  } as T;
+}
+
+export function createSearchMultiLayerCache<T>(
+  ttlMs = 300_000,
+  safeStorageKey = SEARCH_CACHE_SAFESTORAGE_KEY
+): MultiLayerCache<T> {
+  const readSafeStorageMap = (): Record<string, IdSearchRecord<T>> => {
+    try {
+      const parsed = safeStorage.getJson<Record<string, IdSearchRecord<T>>>(safeStorageKey, {});
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+    } catch {
+      return {};
+    }
+  };
+
+  const writeSafeStorageEntry = (key: string, data: T, expiresAt?: number) => {
+    try {
+      const current = readSafeStorageMap();
+      const now = Date.now();
+      const freshEntries = Object.entries(current).filter(
+        ([k, rec]) =>
+          k !== key &&
+          rec &&
+          typeof rec === 'object' &&
+          (rec.expiresAt === undefined || rec.expiresAt > now)
+      );
+      freshEntries.sort((a, b) => (b[1].updatedAt || 0) - (a[1].updatedAt || 0));
+      const compactData = compactSearchRecordForSafeStorage(data);
+      const bounded: Record<string, IdSearchRecord<T>> = {
+        [key]: { key, data: compactData, updatedAt: now, expiresAt },
+      };
+      for (const [k, rec] of freshEntries.slice(0, MAX_SAFESTORAGE_SEARCH_ENTRIES - 1)) {
+        bounded[k] = rec;
+      }
+      safeStorage.setJson(safeStorageKey, bounded);
+    } catch {
+      // Never throw under sandboxed iframe restrictions or full storage quota
+    }
+  };
+
   return new MultiLayerCache<T>({
-    maxMemoryEntries: 64,
+    maxMemoryEntries: 80,
     defaultTtlMs: ttlMs,
     l2: {
+      getSync(key) {
+        const safeMap = readSafeStorageMap();
+        const fallbackRec = safeMap[key];
+        if (!fallbackRec) return null;
+        return { data: fallbackRec.data, expiresAt: fallbackRec.expiresAt };
+      },
       async get(key) {
-        const rec = await getGenericIdbRecord<IdSearchRecord<T>>(CACHE_STORES.SEARCH_CACHE, key);
-        return rec ? { data: rec.data, expiresAt: rec.expiresAt } : null;
+        try {
+          const rec = await getGenericIdbRecord<IdSearchRecord<T>>(CACHE_STORES.SEARCH_CACHE, key);
+          if (rec) return { data: rec.data, expiresAt: rec.expiresAt };
+        } catch {
+          // Fall back to SafeStorage (localStorage -> Memory Map)
+        }
+        const safeMap = readSafeStorageMap();
+        const fallbackRec = safeMap[key];
+        if (!fallbackRec) return null;
+        return { data: fallbackRec.data, expiresAt: fallbackRec.expiresAt };
       },
       async set(key, data, expiresAt) {
-        await putGenericIdbRecord<IdSearchRecord<T>>(
-          CACHE_STORES.SEARCH_CACHE,
-          { key, data, updatedAt: Date.now(), expiresAt },
-          80
-        );
+        writeSafeStorageEntry(key, data, expiresAt);
+        try {
+          await putGenericIdbRecord<IdSearchRecord<T>>(
+            CACHE_STORES.SEARCH_CACHE,
+            { key, data, updatedAt: Date.now(), expiresAt },
+            80
+          );
+        } catch {
+          // SafeStorage + L1 memory remain intact even when IndexedDB is blocked
+        }
       },
     },
   });

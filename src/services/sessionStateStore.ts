@@ -11,6 +11,7 @@ import type {
   WorldBookResult,
 } from '../types';
 import { safeStorage } from './safeStorage';
+import { sanitizeBookTitle } from '../utils/bookTitle';
 
 export const SESSION_PREFS_STORAGE_KEY = 'bhashabook_session_prefs_v1';
 export const BOOK_VIEWER_STATE_STORAGE_KEY = 'bhashabook_book_viewer_states_v1';
@@ -88,6 +89,7 @@ export interface SessionPreferences {
   pitch: number;
   volume: number;
   personaId: string;
+  personaName: string;
   studioCategory: StudioVoiceCategory;
   studioTone: StudioTone;
   autoTone: boolean;
@@ -149,6 +151,7 @@ export const DEFAULT_SESSION_PREFERENCES: SessionPreferences = {
   pitch: 1.0,
   volume: 1.0,
   personaId: 'meera',
+  personaName: 'Meera',
   studioCategory: 'teacher',
   studioTone: 'teacher',
   autoTone: false,
@@ -341,12 +344,16 @@ export function sanitizeSessionPreferences(
         : DEFAULT_SESSION_PREFERENCES.showTranslatedText,
 
     rate: clampNumber(raw.rate, 0.7, 1.35, DEFAULT_SESSION_PREFERENCES.rate),
-    pitch: clampNumber(raw.pitch, 0.65, 1.5, DEFAULT_SESSION_PREFERENCES.pitch),
+    pitch: clampNumber(raw.pitch, 0.5, 2.0, DEFAULT_SESSION_PREFERENCES.pitch),
     volume: clampNumber(raw.volume, 0, 1, DEFAULT_SESSION_PREFERENCES.volume),
     personaId:
       typeof raw.personaId === 'string' && raw.personaId.trim()
         ? raw.personaId.trim()
         : DEFAULT_SESSION_PREFERENCES.personaId,
+    personaName:
+      typeof raw.personaName === 'string' && raw.personaName.trim()
+        ? raw.personaName.trim()
+        : DEFAULT_SESSION_PREFERENCES.personaName,
     studioCategory: isOneOf(raw.studioCategory, VALID_CATEGORIES)
       ? raw.studioCategory
       : DEFAULT_SESSION_PREFERENCES.studioCategory,
@@ -935,6 +942,7 @@ export function loadLibrarySnapshot(
       .filter((b): b is BookRecord => Boolean(b && typeof b.id === 'string' && typeof b.title === 'string'))
       .map((b) => ({
         ...b,
+        title: sanitizeBookTitle(b.title) || b.title,
         chapters: Array.isArray(b.chapters) ? b.chapters : [],
         totalWords: typeof b.totalWords === 'number' ? b.totalWords : 0,
         createdAt: typeof b.createdAt === 'number' ? b.createdAt : 0,

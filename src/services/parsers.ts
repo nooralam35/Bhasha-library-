@@ -6,13 +6,18 @@ import {
   generateTypographicCoverSvg,
   imageBlobToCroppedWebp,
 } from './coverCropper';
-import { buildPdfDocumentParams, openPdfDocumentSafely } from './pdfConfig';
+import {
+  buildPdfDocumentParams,
+  buildPdfRangeUrlParams,
+  openPdfDocumentSafely,
+} from './pdfConfig';
 import { createNativeBookPdfWithMapping } from './pdfExporter';
 import { hasReadablePdfParagraphs, isReadablePdfText } from './pdfLayoutEngine';
 import { normalizeWorldLanguageCode } from '../data/languages';
 import { yieldToMainThread } from '../utils/asyncYield';
 import { createSafeId } from '../utils/id';
 import { parsePlainTextInWorker } from './textWorkerClient';
+import { sanitizeBookTitle } from '../utils/bookTitle';
 import type { BookChapter, BookRecord } from '../types';
 
 if (typeof window !== 'undefined') {
@@ -238,11 +243,7 @@ export function extractChaptersFromPlainText(rawText: string): BookChapter[] {
 }
 
 function cleanFileTitle(fileName: string): string {
-  return fileName
-    .replace(/\.(pdf|epub|txt)$/i, '')
-    .replace(/[_-]+/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
+  return sanitizeBookTitle(fileName.replace(/[-]+/g, ' '));
 }
 
 export function readTxtWithFileReader(file: File): Promise<string> {
@@ -271,40 +272,91 @@ export async function verifyPdfIntegrity(
   input: ArrayBuffer | Blob,
   onProgress?: ParseProgressCallback
 ): Promise<VerifiedPdfResult> {
-  const rawBuffer = input instanceof ArrayBuffer ? input : await input.arrayBuffer();
-  if (rawBuffer.byteLength === 0) {
+  const blobInput = typeof Blob !== 'undefined' && input instanceof Blob ? input : null;
+  const bufferInput = blobInput ? null : (input as ArrayBuffer);
+  const byteLength = blobInput ? blobInput.size : bufferInput!.byteLength;
+  if (byteLength === 0) {
     throw new Error('PDF file is empty (0 bytes).');
   }
-  if (rawBuffer.byteLength < 64) {
-    throw new Error(`Downloaded PDF is incomplete (${rawBuffer.byteLength} bytes).`);
+  if (byteLength < 64) {
+    throw new Error(`Downloaded PDF is incomplete (${byteLength} bytes).`);
   }
 
-  const head = new TextDecoder('ascii').decode(rawBuffer.slice(0, 1024));
-  if (!head.includes('%PDF-')) {
+  const LARGE_PDF_THRESHOLD = 100 * 1024 * 1024;
+  const headText = blobInput
+    ? await blobInput.slice(0, 1024).text()
+    : new TextDecoder('ascii').decode(bufferInput!.slice(0, 1024));
+  if (!headText.includes('%PDF-')) {
     throw new Error('Downloaded file does not contain a valid PDF header (%PDF-).');
   }
 
   onProgress?.('Verifying PDF integrity…', 60);
-  const safeBuffer = rawBuffer.slice(0);
+  const verifiedBlob = blobInput ? blobInput : new Blob([bufferInput!], { type: 'application/pdf' });
+  if (verifiedBlob.size === 0) {
+    throw new Error('PDF blob allocation resulted in 0 bytes.');
+  }
+
+  // For massive PDFs (>100 MB), verify structure and parse via Blob object URL range loading
+  // or header/trailer slice inspection so we never duplicate hundreds of megabytes in JS heap.
+  if (byteLength > LARGE_PDF_THRESHOLD) {
+    const tailSliceStart = Math.max(0, byteLength - 65536);
+    const tailText = blobInput
+      ? await blobInput.slice(tailSliceStart, byteLength).text()
+      : new TextDecoder('latin1').decode(bufferInput!.slice(tailSliceStart, byteLength));
+    if (!tailText.includes('%%EOF') && !tailText.includes('startxref')) {
+      throw new Error('Downloaded large PDF appears truncated (missing trailer/EOF marker).');
+    }
+
+    if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+      const objectUrl = URL.createObjectURL(verifiedBlob);
+      let pdfDoc: pdfjsLib.PDFDocumentProxy | null = null;
+      try {
+        pdfDoc = await openPdfDocumentSafely(() => buildPdfRangeUrlParams(objectUrl));
+        const numPages = pdfDoc.numPages;
+        if (!numPages || numPages < 1) {
+          throw new Error('PDF document contains zero pages.');
+        }
+        await pdfDoc.getPage(1);
+        return {
+          pdfBlob: verifiedBlob,
+          buffer: bufferInput || new ArrayBuffer(0),
+          numPages,
+          byteLength,
+        };
+      } finally {
+        URL.revokeObjectURL(objectUrl);
+        try {
+          await (pdfDoc as unknown as { destroy?: () => Promise<void> } | null)?.destroy?.();
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    return {
+      pdfBlob: verifiedBlob,
+      buffer: bufferInput || new ArrayBuffer(0),
+      numPages: 1,
+      byteLength,
+    };
+  }
+
+  const rawBuffer = blobInput ? await blobInput.arrayBuffer() : bufferInput!;
   let pdfDoc: pdfjsLib.PDFDocumentProxy | null = null;
   try {
     pdfDoc = await openPdfDocumentSafely(() =>
-      buildPdfDocumentParams(new Uint8Array(safeBuffer.slice(0)))
+      buildPdfDocumentParams(new Uint8Array(rawBuffer.slice(0)))
     );
     const numPages = pdfDoc.numPages;
     if (!numPages || numPages < 1) {
       throw new Error('PDF document contains zero pages.');
     }
     await pdfDoc.getPage(1);
-    const verifiedBlob = new Blob([safeBuffer], { type: 'application/pdf' });
-    if (verifiedBlob.size === 0) {
-      throw new Error('PDF blob allocation resulted in 0 bytes.');
-    }
     return {
       pdfBlob: verifiedBlob,
-      buffer: safeBuffer,
+      buffer: rawBuffer,
       numPages,
-      byteLength: safeBuffer.byteLength,
+      byteLength: rawBuffer.byteLength,
     };
   } finally {
     try {
@@ -356,7 +408,7 @@ export async function parseTxtBook(
     detectTextLanguage
   );
   const chapters = workerParsed.chapters;
-  const title = metaOverrides?.title || cleanFileTitle(file.name) || 'Untitled Text';
+  const title = sanitizeBookTitle(metaOverrides?.title || '') || cleanFileTitle(file.name) || 'Untitled Text';
   const author = metaOverrides?.author || 'Imported Document';
   const category = metaOverrides?.category || 'Library Import';
   const language = metaOverrides?.language || workerParsed.language || 'en';
@@ -467,7 +519,7 @@ export async function parsePdfBook(
     buildPdfDocumentParams(new Uint8Array(intactBuffer.slice(0)))
   );
 
-  let title = metaOverrides?.title || cleanFileTitle(fileName) || 'Untitled PDF';
+  let title = sanitizeBookTitle(metaOverrides?.title || '') || cleanFileTitle(fileName) || 'Untitled PDF';
   let author = metaOverrides?.author || 'PDF Document';
   const category = metaOverrides?.category || 'Library Import';
 
@@ -475,7 +527,10 @@ export async function parsePdfBook(
     const meta = await pdf.getMetadata();
     const info = meta?.info as Record<string, unknown> | undefined;
     if (!metaOverrides?.title && typeof info?.Title === 'string' && info.Title.trim().length > 1) {
-      title = info.Title.trim();
+      const sanitizedMetaTitle = sanitizeBookTitle(info.Title);
+      if (sanitizedMetaTitle.length > 1) {
+        title = sanitizedMetaTitle;
+      }
     }
     if (!metaOverrides?.author && typeof info?.Author === 'string' && info.Author.trim().length > 1) {
       author = info.Author.trim();
@@ -658,7 +713,7 @@ export async function parsePdfBookDirectNoOcr(
     buildPdfDocumentParams(new Uint8Array(intactBuffer.slice(0)))
   );
 
-  let title = metaOverrides?.title || cleanFileTitle(fileName) || 'Untitled Print Book';
+  let title = sanitizeBookTitle(metaOverrides?.title || '') || cleanFileTitle(fileName) || 'Untitled Print Book';
   let author = metaOverrides?.author || 'Original Print Edition';
   const category = metaOverrides?.category || 'Original Print';
 
@@ -666,7 +721,10 @@ export async function parsePdfBookDirectNoOcr(
     const meta = await pdf.getMetadata();
     const info = meta?.info as Record<string, unknown> | undefined;
     if (!metaOverrides?.title && typeof info?.Title === 'string' && info.Title.trim().length > 1) {
-      title = info.Title.trim();
+      const sanitizedMetaTitle = sanitizeBookTitle(info.Title);
+      if (sanitizedMetaTitle.length > 1) {
+        title = sanitizedMetaTitle;
+      }
     }
     if (!metaOverrides?.author && typeof info?.Author === 'string' && info.Author.trim().length > 1) {
       author = info.Author.trim();
@@ -868,7 +926,11 @@ export async function parseEpubBook(
   const navigation = await book.loaded.navigation;
   const spine = await book.loaded.spine;
 
-  const title = metaOverrides?.title || metadata?.title?.trim() || cleanFileTitle(fileName) || 'Untitled EPUB';
+  const title =
+    sanitizeBookTitle(metaOverrides?.title || '') ||
+    sanitizeBookTitle(metadata?.title || '') ||
+    cleanFileTitle(fileName) ||
+    'Untitled EPUB';
   const author = metaOverrides?.author || metadata?.creator?.trim() || 'EPUB Author';
   const category = metaOverrides?.category || 'Library Import';
 

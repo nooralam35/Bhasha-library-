@@ -1,5 +1,6 @@
 import type { WorldBookResult } from '../../types.ts';
 import {
+  DEFAULT_HTTP_TIMEOUT_MS,
   cleanWhitespace,
   decodeBasicEntities,
   fetchTextWithCorsFallback,
@@ -77,24 +78,36 @@ export const arxivAdapter: DigitalLibraryAdapter = {
   sourceName: 'arXiv Open',
   supportsEmptyBrowse: false,
   search: async (ctx: LibraryQueryContext): Promise<WorldBookResult[]> => {
-    const q = ctx.query.trim();
+    if (!ctx.query.trim() && /junior|primary|class 1|kids/i.test(ctx.category)) {
+      return [];
+    }
+    const isExpanded = Boolean(ctx.expansion?.isExpandedEducationQuery && ctx.expansion.coreQuery);
+    const q = (isExpanded ? ctx.expansion!.coreQuery : ctx.query).trim();
     const cat = ctx.categoryTerm.trim();
-    const term = [q, cat].filter(Boolean).join(' ').trim();
+    const expandedTerm = isExpanded
+      ? (ctx.expansion!.expandedQueries[0] || q).replace(/"/g, '').trim()
+      : [q, cat].filter(Boolean).join(' ').trim();
+    const term = expandedTerm || [q, cat].filter(Boolean).join(' ').trim();
     if (!term) return [];
 
     const pageNum = Math.max(1, ctx.page || 1);
     const startOffset = (pageNum - 1) * 12;
+    const catWords = cat
+      .split(/\s+/)
+      .map((w) => w.trim())
+      .filter((w) => w.length >= 3)
+      .slice(0, 4);
+    const catAllExpr =
+      catWords.length > 1 ? `(${catWords.map((w) => `all:${encodeURIComponent(w)}`).join('+OR+')})` : `all:${encodeURIComponent(cat)}`;
 
     // Avoid polluting non-science/humanities empty-query browses with arXiv preprints
     const arxivUrl = q
       ? `https://export.arxiv.org/api/query?search_query=ti:${encodeURIComponent(
           q
         )}+OR+all:${encodeURIComponent(term)}&start=${startOffset}&max_results=12`
-      : `https://export.arxiv.org/api/query?search_query=all:${encodeURIComponent(
-          term
-        )}&start=${startOffset}&max_results=10`;
+      : `https://export.arxiv.org/api/query?search_query=${catAllExpr}&start=${startOffset}&max_results=10`;
 
-    const xml = await fetchTextWithCorsFallback(arxivUrl, 4200, ctx.signal);
+    const xml = await fetchTextWithCorsFallback(arxivUrl, DEFAULT_HTTP_TIMEOUT_MS, ctx.signal);
     return parseArxivEntries(xml);
   },
   suggest: async (ctx: LibraryQueryContext): Promise<UnifiedBookSuggestionCandidate[]> => {

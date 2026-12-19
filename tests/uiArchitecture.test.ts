@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { sanitizeBookTitle } from '../src/utils/bookTitle';
 
 const readComponent = (name: string) =>
   fs.readFileSync(path.resolve(process.cwd(), 'src/components', name), 'utf8');
@@ -46,13 +47,77 @@ test('ReaderView groups view controls and Dual Pane at top, collapses secondary 
   assert.ok(reader.includes('Edit Text'), 'Subtle inline Edit Text markers must remain available');
 });
 
-test('AudiobookDock isolates audio controls into a pinned compact bar with collapsible Neural Voice Studio drawer', () => {
+test('AudiobookDock isolates audio controls into a pinned compact bar with collapsible Natural Voice Studio drawer', () => {
   const dock = readComponent('AudiobookDock.tsx');
 
   assert.ok(dock.includes('aria-controls="audiobook-studio-drawer"'), 'Dock must provide collapsible studio drawer trigger');
-  assert.ok(dock.includes('id="audiobook-studio-drawer"'), 'Collapsible Neural Voice Studio drawer must exist');
-  assert.ok(dock.includes('Neural Voice Studio'), 'Neural Voice Studio must remain integrated');
+  assert.ok(dock.includes('id="audiobook-studio-drawer"'), 'Collapsible Natural Voice Studio drawer must exist');
+  assert.ok(dock.includes('Natural Voice Studio'), 'Natural Voice Studio must remain integrated');
   assert.ok(dock.includes("useAsyncActionLock()"), 'AudiobookDock must protect download/offline actions with useAsyncActionLock');
   assert.ok(dock.includes("isPending('dock-audio-download')"), 'Audio download button must lock while pending');
   assert.ok(dock.includes("isPending('dock-offline-cache')"), 'Offline cache button must lock while pending');
 });
+
+test('ToastViewport uses clean uniform borders without clipped corner border-l accents and book titles strip aggregator junk', () => {
+  const toastSrc = readComponent('ToastViewport.tsx');
+  assert.ok(!/border-l-\[?\d/.test(toastSrc), 'ToastViewport must not mix thick border-l widths with rounded corners');
+  assert.ok(toastSrc.includes('overflow-hidden'), 'Toast cards must clip corners cleanly');
+  assert.ok(toastSrc.includes('break-words'), 'Toast messages must wrap long titles safely');
+
+  assert.equal(sanitizeBookTitle('_OceanofPDF.com_The_Alchemist.pdf'), 'The Alchemist');
+  assert.equal(sanitizeBookTitle('Oceanof PDF.com The Alchemist'), 'The Alchemist');
+  assert.equal(sanitizeBookTitle('[PDFDrive] श्रीमद्भगवद्गीता - Hindi.pdf'), 'श्रीमद्भगवद्गीता - Hindi');
+  assert.equal(sanitizeBookTitle('مختلف باغوں (z-lib.org).pdf'), 'مختلف باغوں');
+});
+
+test('Natural Voice Studio, Speed, and Pitch stay wired across modal, dock, and audio engine', async () => {
+  const modalSrc = readComponent('NeuralVoiceStudioModal.tsx');
+  const dockSrc = readComponent('AudiobookDock.tsx');
+  const engineSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/services/audiobookEngine.ts'),
+    'utf8'
+  );
+  const { resolveNaturalVoicePitchRatio } = await import('../src/services/pitchShiftProcessor');
+
+  assert.ok(modalSrc.includes('aria-label="Studio speech speed"'), 'Voice Studio modal must expose Speed slider');
+  assert.ok(modalSrc.includes('aria-label="Studio voice pitch"'), 'Voice Studio modal must expose Pitch slider');
+  assert.ok(dockSrc.includes('aria-label="Select Natural Voice profile"'), 'Dock must select Natural Voice personas in Natural mode');
+  assert.ok(!dockSrc.includes('onChangePersona: _onChangePersona'), 'Dock must wire onChangePersona');
+  assert.ok(engineSrc.includes('applyAudioSpeedAndPitchLock'), 'Audio engine must lock defaultPlaybackRate & preservesPitch across src swaps');
+  assert.ok(engineSrc.includes('audio.defaultPlaybackRate = safeRate'), 'Audio engine must preserve playback speed before loadedmetadata');
+
+  const maleDeep = resolveNaturalVoicePitchRatio({
+    pitch: 0.75,
+    gender: 'male',
+    engine: 'fallback',
+    isCloudNaturalVoice: true,
+  });
+  const maleNormal = resolveNaturalVoicePitchRatio({
+    pitch: 1.0,
+    gender: 'male',
+    engine: 'fallback',
+    isCloudNaturalVoice: true,
+  });
+  assert.ok(maleDeep < maleNormal - 0.15, `Expected full downward pitch range for male voice (${maleDeep} vs ${maleNormal})`);
+});
+
+test('Voice Studio preview, Text Converter, mobile unlock, and Listen-with-Persona pipeline are properly wired', () => {
+  const modalSrc = readComponent('NeuralVoiceStudioModal.tsx');
+  const engineSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/services/audiobookEngine.ts'),
+    'utf8'
+  );
+  const appSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/App.tsx'), 'utf8');
+  const cssSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/index.css'), 'utf8');
+
+  assert.ok(engineSrc.includes('sharedPhraseAudio'), 'Audio engine must reuse a pre-unlocked HTMLAudioElement for Voice Studio tests');
+  assert.ok(engineSrc.includes('suppressAutoRestart'), 'Audio engine must prevent duplicate play() restarts on Voice Studio apply');
+  assert.ok(modalSrc.includes('loadingTestPersonaId'), 'Voice Studio Test button must display loading state before audio starts');
+  assert.ok(modalSrc.includes('setStudioError'), 'Voice Studio must surface audio preview errors cleanly');
+  assert.ok(modalSrc.includes('setConvError'), 'Voice Studio Text Converter must surface translation/speech errors cleanly');
+  assert.ok(modalSrc.includes('Listen Output'), 'Voice Studio Text Converter must replay converted output cleanly');
+  assert.ok(modalSrc.includes("normalizedLang === 'auto'"), 'Hindi studio test phrases must still speak Hindi when book metadata is auto');
+  assert.ok(appSrc.includes('extractPdfSinglePageParagraphs(activeBook.rawPdfBlob, pdfPage)'), 'Listen with Persona must recover text on PDF pages');
+  assert.ok(cssSrc.includes('width: 0;\n  height: 0;'), 'Filter chip strip must suppress visible horizontal scrollbars on mobile');
+});
+

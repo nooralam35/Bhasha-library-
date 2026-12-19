@@ -65,9 +65,11 @@ import {
   getAllVocabulary,
   getOfflineAudioCacheCount,
   importBackupJson,
+  loadPersistedVoiceProfilePrefs,
   reconcileAndUpgradeStoredBooksInBackground,
   saveBook,
   saveBookmark,
+  savePersistedVoiceProfilePrefs,
   saveProgress,
   saveTranslatedCacheBatch,
   saveTranslatedCacheEntry,
@@ -97,6 +99,7 @@ import {
   saveLibrarySnapshot,
   saveProgressSnapshot,
   saveSessionPrefs,
+  SESSION_PREFS_STORAGE_KEY,
 } from './services/sessionStateStore';
 import { recordReadingActivity, recordTranslatedPage } from './services/readingStats';
 import { safeStorage } from './services/safeStorage';
@@ -149,6 +152,10 @@ export default function App() {
     [initialSnapshotBooks, initialSnapshotProgress, initialSessionPrefs]
   );
   const initialSessionPrefsRef = useRef(initialSessionPrefs);
+  const hadSavedSessionPrefsRef = useRef<boolean>(
+    typeof window !== 'undefined' && Boolean(safeStorage.getItem(SESSION_PREFS_STORAGE_KEY))
+  );
+  const userModifiedVoicePrefsRef = useRef<boolean>(false);
   const hasHydratedDbRef = useRef(false);
 
   const [activeTab, setActiveTab] = useState<AppTab>(initialSessionPrefs.activeTab);
@@ -199,18 +206,29 @@ export default function App() {
     activePersonas,
     activeLanguages,
   } = useAppCustomization();
+  const activePersonasRef = useRef(activePersonas);
+  activePersonasRef.current = activePersonas;
 
   // Full Audio Dock controls
   const [rate, setRate] = useState<number>(initialSessionPrefs.rate);
   const [pitch, setPitch] = useState<number>(() => initialSessionPrefs.pitch ?? 1.0);
   const [volume, setVolume] = useState<number>(initialSessionPrefs.volume);
-  const [personaId, setPersonaId] = useState<string>(
-    () =>
+  const [personaId, setPersonaId] = useState<string>(() => {
+    const targetName = (initialSessionPrefs.personaName || '').trim().toLowerCase();
+    return (
       activePersonas.find((p) => p.id === initialSessionPrefs.personaId)?.id ||
+      (targetName
+        ? activePersonas.find(
+            (p) =>
+              (p.name || '').trim().toLowerCase() === targetName ||
+              p.label.split('·')[0].trim().toLowerCase() === targetName
+          )?.id
+        : undefined) ||
       activePersonas.find((p) => p.id === 'meera')?.id ||
       activePersonas[0]?.id ||
       'meera'
-  );
+    );
+  });
   const [studioCategory, setStudioCategory] = useState<StudioVoiceCategory>(
     initialSessionPrefs.studioCategory
   );
@@ -320,10 +338,19 @@ export default function App() {
   const worldActionLockRef = useRef<boolean>(false);
   const actionLockRef = useRef<KeyedActionLock>(new KeyedActionLock());
 
-  const savedBookUrls = useMemo(
-    () => new Set(books.map((b) => b.sourceUrl || b.id).filter(Boolean)),
-    [books]
-  );
+  const savedBookUrls = useMemo(() => {
+    const keys = new Set<string>();
+    const bookmarkedIds = new Set(bookmarks.map((bm) => bm.bookId));
+    for (const b of books) {
+      if (!bookmarkedIds.has(b.id)) continue;
+      if (b.id) keys.add(b.id);
+      if (b.sourceUrl) keys.add(b.sourceUrl);
+      if (b.title && b.author) {
+        keys.add(`${b.title.trim().toLowerCase()}::${b.author.trim().toLowerCase()}`);
+      }
+    }
+    return keys;
+  }, [books, bookmarks]);
 
   const targetLangName = useMemo(
     () => findWorldLanguage(targetLang)?.name || 'Hindi',
@@ -398,6 +425,15 @@ export default function App() {
     }
   }, [readerSubTab]);
 
+  const activePersonaName = useMemo(() => {
+    const matched =
+      activePersonas.find((p) => p.id === personaId) ||
+      activePersonas.find((p) => p.id === 'meera') ||
+      activePersonas[0];
+    if (!matched) return 'Meera';
+    return (matched.name || matched.label.split('·')[0] || 'Meera').trim();
+  }, [activePersonas, personaId]);
+
   useEffect(() => {
     const globalPatch = {
       activeTab,
@@ -414,6 +450,7 @@ export default function App() {
       pitch,
       volume,
       personaId,
+      personaName: activePersonaName,
       studioCategory,
       studioTone,
       autoTone,
@@ -439,6 +476,19 @@ export default function App() {
     } else {
       saveSessionPrefs(globalPatch);
     }
+    if (hasHydratedDbRef.current || userModifiedVoicePrefsRef.current) {
+      void savePersistedVoiceProfilePrefs({
+        personaId,
+        personaName: activePersonaName,
+        pitch,
+        rate,
+        volume,
+        studioCategory,
+        studioTone,
+        voiceMode,
+        selectedVoiceURI,
+      });
+    }
   }, [
     activeTab,
     readerSubTab,
@@ -458,6 +508,7 @@ export default function App() {
     pitch,
     volume,
     personaId,
+    activePersonaName,
     studioCategory,
     studioTone,
     autoTone,
@@ -645,7 +696,7 @@ export default function App() {
         if (mode === 'offline-local') {
           showNotice('Network unavailable — continuing playback seamlessly with offline voice.');
         } else if (mode === 'neural-restored') {
-          showNotice('Connection restored — Neural Voice playback resumed.');
+          showNotice('Connection restored — Natural Voice playback resumed.');
         }
       },
       onChapterComplete: async (): Promise<boolean> => {
@@ -916,15 +967,49 @@ export default function App() {
     let backgroundReconcileTimer: number | null = null;
     (async () => {
       try {
-        let [loadedBooks, loadedProg, loadedBms, loadedVocab, loadedTranslatedCache] =
-          await Promise.all([
-            getAllBooks(),
-            getAllProgress(),
-            getAllBookmarks(),
-            getAllVocabulary(),
-            getAllTranslatedCache(),
-          ]);
+        let [
+          loadedBooks,
+          loadedProg,
+          loadedBms,
+          loadedVocab,
+          loadedTranslatedCache,
+          persistedVoicePrefs,
+        ] = await Promise.all([
+          getAllBooks(),
+          getAllProgress(),
+          getAllBookmarks(),
+          getAllVocabulary(),
+          getAllTranslatedCache(),
+          loadPersistedVoiceProfilePrefs(),
+        ]);
         if (!mounted) return;
+        if (
+          persistedVoicePrefs &&
+          !userModifiedVoicePrefsRef.current &&
+          !hadSavedSessionPrefsRef.current
+        ) {
+          const targetName = (persistedVoicePrefs.personaName || '').trim().toLowerCase();
+          const pool = activePersonasRef.current;
+          const matchedPersona =
+            pool.find((p) => p.id === persistedVoicePrefs.personaId) ||
+            (targetName
+              ? pool.find(
+                  (p) =>
+                    (p.name || '').trim().toLowerCase() === targetName ||
+                    p.label.split('·')[0].trim().toLowerCase() === targetName
+                )
+              : undefined);
+          if (matchedPersona) {
+            setPersonaId(matchedPersona.id);
+          }
+          setPitch(persistedVoicePrefs.pitch);
+          setRate(persistedVoicePrefs.rate);
+          setVolume(persistedVoicePrefs.volume);
+          setStudioCategory(persistedVoicePrefs.studioCategory);
+          setStudioTone(persistedVoicePrefs.studioTone);
+          setVoiceMode(persistedVoicePrefs.voiceMode);
+          setSelectedVoiceURI(persistedVoicePrefs.selectedVoiceURI || '');
+        }
         if (loadedBooks.length === 0) {
           await seedInitialBooksIfEmpty();
           if (!mounted) return;
@@ -1329,26 +1414,42 @@ export default function App() {
   ]);
 
   const applyStudioVoiceSelection = useCallback(
-    (payload: {
-      persona: VoicePersona;
-      category: StudioVoiceCategory;
-      tone: StudioTone;
-      autoTone: boolean;
-      paceOverride?: number;
-    }) => {
+    (
+      payload: {
+        persona: VoicePersona;
+        category: StudioVoiceCategory;
+        tone: StudioTone;
+        autoTone: boolean;
+        paceOverride?: number;
+        pitch?: number;
+      },
+      suppressAutoRestart = false
+    ) => {
       const binding = resolveVoiceProfileBinding(
         payload.persona,
         payload.category,
         payload.tone
       );
-      const nextPitch = binding.pitch;
+      const nextPitch =
+        typeof payload.pitch === 'number' && Number.isFinite(payload.pitch)
+          ? payload.pitch
+          : binding.pitch;
       const nextVol = binding.volume;
       const nextRate = typeof payload.paceOverride === 'number' ? payload.paceOverride : rate;
+      const rawLang = isTranslatedAudio
+        ? targetLang
+        : activeBook?.language && activeBook.language !== 'auto'
+        ? activeBook.language
+        : 'en';
+      const resolvedLang = resolveSpeechLang(rawLang);
+      userModifiedVoicePrefsRef.current = true;
 
       setPersonaId(payload.persona.id);
       setStudioCategory(binding.category);
       setStudioTone(binding.tone);
       setAutoTone(false);
+      setVoiceMode('neural');
+      setSelectedVoiceURI('');
       setRate(nextRate);
       setPitch(nextPitch);
       setVolume(nextVol);
@@ -1357,49 +1458,116 @@ export default function App() {
         rate: nextRate,
         pitch: nextPitch,
         volume: nextVol,
-        voiceMode,
-        voiceURI: selectedVoiceURI || null,
+        speechLang: resolvedLang,
+        voiceMode: 'neural',
+        voiceURI: null,
         persona: payload.persona,
         studioCategory: binding.category,
         studioTone: binding.tone,
         autoTone: false,
         lockedVoiceId: binding.neuralVoiceName,
+        suppressAutoRestart,
       });
     },
-    [rate, studioCategory, voiceMode, selectedVoiceURI]
+    [rate, isTranslatedAudio, targetLang, activeBook?.language]
   );
 
   const handleListenWithStudioPersona = useCallback(
-    (payload: {
+    async (payload: {
       persona: VoicePersona;
       category: StudioVoiceCategory;
       tone: StudioTone;
       autoTone: boolean;
       paceOverride?: number;
+      pitch?: number;
     }) => {
       unlockAudioPlayback();
       ambientSoundEngine.unlock();
-      applyStudioVoiceSelection(payload);
+      applyStudioVoiceSelection(payload, true);
       setVoiceStudioOpen(false);
+      const voiceLabel = payload.persona.name || payload.persona.label.split('·')[0].trim() || 'Voice';
 
       if (activeSentences.length > 0) {
+        if (activeTab !== 'reader') {
+          setActiveTab('reader');
+        }
         engineRef.current?.play(sentenceIndex);
+        showNotice(`Listening with ${voiceLabel}.`, 'info');
         return;
       }
 
       if (activeBook) {
+        if (activeBook.rawPdfBlob && activeBook.rawPdfBlob.size >= 64) {
+          let pageParas = (activeBook.pageParagraphs?.[pdfPage - 1] || []).filter(
+            (p) => p.trim().length > 0
+          );
+          if (pageParas.length > 0 && !hasReadablePdfParagraphs(pageParas)) {
+            pageParas = [];
+          }
+          if (pageParas.length === 0) {
+            try {
+              pageParas = await extractPdfSinglePageParagraphs(activeBook.rawPdfBlob, pdfPage);
+            } catch {
+              pageParas = [];
+            }
+          }
+          const pageSents = buildChapterSentenceModel(
+            pageParas,
+            activeBook.language || 'en'
+          ).flatSentences;
+          if (pageSents.length > 0) {
+            preserveOriginalPageQueueRef.current = true;
+            setIsTranslatedAudio(false);
+            setCustomOriginalSentences(pageSents);
+            setSentenceIndex(0);
+            setActiveTab('reader');
+            engineRef.current?.setQueue(
+              pageSents,
+              resolveSpeechLang(activeBook.language || 'en'),
+              0
+            );
+            engineRef.current?.play(0);
+            showNotice(`Listening with ${voiceLabel}.`, 'info');
+            return;
+          }
+        }
+
         const chap = activeBook.chapters[chapterIndex] || activeBook.chapters[0];
-        if (chap) {
+        if (chap && !isDirectPrintPlaceholderBook(activeBook)) {
           const sents = buildChapterSentenceModel(chap.paragraphs, activeBook.language).flatSentences;
           if (sents.length > 0) {
             setIsTranslatedAudio(false);
+            setSentenceIndex(0);
+            setActiveTab('reader');
             engineRef.current?.setQueue(sents, resolveSpeechLang(activeBook.language), 0);
             engineRef.current?.play(0);
+            showNotice(`Listening with ${voiceLabel}.`, 'info');
+            return;
           }
         }
+
+        showNotice(
+          'This page has no embedded text yet — open Translated view to scan & listen, or use Text Converter.',
+          'info'
+        );
+        return;
       }
+
+      showNotice(
+        `Selected ${voiceLabel}. Open a book or use Voice Studio Text Converter to listen.`,
+        'info'
+      );
     },
-    [applyStudioVoiceSelection, activeSentences.length, sentenceIndex, activeBook, chapterIndex]
+    [
+      applyStudioVoiceSelection,
+      activeSentences.length,
+      sentenceIndex,
+      activeTab,
+      activeBook,
+      chapterIndex,
+      pdfPage,
+      showNotice,
+    ]
   );
 
   useEffect(() => {
@@ -1805,6 +1973,7 @@ export default function App() {
             gender: persona?.gender || 'female',
             category: binding.category,
             tone: binding.tone,
+            pitch,
             autoTone,
           }
         );
@@ -1826,6 +1995,7 @@ export default function App() {
     personaId,
     studioCategory,
     studioTone,
+    pitch,
     autoTone,
     showNotice,
   ]);
@@ -2022,10 +2192,13 @@ export default function App() {
 
   const findValidCachedBookForWorldItem = useCallback(
     async (item: WorldBookResult, requireExactPdfSource = false): Promise<BookRecord | undefined> => {
+      const effectivePdfUrl = item.formats?.pdf || item.normalized?.pdfUrl || undefined;
+      const effectiveEpubUrl = item.formats?.epub || item.normalized?.epubUrl || undefined;
+      const effectiveTxtUrl = item.formats?.txt || item.normalized?.textUrl || undefined;
       const candidateUrls = [
-        item.formats.pdf,
-        item.formats.epub,
-        item.formats.txt,
+        effectivePdfUrl,
+        effectiveEpubUrl,
+        effectiveTxtUrl,
         item.previewUrl,
         item.id,
       ].filter((u): u is string => Boolean(u));
@@ -2036,7 +2209,7 @@ export default function App() {
           candidateUrls.includes(b.sourceUrl) ||
           (item.iaIdentifier && b.sourceUrl.includes(item.iaIdentifier));
         if (!urlMatch) return false;
-        if (requireExactPdfSource && item.formats.pdf && !b.directPrintNoOcr && b.sourceUrl !== item.formats.pdf) {
+        if (requireExactPdfSource && effectivePdfUrl && !b.directPrintNoOcr && b.sourceUrl !== effectivePdfUrl) {
           return false;
         }
         // Reject partial/bwb_ cached PDF if current item resolves to a complete non-partial edition
@@ -2339,7 +2512,30 @@ export default function App() {
       try {
         const existingBook = await findValidCachedBookForWorldItem(item, false);
         if (existingBook) {
-          showNotice(`“${existingBook.title}” is already saved in your Library.`);
+          const existingBookmarks = bookmarks.filter((bm) => bm.bookId === existingBook.id);
+          if (existingBookmarks.length > 0) {
+            await Promise.all(existingBookmarks.map((bm) => deleteBookmark(bm.id)));
+            setBookmarks((prev) => prev.filter((bm) => bm.bookId !== existingBook.id));
+            showNotice(`Removed bookmark for “${existingBook.title}”.`, 'info');
+            return;
+          }
+
+          const firstChap = existingBook.chapters[0];
+          const bmRecord: BookmarkRecord = {
+            id: createSafeId('bm'),
+            bookId: existingBook.id,
+            bookTitle: existingBook.title,
+            chapterIndex: 0,
+            chapterTitle: firstChap?.title || existingBook.title,
+            sentenceIndex: 0,
+            pageNumber: 1,
+            excerpt:
+              firstChap?.paragraphs[0]?.slice(0, 140) || existingBook.title,
+            createdAt: Date.now(),
+          };
+          await saveBookmark(bmRecord);
+          setBookmarks((prev) => [bmRecord, ...prev]);
+          showNotice(`Bookmarked “${existingBook.title}”.`);
           return;
         }
 
@@ -2354,21 +2550,20 @@ export default function App() {
         setBooks((prev) => [parsedBook, ...prev]);
 
         const firstChap = parsedBook.chapters[0];
-        if (firstChap) {
-          const bmRecord: BookmarkRecord = {
-            id: createSafeId('bm'),
-            bookId: parsedBook.id,
-            bookTitle: parsedBook.title,
-            chapterIndex: 0,
-            chapterTitle: firstChap.title,
-            sentenceIndex: 0,
-            pageNumber: 1,
-            excerpt: firstChap.paragraphs[0]?.slice(0, 140) || parsedBook.title,
-            createdAt: Date.now(),
-          };
-          await saveBookmark(bmRecord);
-          setBookmarks((prev) => [bmRecord, ...prev]);
-        }
+        const bmRecord: BookmarkRecord = {
+          id: createSafeId('bm'),
+          bookId: parsedBook.id,
+          bookTitle: parsedBook.title,
+          chapterIndex: 0,
+          chapterTitle: firstChap?.title || parsedBook.title,
+          sentenceIndex: 0,
+          pageNumber: 1,
+          excerpt:
+            firstChap?.paragraphs[0]?.slice(0, 140) || parsedBook.title,
+          createdAt: Date.now(),
+        };
+        await saveBookmark(bmRecord);
+        setBookmarks((prev) => [bmRecord, ...prev]);
         showNotice(`Bookmarked & saved “${parsedBook.title}” to offline Library.`);
       } catch (err) {
         showNotice(err instanceof Error ? err.message : 'Unable to bookmark this book.');
@@ -2379,7 +2574,7 @@ export default function App() {
         setImportProgress(null);
       }
     },
-    [findValidCachedBookForWorldItem, showNotice]
+    [bookmarks, findValidCachedBookForWorldItem, showNotice]
   );
 
   const handleOpenScanCopy = useCallback(
@@ -2931,6 +3126,20 @@ export default function App() {
       await actionLockRef.current.runLocked(
         `bookmark-page:${activeBook.id}:${pageNumber}:${sentIdx}`,
         async () => {
+          const existingMatch = bookmarks.find(
+            (bm) =>
+              bm.bookId === activeBook.id &&
+              (bm.pageNumber
+                ? bm.pageNumber === pageNumber
+                : bm.chapterIndex === chapterIndex)
+          );
+          if (existingMatch) {
+            await deleteBookmark(existingMatch.id);
+            setBookmarks((prev) => prev.filter((bm) => bm.id !== existingMatch.id));
+            showNotice(`Removed bookmark at p. ${pageNumber}.`, 'info');
+            return;
+          }
+
           const record: BookmarkRecord = {
             id: createSafeId('bm'),
             bookId: activeBook.id,
@@ -2939,7 +3148,7 @@ export default function App() {
             chapterTitle: activeChapter.title,
             sentenceIndex: sentIdx,
             pageNumber,
-            excerpt,
+            excerpt: excerpt.slice(0, 160),
             createdAt: Date.now(),
           };
           await saveBookmark(record);
@@ -2949,7 +3158,7 @@ export default function App() {
         { cooldownMs: 400 }
       );
     },
-    [activeBook, activeChapter, chapterIndex, showNotice]
+    [activeBook, activeChapter, bookmarks, chapterIndex, showNotice]
   );
 
   const handleApplyOcrText = useCallback(
@@ -3340,6 +3549,7 @@ export default function App() {
                 fullBookProgress={fullBookProgress}
                 pdfPage={pdfPage}
                 onChangePdfPage={setPdfPage}
+                bookmarks={bookmarks}
                 lastReadingSubTab={lastReadingSubTab}
                 pendingAutoListenTranslated={pendingAutoListenTranslated}
                 onConsumePendingAutoListenTranslated={() => setPendingAutoListenTranslated(false)}
@@ -3513,7 +3723,7 @@ export default function App() {
       </main>
 
       <ErrorBoundary
-        scope="Neural Voice Player"
+        scope="Natural Voice Player"
         compact
         autoResetDelayMs={1200}
         resetKeys={[activeBook?.id, chapterIndex, voiceMode, personaId]}
@@ -3530,6 +3740,8 @@ export default function App() {
           volume={volume}
           personaId={personaId}
           personas={activePersonas}
+          studioCategory={studioCategory}
+          studioTone={studioTone}
           voiceMode={voiceMode}
           selectedVoiceURI={selectedVoiceURI}
           availableVoices={availableVoices}
@@ -3586,14 +3798,26 @@ export default function App() {
           onCacheChapterOffline={() => {
             void handleCacheChapterOffline();
           }}
-          onChangeRate={setRate}
-          onChangePitch={setPitch}
-          onChangeVolume={setVolume}
+          onChangeRate={(nextRate) => {
+            userModifiedVoicePrefsRef.current = true;
+            setRate(nextRate);
+          }}
+          onChangePitch={(nextPitch) => {
+            userModifiedVoicePrefsRef.current = true;
+            setPitch(nextPitch);
+          }}
+          onChangeVolume={(nextVol) => {
+            userModifiedVoicePrefsRef.current = true;
+            setVolume(nextVol);
+          }}
           onChangePersona={(nextId) => {
+            userModifiedVoicePrefsRef.current = true;
             setPersonaId(nextId);
             const chosen = activePersonas.find((p) => p.id === nextId);
             if (chosen) {
               const binding = resolveVoiceProfileBinding(chosen);
+              setVoiceMode('neural');
+              setSelectedVoiceURI('');
               setPitch(binding.pitch);
               setVolume(binding.volume);
               setStudioCategory(binding.category);
@@ -3602,8 +3826,8 @@ export default function App() {
                 rate,
                 pitch: binding.pitch,
                 volume: binding.volume,
-                voiceMode,
-                voiceURI: selectedVoiceURI || null,
+                voiceMode: 'neural',
+                voiceURI: null,
                 persona: chosen,
                 studioCategory: binding.category,
                 studioTone: binding.tone,
@@ -3614,16 +3838,20 @@ export default function App() {
             }
           }}
           onChangeVoiceMode={(m) => {
+            userModifiedVoicePrefsRef.current = true;
             setVoiceMode(m);
             setSelectedVoiceURI('');
             showNotice(
               m === 'neural'
-                ? 'Switched to Neural Voice engine.'
-                : 'Switched to Browser Offline voice.',
+                ? 'Switched to Natural Voice engine.'
+                : 'Switched to Device Natural voice.',
               'info'
             );
           }}
-          onChangeVoiceURI={setSelectedVoiceURI}
+          onChangeVoiceURI={(nextUri) => {
+            userModifiedVoicePrefsRef.current = true;
+            setSelectedVoiceURI(nextUri);
+          }}
           onChangeSleepOption={handleChangeSleepOption}
           onChangeAmbientSettings={(next) => {
             ambientSoundEngine.unlock();
@@ -3662,13 +3890,14 @@ export default function App() {
           }}
           onListenChapter={handleListenChapter}
           onJumpToBookmark={(bm) => {
+            const safeSubTab = lastReadingSubTab === 'translated' ? 'translated' : 'original';
             setActiveBookId(bm.bookId);
-            setIsTranslatedAudio(lastReadingSubTab === 'translated' || isDualPane);
+            setIsTranslatedAudio(safeSubTab === 'translated' || isDualPane);
             setChapterIndex(bm.chapterIndex);
             setSentenceIndex(bm.sentenceIndex);
             setPdfPage(bm.pageNumber || 1);
             setActiveTab('reader');
-            setReaderSubTab(lastReadingSubTab);
+            setReaderSubTab(safeSubTab);
           }}
           onDeleteBookmark={async (id) => {
             await deleteBookmark(id);
@@ -3815,7 +4044,7 @@ export default function App() {
       </ErrorBoundary>
 
       <ErrorBoundary
-        scope="Neural Voice Studio"
+        scope="Natural Voice Studio"
         compact
         autoResetDelayMs={1200}
         resetKeys={[voiceStudioOpen, personaId, studioCategory, studioTone, voiceMode]}
@@ -3830,11 +4059,13 @@ export default function App() {
           autoTone={autoTone}
           voiceMode={voiceMode}
           rate={rate}
+          pitch={pitch}
           activeSpeechLangCode={isTranslatedAudio ? targetLang : activeBook?.language || 'en'}
           languages={activeLanguages}
           targetLang={targetLang}
           translationMode={translationMode}
           keepTechTerms={keepTechTerms}
+          simpleOutput={simpleOutput}
           onClose={() => setVoiceStudioOpen(false)}
           onApplySelection={applyStudioVoiceSelection}
           onListenWithPersona={handleListenWithStudioPersona}

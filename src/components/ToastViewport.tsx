@@ -25,18 +25,18 @@ export const ToastViewport: React.FC<ToastViewportProps> = ({ toasts, onDismiss 
       className="fixed bottom-[118px] sm:bottom-[94px] right-4 z-[60] w-[calc(100vw-2rem)] max-w-sm flex flex-col gap-2 pointer-events-none"
     >
       {toasts.map((toast) => {
-        const accentBorder =
+        const toneBorder =
           toast.tone === 'success'
-            ? 'border-l-[3px] border-l-[#15803D]'
+            ? 'border-[#15803D]/55 dark:border-[#15803D]/45'
             : toast.tone === 'error'
-            ? 'border-l-[3px] border-l-[#DC2626]'
-            : 'border-l-[3px] border-l-[#B45309]';
+            ? 'border-[#DC2626]/55 dark:border-[#DC2626]/45'
+            : 'border-[#3A342E] dark:border-[#D6CEBE]';
 
         return (
           <div
             key={toast.id}
             role={toast.tone === 'error' ? 'alert' : 'status'}
-            className={`pointer-events-auto rounded-lg border border-[#3A342E] dark:border-[#D6CEBE] bg-[#1C1917] dark:bg-[#F5F2EB] text-[#FBF9F5] dark:text-[#161412] shadow-xl px-3.5 py-2.5 flex items-start gap-2.5 ${accentBorder}`}
+            className={`pointer-events-auto rounded-xl overflow-hidden border ${toneBorder} bg-[#1C1917] dark:bg-[#F5F2EB] text-[#FBF9F5] dark:text-[#161412] shadow-xl px-4 py-3 flex items-start gap-3`}
           >
             {toast.tone === 'success' ? (
               <CheckCircle2 className="w-4 h-4 text-[#4ADE80] dark:text-[#15803D] shrink-0 mt-0.5" />
@@ -45,12 +45,12 @@ export const ToastViewport: React.FC<ToastViewportProps> = ({ toasts, onDismiss 
             ) : (
               <Info className="w-4 h-4 text-[#FDBA74] dark:text-[#B45309] shrink-0 mt-0.5" />
             )}
-            <p className="text-xs leading-snug flex-1">{toast.message}</p>
+            <p className="text-xs leading-relaxed flex-1 min-w-0 break-words">{toast.message}</p>
             <button
               type="button"
               onClick={() => onDismiss(toast.id)}
               aria-label="Dismiss notification"
-              className="p-0.5 rounded opacity-70 hover:opacity-100 cursor-pointer shrink-0"
+              className="-mr-1 -mt-0.5 p-1.5 rounded-md opacity-70 hover:opacity-100 hover:bg-white/10 dark:hover:bg-black/5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#D97706] cursor-pointer shrink-0 transition-opacity"
             >
               <X className="w-3.5 h-3.5" />
             </button>

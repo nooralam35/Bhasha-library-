@@ -104,6 +104,25 @@
     });
   }
 
+  const PromiseWithTry = Promise as PromiseConstructor & {
+    try?: <T, Args extends unknown[]>(fn: (...args: Args) => T | PromiseLike<T>, ...args: Args) => Promise<T>;
+  };
+
+  if (typeof PromiseWithTry.try !== 'function') {
+    Object.defineProperty(Promise, 'try', {
+      configurable: true,
+      writable: true,
+      value: function <T, Args extends unknown[]>(
+        fn: (...args: Args) => T | PromiseLike<T>,
+        ...args: Args
+      ): Promise<T> {
+        return new Promise<T>((resolve) => {
+          resolve(fn(...args));
+        });
+      },
+    });
+  }
+
   const u8Proto = Uint8Array.prototype as Uint8Array & {
     toBase64?: (options?: { alphabet?: 'base64' | 'base64url'; omitPadding?: boolean }) => string;
   };
