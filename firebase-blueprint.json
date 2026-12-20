@@ -1,0 +1,363 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated reader profile, Pro subscription state, and active voice settings.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 254
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "isProUser": {
+          "type": "boolean"
+        },
+        "proPlan": {
+          "type": "string",
+          "enum": ["free", "monthly", "yearly"],
+          "maxLength": 16
+        },
+        "proPaymentRef": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "proProofToken": {
+          "type": "string",
+          "maxLength": 256
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "isProUser", "proPlan", "createdAt", "updatedAt"]
+    },
+    "StoreBookListing": {
+      "title": "StoreBookListing",
+      "description": "Storefront and custom book listing in the Bhasha Book Store.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 240
+        },
+        "author": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 180
+        },
+        "isbn": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "category": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "coverUrl": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "mrp": {
+          "type": "number"
+        },
+        "price": {
+          "type": "number"
+        },
+        "badgeText": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "inStock": {
+          "type": "boolean"
+        },
+        "language": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "rating": {
+          "type": "number"
+        },
+        "pages": {
+          "type": "number"
+        },
+        "edition": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "isBestSeller": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "ownerId", "title", "author", "category", "mrp", "price", "inStock", "createdAt", "updatedAt"]
+    },
+    "UserReadingProgress": {
+      "title": "UserReadingProgress",
+      "description": "Synced per-book reading progress, bookmarks, and Neural Voice Studio pitch/profile settings.",
+      "type": "object",
+      "properties": {
+        "bookId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "chapterIndex": {
+          "type": "number"
+        },
+        "sentenceIndex": {
+          "type": "number"
+        },
+        "pageNumber": {
+          "type": "number"
+        },
+        "percentage": {
+          "type": "number"
+        },
+        "targetLang": {
+          "type": "string",
+          "maxLength": 24
+        },
+        "translationMode": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "voiceProfileId": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "voicePitch": {
+          "type": "number"
+        },
+        "voiceRate": {
+          "type": "number"
+        },
+        "bookmarks": {
+          "type": "array",
+          "description": "Bounded serialized bookmark summaries (max 100)."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["bookId", "ownerId", "chapterIndex", "sentenceIndex", "pageNumber", "percentage", "updatedAt"]
+    },
+    "UserLibraryBook": {
+      "title": "UserLibraryBook",
+      "description": "Lightweight library book metadata synced across user devices (PDF blobs remain local in IndexedDB).",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 240
+        },
+        "author": {
+          "type": "string",
+          "maxLength": 180
+        },
+        "language": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "category": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "format": {
+          "type": "string",
+          "enum": ["pdf", "epub", "txt", "web"],
+          "maxLength": 16
+        },
+        "sourceUrl": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "totalPages": {
+          "type": "number"
+        },
+        "totalWords": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "ownerId", "title", "author", "language", "category", "format", "createdAt", "updatedAt"]
+    },
+    "UserTranslationCache": {
+      "title": "UserTranslationCache",
+      "description": "Cached Hindi, Urdu, and multilingual paragraph translations per user to save translation API calls.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "cacheKey": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 180
+        },
+        "bookId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "targetLang": {
+          "type": "string",
+          "maxLength": 24
+        },
+        "translationMode": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "paragraphs": {
+          "type": "array",
+          "description": "Translated paragraphs (max 150 strings)."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "cacheKey", "bookId", "targetLang", "paragraphs", "updatedAt"]
+    },
+    "AnalyticsEvent": {
+      "title": "AnalyticsEvent",
+      "description": "Affiliate click, ad impression, upgrade click, and direct order revenue event.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "type": {
+          "type": "string",
+          "enum": ["upgrade_click", "affiliate_click", "ad_impression", "direct_order_click"],
+          "maxLength": 32
+        },
+        "platform": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "bookId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "bookTitle": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "source": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "plan": {
+          "type": "string",
+          "enum": ["free", "monthly", "yearly"],
+          "maxLength": 16
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "userId", "type", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/books_catalog/{bookId}": {
+      "schema": { "$ref": "#/entities/StoreBookListing" },
+      "description": "Public storefront catalog and admin-managed book listings."
+    },
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user profile, verified Pro subscription state, and account timestamps."
+    },
+    "/users/{userId}/progress/{bookId}": {
+      "schema": { "$ref": "#/entities/UserReadingProgress" },
+      "description": "Per-book reading progress, bookmarks, and Neural Voice Studio pitch settings."
+    },
+    "/users/{userId}/library/{bookId}": {
+      "schema": { "$ref": "#/entities/UserLibraryBook" },
+      "description": "Synced book metadata entries for the user's cross-device library."
+    },
+    "/users/{userId}/translations/{translationId}": {
+      "schema": { "$ref": "#/entities/UserTranslationCache" },
+      "description": "Cached multilingual chapter/page translations synced across devices."
+    },
+    "/analytics_events/{eventId}": {
+      "schema": { "$ref": "#/entities/AnalyticsEvent" },
+      "description": "Affiliate click, ad impression, and revenue conversion events."
+    }
+  }
+}

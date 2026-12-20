@@ -1,5 +1,6 @@
 import React, { useRef } from 'react';
-import { Loader2, Upload } from 'lucide-react';
+import type { User } from 'firebase/auth';
+import { Cloud, Crown, Loader2, Upload } from 'lucide-react';
 import type { AppTab } from '../types';
 import { useAsyncActionLock } from '../utils/actionLock';
 import { PWAInstallButton } from './PWAInstallButton';
@@ -9,6 +10,10 @@ interface TopNavProps {
   onSelectTab: (tab: AppTab) => void;
   onImportFiles: (files: FileList) => void;
   isImporting: boolean;
+  isProUser?: boolean;
+  onOpenProModal?: () => void;
+  authUser?: User | null;
+  onOpenAuthModal?: () => void;
   canResume?: boolean;
   resumeTitle?: string;
   resumeLangLabel?: string;
@@ -20,6 +25,7 @@ const TABS: Array<{ id: AppTab; label: string }> = [
   { id: 'world', label: 'World Books' },
   { id: 'reader', label: 'Reader' },
   { id: 'library', label: 'Library' },
+  { id: 'store', label: 'Buy Books' },
   { id: 'export', label: 'Export PDF' },
   { id: 'quran', label: 'Quran' },
 ];
@@ -89,6 +95,10 @@ export const TopNav: React.FC<TopNavProps> = ({
   onSelectTab,
   onImportFiles,
   isImporting,
+  isProUser = false,
+  onOpenProModal,
+  authUser = null,
+  onOpenAuthModal,
 }) => {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const { runLocked, isPending } = useAsyncActionLock();
@@ -134,8 +144,42 @@ export const TopNav: React.FC<TopNavProps> = ({
         })}
       </nav>
 
-      {/* Zone 3: Install & Upload PDF */}
+      {/* Zone 3: Account, Go Pro, Install & Upload PDF */}
       <div className="flex items-center gap-1.5 shrink-0">
+        {onOpenAuthModal && (
+          <button
+            type="button"
+            onClick={onOpenAuthModal}
+            aria-label={authUser ? 'Manage cloud account' : 'Sign in to sync across devices'}
+            className={`h-[30px] px-2.5 rounded-md border text-[11.5px] font-medium flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer transition-colors duration-150 ${
+              authUser
+                ? 'border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#201D1A] text-[#1C1917] dark:text-[#F5F2EB]'
+                : 'border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] text-[#57534E] dark:text-[#B8B0A4] hover:text-[#1C1917] dark:hover:text-[#F5F2EB]'
+            }`}
+          >
+            <Cloud className="w-3 h-3 text-[#9A3412] dark:text-[#EA580C] shrink-0" aria-hidden="true" />
+            <span className="max-w-[90px] truncate">
+              {authUser
+                ? authUser.displayName?.split(' ')[0] || authUser.email?.split('@')[0] || 'Synced'
+                : 'Sign In'}
+            </span>
+          </button>
+        )}
+        {onOpenProModal && (
+          <button
+            type="button"
+            onClick={onOpenProModal}
+            aria-label={isProUser ? 'Manage Bhasha Pro subscription' : 'Upgrade to Bhasha Pro'}
+            className={`h-[30px] px-2.5 rounded-md text-[11.5px] font-medium flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer transition-colors duration-150 ${
+              isProUser
+                ? 'border border-[#9A3412]/40 bg-[#9A3412]/10 text-[#9A3412] dark:text-[#FDBA74]'
+                : 'bg-[#9A3412] hover:bg-[#7C2D12] text-[#FBF9F5]'
+            }`}
+          >
+            <Crown className="w-3 h-3 shrink-0" aria-hidden="true" />
+            <span>{isProUser ? 'Pro Active' : 'Go Pro'}</span>
+          </button>
+        )}
         <PWAInstallButton />
 
         <input

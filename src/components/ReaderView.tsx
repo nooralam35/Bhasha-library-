@@ -24,6 +24,7 @@ import {
   Plus,
   RotateCcw,
   ScanText,
+  ShoppingBag,
   SlidersHorizontal,
   Sparkles,
   Sun,
@@ -211,6 +212,7 @@ export interface ReaderViewProps {
     targetLang: string
   ) => void;
   onGoToLibrary: () => void;
+  onOpenStoreWithBook?: (query: string) => void;
   onNotify?: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }
 
@@ -270,6 +272,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   onSyncBookTotalPages,
   onSaveConvertedAsBook,
   onGoToLibrary,
+  onOpenStoreWithBook,
   onNotify,
 }) => {
   const chapter = book?.chapters[chapterIndex] || null;
@@ -2885,6 +2888,18 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                   )}
                   OCR Page
                 </button>
+
+                {onOpenStoreWithBook && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenStoreWithBook(book.title)}
+                    title="Find and buy printed copy across Amazon, Flipkart, Meesho, or Bhasha Store"
+                    className="h-[32px] px-2.5 rounded-md border border-[#9A3412]/40 bg-[#9A3412]/10 hover:bg-[#9A3412]/15 text-xs font-medium text-[#9A3412] dark:text-[#FDBA74] inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                  >
+                    <ShoppingBag className="w-3.5 h-3.5" />
+                    Buy Printed Copy
+                  </button>
+                )}
               </div>
             </div>
           </div>

@@ -13,13 +13,17 @@
     "test": "node --import tsx --test tests/*.test.ts"
   },
   "dependencies": {
+    "@firebase/eslint-plugin-security-rules": "^0.0.2",
     "@google/genai": "^2.4.0",
     "@pdf-lib/fontkit": "^1.1.1",
     "@tailwindcss/vite": "^4.3.3",
     "@vitejs/plugin-react": "^6.1.1",
     "dotenv": "^17.2.3",
     "epubjs": "^0.3.93",
+    "eslint": "^10.17.0",
     "express": "^4.21.2",
+    "firebase": "^13.5.1",
+    "firebase-admin": "^14.7.0",
     "jszip": "^3.10.2",
     "lucide-react": "^0.546.0",
     "motion": "^12.23.24",

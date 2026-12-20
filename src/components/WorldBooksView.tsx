@@ -53,6 +53,7 @@ import {
   type FederatedSearchResponse,
 } from '../services/worldBooks';
 import { WORLD_BOOK_CATEGORIES, type WorldBookResult } from '../types';
+import { AdSlot, FeaturedStudyPicksStrip } from './AdSlot';
 import { BookCoverImage } from './BookCoverImage';
 import { CatalogPagination } from './CatalogPagination';
 import { ErrorBoundary } from './ErrorBoundary';
@@ -86,6 +87,9 @@ interface WorldBooksViewProps {
   scanLoadingBookId?: string | null;
   importProgress: { stage: string; percent: number } | null;
   isActive?: boolean;
+  isProUser?: boolean;
+  onOpenProModal?: () => void;
+  onOpenStoreWithBook?: (query: string) => void;
 }
 
 const POPULAR_SEARCHES = [
@@ -172,6 +176,9 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
   scanLoadingBookId,
   importProgress,
   isActive = true,
+  isProUser = false,
+  onOpenProModal,
+  onOpenStoreWithBook,
 }) => {
   const [query, setQuery] = useState('');
   const [settledQuery, setSettledQuery] = useState('');
@@ -1681,6 +1688,18 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
         </div>
       </div>
 
+      {/* Featured / Sponsored Study Picks Strip */}
+      <FeaturedStudyPicksStrip
+        onSearchPick={(pick) => {
+          skipNextDebouncedSearchRef.current = true;
+          setQuery(pick.searchQuery);
+          setActiveCategory(pick.category);
+          setSortBy('relevance');
+          runSearch(pick.searchQuery, pick.category, languageFilter, searchScope);
+        }}
+        onOpenStore={onOpenStoreWithBook ? (q) => onOpenStoreWithBook(q || '') : undefined}
+      />
+
       {/* Live Download / Import / PDF Generation Progress Bar */}
       {isAnyTransferActive && importProgress && (
         <div className="p-4 rounded-lg border border-[#B45309]/40 bg-[#F3EFE6] dark:bg-[#201D1A]">
@@ -2292,6 +2311,13 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
           </ErrorBoundary>
         );
       })()}
+
+      <AdSlot
+        isProUser={Boolean(isProUser)}
+        placement="world_grid_bottom"
+        slotId="world-catalog-bottom"
+        onUpgradeClick={onOpenProModal}
+      />
     </section>
   );
 };

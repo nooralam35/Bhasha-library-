@@ -1,5 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { User } from 'firebase/auth';
+import { AuthGuard } from './components/AuthGuard';
 import { AudiobookDock } from './components/AudiobookDock';
+import { AuthModal } from './components/AuthModal';
+import { useAuth } from './contexts/AuthContext';
 import { CustomizeManagerModal } from './components/CustomizeManagerModal';
 import { DrawerPanel } from './components/DrawerPanel';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -7,6 +11,8 @@ import { ExportPdfView } from './components/ExportPdfView';
 import { LibraryView } from './components/LibraryView';
 import { NeuralVoiceStudioModal } from './components/NeuralVoiceStudioModal';
 import { OfflineIndicator } from './components/PWAInstallButton';
+import { ProAdBanner } from './components/AdSlot';
+import { ProSubscriptionModal } from './components/ProSubscriptionModal';
 import { recognizeAndCacheScannedPageOverlay } from './components/PdfPageCanvas';
 import { QuranView } from './components/QuranView';
 import { buildChapterSentenceModel, ReaderView } from './components/ReaderView';
@@ -15,6 +21,7 @@ import {
   type SaveFileModalConfirmPayload,
 } from './components/SaveFileLanguageModal';
 import { ScanCopyQuickModal } from './components/ScanCopyQuickModal';
+import { StorefrontView } from './components/StorefrontView';
 import { TopNav } from './components/TopNav';
 import { ToastViewport, type ToastItem, type ToastTone } from './components/ToastViewport';
 import { VoiceTranslatorModal } from './components/VoiceTranslatorModal';
@@ -103,6 +110,31 @@ import {
 } from './services/sessionStateStore';
 import { recordReadingActivity, recordTranslatedPage } from './services/readingStats';
 import { safeStorage } from './services/safeStorage';
+import {
+  activateProPlan,
+  loadAdBannerDismissed,
+  loadProSubscriptionState,
+  resetProPlanToFree,
+  setAdBannerDismissed,
+  trackRevenueEvent,
+} from './services/monetization';
+import {
+  DEFAULT_CLOUD_TIMEOUT_MS,
+  deriveFirebaseSyncStatus,
+  ensureAndLoadUserProfile,
+  isTimeoutError,
+  isUserVerifiedForCloudSync,
+  loadCloudLibraryBooks,
+  loadCloudProgressList,
+  loadCloudTranslations,
+  syncLibraryBookToCloud,
+  syncReadingProgressWithTimeout,
+  syncTranslationToCloud,
+  syncVerifiedProSubscriptionToCloud,
+  toSafeFirestoreDocId,
+  validateHttpUrl,
+  withTimeout,
+} from './services/firebaseService';
 import { translateParagraphsAligned, translateTextCascaded } from './services/translator';
 import { KeyedActionLock } from './utils/actionLock';
 import { triggerBlobDownload } from './utils/sandboxDownload';
@@ -265,6 +297,24 @@ export default function App() {
   const [voiceStudioOpen, setVoiceStudioOpen] = useState<boolean>(false);
   const [voiceTranslatorOpen, setVoiceTranslatorOpen] = useState<boolean>(false);
   const [customizeOpen, setCustomizeOpen] = useState<boolean>(false);
+  const [proState, setProState] = useState(() => loadProSubscriptionState());
+  const [proModalOpen, setProModalOpen] = useState<boolean>(false);
+  const {
+    user: authUser,
+    authReady,
+    authModalOpen,
+    openAuthModal,
+    closeAuthModal,
+    registerLogoutResetHandler,
+  } = useAuth();
+  const [isCloudSyncing, setIsCloudSyncing] = useState<boolean>(false);
+  const [cloudSyncError, setCloudSyncError] = useState<string | null>(null);
+  const [lastCloudSyncAt, setLastCloudSyncAt] = useState<number | null>(null);
+  const hasHydratedCloudForUidRef = useRef<string | null>(null);
+  const [adBannerDismissed, setAdBannerDismissedState] = useState<boolean>(() =>
+    loadAdBannerDismissed()
+  );
+  const [storeInitialQuery, setStoreInitialQuery] = useState<string>('');
   const [ambientSettings, setAmbientSettings] = useState<AmbientSoundSettings>(() => {
     if (typeof window === 'undefined') return { ...DEFAULT_AMBIENT_SETTINGS };
     try {
@@ -536,24 +586,37 @@ export default function App() {
   }, []);
 
   const showNotice = useCallback(
-    (msg: string, explicitTone?: ToastTone) => {
+    (
+      msg: string,
+      explicitTone?: ToastTone,
+      options?: { actionLabel?: string; onAction?: () => void; durationMs?: number }
+    ) => {
       const trimmed = msg.trim();
       if (!trimmed) return;
 
       const resolvedTone: ToastTone =
         explicitTone ||
-        (/\b(fail(ed)?|unable|error|unavailable)\b/i.test(trimmed)
+        (/\b(fail(ed)?|unable|error|unavailable|timed?\s*out)\b/i.test(trimmed)
           ? 'error'
-          : /\b(saved|restored|exported|downloaded|pinned|applied|cached|completed)\b/i.test(trimmed)
+          : /\b(saved|restored|exported|downloaded|pinned|applied|cached|completed|synced)\b/i.test(trimmed)
           ? 'success'
           : 'info');
 
       const id = `toast-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
       setToasts((prev) => {
-        if (prev.length > 0 && prev[prev.length - 1].message === trimmed) {
+        if (prev.length > 0 && prev[prev.length - 1].message === trimmed && !options?.actionLabel) {
           return prev;
         }
-        const next = [...prev, { id, message: trimmed, tone: resolvedTone }];
+        const next: ToastItem[] = [
+          ...prev,
+          {
+            id,
+            message: trimmed,
+            tone: resolvedTone,
+            actionLabel: options?.actionLabel,
+            onAction: options?.onAction,
+          },
+        ];
         if (next.length > 3) {
           const evicted = next.slice(0, next.length - 3);
           evicted.forEach((item) => {
@@ -570,7 +633,7 @@ export default function App() {
 
       const timerId = window.setTimeout(() => {
         dismissToast(id);
-      }, 3800);
+      }, options?.durationMs ?? (options?.actionLabel ? 7500 : 3800));
       toastTimersRef.current.set(id, timerId);
     },
     [dismissToast]
@@ -1613,6 +1676,194 @@ export default function App() {
     isTranslatedAudio,
   ]);
 
+  // Sync AuthContext logout cleanup & reset cloud hydration flags when signed out
+  useEffect(() => {
+    if (!authUser) {
+      hasHydratedCloudForUidRef.current = null;
+    }
+  }, [authUser]);
+
+  useEffect(() => {
+    registerLogoutResetHandler(() => {
+      hasHydratedCloudForUidRef.current = null;
+      setProState(loadProSubscriptionState());
+      setProgressMap({});
+      setLastCloudSyncAt(null);
+      setCloudSyncError(null);
+      setChapterIndex(0);
+      setSentenceIndex(0);
+      setPdfPage(1);
+    });
+    return () => registerLogoutResetHandler(null);
+  }, [registerLogoutResetHandler]);
+
+  const syncBookToCloudIfSignedIn = useCallback(
+    (book: BookRecord) => {
+      if (isUserVerifiedForCloudSync(authUser)) {
+        void syncLibraryBookToCloud(authUser, book).catch(() => {});
+      }
+    },
+    [authUser]
+  );
+
+  const runCloudHydrationAndSync = useCallback(
+    async (user: User, opts?: { notifyOnTimeout?: boolean }) => {
+      if (!isUserVerifiedForCloudSync(user)) return;
+      setIsCloudSyncing(true);
+      setCloudSyncError(null);
+      try {
+        const [profile, cloudProgress, cloudTranslations, cloudLibrary] = await withTimeout(
+          Promise.all([
+            ensureAndLoadUserProfile(user),
+            loadCloudProgressList(user),
+            loadCloudTranslations(user),
+            loadCloudLibraryBooks(user),
+          ]),
+          DEFAULT_CLOUD_TIMEOUT_MS,
+          'Cloud sync timed out after 6 seconds.'
+        );
+
+        if (profile && profile.isProUser && profile.proPlan !== 'free') {
+          setProState(activateProPlan(profile.proPlan, profile.proPaymentRef));
+        }
+
+        const transEntries = Object.entries(cloudTranslations);
+        if (transEntries.length > 0) {
+          setTranslatedCache((prev) => ({ ...cloudTranslations, ...prev }));
+          const batch = transEntries.map(([key, paragraphs]) => ({
+            key,
+            bookId: extractBookIdFromTranslationCacheKey(key) || 'cloud',
+            paragraphs,
+          }));
+          void saveTranslatedCacheBatch(batch).catch(() => {});
+        }
+
+        if (cloudProgress.length > 0 && activeBook) {
+          const safeActiveId = toSafeFirestoreDocId(activeBook.id);
+          const matchedCloudProg = cloudProgress.find(
+            (cp) => cp.bookId === safeActiveId || cp.bookId === activeBook.id
+          );
+          if (matchedCloudProg) {
+            if (
+              typeof matchedCloudProg.voicePitch === 'number' &&
+              !userModifiedVoicePrefsRef.current
+            ) {
+              setPitch(matchedCloudProg.voicePitch);
+            }
+            if (
+              typeof matchedCloudProg.voiceRate === 'number' &&
+              !userModifiedVoicePrefsRef.current
+            ) {
+              setRate(matchedCloudProg.voiceRate);
+            }
+            if (
+              matchedCloudProg.voiceProfileId &&
+              !userModifiedVoicePrefsRef.current &&
+              activePersonasRef.current.some((p) => p.id === matchedCloudProg.voiceProfileId)
+            ) {
+              setPersonaId(matchedCloudProg.voiceProfileId);
+            }
+          }
+        }
+
+        // Push local library books missing in cloud
+        const cloudIds = new Set(cloudLibrary.map((c) => c.id));
+        const localMissing = books
+          .filter((b) => !cloudIds.has(toSafeFirestoreDocId(b.id)))
+          .slice(0, 12);
+        if (localMissing.length > 0) {
+          await withTimeout(
+            Promise.allSettled(localMissing.map((b) => syncLibraryBookToCloud(user, b))),
+            DEFAULT_CLOUD_TIMEOUT_MS,
+            'Library metadata upload timed out after 6 seconds.'
+          );
+        }
+
+        setCloudSyncError(null);
+        setLastCloudSyncAt(Date.now());
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Cloud sync unavailable.';
+        setCloudSyncError(msg);
+        if (opts?.notifyOnTimeout || isTimeoutError(err)) {
+          showNotice('Cloud sync timed out (6s limit). Local library stays saved.', 'error', {
+            actionLabel: 'Retry',
+            onAction: () => {
+              void runCloudHydrationAndSync(user, { notifyOnTimeout: true });
+            },
+            durationMs: 8000,
+          });
+        }
+      } finally {
+        setIsCloudSyncing(false);
+      }
+    },
+    [activeBook, books, showNotice]
+  );
+
+  // Hydrate cloud state automatically upon verified sign-in
+  useEffect(() => {
+    if (!authReady || !isUserVerifiedForCloudSync(authUser)) return;
+    if (hasHydratedCloudForUidRef.current === authUser.uid) return;
+    hasHydratedCloudForUidRef.current = authUser.uid;
+    void runCloudHydrationAndSync(authUser);
+  }, [authReady, authUser, runCloudHydrationAndSync]);
+
+  // Optimistic local IndexedDB save already ran immediately; sync reading position, bookmarks & voice pitch in background
+  useEffect(() => {
+    if (!authReady || !isUserVerifiedForCloudSync(authUser) || !activeBook || !hasHydratedDbRef.current) {
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      const totalChaps = Math.max(1, activeBook.chapters.length);
+      const totalSents = Math.max(1, originalSentenceModel.flatSentences.length);
+      const pct = Math.min(
+        100,
+        Math.round(((chapterIndex + (sentenceIndex + 1) / totalSents) / totalChaps) * 100)
+      );
+      const activeBookBookmarks = bookmarks
+        .filter((bm) => bm.bookId === activeBook.id)
+        .map((bm) => `p.${bm.pageNumber || bm.chapterIndex + 1}: ${bm.excerpt.slice(0, 80)}`);
+
+      void syncReadingProgressWithTimeout(authUser, {
+        bookId: activeBook.id,
+        title: activeBook.title,
+        chapterIndex,
+        sentenceIndex,
+        pageNumber: pdfPage,
+        percentage: pct,
+        targetLang,
+        translationMode,
+        voiceProfileId: personaId,
+        voicePitch: pitch,
+        voiceRate: rate,
+        bookmarks: activeBookBookmarks,
+      })
+        .then(() => {
+          setCloudSyncError(null);
+          setLastCloudSyncAt(Date.now());
+        })
+        .catch((err) => {
+          setCloudSyncError(err instanceof Error ? err.message : 'Background sync failed');
+        });
+    }, 1800);
+
+    return () => window.clearTimeout(timer);
+  }, [
+    authReady,
+    authUser,
+    activeBook,
+    chapterIndex,
+    sentenceIndex,
+    pdfPage,
+    originalSentenceModel.flatSentences.length,
+    targetLang,
+    translationMode,
+    personaId,
+    pitch,
+    rate,
+    bookmarks,
+  ]);
+
   const handleResumeBook = useCallback(
     (requestedBookId?: string) => {
       const latestPrefs = loadSessionPrefs();
@@ -2155,6 +2406,7 @@ export default function App() {
               setImportProgress({ stage, percent });
             });
             await saveBook(parsedBook);
+            syncBookToCloudIfSignedIn(parsedBook);
             setBooks((prev) => [parsedBook, ...prev]);
             setActiveBookId(parsedBook.id);
             setChapterIndex(0);
@@ -2187,7 +2439,7 @@ export default function App() {
         }
       });
     },
-    [showNotice]
+    [showNotice, syncBookToCloudIfSignedIn]
   );
 
   const findValidCachedBookForWorldItem = useCallback(
@@ -2250,6 +2502,7 @@ export default function App() {
             setImportProgress({ stage, percent });
           });
           await saveBook(parsedBook);
+          syncBookToCloudIfSignedIn(parsedBook);
           setBooks((prev) => [parsedBook!, ...prev]);
         }
         if (parsedBook.rawPdfBlob && parsedBook.rawPdfBlob.size >= 64) {
@@ -2280,7 +2533,7 @@ export default function App() {
         setImportProgress(null);
       }
     },
-    [findValidCachedBookForWorldItem, showNotice]
+    [findValidCachedBookForWorldItem, showNotice, syncBookToCloudIfSignedIn]
   );
 
   const handleImportWorldBook = useCallback(
@@ -2304,6 +2557,7 @@ export default function App() {
             setImportProgress({ stage, percent });
           });
           await saveBook(parsedBook);
+          syncBookToCloudIfSignedIn(parsedBook);
           setBooks((prev) => [parsedBook!, ...prev]);
         }
 
@@ -2547,6 +2801,7 @@ export default function App() {
           setImportProgress({ stage, percent });
         });
         await saveBook(parsedBook);
+        syncBookToCloudIfSignedIn(parsedBook);
         setBooks((prev) => [parsedBook, ...prev]);
 
         const firstChap = parsedBook.chapters[0];
@@ -2767,6 +3022,7 @@ export default function App() {
 
         if (result.parsedBook && !existingBook) {
           await saveBook(result.parsedBook);
+          syncBookToCloudIfSignedIn(result.parsedBook);
           setBooks((prev) =>
             prev.some((b) => b.id === result.parsedBook!.id)
               ? prev
@@ -2842,14 +3098,22 @@ export default function App() {
   const handleImportFromUrl = useCallback(
     async (url: string) => {
       if (worldActionLockRef.current) return;
+      let validatedUrl: string;
+      try {
+        validatedUrl = validateHttpUrl(url);
+      } catch (err) {
+        showNotice(err instanceof Error ? err.message : 'Please enter a valid HTTP or HTTPS URL.', 'error');
+        return;
+      }
       worldActionLockRef.current = true;
       setImportingWorldId('direct-url');
       setImportProgress({ stage: 'Connecting to book website…', percent: 5 });
       try {
-        const parsedBook = await importBookFromDirectUrl(url, (stage, percent) => {
+        const parsedBook = await importBookFromDirectUrl(validatedUrl, (stage, percent) => {
           setImportProgress({ stage, percent });
         });
         await saveBook(parsedBook);
+        syncBookToCloudIfSignedIn(parsedBook);
         setBooks((prev) => [parsedBook, ...prev]);
         setActiveBookId(parsedBook.id);
         setChapterIndex(0);
@@ -3069,6 +3333,15 @@ export default function App() {
         if (fallbackKey && activeBook) {
           void saveTranslatedCacheEntry(fallbackKey, activeBook.id, paragraphs);
         }
+        if (isUserVerifiedForCloudSync(authUser) && paragraphs.length > 0) {
+          void syncTranslationToCloud(authUser, {
+            cacheKey,
+            bookId: ownerBookId,
+            targetLang,
+            translationMode,
+            paragraphs,
+          }).catch(() => {});
+        }
         if (paragraphs.length > 0 && !translatedCache[cacheKey]) {
           const isPageKey = cacheKey.includes('::page-');
           const ch = !isPageKey ? activeBook?.chapters[chapterIndex] : undefined;
@@ -3086,7 +3359,7 @@ export default function App() {
         }
       }
     },
-    [activeBook, chapterIndex, targetLang, translatedCache]
+    [activeBook, authUser, chapterIndex, targetLang, translationMode, translatedCache]
   );
 
   const handleDeleteBook = useCallback(
@@ -3290,6 +3563,7 @@ export default function App() {
             createdAt: Date.now(),
           });
           await saveBook(newBook);
+          syncBookToCloudIfSignedIn(newBook);
           setBooks((prev) => [newBook, ...prev]);
           setActiveBookId(newBook.id);
           setChapterIndex(0);
@@ -3464,6 +3738,18 @@ export default function App() {
   const handleResumeAudioRef = useRef<(() => void) | null>(null);
   handleResumeAudioRef.current = handleResumeAudio;
 
+  const firebaseSyncStatus = useMemo(
+    () =>
+      deriveFirebaseSyncStatus({
+        authUser,
+        authReady,
+        isOnline,
+        isSyncing: isCloudSyncing,
+        lastSyncError: cloudSyncError,
+      }),
+    [authUser, authReady, isOnline, isCloudSyncing, cloudSyncError]
+  );
+
   const audioResumeLabel = audioResumeBook
     ? `${audioResumeBook.title} · Ch ${audioCheckpoint.chapterIndex + 1} #${
         audioCheckpoint.sentenceIndex + 1
@@ -3485,6 +3771,13 @@ export default function App() {
           !downloadingWorldFileId &&
           !downloadingOriginalId
         }
+        isProUser={proState.isProUser}
+        onOpenProModal={() => {
+          trackRevenueEvent({ type: 'upgrade_click', source: 'top_nav' });
+          setProModalOpen(true);
+        }}
+        authUser={authUser}
+        onOpenAuthModal={() => openAuthModal('signin')}
         canResume={Boolean(resumeBook)}
         resumeTitle={resumeBook?.title}
         resumeLangLabel={targetLangName}
@@ -3523,6 +3816,12 @@ export default function App() {
                     : null
                 }
                 isActive={activeTab === 'world'}
+                isProUser={proState.isProUser}
+                onOpenProModal={() => setProModalOpen(true)}
+                onOpenStoreWithBook={(q) => {
+                  setStoreInitialQuery(q);
+                  setActiveTab('store');
+                }}
               />
             </ErrorBoundary>
           )}
@@ -3596,6 +3895,7 @@ export default function App() {
                 onSaveBookToDb={async () => {
                   if (activeBook) {
                     await saveBook(activeBook);
+                    syncBookToCloudIfSignedIn(activeBook);
                     showNotice(`Saved “${activeBook.title}” offline.`);
                   }
                 }}
@@ -3652,6 +3952,10 @@ export default function App() {
                 onSyncBookTotalPages={handleSyncBookTotalPages}
                 onSaveConvertedAsBook={handleSaveConvertedAsBook}
                 onGoToLibrary={() => setActiveTab('library')}
+                onOpenStoreWithBook={(q) => {
+                  setStoreInitialQuery(q);
+                  setActiveTab('store');
+                }}
                 onNotify={showNotice}
               />
             </ErrorBoundary>
@@ -3659,32 +3963,45 @@ export default function App() {
 
           {activeTab === 'library' && (
             <ErrorBoundary key="library" scope="Library">
-              <LibraryView
-                books={books}
-                activeBookId={activeBookId}
-                progressMap={progressMap}
-                targetLangLabel={targetLangName}
-                readerSubTab={readerSubTab}
-                isDualPane={isDualPane}
-                importProgress={!importingWorldId ? importProgress : null}
-                onOpenBook={handleOpenBook}
-                onResumeBook={(bookId) => handleResumeBook(bookId)}
-                onListenBook={handleListenBook}
-                onDeleteBook={handleDeleteBook}
-                onImportFiles={handleImportFiles}
-                onExportJson={handleExportJson}
-                onImportJson={handleImportJson}
-                onOpenWorldBooks={() => setActiveTab('world')}
-                onOpenConverter={() => {
-                  setActiveTab('reader');
-                  setReaderSubTab('converter');
-                }}
-                statsRevision={statsRevision}
-                onOpenReader={() => setActiveTab('reader')}
-                onStatsReset={() => setStatsRevision((rev) => rev + 1)}
-                isActive={activeTab === 'library'}
-                isLoading={isBootHydrating}
-              />
+              <AuthGuard
+                mode="guest-allowed"
+                showGuestBanner
+                guestMessage="Guest Mode active — your books work offline, and signing in saves reading progress, bookmarks, and voice pitch across devices."
+              >
+                <LibraryView
+                  books={books}
+                  activeBookId={activeBookId}
+                  progressMap={progressMap}
+                  targetLangLabel={targetLangName}
+                  readerSubTab={readerSubTab}
+                  isDualPane={isDualPane}
+                  importProgress={!importingWorldId ? importProgress : null}
+                  onOpenBook={handleOpenBook}
+                  onResumeBook={(bookId) => handleResumeBook(bookId)}
+                  onListenBook={handleListenBook}
+                  onDeleteBook={handleDeleteBook}
+                  onImportFiles={handleImportFiles}
+                  onExportJson={handleExportJson}
+                  onImportJson={handleImportJson}
+                  onOpenWorldBooks={() => setActiveTab('world')}
+                  onOpenConverter={() => {
+                    setActiveTab('reader');
+                    setReaderSubTab('converter');
+                  }}
+                  statsRevision={statsRevision}
+                  onOpenReader={() => setActiveTab('reader')}
+                  onStatsReset={() => setStatsRevision((rev) => rev + 1)}
+                  isActive={activeTab === 'library'}
+                  isLoading={isBootHydrating}
+                  syncStatus={firebaseSyncStatus}
+                  onRetrySync={
+                    isUserVerifiedForCloudSync(authUser)
+                      ? () => void runCloudHydrationAndSync(authUser, { notifyOnTimeout: true })
+                      : undefined
+                  }
+                  onOpenAuthModal={() => openAuthModal('signin')}
+                />
+              </AuthGuard>
             </ErrorBoundary>
           )}
 
@@ -3719,8 +4036,32 @@ export default function App() {
               />
             </ErrorBoundary>
           )}
+
+          {activeTab === 'store' && (
+            <ErrorBoundary key="store" scope="Book Store">
+              <StorefrontView
+                isProUser={proState.isProUser}
+                authUser={authUser}
+                initialSearchQuery={storeInitialQuery}
+                onConsumeInitialQuery={() => setStoreInitialQuery('')}
+                onOpenProModal={() => setProModalOpen(true)}
+                onNotify={showNotice}
+              />
+            </ErrorBoundary>
+          )}
         </div>
       </main>
+
+      <ProAdBanner
+        isProUser={proState.isProUser}
+        dismissed={adBannerDismissed}
+        onDismiss={() => {
+          setAdBannerDismissed(true);
+          setAdBannerDismissedState(true);
+        }}
+        onUpgradeClick={() => setProModalOpen(true)}
+        onOpenStore={() => setActiveTab('store')}
+      />
 
       <ErrorBoundary
         scope="Natural Voice Player"
@@ -3989,6 +4330,12 @@ export default function App() {
           progress={scanModalState?.progress || null}
           error={scanModalState?.error || null}
           downloadingFile={Boolean(downloadingWorldFileId)}
+          isProUser={proState.isProUser}
+          onOpenProModal={() => setProModalOpen(true)}
+          onOpenStoreWithBook={(q) => {
+            setStoreInitialQuery(q);
+            setActiveTab('store');
+          }}
           onClose={() => {
             scanCopyAbortRef.current?.abort();
             setScanModalState(null);
@@ -4090,6 +4437,46 @@ export default function App() {
           onClose={() => setCustomizeOpen(false)}
         />
       </ErrorBoundary>
+
+      <ProSubscriptionModal
+        open={proModalOpen}
+        proState={proState}
+        onClose={() => setProModalOpen(false)}
+        onActivatePlan={(plan, paymentRef, proofToken) => {
+          const next = activateProPlan(plan, paymentRef);
+          setProState(next);
+          if (isUserVerifiedForCloudSync(authUser) && proofToken) {
+            void syncVerifiedProSubscriptionToCloud(authUser, {
+              proState: next,
+              proofToken,
+            }).catch(() => {});
+          }
+        }}
+        onSwitchToFree={() => {
+          const next = resetProPlanToFree();
+          setProState(next);
+          if (isUserVerifiedForCloudSync(authUser)) {
+            void syncVerifiedProSubscriptionToCloud(authUser, { proState: next }).catch(() => {});
+          }
+        }}
+        onNotify={showNotice}
+      />
+
+      <AuthModal
+        open={authModalOpen}
+        user={authUser}
+        proState={proState}
+        isSyncing={isCloudSyncing}
+        lastSyncedAt={lastCloudSyncAt}
+        onClose={closeAuthModal}
+        onSyncNow={async () => {
+          if (authUser) {
+            await runCloudHydrationAndSync(authUser);
+            showNotice('Cloud Library, Progress, Pitch & Translations synced.', 'success');
+          }
+        }}
+        onNotify={showNotice}
+      />
 
       <ToastViewport toasts={toasts} onDismiss={dismissToast} />
     </div>

@@ -3,6 +3,8 @@ import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import crypto from 'crypto';
 import dns from 'dns/promises';
 import express from 'express';
+import { getApps as getAdminApps, initializeApp as initAdminApp } from 'firebase-admin/app';
+import { getAuth as getAdminAuth } from 'firebase-admin/auth';
 import fs from 'fs';
 import net from 'net';
 import os from 'os';
@@ -46,6 +48,71 @@ import {
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+
+const ADMIN_PRIMARY_EMAIL = 'nooralam35@gmail.com';
+const SUBSCRIPTION_SIGNING_SECRET =
+  (process.env.SUBSCRIPTION_SIGNING_SECRET || '').trim() ||
+  crypto.randomBytes(32).toString('hex');
+
+function ensureFirebaseAdminAuth(): ReturnType<typeof getAdminAuth> | null {
+  try {
+    if (!getAdminApps().length) {
+      const cfgPath = path.join(__dirname, 'firebase-applet-config.json');
+      if (!fs.existsSync(cfgPath)) return null;
+      const rawCfg = JSON.parse(fs.readFileSync(cfgPath, 'utf-8')) as { projectId?: string };
+      const pid = (rawCfg.projectId || '').trim();
+      if (!pid || pid.includes('your-') || pid.includes('placeholder')) return null;
+      initAdminApp({ projectId: pid });
+    }
+    return getAdminAuth();
+  } catch {
+    return null;
+  }
+}
+
+async function verifyFirebaseBearerToken(authHeader?: string): Promise<{
+  present: boolean;
+  uid: string | null;
+  email: string | null;
+  emailVerified: boolean;
+  error?: string;
+}> {
+  if (!authHeader || !authHeader.trim()) {
+    return { present: false, uid: null, email: null, emailVerified: false };
+  }
+  const match = authHeader.trim().match(/^Bearer\s+(.+)$/i);
+  if (!match?.[1]) {
+    return { present: true, uid: null, email: null, emailVerified: false, error: 'Malformed Bearer token.' };
+  }
+  const adminAuth = ensureFirebaseAdminAuth();
+  if (!adminAuth) {
+    return { present: true, uid: null, email: null, emailVerified: false, error: 'Auth verifier unavailable.' };
+  }
+  try {
+    const decoded = await adminAuth.verifyIdToken(match[1].trim());
+    return {
+      present: true,
+      uid: decoded.uid,
+      email: typeof decoded.email === 'string' ? decoded.email : null,
+      emailVerified: Boolean(decoded.email_verified),
+    };
+  } catch {
+    return { present: true, uid: null, email: null, emailVerified: false, error: 'Invalid or expired Firebase ID token.' };
+  }
+}
+
+const MAX_SERVER_REVENUE_EVENTS = 1000;
+const serverRevenueEvents: Array<{
+  id: string;
+  uid: string | null;
+  type: 'upgrade_click' | 'affiliate_click' | 'ad_impression' | 'direct_order_click';
+  platform?: string;
+  bookId?: string;
+  bookTitle?: string;
+  source?: string;
+  plan?: string;
+  recordedAt: number;
+}> = [];
 
 function isPrivateIpAddress(ip: string): boolean {
   if (net.isIPv4(ip)) {
@@ -230,10 +297,18 @@ function resolveListenConfig() {
     }
   }
 
-  const isProd =
+  const distIndexPath = path.resolve(__dirname, 'dist', 'index.html');
+  const hasDistBuild = fs.existsSync(distIndexPath);
+  const explicitlyDev =
+    process.env.NODE_ENV === 'development' ||
+    process.env.npm_lifecycle_event === 'dev';
+  const explicitlyProd =
     process.env.NODE_ENV === 'production' ||
-    process.env.npm_lifecycle_event === 'start' ||
-    Boolean(process.env.K_SERVICE);
+    process.env.npm_lifecycle_event === 'start';
+  const isProd =
+    !explicitlyDev &&
+    hasDistBuild &&
+    (explicitlyProd || Boolean(process.env.K_SERVICE));
   const envPort = Number(process.env.PORT);
   // In development, nginx owns container PORT=8080; prefer CLI --port or 3000
   const PORT =
@@ -246,7 +321,10 @@ function resolveListenConfig() {
 async function createServer() {
   const app = express();
   app.use((_req, res, next) => {
-    res.setHeader('Permissions-Policy', 'microphone=(self), autoplay=(self)');
+    res.setHeader(
+      'Permissions-Policy',
+      'microphone=(self), autoplay=(self), identity-credentials-get=(self "https://accounts.google.com")'
+    );
     next();
   });
   app.use(express.json({ limit: '16mb' }));
@@ -308,6 +386,162 @@ async function createServer() {
   });
 
   /**
+   * Server-side Pro Subscription Verification endpoint (/api/verifySubscription).
+   * Validates Firebase ID token (when signed in), verifies Razorpay HMAC-SHA256 signature
+   * if RAZORPAY_KEY_SECRET is configured, and returns a signed 64-hex proofToken.
+   */
+  app.post('/api/verifySubscription', async (req, res) => {
+    const tokenInfo = await verifyFirebaseBearerToken(
+      typeof req.headers.authorization === 'string' ? req.headers.authorization : undefined
+    );
+    if (tokenInfo.present && tokenInfo.error) {
+      res.status(401).json({ verified: false, error: tokenInfo.error });
+      return;
+    }
+
+    const plan = req.body?.plan === 'yearly' ? 'yearly' : req.body?.plan === 'monthly' ? 'monthly' : null;
+    const method = req.body?.method === 'razorpay' ? 'razorpay' : req.body?.method === 'upi' ? 'upi' : null;
+    const rawRef = typeof req.body?.paymentRef === 'string' ? req.body.paymentRef.trim() : '';
+    const razorpayOrderId =
+      typeof req.body?.razorpayOrderId === 'string' ? req.body.razorpayOrderId.trim() : '';
+    const razorpaySignature =
+      typeof req.body?.razorpaySignature === 'string' ? req.body.razorpaySignature.trim() : '';
+
+    if (!plan || !method) {
+      res.status(400).json({ verified: false, error: 'Valid subscription plan and payment method are required.' });
+      return;
+    }
+
+    const cleanRef = (
+      rawRef || `${method.toUpperCase()}-${Date.now().toString(36).toUpperCase()}`
+    ).slice(0, 120);
+
+    const razorpaySecret = (process.env.RAZORPAY_KEY_SECRET || '').trim();
+    if (method === 'razorpay' && razorpaySecret) {
+      if (!razorpayOrderId || !razorpaySignature) {
+        res.status(403).json({
+          verified: false,
+          error: 'Razorpay order ID and HMAC signature are required for live verification.',
+        });
+        return;
+      }
+      const expectedSig = crypto
+        .createHmac('sha256', razorpaySecret)
+        .update(`${razorpayOrderId}|${cleanRef}`)
+        .digest('hex');
+      const expectedBuf = Buffer.from(expectedSig, 'utf8');
+      const actualBuf = Buffer.from(razorpaySignature, 'utf8');
+      if (
+        expectedBuf.length !== actualBuf.length ||
+        !crypto.timingSafeEqual(expectedBuf, actualBuf)
+      ) {
+        res.status(403).json({
+          verified: false,
+          error: 'Invalid Razorpay payment signature.',
+        });
+        return;
+      }
+    }
+
+    const verifiedAt = Date.now();
+    const proofToken = crypto
+      .createHmac('sha256', SUBSCRIPTION_SIGNING_SECRET)
+      .update(`${tokenInfo.uid || 'guest'}:${plan}:${cleanRef}:${verifiedAt}`)
+      .digest('hex');
+
+    res.json({
+      verified: true,
+      uid: tokenInfo.uid,
+      plan,
+      paymentRef: cleanRef,
+      proofToken,
+      verifiedAt,
+    });
+  });
+
+  /**
+   * Server-side Revenue & Affiliate Analytics endpoint (/api/logRevenueEvent).
+   */
+  app.post('/api/logRevenueEvent', async (req, res) => {
+    const tokenInfo = await verifyFirebaseBearerToken(
+      typeof req.headers.authorization === 'string' ? req.headers.authorization : undefined
+    );
+    if (tokenInfo.present && tokenInfo.error) {
+      res.status(401).json({ error: tokenInfo.error });
+      return;
+    }
+
+    const allowedTypes = new Set([
+      'upgrade_click',
+      'affiliate_click',
+      'ad_impression',
+      'direct_order_click',
+    ]);
+    const evType = typeof req.body?.type === 'string' ? req.body.type.trim() : '';
+    if (!allowedTypes.has(evType)) {
+      res.status(400).json({ error: 'Invalid revenue event type.' });
+      return;
+    }
+
+    const cleanId = (
+      typeof req.body?.id === 'string' && req.body.id.trim()
+        ? req.body.id.trim()
+        : `rev-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`
+    ).slice(0, 120);
+
+    const record = {
+      id: cleanId,
+      uid: tokenInfo.uid,
+      type: evType as 'upgrade_click' | 'affiliate_click' | 'ad_impression' | 'direct_order_click',
+      platform: typeof req.body?.platform === 'string' ? req.body.platform.trim().slice(0, 32) : undefined,
+      bookId: typeof req.body?.bookId === 'string' ? req.body.bookId.trim().slice(0, 128) : undefined,
+      bookTitle: typeof req.body?.bookTitle === 'string' ? req.body.bookTitle.trim().slice(0, 240) : undefined,
+      source: typeof req.body?.source === 'string' ? req.body.source.trim().slice(0, 64) : undefined,
+      plan:
+        req.body?.plan === 'monthly' || req.body?.plan === 'yearly' || req.body?.plan === 'free'
+          ? req.body.plan
+          : undefined,
+      recordedAt: Date.now(),
+    };
+
+    serverRevenueEvents.unshift(record);
+    if (serverRevenueEvents.length > MAX_SERVER_REVENUE_EVENTS) {
+      serverRevenueEvents.length = MAX_SERVER_REVENUE_EVENTS;
+    }
+
+    res.status(201).json({ ok: true, id: record.id, recordedAt: record.recordedAt });
+  });
+
+  app.get('/api/logRevenueEvent', async (req, res) => {
+    const tokenInfo = await verifyFirebaseBearerToken(
+      typeof req.headers.authorization === 'string' ? req.headers.authorization : undefined
+    );
+    const byType: Record<string, number> = {
+      upgrade_click: 0,
+      affiliate_click: 0,
+      ad_impression: 0,
+      direct_order_click: 0,
+    };
+    for (const ev of serverRevenueEvents) {
+      byType[ev.type] = (byType[ev.type] || 0) + 1;
+    }
+    const isAdmin =
+      tokenInfo.emailVerified &&
+      tokenInfo.email?.toLowerCase() === ADMIN_PRIMARY_EMAIL.toLowerCase();
+
+    if (!isAdmin) {
+      res.json({ totalEvents: serverRevenueEvents.length, byType });
+      return;
+    }
+
+    res.json({
+      totalEvents: serverRevenueEvents.length,
+      byType,
+      events: serverRevenueEvents.slice(0, 100),
+    });
+  });
+
+  /**
    * Real-time title auto-suggestion endpoint delegating to the modular library adapter aggregator.
    */
   app.get('/api/world-suggest', async (req, res) => {
@@ -343,9 +577,10 @@ async function createServer() {
 
   /**
    * High-speed federated world book search across modular external library adapters.
+   * Exposed at both /api/world-search and /api/searchBooksProxy.
    * Uses bounded cache + single-flight request coalescing for zero redundant upstream calls.
    */
-  app.get('/api/world-search', async (req, res) => {
+  app.get(['/api/world-search', '/api/searchBooksProxy'], async (req, res) => {
     const query = typeof req.query.q === 'string' ? req.query.q.trim() : '';
     const rawCat = typeof req.query.category === 'string' ? req.query.category.trim() : 'All Books';
     const disableAutoGenre = req.query.autoGenre === '0' || req.query.autoGenre === 'false';
@@ -2027,13 +2262,13 @@ async function createServer() {
   });
 
   /**
-   * High-speed streaming public book proxy (unlimited file size) with:
+   * High-speed streaming public book proxy (unlimited file size) exposed at both /api/proxy-book and /api/fetchBookFile:
    * - Direct chunked piping + backpressure (zero full-file RAM buffering for huge files)
    * - Optional attachment Content-Disposition streaming via ?download=1&filename=...
    * - Server-side disk cache for files <= 50MB
    * - Strict DNS SSRF protection, 0-byte & HTML rejection, and activity-aware idle timeout
    */
-  app.get('/api/proxy-book', async (req, res) => {
+  app.get(['/api/proxy-book', '/api/fetchBookFile'], async (req, res) => {
     const rawUrl = typeof req.query.url === 'string' ? req.query.url : '';
     const expectPdf =
       req.query.expect === 'pdf' || /\.pdf(\?|$)/i.test(rawUrl);
@@ -4434,8 +4669,9 @@ async function createServer() {
     }
   });
 
-  if (isProd) {
-    const distPath = path.resolve(__dirname, 'dist');
+  const distPath = path.resolve(__dirname, 'dist');
+  const distIndexHtml = path.join(distPath, 'index.html');
+  if (isProd && fs.existsSync(distIndexHtml)) {
     app.use(express.static(distPath));
     app.get('*', (req, res) => {
       if (
@@ -4447,7 +4683,7 @@ async function createServer() {
         return;
       }
       res.setHeader('Cache-Control', 'no-cache');
-      res.sendFile(path.join(distPath, 'index.html'));
+      res.sendFile(distIndexHtml);
     });
 
     app.listen(PORT, HOST, () => {

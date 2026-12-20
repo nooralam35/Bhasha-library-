@@ -7,6 +7,8 @@ export interface ToastItem {
   id: string;
   message: string;
   tone: ToastTone;
+  actionLabel?: string;
+  onAction?: () => void;
 }
 
 interface ToastViewportProps {
@@ -45,7 +47,22 @@ export const ToastViewport: React.FC<ToastViewportProps> = ({ toasts, onDismiss 
             ) : (
               <Info className="w-4 h-4 text-[#FDBA74] dark:text-[#B45309] shrink-0 mt-0.5" />
             )}
-            <p className="text-xs leading-relaxed flex-1 min-w-0 break-words">{toast.message}</p>
+            <div className="flex-1 min-w-0 flex items-center justify-between gap-2">
+              <p className="text-xs leading-relaxed min-w-0 break-words">{toast.message}</p>
+              {toast.actionLabel && toast.onAction && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const cb = toast.onAction;
+                    onDismiss(toast.id);
+                    cb?.();
+                  }}
+                  className="px-2 py-1 rounded border border-white/20 dark:border-black/15 text-[11px] font-semibold text-[#FDBA74] dark:text-[#9A3412] hover:bg-white/10 dark:hover:bg-black/5 shrink-0 cursor-pointer"
+                >
+                  {toast.actionLabel}
+                </button>
+              )}
+            </div>
             <button
               type="button"
               onClick={() => onDismiss(toast.id)}

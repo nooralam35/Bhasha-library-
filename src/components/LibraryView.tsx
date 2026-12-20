@@ -1,7 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { BookOpen, Columns2, Download, Headphones, Loader2, Search, Trash2, Upload, X } from 'lucide-react';
+import { BookOpen, Cloud, CloudOff, Columns2, Download, Headphones, Loader2, RefreshCw, Search, Trash2, Upload, X } from 'lucide-react';
 import { findWorldLanguage, normalizeWorldLanguageCode, WORLD_LANGUAGES } from '../data/languages';
 import { generateTypographicCoverSvg } from '../services/coverCropper';
+import { getConnectionStatusLabel, type FirebaseSyncStatus } from '../services/firebaseService';
 import { matchesBookFilterQuery, type BookSearchScope } from '../services/searchRelevance';
 import type { BookRecord, ReaderSubTab, ReadingProgress } from '../types';
 import { CatalogPagination } from './CatalogPagination';
@@ -58,6 +59,9 @@ interface LibraryViewProps {
   onStatsReset?: () => void;
   isActive?: boolean;
   isLoading?: boolean;
+  syncStatus?: FirebaseSyncStatus;
+  onRetrySync?: () => void;
+  onOpenAuthModal?: () => void;
 }
 
 const BookCoverImage: React.FC<{ book: BookRecord }> = ({ book }) => {
@@ -116,6 +120,9 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   onStatsReset,
   isActive = true,
   isLoading = false,
+  syncStatus = 'offline',
+  onRetrySync,
+  onOpenAuthModal,
 }) => {
   const jsonInputRef = useRef<HTMLInputElement>(null);
   const bookInputRef = useRef<HTMLInputElement>(null);
@@ -193,9 +200,47 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
       {/* Header & Offline Backup Actions */}
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 pb-5 border-b border-[#D6CEBE] dark:border-[#3A342E]">
         <div>
-          <p className="text-xs uppercase tracking-widest text-[#57534E] dark:text-[#B8B0A4]">
-            Offline IndexedDB Archive
-          </p>
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+            <p className="text-xs uppercase tracking-widest text-[#57534E] dark:text-[#B8B0A4]">
+              Offline IndexedDB Archive
+            </p>
+            <button
+              type="button"
+              disabled={syncStatus === 'syncing' || isPending('retry-cloud-sync')}
+              onClick={() => {
+                if (syncStatus === 'offline' && onRetrySync) {
+                  void runLocked('retry-cloud-sync', onRetrySync, { cooldownMs: 600 });
+                } else if (syncStatus === 'offline' && onOpenAuthModal) {
+                  onOpenAuthModal();
+                } else if (syncStatus === 'synced' && onRetrySync) {
+                  void runLocked('retry-cloud-sync', onRetrySync, { cooldownMs: 600 });
+                }
+              }}
+              title={
+                syncStatus === 'synced'
+                  ? 'Firebase cloud sync active — click to refresh'
+                  : syncStatus === 'syncing'
+                  ? 'Syncing reading progress and library with Firebase…'
+                  : 'Running in offline IndexedDB local mode — click to sync or sign in'
+              }
+              className={`inline-flex items-center gap-1.5 text-[11px] font-medium transition-colors cursor-pointer disabled:opacity-60 ${
+                syncStatus === 'synced'
+                  ? 'text-[#15803D] dark:text-[#4ADE80]'
+                  : syncStatus === 'syncing'
+                  ? 'text-[#9A3412] dark:text-[#FDBA74]'
+                  : 'text-[#57534E] dark:text-[#B8B0A4] hover:text-[#1C1917] dark:hover:text-[#F5F2EB]'
+              }`}
+            >
+              {syncStatus === 'synced' ? (
+                <Cloud className="w-3.5 h-3.5" aria-hidden="true" />
+              ) : syncStatus === 'syncing' ? (
+                <RefreshCw className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+              ) : (
+                <CloudOff className="w-3.5 h-3.5" aria-hidden="true" />
+              )}
+              <span>{getConnectionStatusLabel(syncStatus)}</span>
+            </button>
+          </div>
           <h1 className="font-serif text-2xl sm:text-3xl font-semibold text-[#1C1917] dark:text-[#F5F2EB] mt-1">
             Personal Library
           </h1>

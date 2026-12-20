@@ -1,0 +1,21 @@
+{
+  "name": "bhasha-library-functions",
+  "description": "Firebase Cloud Functions backend endpoints for Bhasha Library (searchBooksProxy, fetchBookFile, verifySubscription, logRevenueEvent).",
+  "private": true,
+  "type": "commonjs",
+  "main": "index.js",
+  "engines": {
+    "node": "20"
+  },
+  "scripts": {
+    "serve": "firebase emulators:start --only functions",
+    "shell": "firebase functions:shell",
+    "logs": "firebase functions:log",
+    "deploy": "firebase deploy --only functions"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "firebase-admin": "^13.4.0",
+    "firebase-functions": "^6.4.0"
+  }
+}

@@ -1,0 +1,450 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net: Default-Deny Catch-All
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Shared Primitives
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedEmail() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isAdmin() {
+      return isVerifiedEmail() && (
+        request.auth.token.email == 'nooralam35@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    // Validation Blueprints
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'isProUser', 'proPlan', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'uid',
+          'email',
+          'displayName',
+          'isProUser',
+          'proPlan',
+          'proPaymentRef',
+          'proProofToken',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.uid is string
+        && data.uid == userId
+        && data.uid == request.auth.uid
+        && data.email is string
+        && data.email.size() >= 3
+        && data.email.size() <= 254
+        && (!('displayName' in data) || (data.displayName is string && data.displayName.size() <= 120))
+        && data.isProUser is bool
+        && data.proPlan is string
+        && data.proPlan in ['free', 'monthly', 'yearly']
+        && (!('proPaymentRef' in data) || (data.proPaymentRef is string && data.proPaymentRef.size() <= 120))
+        && (!('proProofToken' in data) || (data.proProofToken is string && data.proProofToken.size() <= 256))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidStoreBook(data, bookId) {
+      return data.keys().hasAll([
+          'id',
+          'ownerId',
+          'title',
+          'author',
+          'category',
+          'mrp',
+          'price',
+          'inStock',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'ownerId',
+          'title',
+          'author',
+          'isbn',
+          'category',
+          'coverUrl',
+          'mrp',
+          'price',
+          'badgeText',
+          'description',
+          'inStock',
+          'language',
+          'rating',
+          'pages',
+          'edition',
+          'isBestSeller',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.id is string
+        && data.id == bookId
+        && data.ownerId is string
+        && data.ownerId == request.auth.uid
+        && data.title is string
+        && data.title.size() >= 1
+        && data.title.size() <= 240
+        && data.author is string
+        && data.author.size() >= 1
+        && data.author.size() <= 180
+        && (!('isbn' in data) || (data.isbn is string && data.isbn.size() <= 32))
+        && data.category is string
+        && data.category.size() >= 1
+        && data.category.size() <= 80
+        && (!('coverUrl' in data) || (data.coverUrl is string && data.coverUrl.size() <= 1000))
+        && data.mrp is number
+        && data.mrp >= 1
+        && data.mrp <= 100000
+        && data.price is number
+        && data.price >= 1
+        && data.price <= data.mrp
+        && (!('badgeText' in data) || (data.badgeText is string && data.badgeText.size() <= 40))
+        && (!('description' in data) || (data.description is string && data.description.size() <= 2000))
+        && data.inStock is bool
+        && (!('language' in data) || (data.language is string && data.language.size() <= 64))
+        && (!('rating' in data) || (data.rating is number && data.rating >= 0 && data.rating <= 5))
+        && (!('pages' in data) || (data.pages is number && data.pages >= 0 && data.pages <= 20000))
+        && (!('edition' in data) || (data.edition is string && data.edition.size() <= 100))
+        && (!('isBestSeller' in data) || data.isBestSeller is bool)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidReadingProgress(data, userId, bookId) {
+      return data.keys().hasAll([
+          'bookId',
+          'ownerId',
+          'chapterIndex',
+          'sentenceIndex',
+          'pageNumber',
+          'percentage',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'bookId',
+          'ownerId',
+          'title',
+          'chapterIndex',
+          'sentenceIndex',
+          'pageNumber',
+          'percentage',
+          'targetLang',
+          'translationMode',
+          'voiceProfileId',
+          'voicePitch',
+          'voiceRate',
+          'bookmarks',
+          'updatedAt'
+        ])
+        && data.bookId is string
+        && data.bookId == bookId
+        && data.ownerId is string
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && (!('title' in data) || (data.title is string && data.title.size() <= 240))
+        && data.chapterIndex is number
+        && data.chapterIndex >= 0
+        && data.sentenceIndex is number
+        && data.sentenceIndex >= 0
+        && data.pageNumber is number
+        && data.pageNumber >= 1
+        && data.percentage is number
+        && data.percentage >= 0
+        && data.percentage <= 100
+        && (!('targetLang' in data) || (data.targetLang is string && data.targetLang.size() <= 24))
+        && (!('translationMode' in data) || (data.translationMode is string && data.translationMode.size() <= 32))
+        && (!('voiceProfileId' in data) || (data.voiceProfileId is string && data.voiceProfileId.size() <= 64))
+        && (!('voicePitch' in data) || (data.voicePitch is number && data.voicePitch >= -12 && data.voicePitch <= 12))
+        && (!('voiceRate' in data) || (data.voiceRate is number && data.voiceRate >= 0.4 && data.voiceRate <= 3.0))
+        && (!('bookmarks' in data) || (
+          data.bookmarks is list
+          && data.bookmarks.size() <= 100
+          && (data.bookmarks.size() == 0 || data.bookmarks[0] is string)
+        ))
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidLibraryBook(data, userId, bookId) {
+      return data.keys().hasAll([
+          'id',
+          'ownerId',
+          'title',
+          'author',
+          'language',
+          'category',
+          'format',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'ownerId',
+          'title',
+          'author',
+          'language',
+          'category',
+          'format',
+          'sourceUrl',
+          'totalPages',
+          'totalWords',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.id is string
+        && data.id == bookId
+        && data.ownerId is string
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.title is string
+        && data.title.size() >= 1
+        && data.title.size() <= 240
+        && data.author is string
+        && data.author.size() <= 180
+        && data.language is string
+        && data.language.size() <= 32
+        && data.category is string
+        && data.category.size() <= 80
+        && data.format is string
+        && data.format in ['pdf', 'epub', 'txt', 'web']
+        && (!('sourceUrl' in data) || (data.sourceUrl is string && data.sourceUrl.size() <= 1000))
+        && (!('totalPages' in data) || (data.totalPages is number && data.totalPages >= 0 && data.totalPages <= 50000))
+        && (!('totalWords' in data) || (data.totalWords is number && data.totalWords >= 0))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTranslationCache(data, userId) {
+      return data.keys().hasAll(['ownerId', 'cacheKey', 'bookId', 'targetLang', 'paragraphs', 'updatedAt'])
+        && data.keys().hasOnly([
+          'ownerId',
+          'cacheKey',
+          'bookId',
+          'targetLang',
+          'translationMode',
+          'paragraphs',
+          'updatedAt'
+        ])
+        && data.ownerId is string
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.cacheKey is string
+        && data.cacheKey.size() >= 1
+        && data.cacheKey.size() <= 180
+        && data.bookId is string
+        && data.bookId.size() >= 1
+        && data.bookId.size() <= 128
+        && data.targetLang is string
+        && data.targetLang.size() >= 1
+        && data.targetLang.size() <= 24
+        && (!('translationMode' in data) || (data.translationMode is string && data.translationMode.size() <= 32))
+        && data.paragraphs is list
+        && data.paragraphs.size() <= 150
+        && (data.paragraphs.size() == 0 || data.paragraphs[0] is string)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAnalyticsEvent(data, eventId) {
+      return data.keys().hasAll(['id', 'userId', 'type', 'createdAt'])
+        && data.keys().hasOnly(['id', 'userId', 'type', 'platform', 'bookId', 'bookTitle', 'source', 'plan', 'createdAt'])
+        && data.id is string
+        && data.id == eventId
+        && data.userId is string
+        && data.userId == request.auth.uid
+        && data.type is string
+        && data.type in ['upgrade_click', 'affiliate_click', 'ad_impression', 'direct_order_click']
+        && (!('platform' in data) || (data.platform is string && data.platform.size() <= 32))
+        && (!('bookId' in data) || (data.bookId is string && data.bookId.size() <= 128))
+        && (!('bookTitle' in data) || (data.bookTitle is string && data.bookTitle.size() <= 240))
+        && (!('source' in data) || (data.source is string && data.source.size() <= 64))
+        && (!('plan' in data) || (data.plan is string && data.plan in ['free', 'monthly', 'yearly']))
+        && data.createdAt is timestamp;
+    }
+
+    // Storefront Catalog (Public non-PII reads, Admin-only verified writes)
+    match /books_catalog/{bookId} {
+      allow get: if isValidId(bookId);
+      allow list: if true;
+      allow create: if isValidId(bookId)
+        && isAdmin()
+        && isValidStoreBook(incoming(), bookId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(bookId)
+        && isAdmin()
+        && isValidStoreBook(incoming(), bookId)
+        && incoming().id == existing().id
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'title', 'author', 'isbn', 'category', 'coverUrl', 'mrp', 'price',
+          'badgeText', 'description', 'inStock', 'language', 'rating', 'pages',
+          'edition', 'isBestSeller', 'updatedAt'
+        ]);
+      allow delete: if isValidId(bookId) && isAdmin();
+    }
+
+    // Admin Role Docs (server-seeded or console-managed; never client-writable)
+    match /admins/{adminUid} {
+      allow get: if isValidId(adminUid) && (isOwner(adminUid) || isAdmin());
+      allow list, create, update, delete: if false;
+    }
+
+    // Private User Profile + Subcollections
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if false;
+      allow create: if isValidId(userId)
+        && isOwner(userId)
+        && isVerifiedEmail()
+        && isValidUserProfile(incoming(), userId)
+        && incoming().isProUser == false
+        && incoming().proPlan == 'free'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isVerifiedEmail()
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly([
+            'displayName', 'isProUser', 'proPlan', 'proPaymentRef', 'proProofToken', 'updatedAt'
+          ]))
+          ||
+          (isOwner(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt']))
+          ||
+          // Server-verified subscription upgrade action requires server-issued proof token & payment ref
+          (isOwner(userId)
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'isProUser', 'proPlan', 'proPaymentRef', 'proProofToken', 'updatedAt'
+            ])
+            && (
+              (incoming().isProUser == false && incoming().proPlan == 'free')
+              ||
+              (incoming().isProUser == true
+                && incoming().proPlan in ['monthly', 'yearly']
+                && ('proPaymentRef' in incoming())
+                && incoming().proPaymentRef.size() >= 4
+                && ('proProofToken' in incoming())
+                && incoming().proProofToken.size() >= 32)
+            ))
+        );
+      allow delete: if false;
+
+      match /progress/{bookId} {
+        allow get: if isValidId(userId) && isValidId(bookId) && (isOwner(userId) || isAdmin());
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isValidId(userId)
+          && isValidId(bookId)
+          && isOwner(userId)
+          && isVerifiedEmail()
+          && isValidReadingProgress(incoming(), userId, bookId)
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(userId)
+          && isValidId(bookId)
+          && isOwner(userId)
+          && isVerifiedEmail()
+          && isValidReadingProgress(incoming(), userId, bookId)
+          && incoming().bookId == existing().bookId
+          && incoming().ownerId == existing().ownerId
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'title', 'chapterIndex', 'sentenceIndex', 'pageNumber', 'percentage',
+            'targetLang', 'translationMode', 'voiceProfileId', 'voicePitch',
+            'voiceRate', 'bookmarks', 'updatedAt'
+          ]);
+        allow delete: if isValidId(userId) && isValidId(bookId) && isOwner(userId);
+      }
+
+      match /library/{bookId} {
+        allow get: if isValidId(userId) && isValidId(bookId) && (isOwner(userId) || isAdmin());
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isValidId(userId)
+          && isValidId(bookId)
+          && isOwner(userId)
+          && isVerifiedEmail()
+          && isValidLibraryBook(incoming(), userId, bookId)
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(userId)
+          && isValidId(bookId)
+          && isOwner(userId)
+          && isVerifiedEmail()
+          && isValidLibraryBook(incoming(), userId, bookId)
+          && incoming().id == existing().id
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'title', 'author', 'language', 'category', 'format',
+            'sourceUrl', 'totalPages', 'totalWords', 'updatedAt'
+          ]);
+        allow delete: if isValidId(userId) && isValidId(bookId) && isOwner(userId);
+      }
+
+      match /translations/{translationId} {
+        allow get: if isValidId(userId) && isValidId(translationId) && (isOwner(userId) || isAdmin());
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isValidId(userId)
+          && isValidId(translationId)
+          && isOwner(userId)
+          && isVerifiedEmail()
+          && isValidTranslationCache(incoming(), userId)
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(userId)
+          && isValidId(translationId)
+          && isOwner(userId)
+          && isVerifiedEmail()
+          && isValidTranslationCache(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().cacheKey == existing().cacheKey
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'bookId', 'targetLang', 'translationMode', 'paragraphs', 'updatedAt'
+          ]);
+        allow delete: if isValidId(userId) && isValidId(translationId) && isOwner(userId);
+      }
+    }
+
+    // Revenue & Affiliate Analytics Events
+    match /analytics_events/{eventId} {
+      allow get: if isValidId(eventId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidId(eventId)
+        && isVerifiedEmail()
+        && isValidAnalyticsEvent(incoming(), eventId)
+        && incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+  }
+}

@@ -6,6 +6,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Download,
+  ExternalLink,
   Eye,
   FileText,
   Globe,
@@ -14,6 +15,7 @@ import {
   Loader2,
   RefreshCw,
   ScanLine,
+  ShoppingBag,
   Star,
   User,
   X,
@@ -22,8 +24,10 @@ import {
 } from 'lucide-react';
 import { findWorldLanguage } from '../data/languages';
 import { normalizeLocalizedDigits, resolvePageJumpTarget } from '../services/documentMetadata';
+import { buildAffiliatePlatformLinks, trackRevenueEvent } from '../services/monetization';
 import type { QuickViewPreviewData, ScanCopyPayload } from '../services/worldBooks';
 import type { WorldBookResult } from '../types';
+import { AdSlot } from './AdSlot';
 import { BookCoverImage } from './BookCoverImage';
 import { ErrorBoundary } from './ErrorBoundary';
 import { PdfPageCanvas } from './PdfPageCanvas';
@@ -38,6 +42,9 @@ interface ScanCopyQuickModalProps {
   progress: { stage: string; percent: number } | null;
   error: string | null;
   downloadingFile: boolean;
+  isProUser?: boolean;
+  onOpenProModal?: () => void;
+  onOpenStoreWithBook?: (query: string) => void;
   onClose: () => void;
   onInitiateFullScan: () => void;
   onDownloadPdf: (book: WorldBookResult) => Promise<void>;
@@ -57,6 +64,9 @@ export const ScanCopyQuickModal: React.FC<ScanCopyQuickModalProps> = ({
   progress,
   error,
   downloadingFile,
+  isProUser = false,
+  onOpenProModal,
+  onOpenStoreWithBook,
   onClose,
   onInitiateFullScan,
   onDownloadPdf,
@@ -1050,6 +1060,67 @@ export const ScanCopyQuickModal: React.FC<ScanCopyQuickModalProps> = ({
             </div>
           </>
         )}
+
+        {/* Buy Printed Copy Cross-Link + Optional Modal Footer AdSlot */}
+        <div className="px-4 py-2 border-t border-[#EBE6DF] dark:border-[#2E2924] bg-[#F3EFE6]/70 dark:bg-[#1B1815] space-y-2 shrink-0">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+            <div className="flex items-center gap-1.5 text-[#57534E] dark:text-[#B8B0A4]">
+              <ShoppingBag className="w-3.5 h-3.5 text-[#9A3412] dark:text-[#EA580C] shrink-0" />
+              <span className="font-medium text-[#1C1917] dark:text-[#F5F2EB]">
+                Buy Printed Copy:
+              </span>
+              {buildAffiliatePlatformLinks({
+                title: book.title,
+                author: book.author,
+              })
+                .slice(0, 3)
+                .map((p) => (
+                  <a
+                    key={p.id}
+                    href={p.url}
+                    target="_blank"
+                    rel="noopener noreferrer sponsored"
+                    onClick={() =>
+                      trackRevenueEvent({
+                        type: 'affiliate_click',
+                        platform: p.id,
+                        bookId: book.id,
+                        bookTitle: book.title,
+                        source: 'quick_view_modal',
+                      })
+                    }
+                    className="h-[24px] px-2 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] hover:bg-[#EBE6DF] dark:hover:bg-[#2A2622] text-[#1C1917] dark:text-[#F5F2EB] font-medium inline-flex items-center gap-1 whitespace-nowrap"
+                  >
+                    {p.shortLabel}
+                    <ExternalLink className="w-2.5 h-2.5 opacity-70" />
+                  </a>
+                ))}
+            </div>
+
+            {onOpenStoreWithBook && (
+              <button
+                type="button"
+                onClick={() => {
+                  onClose();
+                  onOpenStoreWithBook(book.title);
+                }}
+                className="text-[11px] font-medium text-[#9A3412] dark:text-[#FDBA74] hover:underline whitespace-nowrap cursor-pointer"
+              >
+                Compare All 9 Stores →
+              </button>
+            )}
+          </div>
+
+          <AdSlot
+            isProUser={isProUser}
+            placement="modal_footer"
+            slotId="quickview-modal-footer"
+            onUpgradeClick={() => {
+              onClose();
+              onOpenProModal?.();
+            }}
+          />
+        </div>
 
         {/* Action Footer */}
         <div className="px-4 py-3 border-t border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] flex flex-wrap items-center justify-between gap-2 shrink-0">

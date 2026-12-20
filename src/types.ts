@@ -1,4 +1,4 @@
-export type AppTab = 'world' | 'reader' | 'library' | 'export' | 'quran';
+export type AppTab = 'world' | 'reader' | 'library' | 'export' | 'quran' | 'store';
 
 export type ReaderSubTab = 'original' | 'translated' | 'chapters' | 'converter';
 
@@ -387,3 +387,88 @@ export interface WordLookupState {
   x: number;
   y: number;
 }
+
+export type AffiliatePlatformId =
+  | 'amazon'
+  | 'flipkart'
+  | 'meesho'
+  | 'snapdeal'
+  | 'bookswagon'
+  | 'sapnaonline'
+  | 'kitabwala'
+  | 'google_play'
+  | 'kindle'
+  | 'whatsapp'
+  | 'upi';
+
+export type StoreCategory =
+  | 'All Books'
+  | 'School & NCERT (Class 1–12)'
+  | 'Competitive Exams (JEE/NEET/UPSC)'
+  | 'Self-Help & Business'
+  | 'Literature & Classics'
+  | 'Hindi & Urdu Books'
+  | 'Tech & Coding'
+  | 'Kids Books';
+
+export interface StoreBook {
+  id: string;
+  title: string;
+  author: string;
+  isbn?: string;
+  category: Exclude<StoreCategory, 'All Books'>;
+  coverUrl?: string;
+  mrp: number;
+  price: number;
+  badgeText?: string;
+  description: string;
+  inStock: boolean;
+  rating?: number;
+  language?: string;
+  pages?: number;
+  edition?: string;
+  isBestSeller?: boolean;
+  createdAt: number;
+  customBuyUrls?: Partial<Record<Exclude<AffiliatePlatformId, 'whatsapp' | 'upi'>, string>>;
+  directOrderUrl?: string;
+}
+
+export type ProPlanTier = 'free' | 'monthly' | 'yearly';
+
+export interface ProSubscriptionState {
+  isProUser: boolean;
+  plan: ProPlanTier;
+  activatedAt: number | null;
+  paymentRef?: string;
+}
+
+export interface FeaturedStudyPick {
+  id: string;
+  title: string;
+  author: string;
+  subtitle: string;
+  category: string;
+  priceLabel: string;
+  searchQuery: string;
+  affiliateQuery: string;
+  badgeText?: string;
+  sponsored?: boolean;
+}
+
+export type RevenueEventType =
+  | 'upgrade_click'
+  | 'affiliate_click'
+  | 'ad_impression'
+  | 'direct_order_click';
+
+export interface RevenueAnalyticsEvent {
+  id: string;
+  type: RevenueEventType;
+  platform?: AffiliatePlatformId;
+  bookId?: string;
+  bookTitle?: string;
+  source?: string;
+  plan?: ProPlanTier;
+  timestamp: number;
+}
+

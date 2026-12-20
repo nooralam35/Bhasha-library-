@@ -391,6 +391,17 @@ export async function saveProgress(progress: ReadingProgress): Promise<void> {
   }
 }
 
+export async function clearAllProgress(): Promise<void> {
+  memProgress.clear();
+  try {
+    const db = await openMasterDb();
+    if (!db.objectStoreNames.contains(STORES.PROGRESS)) return;
+    await runTx(STORES.PROGRESS, 'readwrite', (s) => s.clear());
+  } catch {
+    // Fallback memory store already cleared
+  }
+}
+
 export async function getAllBookmarks(): Promise<BookmarkRecord[]> {
   try {
     const list = await runTx<BookmarkRecord[]>(STORES.BOOKMARKS, 'readonly', (s) => s.getAll());
