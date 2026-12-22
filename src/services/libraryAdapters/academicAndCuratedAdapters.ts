@@ -623,11 +623,38 @@ export const googleBooksAdapter: DigitalLibraryAdapter = {
         .map((v) => {
           const info = v.volumeInfo!;
           const thumb = sanitizeExternalHttpUrl(
-            (info.imageLinks?.smallThumbnail || info.imageLinks?.thumbnail || '').replace(
+            (info.imageLinks?.thumbnail || info.imageLinks?.smallThumbnail || '').replace(
               /^http:\/\//i,
               'https://'
             )
           );
+          const fmts = {
+            pdf: sanitizeExternalHttpUrl(v.accessInfo?.pdf?.downloadLink),
+            epub: sanitizeExternalHttpUrl(v.accessInfo?.epub?.downloadLink),
+          };
+          const previewUrl = sanitizeExternalHttpUrl(info.previewLink);
+          const langCode = normalizeWorldLanguageCode(info.language) || 'en';
+          const candidateBook: WorldBookResult | undefined =
+            fmts.pdf || fmts.epub
+              ? {
+                  id: `gb-${v.id}`,
+                  title: info.title!,
+                  author: info.authors?.join(', ') || 'Google Books Open',
+                  subjects: info.categories || ['Public Domain'],
+                  sources: ['Google Books'],
+                  formats: fmts,
+                  coverUrl: thumb,
+                  language: langCode,
+                  downloadCount: 450,
+                  pageCount: info.pageCount,
+                  pageCountSource: info.pageCount ? 'catalog-estimate' : undefined,
+                  publishedYear: parsePublishedYear(info.publishedDate),
+                  rating: info.averageRating,
+                  previewUrl,
+                  description: info.description,
+                  publisher: info.publisher,
+                }
+              : undefined;
           return {
             id: `gb-${v.id}`,
             title: info.title!,
@@ -637,7 +664,12 @@ export const googleBooksAdapter: DigitalLibraryAdapter = {
             coverUrl: thumb,
             publishedYear: parsePublishedYear(info.publishedDate),
             source: 'Google Books',
-            popularity: 300,
+            formats: fmts.pdf || fmts.epub ? fmts : undefined,
+            previewUrl,
+            language: langCode,
+            pageCount: info.pageCount,
+            book: candidateBook && hasWorkingBookLink(candidateBook) ? candidateBook : undefined,
+            popularity: candidateBook ? 900 : 300,
           };
         });
     } catch {
@@ -833,15 +865,38 @@ export const wikisourceAdapter: DigitalLibraryAdapter = {
         const data = await fetchJsonWithTimeout<WikisourceSearchResponse>(url, 2400, ctx.signal);
         return (data.query?.search || [])
           .filter((item) => item.title && !item.title.includes('/'))
-          .map((item) => ({
-            id: `wikisource-${wikiLang}-${item.pageid}`,
-            title: item.title,
-            author: 'Wikisource Archive',
-            category: 'Wikisource · Public Domain',
-            subjects: ['Wikisource', 'Public Domain'],
-            source: 'Wikisource' as const,
-            popularity: Math.max(100, Math.round((item.wordcount || 400) / 8)),
-          }));
+          .map((item) => {
+            const wikiSlug = encodeURIComponent(item.title.replace(/ /g, '_'));
+            const appLang = wikiLang === 'zh' ? 'zh-CN' : wikiLang;
+            const fmts = buildWikisourceFormats(wikiLang, item.title);
+            const previewUrl = `https://${wikiLang}.wikisource.org/wiki/${wikiSlug}`;
+            const dlCount = Math.max(120, Math.round((item.wordcount || 500) / 10));
+            const bookObj: WorldBookResult = {
+              id: `wikisource-${wikiLang}-${item.pageid}`,
+              title: item.title,
+              author: 'Wikisource Archive',
+              subjects: ['Wikisource', 'Public Domain'],
+              sources: ['Wikisource'],
+              formats: fmts,
+              language: appLang,
+              downloadCount: dlCount,
+              previewUrl,
+              description: stripSearchHtmlTags(item.snippet),
+            };
+            return {
+              id: bookObj.id,
+              title: item.title,
+              author: 'Wikisource Archive',
+              category: 'Wikisource · Public Domain',
+              subjects: ['Wikisource', 'Public Domain'],
+              source: 'Wikisource' as const,
+              formats: fmts,
+              previewUrl,
+              language: appLang,
+              book: bookObj,
+              popularity: Math.max(100, Math.round((item.wordcount || 400) / 8)),
+            };
+          });
       })
     );
 

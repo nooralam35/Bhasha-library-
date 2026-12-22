@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Bookmark,
   BookOpen,
+  Camera,
   ChevronRight,
   Clock,
   Download,
@@ -30,7 +31,9 @@ import {
 import {
   classifyTitleMatch,
   detectDirectBookUrl,
+  extractNormalizedVolumeKey,
   filterBooksStrictlyByGenre,
+  formatVolumeBadgeLabel,
   identifyPrimaryGenre,
   matchesBookFilterQuery,
   normalizeSearchText,
@@ -42,14 +45,19 @@ import {
 } from '../services/searchRelevance';
 import type { ExternalLibraryId } from '../services/libraryAdapters/types';
 import {
+  deduplicateAndRank,
   fetchBookTitleSuggestions,
+  fetchGlobalWebBookScans,
   filterVerifiedWorkingResults,
   getSyncCachedWorldBookSearch,
   prepareNormalizedBookHandoff,
   prewarmWorldBookFormats,
+  resolveSuggestionBook,
   retryFailedWorldBookSources,
+  searchBooksByCoverImage,
   searchWorldBooks,
   type BookTitleSuggestion,
+  type CoverSearchExtraction,
   type FederatedSearchResponse,
 } from '../services/worldBooks';
 import { WORLD_BOOK_CATEGORIES, type WorldBookResult } from '../types';
@@ -226,8 +234,11 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
     ncbi: initialCachedFeed?.sourceCounts?.ncbi || 0,
     core: initialCachedFeed?.sourceCounts?.core || 0,
     storyWeaver: initialCachedFeed?.sourceCounts?.storyWeaver || 0,
+    wikimediaCommons: initialCachedFeed?.sourceCounts?.wikimediaCommons || 0,
+    globalWeb: initialCachedFeed?.sourceCounts?.globalWeb || 0,
   }));
   const [loading, setLoading] = useState(false);
+  const [globalWebLoading, setGlobalWebLoading] = useState(false);
   const [isBackgroundRefreshing, setIsBackgroundRefreshing] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [retryingFailed, setRetryingFailed] = useState(false);
@@ -263,6 +274,7 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
   const suggestAbortRef = useRef<AbortController | null>(null);
   const loadMoreAbortRef = useRef<AbortController | null>(null);
   const retryAbortRef = useRef<AbortController | null>(null);
+  const coverAbortRef = useRef<AbortController | null>(null);
   const searchContainerRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const skipNextSuggestRef = useRef(false);
@@ -271,20 +283,29 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
   const searchDebounceTimerRef = useRef<number | null>(null);
   const catalogTopRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const coverFileInputRef = useRef<HTMLInputElement | null>(null);
   const didMountRef = useRef(false);
   const { runLocked, isPending, isAnyPending } = useAsyncActionLock();
+
+  // Book front-cover visual upload search state
+  const [coverPreviewUrl, setCoverPreviewUrl] = useState<string | null>(null);
+  const [coverSearching, setCoverSearching] = useState(false);
+  const [coverError, setCoverError] = useState<string | null>(null);
+  const [coverExtracted, setCoverExtracted] = useState<CoverSearchExtraction | null>(null);
+  const [coverManualTitle, setCoverManualTitle] = useState('');
 
   const isAnyTransferActive = Boolean(
     importingBookId || downloadingFileId || downloadingOriginalId || isAnyPending
   );
 
-  // Abort all in-flight search, autocomplete, retry, and pagination requests on tab switch or unmount
+  // Abort all in-flight search, autocomplete, retry, cover-vision, and pagination requests on tab switch or unmount
   useEffect(() => {
     if (isActive) return;
     abortRef.current?.abort();
     suggestAbortRef.current?.abort();
     loadMoreAbortRef.current?.abort();
     retryAbortRef.current?.abort();
+    coverAbortRef.current?.abort();
     if (searchDebounceTimerRef.current !== null) {
       window.clearTimeout(searchDebounceTimerRef.current);
       searchDebounceTimerRef.current = null;
@@ -297,6 +318,7 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
       suggestAbortRef.current?.abort();
       loadMoreAbortRef.current?.abort();
       retryAbortRef.current?.abort();
+      coverAbortRef.current?.abort();
       if (searchDebounceTimerRef.current !== null) {
         window.clearTimeout(searchDebounceTimerRef.current);
         searchDebounceTimerRef.current = null;
@@ -331,6 +353,12 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
     const rawTrimmed = searchText.trim();
     if (detectDirectBookUrl(rawTrimmed)) {
       return;
+    }
+    if (
+      pinnedSuggestionBookRef.current &&
+      normalizeSearchText(pinnedSuggestionBookRef.current.title) !== normalizeSearchText(rawTrimmed)
+    ) {
+      pinnedSuggestionBookRef.current = null;
     }
 
     abortRef.current?.abort();
@@ -389,15 +417,14 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
         }
       }
 
-      // Automatically identify primary genre from user query or selected category filter
-      const primaryGenre = identifyPrimaryGenre(
-        effectiveQuery,
-        category,
-        WORLD_BOOK_CATEGORIES
-      );
+      // Preserve "All Books" (All Categories) when active so Matching Book Titles always stay visible
+      const isAllBooksMode = category === 'All Books';
+      const primaryGenre = isAllBooksMode
+        ? 'All Books'
+        : identifyPrimaryGenre(effectiveQuery, category, WORLD_BOOK_CATEGORIES);
       setResolvedPrimaryGenre(primaryGenre);
 
-      if (primaryGenre !== category) {
+      if (!isAllBooksMode && primaryGenre !== category) {
         skipNextCategoryEffectRef.current = true;
         setActiveCategory(primaryGenre);
       }
@@ -413,7 +440,10 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
         primaryGenre,
         1,
         effectiveLang,
-        { strictGenre: primaryGenre !== 'All Books' }
+        {
+          disableAutoGenre: isAllBooksMode,
+          strictGenre: primaryGenre !== 'All Books',
+        }
       );
       if (syncCached) {
         const strictCached =
@@ -421,7 +451,15 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
             ? filterBooksStrictlyByGenre(syncCached.results, primaryGenre)
             : syncCached.results;
         if (strictCached.length > 0) {
-          setResults(strictCached);
+          const withPinned = pinnedSuggestionBookRef.current
+            ? deduplicateAndRank(
+                [pinnedSuggestionBookRef.current, ...strictCached],
+                effectiveQuery,
+                primaryGenre,
+                effectiveLang
+              )
+            : strictCached;
+          setResults(withPinned);
           setSettledQuery(rawTrimmed);
           setSourceCounts(syncCached.sourceCounts);
           setFailedSources(syncCached.failedSources || []);
@@ -439,7 +477,7 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
               effectiveLang,
               { disableAutoGenre: true, strictGenre: false }
             )
-              .then((recData) => applyRecommendedResults(strictCached, recData))
+              .then((recData) => applyRecommendedResults(withPinned, recData))
               .catch(() => {
                 if (!controller.signal.aborted) {
                   setRecommendedResults([]);
@@ -485,6 +523,7 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
         1,
         effectiveLang,
         {
+          disableAutoGenre: isAllBooksMode,
           strictGenre: primaryGenre !== 'All Books',
           onPartialResults: (partial) => {
             if (controller.signal.aborted) return;
@@ -492,9 +531,17 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
               primaryGenre !== 'All Books'
                 ? filterBooksStrictlyByGenre(partial.results, primaryGenre)
                 : partial.results;
-            if (strictPartial.length === 0) return;
-            latestPrimaryForRecs = strictPartial;
-            setResults(strictPartial);
+            const withPinnedPartial = pinnedSuggestionBookRef.current
+              ? deduplicateAndRank(
+                  [pinnedSuggestionBookRef.current, ...strictPartial],
+                  effectiveQuery,
+                  primaryGenre,
+                  effectiveLang
+                )
+              : strictPartial;
+            if (withPinnedPartial.length === 0) return;
+            latestPrimaryForRecs = withPinnedPartial;
+            setResults(withPinnedPartial);
             setSettledQuery(rawTrimmed);
             setSourceCounts(partial.sourceCounts);
             setHasMoreUpstream(Boolean(partial.hasMore));
@@ -506,14 +553,22 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
 
       if (controller.signal.aborted) return;
 
-      // Strictly filter primary results by the identified primary genre before populating UI
+      // Strictly filter primary results only when user selected a specific genre
       const strictPrimaryResults =
         primaryGenre !== 'All Books'
           ? filterBooksStrictlyByGenre(response.results, primaryGenre)
           : response.results;
-      latestPrimaryForRecs = strictPrimaryResults;
+      const mergedFinalResults = pinnedSuggestionBookRef.current
+        ? deduplicateAndRank(
+            [pinnedSuggestionBookRef.current, ...strictPrimaryResults],
+            effectiveQuery,
+            primaryGenre,
+            effectiveLang
+          )
+        : strictPrimaryResults;
+      latestPrimaryForRecs = mergedFinalResults;
 
-      setResults(strictPrimaryResults);
+      setResults(mergedFinalResults);
       setSettledQuery(rawTrimmed);
       setSourceCounts(response.sourceCounts);
       setFailedSources(response.failedSources || []);
@@ -521,9 +576,9 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
       setHasMoreUpstream(Boolean(response.hasMore));
       setUpstreamPage(response.page || 1);
 
-      if (!rawTrimmed && primaryGenre === 'All Books' && effectiveLang === 'all' && strictPrimaryResults.length > 0) {
+      if (!rawTrimmed && primaryGenre === 'All Books' && effectiveLang === 'all' && mergedFinalResults.length > 0) {
         saveWorldFeedSnapshot({
-          results: strictPrimaryResults,
+          results: mergedFinalResults,
           sourceCounts: response.sourceCounts as unknown as Record<string, number>,
           hasMore: Boolean(response.hasMore),
           page: response.page || 1,
@@ -531,7 +586,7 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
       }
 
       if (needsSecondaryDiscovery && pendingRecommendedData !== undefined) {
-        applyRecommendedResults(strictPrimaryResults, pendingRecommendedData);
+        applyRecommendedResults(mergedFinalResults, pendingRecommendedData);
       }
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') return;
@@ -613,17 +668,24 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
           controller.signal,
           nextPage,
           languageFilter,
-          { strictGenre: activeCategory !== 'All Books' }
+          {
+            disableAutoGenre: activeCategory === 'All Books',
+            strictGenre: activeCategory !== 'All Books',
+          }
         );
         if (controller.signal.aborted) return;
 
         const currentItems = resultsRef.current;
+        const getUiBookDedupKey = (b: WorldBookResult) => {
+          const volKey = extractNormalizedVolumeKey(b.title, b.volumeInfo, b.iaIdentifier);
+          return `${normalizeSearchText(b.title)}::${normalizeSearchText(b.author)}${
+            volKey ? `::${volKey}` : ''
+          }`;
+        };
         const seenIds = new Set(currentItems.map((b) => b.id));
-        const seenTitleAuthor = new Set(
-          currentItems.map((b) => `${normalizeSearchText(b.title)}::${normalizeSearchText(b.author)}`)
-        );
+        const seenTitleAuthor = new Set(currentItems.map(getUiBookDedupKey));
         const uniqueAdditions = response.results.filter((item) => {
-          const taKey = `${normalizeSearchText(item.title)}::${normalizeSearchText(item.author)}`;
+          const taKey = getUiBookDedupKey(item);
           if (seenIds.has(item.id) || seenTitleAuthor.has(taKey)) return false;
           seenIds.add(item.id);
           seenTitleAuthor.add(taKey);
@@ -656,6 +718,8 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
           ncbi: (prev.ncbi || 0) + (response.sourceCounts.ncbi || 0),
           core: (prev.core || 0) + (response.sourceCounts.core || 0),
           storyWeaver: (prev.storyWeaver || 0) + (response.sourceCounts.storyWeaver || 0),
+          wikimediaCommons: (prev.wikimediaCommons || 0) + (response.sourceCounts.wikimediaCommons || 0),
+          globalWeb: (prev.globalWeb || 0) + (response.sourceCounts.globalWeb || 0),
         }));
         setUpstreamPage(nextPage);
         setHasMoreUpstream(
@@ -785,16 +849,256 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [query, searchScope, isActive]);
 
+  const pinnedSuggestionBookRef = useRef<WorldBookResult | null>(null);
+  const syncedSuggestionIdsRef = useRef<Set<string>>(new Set());
+
+  // Sync Matching Book Titles directly into the live All Categories results grid whenever suggestions load
+  useEffect(() => {
+    const trimmed = query.trim();
+    if (!isActive || loading || trimmed.length < 2 || suggestions.length === 0) return;
+
+    const currentItems = resultsRef.current;
+    const isPresentInResults = (cand: BookTitleSuggestion) => {
+      const candNorm = normalizeSearchText(cand.title.split(/[:(\[]/)[0]);
+      const candVol = extractNormalizedVolumeKey(cand.title, undefined, cand.iaIdentifier);
+      if (!candNorm) return true;
+      return currentItems.some((book) => {
+        if (book.id === cand.id) return true;
+        const bookVol = extractNormalizedVolumeKey(book.title, book.volumeInfo, book.iaIdentifier);
+        if (candVol && bookVol && candVol !== bookVol) return false;
+        const bookNorm = normalizeSearchText(book.title.split(/[:(\[]/)[0]);
+        return (
+          bookNorm === candNorm ||
+          bookNorm.includes(candNorm) ||
+          candNorm.includes(bookNorm)
+        );
+      });
+    };
+
+    const immediateBooks = suggestions
+      .filter((s) => s.book && !isPresentInResults(s))
+      .map((s) => s.book!)
+      .filter(Boolean);
+
+    if (immediateBooks.length > 0) {
+      setResults((prev) =>
+        deduplicateAndRank([...immediateBooks, ...prev], trimmed, activeCategory, languageFilter)
+      );
+    }
+
+    const needResolve = suggestions
+      .filter((s) => !s.book && !isPresentInResults(s) && !syncedSuggestionIdsRef.current.has(s.id))
+      .slice(0, 3);
+    if (needResolve.length === 0) return;
+
+    const controller = new AbortController();
+    needResolve.forEach((s) => syncedSuggestionIdsRef.current.add(s.id));
+
+    Promise.allSettled(
+      needResolve.map((cand) =>
+        resolveSuggestionBook(cand, activeCategory, languageFilter, controller.signal)
+      )
+    ).then((settled) => {
+      if (controller.signal.aborted) return;
+      const resolvedBooks = settled
+        .filter(
+          (r): r is PromiseFulfilledResult<WorldBookResult | null> =>
+            r.status === 'fulfilled' && Boolean(r.value)
+        )
+        .map((r) => r.value!)
+        .filter(Boolean);
+      if (resolvedBooks.length > 0) {
+        setResults((prev) =>
+          deduplicateAndRank([...resolvedBooks, ...prev], trimmed, activeCategory, languageFilter)
+        );
+      }
+    });
+
+    return () => controller.abort();
+  }, [suggestions, query, activeCategory, languageFilter, isActive, loading]);
+
+  const handleSearchGlobalWebScans = async (targetQuery = query) => {
+    const cleanQ = targetQuery.trim();
+    if (cleanQ.length < 2 || globalWebLoading) return;
+    await runLocked('global-web-scan', async () => {
+      setGlobalWebLoading(true);
+      try {
+        const webResults = await fetchGlobalWebBookScans(cleanQ, languageFilter);
+        if (webResults.length > 0) {
+          setResults((prev) =>
+            deduplicateAndRank([...webResults, ...prev], cleanQ, activeCategory, languageFilter)
+          );
+          setSourceCounts((prev) => ({
+            ...prev,
+            globalWeb: Math.max(prev.globalWeb || 0, webResults.length),
+          }));
+        }
+      } finally {
+        setGlobalWebLoading(false);
+      }
+    });
+  };
+
+  const clearCoverSearch = () => {
+    coverAbortRef.current?.abort();
+    setCoverSearching(false);
+    setCoverPreviewUrl(null);
+    setCoverError(null);
+    setCoverExtracted(null);
+    setCoverManualTitle('');
+  };
+
+  const handleCoverImageFile = async (file: File) => {
+    if (!file || !file.type.startsWith('image/')) {
+      setCoverError('Please select a valid image file (JPG, PNG, or WebP) of a book cover.');
+      return;
+    }
+    coverAbortRef.current?.abort();
+    const controller = new AbortController();
+    coverAbortRef.current = controller;
+
+    setCoverSearching(true);
+    setCoverError(null);
+    setCoverExtracted(null);
+
+    try {
+      const payload = await new Promise<{ dataUrl: string; base64: string; mimeType: string }>(
+        (resolve, reject) => {
+          const reader = new FileReader();
+          reader.onerror = () => reject(new Error('Unable to read the selected cover image file.'));
+          reader.onload = () => {
+            const rawDataUrl = typeof reader.result === 'string' ? reader.result : '';
+            if (!rawDataUrl) {
+              reject(new Error('Selected image file is empty.'));
+              return;
+            }
+            const img = new Image();
+            img.onload = () => {
+              try {
+                const maxDim = 1280;
+                const scale = Math.min(1, maxDim / Math.max(img.width || 1, img.height || 1));
+                const targetW = Math.max(1, Math.round((img.width || 800) * scale));
+                const targetH = Math.max(1, Math.round((img.height || 1100) * scale));
+                const canvas = document.createElement('canvas');
+                canvas.width = targetW;
+                canvas.height = targetH;
+                const ctx = canvas.getContext('2d');
+                if (!ctx) {
+                  const base64 = rawDataUrl.replace(/^data:[^;]+;base64,/i, '');
+                  resolve({ dataUrl: rawDataUrl, base64, mimeType: file.type || 'image/jpeg' });
+                  return;
+                }
+                ctx.drawImage(img, 0, 0, targetW, targetH);
+                const compressedUrl = canvas.toDataURL('image/jpeg', 0.88);
+                resolve({
+                  dataUrl: compressedUrl,
+                  base64: compressedUrl.replace(/^data:[^;]+;base64,/i, ''),
+                  mimeType: 'image/jpeg',
+                });
+              } catch {
+                const base64 = rawDataUrl.replace(/^data:[^;]+;base64,/i, '');
+                resolve({ dataUrl: rawDataUrl, base64, mimeType: file.type || 'image/jpeg' });
+              }
+            };
+            img.onerror = () => {
+              const base64 = rawDataUrl.replace(/^data:[^;]+;base64,/i, '');
+              resolve({ dataUrl: rawDataUrl, base64, mimeType: file.type || 'image/jpeg' });
+            };
+            img.src = rawDataUrl;
+          };
+          reader.readAsDataURL(file);
+        }
+      );
+
+      if (controller.signal.aborted) return;
+      setCoverPreviewUrl(payload.dataUrl);
+
+      const response = await searchBooksByCoverImage(
+        payload.base64,
+        payload.mimeType,
+        languageFilter,
+        controller.signal
+      );
+      if (controller.signal.aborted) return;
+
+      setCoverExtracted(response.extracted);
+      setCoverManualTitle(response.extracted.title || response.searchQuery);
+      skipNextSuggestRef.current = true;
+      skipNextDebouncedSearchRef.current = true;
+      setSuggestionsOpen(false);
+
+      if (activeCategory !== 'All Books') {
+        skipNextCategoryEffectRef.current = true;
+        setActiveCategory('All Books');
+      }
+      setResolvedPrimaryGenre('All Books');
+      setQuery(response.searchQuery);
+      setSettledQuery(response.searchQuery);
+      if (response.searchQuery.length >= 2) {
+        setSearchHistory(saveSearchHistoryQuery(response.searchQuery));
+      }
+      setSortBy('relevance');
+      setCurrentPage(1);
+      setResults(response.results);
+      if (response.sourceCounts) {
+        setSourceCounts({
+          archive: response.sourceCounts.archive || 0,
+          openLibrary: response.sourceCounts.openLibrary || 0,
+          gutenberg: response.sourceCounts.gutenberg || 0,
+          arxiv: response.sourceCounts.arxiv || 0,
+          oapen: response.sourceCounts.oapen || 0,
+          standardEbooks: response.sourceCounts.standardEbooks || 0,
+          googleBooks: response.sourceCounts.googleBooks || 0,
+          wikisource: response.sourceCounts.wikisource || 0,
+          openStax: response.sourceCounts.openStax || 0,
+          libreTexts: response.sourceCounts.libreTexts || 0,
+          ncert: response.sourceCounts.ncert || 0,
+          ncbi: response.sourceCounts.ncbi || 0,
+          core: response.sourceCounts.core || 0,
+          storyWeaver: response.sourceCounts.storyWeaver || 0,
+          wikimediaCommons: response.sourceCounts.wikimediaCommons || 0,
+          globalWeb: response.sourceCounts.globalWeb || 0,
+        });
+      }
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+      setCoverError(
+        err instanceof Error ? err.message : 'Unable to identify this book cover right now.'
+      );
+    } finally {
+      if (!controller.signal.aborted) {
+        setCoverSearching(false);
+      }
+    }
+  };
+
   const handleSelectSuggestion = (item: BookTitleSuggestion) => {
     skipNextSuggestRef.current = true;
     skipNextDebouncedSearchRef.current = true;
     suggestAbortRef.current?.abort();
+    pinnedSuggestionBookRef.current = item.book || null;
+    if (item.book) {
+      setResults((prev) =>
+        deduplicateAndRank([item.book!, ...prev], item.title, activeCategory, languageFilter)
+      );
+    }
     setQuery(item.title);
     setSearchHistory(saveSearchHistoryQuery(item.title));
     setSuggestionsOpen(false);
     setActiveSuggestionIdx(-1);
     setSortBy('relevance');
-    runSearch(item.title, activeCategory, languageFilter, searchScope);
+    void runSearch(item.title, activeCategory, languageFilter, searchScope);
+
+    // Ensure clicked suggestion resolves from any digital library or worldwide web scan if not already bundled
+    if (!item.book) {
+      void resolveSuggestionBook(item, activeCategory, languageFilter).then((resolved) => {
+        if (!resolved) return;
+        pinnedSuggestionBookRef.current = resolved;
+        setResults((prev) =>
+          deduplicateAndRank([resolved, ...prev], item.title, activeCategory, languageFilter)
+        );
+      });
+    }
   };
 
   const handleSelectHistoryEntry = (entry: string) => {
@@ -892,7 +1196,11 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
   };
 
   const effectivePrimaryGenre =
-    resolvedPrimaryGenre !== 'All Books' ? resolvedPrimaryGenre : activeCategory;
+    activeCategory === 'All Books'
+      ? 'All Books'
+      : resolvedPrimaryGenre !== 'All Books'
+      ? resolvedPrimaryGenre
+      : activeCategory;
 
   const displayedResults = useMemo(() => {
     const normFilterLang =
@@ -1123,6 +1431,21 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
         }}
       />
 
+      {/* Hidden image input for Search by Front Cover Photo */}
+      <input
+        ref={coverFileInputRef}
+        type="file"
+        accept="image/jpeg,image/png,image/webp,image/gif,image/*"
+        className="hidden"
+        onChange={(e) => {
+          const picked = e.target.files?.[0];
+          if (picked) {
+            void handleCoverImageFile(picked);
+            e.target.value = '';
+          }
+        }}
+      />
+
       {/* Editorial Discovery Hero Header matching screenshot */}
       <div className="space-y-3">
         <p className="text-[11px] uppercase tracking-[0.14em] font-medium text-[#78716C] dark:text-[#A8A095]">
@@ -1149,13 +1472,56 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
             <Upload className="w-3.5 h-3.5" />
             Upload Local PDF
           </button>
+
+          <button
+            type="button"
+            disabled={coverSearching}
+            onClick={() => coverFileInputRef.current?.click()}
+            className="h-[38px] px-3.5 rounded-md border border-[#B45309]/40 bg-[#FEF3C7]/45 dark:bg-[#2D2016] hover:bg-[#FEF3C7]/75 dark:hover:bg-[#3A281A] disabled:opacity-60 text-xs font-medium text-[#9A3412] dark:text-[#FDBA74] inline-flex items-center gap-2 whitespace-nowrap cursor-pointer transition-colors"
+          >
+            {coverSearching ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <Camera className="w-3.5 h-3.5" />
+            )}
+            {coverSearching ? 'Scanning Cover Photo…' : 'Search by Book Cover'}
+          </button>
         </div>
       </div>
 
       {/* Unified Master Search Engine (Title / Author / Language / Genre / Direct Website URL) */}
       <div className="space-y-2">
         <form onSubmit={handleSubmitSearch} className="flex flex-col sm:flex-row gap-2.5">
-          <div ref={searchContainerRef} className="relative flex-1 min-w-0">
+          <div
+            ref={searchContainerRef}
+            onDragOver={(e) => {
+              if (e.dataTransfer?.types?.includes('Files')) {
+                e.preventDefault();
+              }
+            }}
+            onDrop={(e) => {
+              const droppedFile = e.dataTransfer?.files?.[0];
+              if (droppedFile && droppedFile.type.startsWith('image/')) {
+                e.preventDefault();
+                void handleCoverImageFile(droppedFile);
+              }
+            }}
+            onPaste={(e) => {
+              const items = e.clipboardData?.items;
+              if (!items) return;
+              for (let i = 0; i < items.length; i++) {
+                if (items[i].type.startsWith('image/')) {
+                  const pastedImg = items[i].getAsFile();
+                  if (pastedImg) {
+                    e.preventDefault();
+                    void handleCoverImageFile(pastedImg);
+                    break;
+                  }
+                }
+              }
+            }}
+            className="relative flex-1 min-w-0"
+          >
             {detectedDirectUrl ? (
               <Globe className="w-4 h-4 text-[#9A3412] dark:text-[#FDBA74] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
             ) : (
@@ -1186,6 +1552,7 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
               }}
               onChange={(e) => {
                 const cleanValue = e.target.value.replace(/[\r\n\t]+/g, ' ');
+                pinnedSuggestionBookRef.current = null;
                 setQuery(cleanValue);
                 setActiveSuggestionIdx(-1);
                 if (
@@ -1246,7 +1613,7 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
             />
 
             <div className="absolute right-2.5 top-1/2 -translate-y-1/2 flex items-center gap-1">
-              {suggestLoading && (
+              {(suggestLoading || coverSearching) && (
                 <Loader2 className="w-3.5 h-3.5 animate-spin text-[#B45309]" />
               )}
               {query.length > 0 && (
@@ -1268,6 +1635,16 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
                   <X className="w-3.5 h-3.5" />
                 </button>
               )}
+              <button
+                type="button"
+                disabled={coverSearching}
+                onClick={() => coverFileInputRef.current?.click()}
+                aria-label="Upload front cover image to find exact book PDF"
+                title="Search by uploading a book front cover photo (or paste/drop cover image)"
+                className="w-7 h-7 rounded hover:bg-[#EBE6DF] dark:hover:bg-[#2A2622] flex items-center justify-center text-[#9A3412] dark:text-[#FDBA74] cursor-pointer disabled:opacity-50"
+              >
+                <Camera className="w-4 h-4" />
+              </button>
             </div>
 
           {suggestionsOpen &&
@@ -1538,6 +1915,124 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
             </p>
           ) : null}
         </div>
+
+        {/* Uploaded Book Front Cover Match Panel */}
+        {(coverPreviewUrl || coverError) && (
+          <div className="p-3.5 rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] flex flex-col sm:flex-row items-start gap-3.5">
+            {coverPreviewUrl && (
+              <div className="w-16 h-24 rounded overflow-hidden border border-[#D6CEBE] dark:border-[#3A342E] bg-[#EBE6DF] dark:bg-[#161412] shrink-0">
+                <img
+                  src={coverPreviewUrl}
+                  alt="Uploaded book front cover"
+                  className="w-full h-full object-cover"
+                />
+              </div>
+            )}
+            <div className="min-w-0 flex-1 space-y-1.5">
+              <div className="flex items-start justify-between gap-2">
+                <p className="text-xs font-semibold uppercase tracking-wider text-[#9A3412] dark:text-[#FDBA74] flex items-center gap-1.5">
+                  {coverSearching ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      Reading Book Cover &amp; Searching Full Book PDF…
+                    </>
+                  ) : coverError ? (
+                    'Cover Recognition Error'
+                  ) : (
+                    <>
+                      <Camera className="w-3.5 h-3.5" />
+                      Cover Matched Book Details
+                    </>
+                  )}
+                </p>
+                <button
+                  type="button"
+                  onClick={clearCoverSearch}
+                  aria-label="Clear cover search"
+                  className="w-6 h-6 rounded hover:bg-[#EBE6DF] dark:hover:bg-[#2A2622] flex items-center justify-center text-[#78716C] hover:text-[#1C1917] dark:hover:text-[#F5F2EB] cursor-pointer shrink-0"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+
+              {coverError && (
+                <div className="space-y-2">
+                  <p className="text-xs text-[#9A3412] dark:text-[#FCA5A5]">{coverError}</p>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      type="text"
+                      value={coverManualTitle}
+                      onChange={(e) => setCoverManualTitle(e.target.value)}
+                      placeholder="Type book title from cover to find full PDF..."
+                      className="h-[32px] px-2.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6]/60 dark:bg-[#161412] text-xs text-[#1C1917] dark:text-[#F5F2EB] min-w-[220px] flex-1"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const cleanT = coverManualTitle.trim();
+                        if (!cleanT) return;
+                        skipNextSuggestRef.current = true;
+                        skipNextDebouncedSearchRef.current = true;
+                        setQuery(cleanT);
+                        setActiveCategory('All Books');
+                        void runSearch(cleanT, 'All Books', languageFilter, 'all');
+                      }}
+                      className="h-[32px] px-3 rounded bg-[#B45309] hover:bg-[#9A3412] text-[#FBF9F5] text-xs font-medium cursor-pointer"
+                    >
+                      Search Libraries
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {!coverSearching && !coverError && coverExtracted && (
+                <div className="space-y-1.5">
+                  <p className="text-sm font-serif font-bold text-[#1C1917] dark:text-[#F5F2EB]">
+                    {coverExtracted.title}
+                    {coverExtracted.volume ? ` · ${coverExtracted.volume}` : ''}
+                  </p>
+                  <p className="text-xs text-[#57534E] dark:text-[#B8B0A4]">
+                    {[
+                      coverExtracted.author,
+                      coverExtracted.publisher,
+                      coverExtracted.language ? resolveLanguageDisplay(coverExtracted.language) : '',
+                      coverExtracted.isbn ? `ISBN ${coverExtracted.isbn}` : '',
+                    ]
+                      .filter(Boolean)
+                      .join(' · ') || 'Searched across global PDF repositories and web scans'}
+                  </p>
+                  {coverExtracted.searchQueries.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                      <span className="text-[11px] text-[#78716C] dark:text-[#A8A095]">Try variant:</span>
+                      {coverExtracted.searchQueries.slice(0, 3).map((sq) => (
+                        <button
+                          key={sq}
+                          type="button"
+                          onClick={() => {
+                            skipNextSuggestRef.current = true;
+                            skipNextDebouncedSearchRef.current = true;
+                            setQuery(sq);
+                            void runSearch(sq, 'All Books', languageFilter, 'all');
+                          }}
+                          className="px-2 py-0.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6]/70 dark:bg-[#2A2622] hover:bg-[#EBE6DF] text-[11px] font-medium text-[#1C1917] dark:text-[#F5F2EB] cursor-pointer"
+                        >
+                          {sq}
+                        </button>
+                      ))}
+                      <button
+                        type="button"
+                        onClick={() => coverFileInputRef.current?.click()}
+                        className="px-2 py-0.5 rounded border border-[#B45309]/35 text-[11px] font-medium text-[#9A3412] dark:text-[#FDBA74] hover:underline cursor-pointer"
+                      >
+                        Upload Another Cover
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Popular Searches Strip */}
@@ -1649,6 +2144,10 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
             {sourceCounts.openLibrary} · Gutenberg {sourceCounts.gutenberg} · OAPEN/DOAB{' '}
             {sourceCounts.oapen} · arXiv {sourceCounts.arxiv} · Standard Ebooks{' '}
             {sourceCounts.standardEbooks} · Wikisource {sourceCounts.wikisource}
+            {(sourceCounts.wikimediaCommons || 0) > 0
+              ? ` · Wikimedia ${sourceCounts.wikimediaCommons}`
+              : ''}
+            {(sourceCounts.globalWeb || 0) > 0 ? ` · Web Scans ${sourceCounts.globalWeb}` : ''}
             {(sourceCounts.openStax || 0) > 0 ? ` · OpenStax ${sourceCounts.openStax}` : ''}
             {(sourceCounts.libreTexts || 0) > 0 ? ` · LibreTexts ${sourceCounts.libreTexts}` : ''}
             {(sourceCounts.ncert || 0) > 0 ? ` · NCERT ${sourceCounts.ncert}` : ''}
@@ -1658,6 +2157,21 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
             {sourceCounts.googleBooks > 0 ? ` · Google Books ${sourceCounts.googleBooks}` : ''}
           </p>
           <div className="flex items-center gap-3 shrink-0 font-sans">
+            {query.trim().length >= 2 && !detectedDirectUrl && (
+              <button
+                type="button"
+                disabled={globalWebLoading || loading}
+                onClick={() => void handleSearchGlobalWebScans(query)}
+                className="inline-flex items-center gap-1.5 text-xs font-medium text-[#9A3412] dark:text-[#FDBA74] hover:underline disabled:opacity-50 cursor-pointer"
+              >
+                {globalWebLoading ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Globe className="w-3.5 h-3.5" />
+                )}
+                {globalWebLoading ? 'Scanning Global Web…' : 'Search Worldwide Web & Libraries'}
+              </button>
+            )}
             {(searchScope !== 'all' ||
               languageFilter !== 'all' ||
               formatFilter !== 'all' ||
@@ -1830,6 +2344,21 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
                 Search across All Categories
               </button>
             )}
+            {query.trim().length >= 2 && !detectedDirectUrl && (
+              <button
+                type="button"
+                disabled={globalWebLoading}
+                onClick={() => void handleSearchGlobalWebScans(query)}
+                className="h-[34px] px-3.5 rounded-md bg-[#1C1917] dark:bg-[#F5F2EB] text-[#FBF9F5] dark:text-[#161412] hover:opacity-90 disabled:opacity-50 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+              >
+                {globalWebLoading ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Globe className="w-3.5 h-3.5" />
+                )}
+                {globalWebLoading ? 'Scanning Worldwide Libraries…' : 'Search Worldwide Web & Libraries'}
+              </button>
+            )}
             <button
               type="button"
               onClick={() => runSearch(query, activeCategory)}
@@ -1907,10 +2436,22 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
                 <div className="min-w-0 flex-1 flex flex-col justify-between min-h-[110px]">
                   <div>
                     <div className="flex items-start justify-between gap-2">
-                      <div className="flex items-center gap-1.5 min-w-0">
+                      <div className="flex items-center flex-wrap gap-1.5 min-w-0">
                         <p className="text-[11px] text-[#78716C] dark:text-[#A8A095] truncate">
                           {getSourceAndFormatLabel(handoffBook)}
                         </p>
+                        {(() => {
+                          const volBadge = formatVolumeBadgeLabel(
+                            handoffBook.volumeInfo,
+                            handoffBook.title,
+                            handoffBook.iaIdentifier
+                          );
+                          return volBadge ? (
+                            <span className="px-1.5 py-0.5 rounded bg-[#1C1917]/8 dark:bg-[#F5F2EB]/12 border border-[#D6CEBE] dark:border-[#3A342E] text-[#1C1917] dark:text-[#F5F2EB] text-[10px] font-semibold uppercase tracking-wide shrink-0">
+                              {volBadge}
+                            </span>
+                          ) : null;
+                        })()}
                         {query.trim().length >= 2 &&
                           classifyTitleMatch(handoffBook.title, handoffBook.author, query).matchType ===
                             'exact' && (

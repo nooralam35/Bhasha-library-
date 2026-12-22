@@ -1,6 +1,6 @@
 import { findWorldLanguage, normalizeWorldLanguageCode } from '../../data/languages.ts';
 import type { WorldBookResult } from '../../types.ts';
-import { detectPartialVolumeMarker, parseBookSearchQuery } from '../searchRelevance.ts';
+import { detectPartialVolumeMarker, formatVolumeBadgeLabel, parseBookSearchQuery } from '../searchRelevance.ts';
 import {
   fetchJsonWithTimeout,
   parsePublishedYear,
@@ -38,8 +38,12 @@ export function mapInternetArchiveDoc(doc: InternetArchiveRawDoc): WorldBookResu
   const restricted =
     String(doc['access-restricted-item'] || '').toLowerCase() === 'true';
   const fmtList = Array.isArray(doc.format) ? doc.format.map((f) => f.toLowerCase()) : [];
+  const hasImageCount = Boolean(doc.imagecount && doc.imagecount > 0);
+  const hasScanFormat = fmtList.some(
+    (f) => f.includes('djvu') || f.includes('jp2') || f.includes('scandata') || f.includes('abbyy')
+  );
   const hasEpub = !restricted && fmtList.some((f) => f.includes('epub'));
-  const hasPdf = !restricted && fmtList.some((f) => f.includes('pdf'));
+  const hasPdf = !restricted && (fmtList.some((f) => f.includes('pdf')) || hasImageCount || hasScanFormat);
   const hasTxt = !restricted && fmtList.some((f) => f.includes('txt') || f.includes('text'));
 
   const authorRaw = Array.isArray(doc.creator) ? doc.creator[0] : doc.creator;
@@ -50,8 +54,9 @@ export function mapInternetArchiveDoc(doc: InternetArchiveRawDoc): WorldBookResu
     : [];
   const langRaw = Array.isArray(doc.language) ? doc.language[0] : doc.language;
   const parsedRating = doc.avg_rating ? Number(doc.avg_rating) : undefined;
-  const hasImageCount = Boolean(doc.imagecount && doc.imagecount > 0);
   const volMeta = detectPartialVolumeMarker(doc.title, doc.volume, id);
+
+  const formattedVol = formatVolumeBadgeLabel(volMeta.volumeLabel, doc.title, id);
 
   return {
     id: `ia-${id}`,
@@ -84,7 +89,7 @@ export function mapInternetArchiveDoc(doc: InternetArchiveRawDoc): WorldBookResu
         ? Math.round(parsedRating * 10) / 10
         : undefined,
     previewUrl: `https://archive.org/details/${encodeURIComponent(id)}`,
-    volumeInfo: volMeta.volumeLabel,
+    volumeInfo: formattedVol,
     isPartialVolume: volMeta.isPartial || undefined,
   };
 }
@@ -237,7 +242,7 @@ export const internetArchiveAdapter: DigitalLibraryAdapter = {
     const noiseFilter = wantsArchiveNoise
       ? ''
       : ` AND NOT collection:(cia_reading_room) AND NOT creator:("Central Board of Film Certification")`;
-    const fmtClause = `NOT access-restricted-item:true${noiseFilter} AND (format:(PDF) OR format:("Text PDF") OR format:("Image Container PDF") OR format:(EPUB) OR format:(DjVuTXT))`;
+    const fmtClause = `NOT access-restricted-item:true${noiseFilter} AND (format:(PDF) OR format:("Text PDF") OR format:("Image Container PDF") OR format:(EPUB) OR format:(DjVuTXT) OR format:(DjVu) OR format:("Single Page Processed JP2 ZIP") OR format:(Scandata))`;
     const pageNum = Math.max(1, ctx.page || 1);
 
     const buildUrl = (queryClause: string, rows = 32) => {
@@ -252,7 +257,7 @@ export const internetArchiveAdapter: DigitalLibraryAdapter = {
     };
 
     const primaryData = await fetchJsonWithTimeout<InternetArchiveApiResponse>(
-      buildUrl(strictClause, 32),
+      buildUrl(strictClause, strictClause ? 48 : 32),
       6000,
       ctx.signal
     );
@@ -309,25 +314,34 @@ export const internetArchiveAdapter: DigitalLibraryAdapter = {
 
     const url = `https://archive.org/advancedsearch.php?q=${encodeURIComponent(
       iaQ
-    )}&fl[]=identifier&fl[]=title&fl[]=creator&fl[]=subject&fl[]=downloads&fl[]=year&sort[]=downloads+desc&rows=10&page=1&output=json`;
+    )}&fl[]=identifier&fl[]=title&fl[]=creator&fl[]=subject&fl[]=language&fl[]=downloads&fl[]=format&fl[]=year&fl[]=imagecount&fl[]=volume&fl[]=access-restricted-item&sort[]=downloads+desc&rows=10&page=1&output=json`;
 
     const data = await fetchJsonWithTimeout<InternetArchiveApiResponse>(url, 2600, ctx.signal);
     return (data.response?.docs || [])
-      .filter((d) => d.identifier && d.title)
+      .filter(
+        (d) =>
+          d.identifier &&
+          d.title &&
+          String(d['access-restricted-item'] || '').toLowerCase() !== 'true'
+      )
       .map((d) => {
-        const creator = Array.isArray(d.creator) ? d.creator[0] : d.creator;
-        const subjs = Array.isArray(d.subject) ? d.subject : d.subject ? [d.subject] : [];
+        const mapped = mapInternetArchiveDoc(d);
         return {
-          id: `ia-${d.identifier}`,
-          title: d.title!,
-          author: creator || 'Internet Archive',
-          category: subjs[0],
-          subjects: subjs,
-          coverUrl: `https://archive.org/services/img/${encodeURIComponent(d.identifier)}`,
-          publishedYear: parsePublishedYear(d.year),
+          id: mapped.id,
+          title: mapped.title,
+          author: mapped.author,
+          category: mapped.subjects[0],
+          subjects: mapped.subjects,
+          coverUrl: mapped.coverUrl,
+          publishedYear: mapped.publishedYear,
           source: 'Internet Archive',
-          iaIdentifier: d.identifier,
-          popularity: d.downloads || 100,
+          iaIdentifier: mapped.iaIdentifier,
+          formats: mapped.formats,
+          previewUrl: mapped.previewUrl,
+          language: mapped.language,
+          pageCount: mapped.pageCount,
+          book: mapped.formats.pdf || mapped.formats.epub || mapped.formats.txt ? mapped : undefined,
+          popularity: mapped.downloadCount || 100,
         };
       });
   },

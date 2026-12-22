@@ -63,9 +63,10 @@ import {
   ncbiAdapter,
   storyWeaverAdapter,
 } from './libraryAdapters/scienceAndStoriesAdapters';
+import { wikimediaCommonsAdapter } from './libraryAdapters/wikimediaCommonsAdapter';
 import type { ExternalLibraryId, LibraryQueryContext } from './libraryAdapters/types';
 
-const SEARCH_ORCHESTRATOR_TIMEOUT_MS = DEFAULT_HTTP_TIMEOUT_MS + 1500;
+const SEARCH_ORCHESTRATOR_TIMEOUT_MS = DEFAULT_HTTP_TIMEOUT_MS + 5500;
 
 export {
   filterVerifiedWorkingResults,
@@ -79,7 +80,9 @@ export {
 import {
   cleanBookSearchInput,
   expandStudentSearchQuery,
+  extractNormalizedVolumeKey,
   filterBooksStrictlyByGenre,
+  formatVolumeBadgeLabel,
   getCategoryMatchKeywords,
   getCategoryUpstreamTerm,
   identifyPrimaryGenre,
@@ -109,6 +112,9 @@ export { prewarmWorldBookFormats, resolveVerifiedFormatsDetailed, type ResolvedW
 const GENERIC_AUTHOR_FOR_DEDUP_RE =
   /^(?:internet archive|open library author|public domain author|google books open|wikisource archive|open archive|unknown author|unknown|anonymous|various)$/i;
 
+const TITLE_VOLUME_STRIP_RE =
+  /(?:[,;\-–—|]*\s*(?:\b(?:vol(?:ume)?s?|v|pt|part|tome|bk|book|bhag|khand|kanda|parva|jild|hissa|teil|band|fasc(?:icle)?)\s*\.?\s*(?:xx|xix|xviii|xvii|xvi|xv|xiv|xiii|xii|xi|x|ix|i{1,3}|iv|vi{0,3}|\d{1,3})\b|(?:भाग|खण्ड|खंड|पर्व|अध्याय|جلد|حصہ|باب)\s*[-–:.]?\s*(?:[०-९]{1,3}|[۰-۹]{1,3}|[٠-٩]{1,3}|\d{1,3})))+/giu;
+
 function normalizeTitleForDedup(title: string): string {
   const withoutExt = (title || '')
     .replace(/\.(pdf|epub|txt|djvu)\b/gi, ' ')
@@ -118,7 +124,7 @@ function normalizeTitleForDedup(title: string): string {
       ''
     )
     .trim();
-  const beforeSubtitle = withoutExt.split(/[:(\[]/)[0];
+  const beforeSubtitle = withoutExt.split(/[:(\[]/)[0].replace(TITLE_VOLUME_STRIP_RE, ' ');
   return normalizeSearchText(beforeSubtitle)
     .replace(/^(the|a|an|al|el|la|le|les)\s+/i, '')
     .trim();
@@ -184,6 +190,8 @@ export interface FederatedSearchResponse {
     ncbi?: number;
     core?: number;
     storyWeaver?: number;
+    wikimediaCommons?: number;
+    globalWeb?: number;
   };
 }
 
@@ -202,6 +210,8 @@ export const WORLD_SOURCE_LABELS: Record<ExternalLibraryId, string> = {
   googleBooks: 'Google Books',
   wikisource: 'Wikisource',
   storyWeaver: 'StoryWeaver',
+  wikimediaCommons: 'Wikimedia Commons',
+  globalWeb: 'Global Web Scan',
 };
 
 // Multi-layer search cache (L1 instant Memory LRU + L2 persistent IndexedDB)
@@ -218,6 +228,11 @@ export interface BookTitleSuggestion {
   source: string;
   matchType: 'exact' | 'prefix' | 'phrase' | 'partial';
   iaIdentifier?: string;
+  formats?: WorldBookFormats;
+  previewUrl?: string;
+  language?: string;
+  pageCount?: number;
+  book?: WorldBookResult;
 }
 
 const suggestCache = new Map<string, { timestamp: number; suggestions: BookTitleSuggestion[] }>();
@@ -272,6 +287,7 @@ export async function fetchBookTitleSuggestions(
       arxivAdapter,
       googleBooksAdapter,
       wikisourceAdapter,
+      wikimediaCommonsAdapter,
     ],
     normLang
   );
@@ -284,6 +300,131 @@ export async function fetchBookTitleSuggestions(
     suggestCache.set(cacheKey, { timestamp: Date.now(), suggestions: rankedFallback });
   }
   return rankedFallback;
+}
+
+export async function fetchGlobalWebBookScans(
+  query: string,
+  lang = 'all',
+  signal?: AbortSignal
+): Promise<WorldBookResult[]> {
+  const cleanQ = cleanBookSearchInput(query);
+  if (cleanQ.length < 2) return [];
+  try {
+    const res = await fetch(
+      `/api/global-web-search?q=${encodeURIComponent(cleanQ)}&lang=${encodeURIComponent(
+        (lang || 'all').trim().toLowerCase() || 'all'
+      )}`,
+      { signal }
+    );
+    if (!res.ok) return [];
+    const data = (await res.json()) as { results?: WorldBookResult[] };
+    return Array.isArray(data.results) ? filterVerifiedWorkingResults(data.results, 'All Books') : [];
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') throw err;
+    return [];
+  }
+}
+
+export async function resolveSuggestionBook(
+  suggestion: BookTitleSuggestion,
+  category = 'All Books',
+  lang = 'all',
+  signal?: AbortSignal
+): Promise<WorldBookResult | null> {
+  if (suggestion.book && hasWorkingBookLink(suggestion.book)) {
+    const valid = normalizeAndValidateWorldBook(suggestion.book, category);
+    if (valid) return valid;
+  }
+  if (suggestion.formats && (suggestion.formats.pdf || suggestion.formats.epub || suggestion.formats.txt)) {
+    const valid = normalizeAndValidateWorldBook(
+      {
+        id: suggestion.id,
+        title: suggestion.title,
+        author: suggestion.author || 'Unknown Author',
+        subjects: [suggestion.category || 'Literature'],
+        sources: [(suggestion.source as WorldBookResult['sources'][number]) || 'Open Archive'],
+        formats: suggestion.formats,
+        coverUrl: suggestion.coverUrl,
+        iaIdentifier: suggestion.iaIdentifier,
+        language: suggestion.language || (lang !== 'all' ? lang : 'en'),
+        downloadCount: 600,
+        publishedYear: suggestion.publishedYear,
+        pageCount: suggestion.pageCount,
+        previewUrl: suggestion.previewUrl,
+      },
+      category
+    );
+    if (valid && hasWorkingBookLink(valid)) return valid;
+  }
+
+  try {
+    const res = await fetch('/api/resolve-suggestion-book', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...suggestion, category, lang }),
+      signal,
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as { book?: WorldBookResult | null };
+    return data.book ? normalizeAndValidateWorldBook(data.book, category) : null;
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') throw err;
+    return null;
+  }
+}
+
+export interface CoverSearchExtraction {
+  title: string;
+  subtitle?: string;
+  author?: string;
+  volume?: string;
+  publisher?: string;
+  language?: string;
+  isbn?: string;
+  searchQueries: string[];
+  confidence: 'high' | 'medium' | 'low';
+}
+
+export interface CoverSearchResponse {
+  extracted: CoverSearchExtraction;
+  searchQuery: string;
+  results: WorldBookResult[];
+  sourceCounts?: FederatedSearchResponse['sourceCounts'];
+}
+
+export async function searchBooksByCoverImage(
+  imageBase64: string,
+  mimeType = 'image/jpeg',
+  lang = 'all',
+  signal?: AbortSignal
+): Promise<CoverSearchResponse> {
+  const res = await fetch('/api/search-by-cover', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ imageBase64, mimeType, lang }),
+    signal,
+  });
+  const payload = (await res.json().catch(() => ({}))) as Partial<CoverSearchResponse> & {
+    error?: string;
+  };
+  if (!res.ok) {
+    throw new Error(
+      payload?.error || `Cover search failed (${res.status}). Please try another clear cover photo or search by title.`
+    );
+  }
+  const searchQuery = (payload.searchQuery || payload.extracted?.title || '').trim();
+  const rawResults = Array.isArray(payload.results) ? payload.results : [];
+  const rankedResults = deduplicateAndRank(rawResults, searchQuery, 'All Books', lang);
+  return {
+    extracted: payload.extracted || {
+      title: searchQuery,
+      searchQueries: searchQuery ? [searchQuery] : [],
+      confidence: 'low',
+    },
+    searchQuery,
+    results: rankedResults,
+    sourceCounts: payload.sourceCounts,
+  };
 }
 
 export function deduplicateAndRank(
@@ -310,20 +451,58 @@ export function deduplicateAndRank(
     return aGen - bGen;
   });
 
+  // First pass: map base title+author groups and count distinct volumes/parts per book
+  // so multi-volume works (Vol. 1, Vol. 2, Part 1, Part 2, Bhag 1...) remain separate cards,
+  // while an isolated unlabelled partial IA scan still upgrades cleanly into a full edition.
+  const preTitleToPrimaryKey = new Map<string, string>();
+  const groupVolumeTokens = new Map<string, Set<string>>();
   for (const item of prioritizedItems) {
     if (!hasWorkingBookLink(item)) continue;
     const titleKey = normalizeTitleForDedup(item.title);
     const authorSurname = extractAuthorSurname(item.author);
-    let key = `${titleKey}::${authorSurname}`;
-    if (authorSurname === 'generic' && titleToPrimaryKey.has(titleKey)) {
-      key = titleToPrimaryKey.get(titleKey)!;
-    } else if (!titleToPrimaryKey.has(titleKey)) {
-      titleToPrimaryKey.set(titleKey, key);
+    let baseKey = `${titleKey}::${authorSurname}`;
+    if (authorSurname === 'generic' && preTitleToPrimaryKey.has(titleKey)) {
+      baseKey = preTitleToPrimaryKey.get(titleKey)!;
+    } else if (!preTitleToPrimaryKey.has(titleKey)) {
+      preTitleToPrimaryKey.set(titleKey, baseKey);
     }
+    const volToken = extractNormalizedVolumeKey(item.title, item.volumeInfo, item.iaIdentifier);
+    if (volToken) {
+      let set = groupVolumeTokens.get(baseKey);
+      if (!set) {
+        set = new Set<string>();
+        groupVolumeTokens.set(baseKey, set);
+      }
+      set.add(volToken);
+    }
+  }
+
+  for (const item of prioritizedItems) {
+    if (!hasWorkingBookLink(item)) continue;
+    const titleKey = normalizeTitleForDedup(item.title);
+    const authorSurname = extractAuthorSurname(item.author);
+    let baseKey = `${titleKey}::${authorSurname}`;
+    if (authorSurname === 'generic' && titleToPrimaryKey.has(titleKey)) {
+      baseKey = titleToPrimaryKey.get(titleKey)!;
+    } else if (!titleToPrimaryKey.has(titleKey)) {
+      titleToPrimaryKey.set(titleKey, baseKey);
+    }
+
+    const volToken = extractNormalizedVolumeKey(item.title, item.volumeInfo, item.iaIdentifier);
+    const distinctVolumesCount = groupVolumeTokens.get(baseKey)?.size || 0;
+    const keepDistinctVolume = Boolean(volToken && distinctVolumesCount >= 2);
+    const key = keepDistinctVolume ? `${baseKey}::vol=${volToken}` : baseKey;
+
+    const formattedVol =
+      keepDistinctVolume
+        ? formatVolumeBadgeLabel(item.volumeInfo, item.title, item.iaIdentifier) || item.volumeInfo
+        : item.volumeInfo;
+
     const existing = mergedMap.get(key);
     if (!existing) {
       const entry: WorldBookResult = {
         ...item,
+        volumeInfo: formattedVol,
         sources: [...item.sources],
         formats: { ...item.formats },
         subjects: [...item.subjects],
@@ -369,7 +548,7 @@ export function deduplicateAndRank(
       if (shouldReplacePdfEdition) {
         existing.iaIdentifier = item.iaIdentifier || existing.iaIdentifier;
         existing.isPartialVolume = item.isPartialVolume;
-        existing.volumeInfo = item.volumeInfo;
+        existing.volumeInfo = formattedVol || item.volumeInfo;
         if (item.coverUrl) existing.coverUrl = item.coverUrl;
         if (item.previewUrl && item.previewUrl.includes('archive.org/')) {
           existing.previewUrl = item.previewUrl;
@@ -422,6 +601,16 @@ export function deduplicateAndRank(
       scoreWorldBookRelevance(b, query, category, preferredLang) -
       scoreWorldBookRelevance(a, query, category, preferredLang);
     if (diff !== 0) return diff;
+    // Secondary tie-break: natural ascending volume order when two distinct volumes share relevance
+    const volA = extractNormalizedVolumeKey(a.title, a.volumeInfo, a.iaIdentifier);
+    const volB = extractNormalizedVolumeKey(b.title, b.volumeInfo, b.iaIdentifier);
+    if (volA && volB && volA !== volB) {
+      const numA = Number.parseInt(volA.split('-')[1] || '0', 10);
+      const numB = Number.parseInt(volB.split('-')[1] || '0', 10);
+      if (!Number.isNaN(numA) && !Number.isNaN(numB) && numA !== numB) {
+        return numA - numB;
+      }
+    }
     return b.downloadCount - a.downloadCount;
   });
 }
@@ -452,6 +641,8 @@ function mapSourceCountsRecord(
     ncbi: counts.ncbi || 0,
     core: counts.core || 0,
     storyWeaver: counts.storyWeaver || 0,
+    wikimediaCommons: counts.wikimediaCommons || 0,
+    globalWeb: counts.globalWeb || 0,
   };
 }
 
@@ -710,6 +901,7 @@ export async function searchWorldBooks(
     standardEbooksAdapter,
     googleBooksAdapter,
     wikisourceAdapter,
+    wikimediaCommonsAdapter,
   ];
 
   const combined: WorldBookResult[] = [];
@@ -898,6 +1090,7 @@ export async function retryFailedWorldBookSources(options: {
       standardEbooksAdapter,
       googleBooksAdapter,
       wikisourceAdapter,
+      wikimediaCommonsAdapter,
     ];
     const targetSet = new Set<ExternalLibraryId>(targetIds);
     const selectedAdapters = allAdapters.filter((a) => targetSet.has(a.id));
@@ -957,6 +1150,8 @@ export async function retryFailedWorldBookSources(options: {
     ncbi: (existingCounts.ncbi || 0) + (counts.ncbi || 0),
     core: (existingCounts.core || 0) + (counts.core || 0),
     storyWeaver: (existingCounts.storyWeaver || 0) + (counts.storyWeaver || 0),
+    wikimediaCommons: (existingCounts.wikimediaCommons || 0) + (counts.wikimediaCommons || 0),
+    globalWeb: (existingCounts.globalWeb || 0) + (counts.globalWeb || 0),
   };
 
   const stillFailedLabels = stillFailedIds.map((id) => WORLD_SOURCE_LABELS[id] || id);

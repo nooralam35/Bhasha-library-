@@ -214,6 +214,10 @@ export const gutendexAdapter: DigitalLibraryAdapter = {
       subjects: b.subjects,
       coverUrl: b.coverUrl,
       source: 'Gutendex',
+      formats: b.formats,
+      previewUrl: b.previewUrl,
+      language: b.language,
+      book: b,
       popularity: b.downloadCount || 100,
     }));
   },

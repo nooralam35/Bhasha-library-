@@ -1,6 +1,10 @@
 import { normalizeWorldLanguageCode } from '../../data/languages.ts';
 import type { WorldBookResult } from '../../types.ts';
-import { parseBookSearchQuery } from '../searchRelevance.ts';
+import {
+  extractNormalizedVolumeKey,
+  formatVolumeBadgeLabel,
+  parseBookSearchQuery,
+} from '../searchRelevance.ts';
 import {
   DEFAULT_HTTP_TIMEOUT_MS,
   fetchJsonWithTimeout,
@@ -93,7 +97,7 @@ const SEARCH_FIELDS =
   'key,title,author_name,cover_i,cover_edition_key,edition_key,subject,language,ia,has_fulltext,ebook_access,edition_count,number_of_pages_median,first_publish_year,ratings_average';
 
 const SUGGEST_FIELDS =
-  'key,title,author_name,cover_i,cover_edition_key,edition_key,first_publish_year,ia,subject,edition_count';
+  'key,title,author_name,cover_i,cover_edition_key,edition_key,first_publish_year,ia,has_fulltext,ebook_access,language,number_of_pages_median,subject,edition_count';
 
 function resolveOpenLibraryCover(
   doc: OpenLibraryRawDoc,
@@ -146,6 +150,7 @@ export function mapOpenLibraryDoc(doc: OpenLibraryRawDoc): WorldBookResult {
   const publicStream = Boolean(
     iaId && !accessRestricted && (doc.ebook_access === 'public' || doc.has_fulltext)
   );
+  const volLabel = formatVolumeBadgeLabel(undefined, doc.title, iaId);
 
   return {
     id: `ol-${doc.key}`,
@@ -165,6 +170,7 @@ export function mapOpenLibraryDoc(doc: OpenLibraryRawDoc): WorldBookResult {
     language: normalizeWorldLanguageCode(doc.language?.[0]) || 'en',
     downloadCount: (doc.edition_count || 0) * 1200,
     iaIdentifier: iaId,
+    volumeInfo: volLabel,
     pageCount: doc.number_of_pages_median,
     pageCountSource: doc.number_of_pages_median ? 'catalog-estimate' : undefined,
     publishedYear: doc.first_publish_year,
@@ -174,6 +180,57 @@ export function mapOpenLibraryDoc(doc: OpenLibraryRawDoc): WorldBookResult {
         : undefined,
     previewUrl: sanitizeExternalHttpUrl(`https://openlibrary.org${doc.key}`),
   };
+}
+
+export function expandOpenLibraryDocVolumes(doc: OpenLibraryRawDoc): WorldBookResult[] {
+  const primary = mapOpenLibraryDoc(doc);
+  const list: WorldBookResult[] = [primary];
+
+  const accessRestricted =
+    doc.ebook_access === 'borrowable' ||
+    doc.ebook_access === 'printdisabled' ||
+    doc.ebook_access === 'lending' ||
+    doc.ebook_access === 'no_ebook';
+  const isPublic = !accessRestricted && (doc.ebook_access === 'public' || doc.has_fulltext);
+  if (!isPublic || !Array.isArray(doc.ia) || doc.ia.length <= 1) {
+    return list;
+  }
+
+  const seenIa = new Set<string>(primary.iaIdentifier ? [primary.iaIdentifier] : []);
+  const primaryVolKey = extractNormalizedVolumeKey(primary.title, primary.volumeInfo, primary.iaIdentifier);
+  const seenVolKeys = new Set<string>(primaryVolKey ? [primaryVolKey] : []);
+
+  for (const iaId of doc.ia) {
+    if (!iaId || /^bwb_/i.test(iaId) || seenIa.has(iaId)) continue;
+    const volKey = extractNormalizedVolumeKey(undefined, undefined, iaId);
+    if (!volKey || seenVolKeys.has(volKey)) continue;
+    seenIa.add(iaId);
+    seenVolKeys.add(volKey);
+
+    const volLabel = formatVolumeBadgeLabel(undefined, undefined, iaId) || volKey.replace('-', ' ').toUpperCase();
+    const titleHasVol = Boolean(extractNormalizedVolumeKey(doc.title, undefined, undefined));
+
+    list.push({
+      ...primary,
+      id: `ol-${doc.key}-${volKey}`,
+      title: titleHasVol ? doc.title : `${doc.title} (${volLabel})`,
+      volumeInfo: volLabel,
+      isPartialVolume: true,
+      iaIdentifier: iaId,
+      coverUrl:
+        sanitizeExternalHttpUrl(`https://archive.org/services/img/${encodeURIComponent(iaId)}`) ||
+        primary.coverUrl,
+      formats: {
+        epub: `https://archive.org/download/${encodeURIComponent(iaId)}/${encodeURIComponent(iaId)}.epub`,
+        pdf: `https://archive.org/download/${encodeURIComponent(iaId)}/${encodeURIComponent(iaId)}.pdf`,
+        txt: `https://archive.org/download/${encodeURIComponent(iaId)}/${encodeURIComponent(iaId)}_djvu.txt`,
+      },
+      previewUrl: sanitizeExternalHttpUrl(`https://archive.org/details/${encodeURIComponent(iaId)}`) || primary.previewUrl,
+    });
+    if (list.length >= 9) break;
+  }
+
+  return list;
 }
 
 async function fetchOpenLibraryBatch(
@@ -254,9 +311,11 @@ export async function searchOpenLibrary(
     }
   }
 
-  return Array.from(dedupedDocs.values())
-    .map(mapOpenLibraryDoc)
-    .filter((book) => hasWorkingBookLink(book));
+  const shouldExpandVolumes = ctx.query.trim().length >= 2;
+  const results = Array.from(dedupedDocs.values()).flatMap((doc) =>
+    shouldExpandVolumes ? expandOpenLibraryDocVolumes(doc) : [mapOpenLibraryDoc(doc)]
+  );
+  return results.filter((book) => hasWorkingBookLink(book));
 }
 
 export const openLibraryAdapter: DigitalLibraryAdapter = {
@@ -299,17 +358,24 @@ export const openLibraryAdapter: DigitalLibraryAdapter = {
       if (res.status !== 'fulfilled') continue;
       for (const doc of res.value) {
         if (!doc.title) continue;
+        const mapped = mapOpenLibraryDoc(doc);
+        const hasFormats = hasWorkingBookLink(mapped);
         candidates.push({
-          id: `ol-${doc.key}`,
-          title: doc.title,
-          author: doc.author_name?.[0] || 'Open Library Author',
+          id: mapped.id,
+          title: mapped.title,
+          author: mapped.author,
           category: doc.subject?.[0],
           subjects: doc.subject || [],
-          coverUrl: sanitizeExternalHttpUrl(resolveOpenLibraryCover(doc, 'S')),
+          coverUrl: sanitizeExternalHttpUrl(resolveOpenLibraryCover(doc, 'M')) || mapped.coverUrl,
           publishedYear: doc.first_publish_year,
           source: 'Open Library',
-          iaIdentifier: doc.ia?.[0],
-          popularity: (doc.edition_count || 1) * 500,
+          iaIdentifier: mapped.iaIdentifier,
+          formats: hasFormats ? mapped.formats : undefined,
+          previewUrl: mapped.previewUrl,
+          language: mapped.language,
+          pageCount: mapped.pageCount,
+          book: hasFormats ? mapped : undefined,
+          popularity: (doc.edition_count || 1) * 500 + (hasFormats ? 1500 : 0),
         });
       }
     }

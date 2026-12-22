@@ -29,6 +29,7 @@ import {
   ncbiAdapter,
   storyWeaverAdapter,
 } from './scienceAndStoriesAdapters.ts';
+import { wikimediaCommonsAdapter } from './wikimediaCommonsAdapter.ts';
 import type {
   AggregatedSearchPayload,
   DigitalLibraryAdapter,
@@ -53,6 +54,7 @@ export const DEFAULT_LIBRARY_ADAPTERS: readonly DigitalLibraryAdapter[] = [
   storyWeaverAdapter,
   googleBooksAdapter,
   wikisourceAdapter,
+  wikimediaCommonsAdapter,
 ];
 
 export class LibraryAdapterRegistry {
@@ -168,6 +170,8 @@ export async function aggregateWorldBookSearch(
     googleBooks: 'ok',
     wikisource: 'ok',
     storyWeaver: 'ok',
+    wikimediaCommons: 'ok',
+    globalWeb: 'ok',
   };
   const sourceCounts: Record<ExternalLibraryId, number> = {
     gutendex: 0,
@@ -184,6 +188,8 @@ export async function aggregateWorldBookSearch(
     googleBooks: 0,
     wikisource: 0,
     storyWeaver: 0,
+    wikimediaCommons: 0,
+    globalWeb: 0,
   };
 
   await Promise.allSettled(
@@ -269,7 +275,11 @@ export function rankSuggestionCandidates(
       1_200,
       Math.round(Math.log10(1 + Math.max(0, cand.popularity)) * 180)
     );
-    const totalScore = titleScore + catBonus + popBonus;
+    const resolvableBonus =
+      cand.book || cand.formats?.pdf || cand.formats?.epub || cand.formats?.txt || cand.iaIdentifier
+        ? 950
+        : 0;
+    const totalScore = titleScore + catBonus + popBonus + resolvableBonus;
 
     const key = normalizeSearchText(cand.title).split(' ').slice(0, 8).join(' ');
     const prev = dedup.get(key);
@@ -291,7 +301,7 @@ export function rankSuggestionCandidates(
     }
   }
 
-  return ranked.slice(0, 8).map((r) => ({
+  return ranked.slice(0, 10).map((r) => ({
     id: r.id,
     title: r.title,
     author: r.author,
@@ -301,6 +311,11 @@ export function rankSuggestionCandidates(
     source: r.source === 'Gutendex' ? 'Project Gutenberg' : r.source,
     matchType: r.matchType,
     iaIdentifier: r.iaIdentifier,
+    formats: r.formats,
+    previewUrl: r.previewUrl,
+    language: r.language,
+    pageCount: r.pageCount,
+    book: r.book,
   }));
 }
 

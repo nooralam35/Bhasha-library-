@@ -66,6 +66,7 @@ export async function resolveVerifiedFormatsDetailed(
         if (item.iaIdentifier) params.set('ia', item.iaIdentifier);
         if (item.title) params.set('title', item.title);
         if (item.author) params.set('author', item.author);
+        if (item.volumeInfo) params.set('volume', item.volumeInfo);
         if (item.previewUrl) params.set('previewUrl', item.previewUrl);
         if (fastMode) params.set('mode', 'fast');
 

@@ -1571,7 +1571,160 @@ const EXPLICIT_MULTI_VOLUME_COMPLETE_RE =
   /\b(?:complete\s+in\s+(?:one|1)|all\s+\d+\s+volumes?|volumes?\s+1\s*[-–&to]+\s*\d+|vols?\.?\s*i+\s*[-–&]\s*(?:ii|iii|iv)|single[- ]volume)\b/i;
 
 const PARTIAL_VOLUME_RE =
-  /\b(?:vol(?:ume)?|v|pt|part|tome|bk|book)\s*\.?\s*(?:i{1,3}|iv|vi{0,3}|\d{1,2})\b/i;
+  /(?:\b(?:vol(?:ume)?s?|v|pt|part|tome|bk|book|bhag|khand|kanda|parva|jild|hissa|teil|band|fasc(?:icle)?)\s*\.?\s*(?:xx|xix|xviii|xvii|xvi|xv|xiv|xiii|xii|xi|x|ix|i{1,3}|iv|vi{0,3}|\d{1,3})\b|(?:भाग|खण्ड|खंड|पर्व|अध्याय|جلد|حصہ|باب)\s*[-–:.]?\s*(?:[०-९]{1,3}|[۰-۹]{1,3}|[٠-٩]{1,3}|\d{1,3}))/i;
+
+const ROMAN_VOLUME_MAP: Record<string, string> = {
+  i: '1',
+  ii: '2',
+  iii: '3',
+  iv: '4',
+  v: '5',
+  vi: '6',
+  vii: '7',
+  viii: '8',
+  ix: '9',
+  x: '10',
+  xi: '11',
+  xii: '12',
+  xiii: '13',
+  xiv: '14',
+  xv: '15',
+  xvi: '16',
+  xvii: '17',
+  xviii: '18',
+  xix: '19',
+  xx: '20',
+};
+
+function normalizeIndicDigitsToAscii(raw: string): string {
+  return (raw || '')
+    .replace(/[\u0966-\u096f]/g, (ch) => String(ch.charCodeAt(0) - 0x0966))
+    .replace(/[\u06f0-\u06f9]/g, (ch) => String(ch.charCodeAt(0) - 0x06f0))
+    .replace(/[\u0660-\u0669]/g, (ch) => String(ch.charCodeAt(0) - 0x0660));
+}
+
+function normalizeVolumeUnitPrefix(prefix: string): string {
+  const clean = (prefix || '').toLowerCase().replace(/[.:\s-]+/g, '');
+  if (!clean || clean === 'v' || clean === 'vol' || clean === 'volume' || clean === 'volumes' || clean === 'tome' || clean === 'band' || clean === 'teil') {
+    return 'vol';
+  }
+  if (clean === 'pt' || clean === 'part' || clean === 'fasc' || clean === 'fascicle' || clean === 'hissa' || prefix === 'حصہ') {
+    return 'part';
+  }
+  if (clean === 'bk' || clean === 'book') return 'book';
+  if (clean === 'bhag' || prefix === 'भाग') return 'bhag';
+  if (clean === 'khand' || clean === 'kanda' || prefix === 'खण्ड' || prefix === 'खंड') return 'khand';
+  if (clean === 'parva' || prefix === 'पर्व') return 'parva';
+  if (clean === 'jild' || prefix === 'جلد') return 'jild';
+  if (prefix === 'अध्याय') return 'chapter';
+  if (prefix === 'باب') return 'bab';
+  return clean;
+}
+
+function normalizeVolumeNumberToken(numRaw: string): string {
+  const ascii = normalizeIndicDigitsToAscii((numRaw || '').trim().toLowerCase());
+  if (!ascii) return '';
+  if (ROMAN_VOLUME_MAP[ascii]) return ROMAN_VOLUME_MAP[ascii];
+  const parsedInt = Number.parseInt(ascii, 10);
+  if (!Number.isNaN(parsedInt) && String(parsedInt) === ascii.replace(/^0+/, '') || /^\d+$/.test(ascii)) {
+    return String(Number.parseInt(ascii, 10));
+  }
+  return ascii;
+}
+
+/**
+ * Extracts a canonical volume/part identity key such as "vol-1", "part-2", "bhag-3"
+ * so multi-volume works stay distinct across searches while duplicate copies of the
+ * exact same volume ("Vol. I" vs "Vol. 1") still merge cleanly.
+ */
+export function extractNormalizedVolumeKey(
+  title?: string,
+  volume?: string | string[] | number,
+  iaId?: string
+): string {
+  const rawVol = Array.isArray(volume) ? volume[0] : volume !== undefined ? String(volume) : '';
+  const cleanVol = normalizeIndicDigitsToAscii(rawVol).trim();
+  if (
+    cleanVol &&
+    !EXPLICIT_MULTI_VOLUME_COMPLETE_RE.test(cleanVol) &&
+    !/^\d+\s*[-–]\s*\d+$/.test(cleanVol) &&
+    !/^all$/i.test(cleanVol)
+  ) {
+    const bareNumMatch = cleanVol.match(/^(xx|xix|xviii|xvii|xvi|xv|xiv|xiii|xii|xi|x|ix|i{1,3}|iv|vi{0,3}|\d{1,3})$/i);
+    if (bareNumMatch) {
+      return `vol-${normalizeVolumeNumberToken(bareNumMatch[1])}`;
+    }
+    const latinVolMatch = cleanVol.match(
+      /(?:^|\b)(vol(?:ume)?s?|v|pt|part|tome|bk|book|bhag|khand|kanda|parva|jild|hissa|teil|band|fasc(?:icle)?)\s*\.?\s*(xx|xix|xviii|xvii|xvi|xv|xiv|xiii|xii|xi|x|ix|i{1,3}|iv|vi{0,3}|\d{1,3})\b/i
+    );
+    if (latinVolMatch) {
+      return `${normalizeVolumeUnitPrefix(latinVolMatch[1])}-${normalizeVolumeNumberToken(latinVolMatch[2])}`;
+    }
+    const indicVolMatch = rawVol.match(
+      /(भाग|खण्ड|खंड|पर्व|अध्याय|جلد|حصہ|باب)\s*[-–:.]?\s*([०-९]{1,3}|[۰-۹]{1,3}|[٠-٩]{1,3}|\d{1,3})/u
+    );
+    if (indicVolMatch) {
+      return `${normalizeVolumeUnitPrefix(indicVolMatch[1])}-${normalizeVolumeNumberToken(indicVolMatch[2])}`;
+    }
+  }
+
+  const rawTitle = (title || '').trim();
+  if (rawTitle && !EXPLICIT_MULTI_VOLUME_COMPLETE_RE.test(rawTitle)) {
+    const latinTitleMatch = rawTitle.match(
+      /\b(vol(?:ume)?s?|v|pt|part|tome|bk|book|bhag|khand|kanda|parva|jild|hissa|teil|band|fasc(?:icle)?)\s*\.?\s*(xx|xix|xviii|xvii|xvi|xv|xiv|xiii|xii|xi|x|ix|i{1,3}|iv|vi{0,3}|\d{1,3})\b/i
+    );
+    if (latinTitleMatch) {
+      return `${normalizeVolumeUnitPrefix(latinTitleMatch[1])}-${normalizeVolumeNumberToken(latinTitleMatch[2])}`;
+    }
+    const indicTitleMatch = rawTitle.match(
+      /(भाग|खण्ड|खंड|पर्व|अध्याय|جلد|حصہ|باب)\s*[-–:.]?\s*([०-९]{1,3}|[۰-۹]{1,3}|[٠-٩]{1,3}|\d{1,3})/u
+    );
+    if (indicTitleMatch) {
+      return `${normalizeVolumeUnitPrefix(indicTitleMatch[1])}-${normalizeVolumeNumberToken(indicTitleMatch[2])}`;
+    }
+  }
+
+  const cleanIa = (iaId || '').trim();
+  if (cleanIa) {
+    const iaVolMatch = cleanIa.match(
+      /(?:^|[_-])(vol|pt|part|v|tome|bk|bhag|khand|jild)[._-]?(\d{1,3}|xx|xix|xviii|xvii|xvi|xv|xiv|xiii|xii|xi|x|ix|i{1,3}|iv|vi{0,3})(?:$|[_-])/i
+    );
+    if (iaVolMatch) {
+      return `${normalizeVolumeUnitPrefix(iaVolMatch[1])}-${normalizeVolumeNumberToken(iaVolMatch[2])}`;
+    }
+  }
+
+  return '';
+}
+
+export function formatVolumeBadgeLabel(
+  volumeInfo?: string,
+  title?: string,
+  iaId?: string
+): string | undefined {
+  const cleanVol = (volumeInfo || '').trim();
+  if (cleanVol) {
+    if (/^\d{1,3}$/.test(cleanVol)) return `Vol. ${cleanVol}`;
+    if (/^(?:i{1,3}|iv|vi{0,3}|x|xi{0,3})$/i.test(cleanVol)) return `Vol. ${cleanVol.toUpperCase()}`;
+    return cleanVol;
+  }
+  const key = extractNormalizedVolumeKey(title, undefined, iaId);
+  if (!key) return undefined;
+  const [unit, num] = key.split('-');
+  if (!num) return undefined;
+  const labelMap: Record<string, string> = {
+    vol: 'Vol.',
+    part: 'Part',
+    book: 'Book',
+    bhag: 'Bhag',
+    khand: 'Khand',
+    parva: 'Parva',
+    jild: 'Jild',
+    chapter: 'Chapter',
+    bab: 'Bab',
+  };
+  return `${labelMap[unit] || 'Vol.'} ${num}`;
+}
 
 export function detectPartialVolumeMarker(
   title?: string,
@@ -1585,11 +1738,16 @@ export function detectPartialVolumeMarker(
   const rawVol = Array.isArray(volume) ? volume[0] : volume !== undefined ? String(volume) : '';
   const cleanVol = rawVol.trim();
   if (cleanVol) {
+    const asciiVol = normalizeIndicDigitsToAscii(cleanVol);
     const isCompleteRange =
-      EXPLICIT_MULTI_VOLUME_COMPLETE_RE.test(cleanVol) ||
-      /^\d+\s*[-–]\s*\d+$/.test(cleanVol) ||
-      /^all$/i.test(cleanVol);
-    if (!isCompleteRange && (/^(?:\d{1,2}|i{1,3}|iv|vi{0,3})$/i.test(cleanVol) || PARTIAL_VOLUME_RE.test(cleanVol))) {
+      EXPLICIT_MULTI_VOLUME_COMPLETE_RE.test(asciiVol) ||
+      /^\d+\s*[-–]\s*\d+$/.test(asciiVol) ||
+      /^all$/i.test(asciiVol);
+    if (
+      !isCompleteRange &&
+      (/^(?:\d{1,3}|xx|xix|xviii|xvii|xvi|xv|xiv|xiii|xii|xi|x|ix|i{1,3}|iv|vi{0,3})$/i.test(asciiVol) ||
+        PARTIAL_VOLUME_RE.test(cleanVol))
+    ) {
       return {
         isPartial: !queryWantsVolume,
         volumeLabel: cleanVol,
@@ -1610,7 +1768,9 @@ export function detectPartialVolumeMarker(
 
   const cleanIa = (iaId || '').trim();
   if (cleanIa) {
-    const iaVolMatch = cleanIa.match(/(?:^|[_-])(?:vol|pt|part|v)[._-]?(\d{1,2}|i{1,3}|iv)(?:$|[_-])/i);
+    const iaVolMatch = cleanIa.match(
+      /(?:^|[_-])(?:vol|pt|part|v|tome|bk|bhag|khand|jild)[._-]?(\d{1,3}|i{1,3}|iv|vi{0,3})(?:$|[_-])/i
+    );
     if (iaVolMatch) {
       return {
         isPartial: !queryWantsVolume,

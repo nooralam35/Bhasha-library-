@@ -211,6 +211,11 @@ export const openStaxAdapter: DigitalLibraryAdapter = {
         coverUrl: b.coverUrl,
         publishedYear: b.publishedYear,
         source: 'OpenStax',
+        formats: b.formats,
+        previewUrl: b.previewUrl,
+        language: b.language,
+        pageCount: b.pageCount,
+        book: b,
         popularity: b.downloadCount,
       }));
   },

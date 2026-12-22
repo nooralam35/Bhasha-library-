@@ -355,6 +355,8 @@ export type WorldBookSource =
   | 'Google Books'
   | 'Wikisource'
   | 'StoryWeaver'
+  | 'Wikimedia Commons'
+  | 'Global Web Scan'
   | 'Direct Web';
 
 export interface NormalizedWorldBook {

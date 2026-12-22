@@ -15,7 +15,9 @@ export type ExternalLibraryId =
   | 'standardEbooks'
   | 'googleBooks'
   | 'wikisource'
-  | 'storyWeaver';
+  | 'storyWeaver'
+  | 'wikimediaCommons'
+  | 'globalWeb';
 
 export interface LibraryQueryContext {
   query: string;
@@ -38,6 +40,11 @@ export interface UnifiedBookSuggestionCandidate {
   publishedYear?: number;
   source: WorldBookSource;
   iaIdentifier?: string;
+  formats?: WorldBookResult['formats'];
+  previewUrl?: string;
+  language?: string;
+  pageCount?: number;
+  book?: WorldBookResult;
   popularity: number;
 }
 
@@ -51,6 +58,11 @@ export interface UnifiedBookSuggestionItem {
   source: string;
   matchType: 'exact' | 'prefix' | 'phrase' | 'partial';
   iaIdentifier?: string;
+  formats?: WorldBookResult['formats'];
+  previewUrl?: string;
+  language?: string;
+  pageCount?: number;
+  book?: WorldBookResult;
 }
 
 export interface DigitalLibraryAdapter {

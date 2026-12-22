@@ -125,6 +125,11 @@ export const arxivAdapter: DigitalLibraryAdapter = {
       subjects: b.subjects,
       publishedYear: b.publishedYear,
       source: 'arXiv Open',
+      formats: b.formats,
+      previewUrl: b.previewUrl,
+      language: b.language,
+      pageCount: b.pageCount,
+      book: b,
       popularity: b.downloadCount,
     }));
   },
