@@ -6,8 +6,10 @@ interface BookCoverImageProps {
   author: string;
   category?: string;
   coverUrl?: string;
+  isbn?: string;
   iaIdentifier?: string;
   extraCandidateUrls?: string[];
+  resolveByMetadata?: boolean;
   alt: string;
   className?: string;
 }
@@ -29,8 +31,10 @@ export const BookCoverImage: React.FC<BookCoverImageProps> = ({
   author,
   category = 'Public Domain',
   coverUrl,
+  isbn,
   iaIdentifier,
   extraCandidateUrls,
+  resolveByMetadata = false,
   alt,
   className = 'w-full h-full object-cover',
 }) => {
@@ -50,18 +54,30 @@ export const BookCoverImage: React.FC<BookCoverImageProps> = ({
 
     const trimmedCover = (coverUrl || '').trim();
     const safeIa = iaIdentifier && /^[a-zA-Z0-9._-]+$/.test(iaIdentifier) ? iaIdentifier : '';
+    const cleanIsbnRaw = (isbn || '').replace(/[^0-9Xx]/g, '').trim();
+    const safeIsbn =
+      cleanIsbnRaw.length === 10 || cleanIsbnRaw.length === 13 ? cleanIsbnRaw.toUpperCase() : '';
 
-    // 1. Same-origin smart cover endpoint (disk-cached, rejects 1x1/blank placeholders, cascades Archive page-0 & OL fallbacks)
+    // 1. Same-origin smart cover endpoint (disk-cached, rejects 1x1/blank placeholders, cascades ISBN, Archive & metadata lookup)
     if (
       (trimmedCover && !trimmedCover.startsWith('data:') && !trimmedCover.startsWith('/api/')) ||
-      safeIa
+      safeIa ||
+      safeIsbn ||
+      resolveByMetadata
     ) {
       const params = new URLSearchParams();
       if (trimmedCover && !trimmedCover.startsWith('data:') && !trimmedCover.startsWith('/api/')) {
         params.set('url', trimmedCover);
       }
+      if (safeIsbn) {
+        params.set('isbn', safeIsbn);
+      }
       if (safeIa) {
         params.set('ia', safeIa);
+      }
+      if (resolveByMetadata || (!trimmedCover && (safeIsbn || title.trim()))) {
+        if (title.trim()) params.set('title', title.trim());
+        if (author.trim()) params.set('author', author.trim());
       }
       add(`/api/book-cover?${params.toString()}`);
     } else if (trimmedCover.startsWith('/api/')) {
@@ -79,6 +95,9 @@ export const BookCoverImage: React.FC<BookCoverImageProps> = ({
     if (trimmedCover && !trimmedCover.startsWith('data:') && !trimmedCover.startsWith('/api/')) {
       add(normalizeDirectCoverUrl(trimmedCover));
     }
+    if (safeIsbn) {
+      add(`https://covers.openlibrary.org/b/isbn/${encodeURIComponent(safeIsbn)}-L.jpg?default=false`);
+    }
     if (safeIa) {
       add(`https://archive.org/services/img/${encodeURIComponent(safeIa)}`);
       add(`https://archive.org/download/${encodeURIComponent(safeIa)}/page/n0_w400.jpg`);
@@ -87,7 +106,7 @@ export const BookCoverImage: React.FC<BookCoverImageProps> = ({
     // 4. Final deterministic typographic cover fallback
     add(fallbackCover);
     return list;
-  }, [coverUrl, iaIdentifier, extraCandidateUrls, fallbackCover]);
+  }, [coverUrl, isbn, iaIdentifier, extraCandidateUrls, resolveByMetadata, title, author, fallbackCover]);
 
   const candidatesKey = candidates.join('||');
   const [candidateIdx, setCandidateIdx] = useState(0);

@@ -254,6 +254,7 @@ export const DEFAULT_STORE_BOOKS: StoreBook[] = [
     author: 'NCERT Academic Council',
     isbn: '9788174506368',
     category: 'School & NCERT (Class 1–12)',
+    coverUrl: 'https://covers.openlibrary.org/b/isbn/9788174506368-L.jpg?default=false',
     mrp: 195,
     price: 165,
     badgeText: 'Board Essential',
@@ -273,6 +274,7 @@ export const DEFAULT_STORE_BOOKS: StoreBook[] = [
     author: 'NCERT Physics Panel',
     isbn: '9788174506313',
     category: 'School & NCERT (Class 1–12)',
+    coverUrl: 'https://covers.openlibrary.org/b/isbn/9788174506313-L.jpg?default=false',
     mrp: 350,
     price: 299,
     badgeText: '15% Off Combo',
@@ -292,6 +294,7 @@ export const DEFAULT_STORE_BOOKS: StoreBook[] = [
     author: 'M. Laxmikanth',
     isbn: '9789355325396',
     category: 'Competitive Exams (JEE/NEET/UPSC)',
+    coverUrl: 'https://covers.openlibrary.org/b/id/14433425-L.jpg?default=false',
     mrp: 945,
     price: 689,
     badgeText: 'UPSC Best Seller',
@@ -311,6 +314,7 @@ export const DEFAULT_STORE_BOOKS: StoreBook[] = [
     author: 'MTG Editorial Board',
     isbn: '9789355559234',
     category: 'Competitive Exams (JEE/NEET/UPSC)',
+    coverUrl: 'https://covers.openlibrary.org/b/id/11456192-L.jpg?default=false',
     mrp: 850,
     price: 575,
     badgeText: '32% Savings',
@@ -330,6 +334,7 @@ export const DEFAULT_STORE_BOOKS: StoreBook[] = [
     author: 'H.C. Verma',
     isbn: '9788177091878',
     category: 'Competitive Exams (JEE/NEET/UPSC)',
+    coverUrl: 'https://covers.openlibrary.org/b/isbn/9788177091878-L.jpg?default=false',
     mrp: 998,
     price: 790,
     badgeText: 'JEE Classic',
@@ -349,6 +354,7 @@ export const DEFAULT_STORE_BOOKS: StoreBook[] = [
     author: 'James Clear',
     isbn: '9781847941831',
     category: 'Self-Help & Business',
+    coverUrl: 'https://covers.openlibrary.org/b/isbn/9781847941831-L.jpg?default=false',
     mrp: 799,
     price: 449,
     badgeText: 'Top Rated',
@@ -368,6 +374,7 @@ export const DEFAULT_STORE_BOOKS: StoreBook[] = [
     author: 'Morgan Housel',
     isbn: '9789390166268',
     category: 'Self-Help & Business',
+    coverUrl: 'https://covers.openlibrary.org/b/isbn/9789390166268-L.jpg?default=false',
     mrp: 399,
     price: 265,
     description:
@@ -386,6 +393,7 @@ export const DEFAULT_STORE_BOOKS: StoreBook[] = [
     author: 'मुंशी प्रेमचंद (Munshi Premchand)',
     isbn: '9788126711536',
     category: 'Hindi & Urdu Books',
+    coverUrl: 'https://covers.openlibrary.org/b/id/12069261-L.jpg?default=false',
     mrp: 295,
     price: 185,
     badgeText: 'Hindi Classic',
@@ -405,6 +413,7 @@ export const DEFAULT_STORE_BOOKS: StoreBook[] = [
     author: 'मिर्ज़ा ग़ालिब (Mirza Ghalib)',
     isbn: '9788171675883',
     category: 'Hindi & Urdu Books',
+    coverUrl: 'https://covers.openlibrary.org/b/isbn/9788171675883-L.jpg?default=false',
     mrp: 450,
     price: 295,
     badgeText: 'Bilingual Print',
@@ -424,6 +433,7 @@ export const DEFAULT_STORE_BOOKS: StoreBook[] = [
     author: 'A.P.J. Abdul Kalam & Arun Tiwari',
     isbn: '9788173711466',
     category: 'Literature & Classics',
+    coverUrl: 'https://covers.openlibrary.org/b/isbn/9788173711466-L.jpg?default=false',
     mrp: 395,
     price: 245,
     description:
@@ -442,6 +452,7 @@ export const DEFAULT_STORE_BOOKS: StoreBook[] = [
     author: 'Arthur Conan Doyle',
     isbn: '9789354404238',
     category: 'Literature & Classics',
+    coverUrl: 'https://covers.openlibrary.org/b/id/12501284-L.jpg?default=false',
     mrp: 699,
     price: 429,
     badgeText: 'Collector Edition',
@@ -461,6 +472,7 @@ export const DEFAULT_STORE_BOOKS: StoreBook[] = [
     author: 'Eric Matthes',
     isbn: '9781718502703',
     category: 'Tech & Coding',
+    coverUrl: 'https://covers.openlibrary.org/b/isbn/9781718502703-L.jpg?default=false',
     mrp: 1650,
     price: 1149,
     badgeText: '3rd Edition',
@@ -480,6 +492,7 @@ export const DEFAULT_STORE_BOOKS: StoreBook[] = [
     author: 'Narasimha Karumanchi',
     isbn: '9788193245279',
     category: 'Tech & Coding',
+    coverUrl: 'https://covers.openlibrary.org/b/isbn/9788193245279-L.jpg?default=false',
     mrp: 799,
     price: 549,
     description:
@@ -498,6 +511,7 @@ export const DEFAULT_STORE_BOOKS: StoreBook[] = [
     author: 'Vishnu Sharma / Wonder House',
     isbn: '9789388144926',
     category: 'Kids Books',
+    coverUrl: 'https://covers.openlibrary.org/b/id/10770097-L.jpg?default=false',
     mrp: 399,
     price: 229,
     badgeText: 'Ages 5–11',
@@ -517,6 +531,7 @@ export const DEFAULT_STORE_BOOKS: StoreBook[] = [
     author: 'Bhasha Junior Curriculum',
     isbn: '9789350001122',
     category: 'Kids Books',
+    coverUrl: 'https://archive.org/services/img/akshar-kaksha-class-1-hindi-book-elegant-publishers',
     mrp: 450,
     price: 279,
     badgeText: 'Class 1–4 Pack',
@@ -616,6 +631,17 @@ export function resetProPlanToFree(): ProSubscriptionState {
 
 // ── Store Catalog Persistence (CRUD + JSON Import/Export) ───────────────────
 
+const DEFAULT_STORE_COVER_BY_ID = new Map<string, string>(
+  DEFAULT_STORE_BOOKS.filter((b) => Boolean(b.coverUrl)).map((b) => [b.id, b.coverUrl!])
+);
+
+const DEFAULT_STORE_COVER_BY_ISBN = new Map<string, string>(
+  DEFAULT_STORE_BOOKS.filter((b) => Boolean(b.isbn && b.coverUrl)).map((b) => [
+    String(b.isbn).replace(/[^0-9Xx]/g, '').toUpperCase(),
+    b.coverUrl!,
+  ])
+);
+
 function normalizeStoreBook(raw: Partial<StoreBook>): StoreBook | null {
   const title = (raw.title || '').trim();
   if (!title) return null;
@@ -639,15 +665,24 @@ function normalizeStoreBook(raw: Partial<StoreBook>): StoreBook | null {
     }
   }
 
+  const normalizedId =
+    (raw.id || '').trim() ||
+    `store-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+  const cleanIsbn = raw.isbn ? String(raw.isbn).trim() : undefined;
+  const isbnKey = cleanIsbn ? cleanIsbn.replace(/[^0-9Xx]/g, '').toUpperCase() : '';
+  const explicitCover = sanitizeExternalHttpUrl(raw.coverUrl);
+  const resolvedCover =
+    explicitCover ||
+    DEFAULT_STORE_COVER_BY_ID.get(normalizedId) ||
+    (isbnKey ? DEFAULT_STORE_COVER_BY_ISBN.get(isbnKey) : undefined);
+
   return {
-    id:
-      (raw.id || '').trim() ||
-      `store-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+    id: normalizedId,
     title,
     author,
-    isbn: raw.isbn ? String(raw.isbn).trim() : undefined,
+    isbn: cleanIsbn,
     category,
-    coverUrl: sanitizeExternalHttpUrl(raw.coverUrl) || undefined,
+    coverUrl: resolvedCover || undefined,
     mrp,
     price,
     badgeText: raw.badgeText ? String(raw.badgeText).trim().slice(0, 28) : undefined,
@@ -675,7 +710,15 @@ export function loadStoreBooks(): StoreBook[] {
     return DEFAULT_STORE_BOOKS.map((b) => ({ ...b }));
   }
   const normalized = saved.map((b) => normalizeStoreBook(b)).filter(Boolean) as StoreBook[];
-  return normalized.length > 0 ? normalized : DEFAULT_STORE_BOOKS.map((b) => ({ ...b }));
+  if (normalized.length === 0) {
+    return DEFAULT_STORE_BOOKS.map((b) => ({ ...b }));
+  }
+  // Persist backfilled starter coverUrls if legacy saved entries lacked them
+  const hadMissingCover = saved.some((raw, idx) => !raw?.coverUrl && Boolean(normalized[idx]?.coverUrl));
+  if (hadMissingCover) {
+    safeStorage.setJson(STORAGE_KEYS.storeBooks, normalized);
+  }
+  return normalized;
 }
 
 export function saveStoreBooks(books: StoreBook[]): StoreBook[] {

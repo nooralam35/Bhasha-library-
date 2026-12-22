@@ -503,16 +503,18 @@ export const StorefrontView: React.FC<StorefrontViewProps> = ({
                   <button
                     type="button"
                     onClick={() => setSelectedBook(book)}
-                    className="w-[82px] aspect-[2/3] shrink-0 rounded overflow-hidden border border-[#D6CEBE] dark:border-[#3A342E] bg-[#EBE6DF] dark:bg-[#2A2622] cursor-pointer"
-                    aria-label={`Inspect ${book.title}`}
+                    className="w-[92px] aspect-[2/3] shrink-0 rounded overflow-hidden border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#161412] p-0.5 cursor-pointer group"
+                    aria-label={`View original cover and order ${book.title}`}
                   >
                     <BookCoverImage
                       title={book.title}
                       author={book.author}
                       category={book.category}
                       coverUrl={book.coverUrl}
-                      alt={book.title}
-                      className="w-full h-full object-cover"
+                      isbn={book.isbn}
+                      resolveByMetadata
+                      alt={`Original cover of ${book.title}`}
+                      className="w-full h-full object-contain transition-transform duration-200 group-hover:scale-[1.03]"
                     />
                   </button>
 
@@ -676,14 +678,16 @@ export const StorefrontView: React.FC<StorefrontViewProps> = ({
 
             <div className="p-5 space-y-4 max-h-[80vh] overflow-y-auto">
               <div className="flex flex-col sm:flex-row gap-4">
-                <div className="w-[104px] aspect-[2/3] shrink-0 rounded overflow-hidden border border-[#D6CEBE] dark:border-[#3A342E] bg-[#EBE6DF] dark:bg-[#2A2622]">
+                <div className="w-[136px] sm:w-[152px] aspect-[2/3] mx-auto sm:mx-0 shrink-0 rounded-md overflow-hidden border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#201D1A] p-1">
                   <BookCoverImage
                     title={selectedBook.title}
                     author={selectedBook.author}
                     category={selectedBook.category}
                     coverUrl={selectedBook.coverUrl}
-                    alt={selectedBook.title}
-                    className="w-full h-full object-cover"
+                    isbn={selectedBook.isbn}
+                    resolveByMetadata
+                    alt={`Original cover of ${selectedBook.title}`}
+                    className="w-full h-full object-contain"
                   />
                 </div>
 
@@ -793,14 +797,28 @@ export const StorefrontView: React.FC<StorefrontViewProps> = ({
           className="fixed inset-0 z-50 bg-[#1C1917]/60 backdrop-blur-[2px] flex items-center justify-center p-3 sm:p-5 overflow-y-auto"
         >
           <div className="w-full max-w-lg rounded-xl border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] text-[#1C1917] dark:text-[#F5F2EB] shadow-2xl overflow-hidden my-auto">
-            <div className="px-5 py-3.5 border-b border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#201D1A] flex items-center justify-between gap-2">
-              <div>
-                <p className="text-[11px] uppercase tracking-wider font-semibold text-[#9A3412] dark:text-[#FDBA74]">
-                  Direct Store Order
-                </p>
-                <h2 id="direct-order-title" className="font-serif text-lg font-bold truncate">
-                  {directOrderBook.title}
-                </h2>
+            <div className="px-5 py-3.5 border-b border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#201D1A] flex items-center justify-between gap-3">
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="w-10 aspect-[2/3] shrink-0 rounded overflow-hidden border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412]">
+                  <BookCoverImage
+                    title={directOrderBook.title}
+                    author={directOrderBook.author}
+                    category={directOrderBook.category}
+                    coverUrl={directOrderBook.coverUrl}
+                    isbn={directOrderBook.isbn}
+                    resolveByMetadata
+                    alt={directOrderBook.title}
+                    className="w-full h-full object-contain"
+                  />
+                </div>
+                <div className="min-w-0">
+                  <p className="text-[11px] uppercase tracking-wider font-semibold text-[#9A3412] dark:text-[#FDBA74]">
+                    Direct Store Order
+                  </p>
+                  <h2 id="direct-order-title" className="font-serif text-lg font-bold truncate">
+                    {directOrderBook.title}
+                  </h2>
+                </div>
               </div>
               <button
                 type="button"
@@ -1251,15 +1269,29 @@ export const StorefrontView: React.FC<StorefrontViewProps> = ({
                         </div>
                       </div>
 
-                      <input
-                        type="url"
-                        placeholder="Cover Image URL (leave blank for crisp typographic cover)"
-                        value={editingDraft.coverUrl || ''}
-                        onChange={(e) =>
-                          setEditingDraft((d) => ({ ...d, coverUrl: e.target.value }))
-                        }
-                        className="w-full h-[34px] px-2.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412]"
-                      />
+                      <div className="flex items-center gap-2.5">
+                        <div className="w-10 aspect-[2/3] shrink-0 rounded overflow-hidden border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412]">
+                          <BookCoverImage
+                            title={editingDraft.title || 'Book Preview'}
+                            author={editingDraft.author || 'Author'}
+                            category={editingDraft.category}
+                            coverUrl={editingDraft.coverUrl}
+                            isbn={editingDraft.isbn}
+                            resolveByMetadata={Boolean(editingDraft.title?.trim() || editingDraft.isbn?.trim())}
+                            alt={editingDraft.title || 'Cover preview'}
+                            className="w-full h-full object-contain"
+                          />
+                        </div>
+                        <input
+                          type="url"
+                          placeholder="Cover Image URL (auto-finds original cover by ISBN/Title if blank)"
+                          value={editingDraft.coverUrl || ''}
+                          onChange={(e) =>
+                            setEditingDraft((d) => ({ ...d, coverUrl: e.target.value }))
+                          }
+                          className="flex-1 min-w-0 h-[34px] px-2.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412]"
+                        />
+                      </div>
                       <textarea
                         rows={2}
                         placeholder="Short description…"
@@ -1325,11 +1357,25 @@ export const StorefrontView: React.FC<StorefrontViewProps> = ({
                           key={item.id}
                           className="p-2.5 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] flex items-center justify-between gap-2"
                         >
-                          <div className="min-w-0">
-                            <p className="font-serif font-semibold truncate">{item.title}</p>
-                            <p className="text-[11px] text-[#78716C] truncate font-mono tabular-nums">
-                              ₹{item.price} · {item.category} · {item.inStock ? 'In Stock' : 'Out'}
-                            </p>
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <div className="w-8 aspect-[2/3] shrink-0 rounded overflow-hidden border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#161412]">
+                              <BookCoverImage
+                                title={item.title}
+                                author={item.author}
+                                category={item.category}
+                                coverUrl={item.coverUrl}
+                                isbn={item.isbn}
+                                resolveByMetadata
+                                alt={item.title}
+                                className="w-full h-full object-contain"
+                              />
+                            </div>
+                            <div className="min-w-0">
+                              <p className="font-serif font-semibold truncate">{item.title}</p>
+                              <p className="text-[11px] text-[#78716C] truncate font-mono tabular-nums">
+                                ₹{item.price} · {item.category} · {item.inStock ? 'In Stock' : 'Out'}
+                              </p>
+                            </div>
                           </div>
                           <div className="flex items-center gap-1 shrink-0">
                             <button

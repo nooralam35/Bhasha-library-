@@ -177,3 +177,41 @@ test('Revenue analytics tracking, CSV export, and admin PIN validation work safe
   updateAffiliateConfig({ storeAdminPin: '1234' });
   resetRevenueAnalytics();
 });
+
+test('all Buy Books starter editions include verified original coverUrl and backfill legacy cached catalogs', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const { safeStorage } = await import('../src/services/safeStorage');
+
+  for (const book of DEFAULT_STORE_BOOKS) {
+    const cleanUrl = sanitizeExternalHttpUrl(book.coverUrl);
+    assert.ok(cleanUrl && cleanUrl.startsWith('https://'), `${book.id} must have verified HTTPS coverUrl`);
+  }
+
+  // Simulate returning user whose localStorage had older catalog entries without coverUrl
+  const legacyBooks = DEFAULT_STORE_BOOKS.map(({ coverUrl: _omit, ...rest }) => rest);
+  safeStorage.setJson('bhasha_store_catalog_v1', legacyBooks);
+  const reloaded = loadStoreBooks();
+  assert.equal(reloaded.length, DEFAULT_STORE_BOOKS.length);
+  for (const book of reloaded) {
+    assert.ok(book.coverUrl && book.coverUrl.startsWith('https://'), `${book.id} must backfill coverUrl on load`);
+  }
+  resetStoreBooksToDefault();
+
+  const coverImgSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/components/BookCoverImage.tsx'),
+    'utf8'
+  );
+  assert.ok(coverImgSrc.includes("params.set('isbn', safeIsbn)"));
+  assert.ok(coverImgSrc.includes('resolveByMetadata'));
+
+  const storeSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/components/StorefrontView.tsx'),
+    'utf8'
+  );
+  assert.ok(storeSrc.includes('isbn={book.isbn}'));
+  assert.ok(storeSrc.includes('isbn={selectedBook.isbn}'));
+  assert.ok(storeSrc.includes('isbn={directOrderBook.isbn}'));
+  assert.ok(storeSrc.includes('object-contain'));
+});
+

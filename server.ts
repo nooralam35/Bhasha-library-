@@ -2135,6 +2135,10 @@ async function createServer() {
     const rawUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
     const ia = typeof req.query.ia === 'string' ? req.query.ia.trim() : '';
     const safeIa = ia && /^[a-zA-Z0-9._-]+$/.test(ia) ? ia : '';
+    const rawIsbn = typeof req.query.isbn === 'string' ? req.query.isbn.replace(/[^0-9Xx]/g, '').trim() : '';
+    const safeIsbn = rawIsbn.length === 10 || rawIsbn.length === 13 ? rawIsbn.toUpperCase() : '';
+    const cleanTitle = typeof req.query.title === 'string' ? req.query.title.replace(/\s+/g, ' ').trim().slice(0, 140) : '';
+    const cleanAuthor = typeof req.query.author === 'string' ? req.query.author.replace(/\s+/g, ' ').trim().slice(0, 80) : '';
 
     const candidates: string[] = [];
     const seen = new Set<string>();
@@ -2152,8 +2156,13 @@ async function createServer() {
         }
         pushCandidate(parsed.toString());
       } catch {
-        // Ignore invalid primary URL if Archive fallback exists
+        // Ignore invalid primary URL if ISBN / Archive / metadata fallback exists
       }
+    }
+
+    if (safeIsbn) {
+      pushCandidate(`https://covers.openlibrary.org/b/isbn/${encodeURIComponent(safeIsbn)}-L.jpg?default=false`);
+      pushCandidate(`https://covers.openlibrary.org/b/isbn/${encodeURIComponent(safeIsbn)}-M.jpg?default=false`);
     }
 
     if (safeIa) {
@@ -2162,12 +2171,14 @@ async function createServer() {
       pushCandidate(`https://archive.org/download/${encodeURIComponent(safeIa)}/page/n1_w400.jpg`);
     }
 
-    if (candidates.length === 0) {
+    if (candidates.length === 0 && !safeIsbn && !cleanTitle) {
       res.status(404).end();
       return;
     }
 
-    const coverKey = hashProxyKey(`cover::${candidates.join('|')}`);
+    const coverKey = hashProxyKey(
+      `cover::${candidates.join('|')}::isbn=${safeIsbn}::title=${cleanTitle.toLowerCase()}::author=${cleanAuthor.toLowerCase()}`
+    );
     const missAt = coverMissCache.get(coverKey);
     if (missAt && Date.now() - missAt < 120_000) {
       res.status(404).end();
@@ -2199,10 +2210,14 @@ async function createServer() {
       }
     }
 
-    for (const candidateUrl of candidates) {
+    const tryDownloadValidImage = async (
+      candidateUrl: string,
+      timeoutMs = 5000
+    ): Promise<{ buffer: Buffer; contentType: string } | null> => {
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 5000);
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
       try {
+        await assertSafePublicUrl(candidateUrl);
         const upstream = await fetch(candidateUrl, {
           signal: controller.signal,
           redirect: 'follow',
@@ -2211,45 +2226,152 @@ async function createServer() {
             Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
           },
         });
-        if (!upstream.ok || upstream.status === 204) continue;
+        if (!upstream.ok || upstream.status === 204) return null;
         await assertSafePublicUrl(upstream.url);
         const contentType = (upstream.headers.get('content-type') || '').toLowerCase();
-        if (!contentType.startsWith('image/')) continue;
+        if (!contentType.startsWith('image/')) return null;
 
         const arrayBuf = await upstream.arrayBuffer();
         if (arrayBuf.byteLength < 800 || arrayBuf.byteLength > 8 * 1024 * 1024) {
           // Reject 1x1 transparent GIFs (43B) and blank IA placeholder thumbs (350B)
-          continue;
+          return null;
         }
-
-        const buffer = Buffer.from(arrayBuf);
-        const finalPath = path.join(PROXY_CACHE_DIR, `${coverKey}.img`);
-        evictProxyCacheIfNeeded(buffer.byteLength);
-        fs.promises
-          .writeFile(finalPath, buffer)
-          .then(() => {
-            proxyDiskCache.delete(coverKey);
-            proxyDiskCache.set(coverKey, {
-              key: coverKey,
-              filePath: finalPath,
-              size: buffer.byteLength,
-              contentType,
-              timestamp: Date.now(),
-            });
-            proxyDiskCacheTotalBytes += buffer.byteLength;
-          })
-          .catch(() => {});
-
-        res.setHeader('Content-Type', contentType);
-        res.setHeader('Content-Length', String(buffer.byteLength));
-        res.setHeader('Cache-Control', 'public, max-age=86400');
-        res.setHeader('X-BhashaBook-Cover-Cache', 'MISS');
-        res.send(buffer);
-        return;
+        return { buffer: Buffer.from(arrayBuf), contentType };
       } catch {
-        // Try next candidate
+        return null;
       } finally {
         clearTimeout(timer);
+      }
+    };
+
+    const sendAndDiskCacheCover = (buffer: Buffer, contentType: string) => {
+      const finalPath = path.join(PROXY_CACHE_DIR, `${coverKey}.img`);
+      evictProxyCacheIfNeeded(buffer.byteLength);
+      fs.promises
+        .writeFile(finalPath, buffer)
+        .then(() => {
+          proxyDiskCache.delete(coverKey);
+          proxyDiskCache.set(coverKey, {
+            key: coverKey,
+            filePath: finalPath,
+            size: buffer.byteLength,
+            contentType,
+            timestamp: Date.now(),
+          });
+          proxyDiskCacheTotalBytes += buffer.byteLength;
+        })
+        .catch(() => {});
+
+      res.setHeader('Content-Type', contentType);
+      res.setHeader('Content-Length', String(buffer.byteLength));
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+      res.setHeader('X-BhashaBook-Cover-Cache', 'MISS');
+      res.send(buffer);
+    };
+
+    for (const candidateUrl of candidates) {
+      const img = await tryDownloadValidImage(candidateUrl, 5000);
+      if (img) {
+        sendAndDiskCacheCover(img.buffer, img.contentType);
+        return;
+      }
+    }
+
+    // Dynamic fallback lookup when static URLs miss and ISBN or Title/Author metadata is available
+    if (safeIsbn || cleanTitle) {
+      const dynamicUrls: string[] = [];
+      const addDynamic = (u?: string | null) => {
+        if (!u) return;
+        const normalized = u.replace(/^http:\/\//i, 'https://');
+        if (!seen.has(normalized)) {
+          seen.add(normalized);
+          dynamicUrls.push(normalized);
+        }
+      };
+
+      const searchQuery = [cleanTitle, cleanAuthor].filter(Boolean).join(' ').trim();
+      await Promise.allSettled([
+        (async () => {
+          const olQuery = safeIsbn ? `isbn:${safeIsbn}` : searchQuery;
+          if (!olQuery) return;
+          const olRes = await fetch(
+            `https://openlibrary.org/search.json?q=${encodeURIComponent(olQuery)}&limit=5`,
+            {
+              signal: AbortSignal.timeout(4500),
+              headers: { 'User-Agent': 'BhashaBook/2.0 (+book-cover-lookup)' },
+            }
+          );
+          if (!olRes.ok) return;
+          const olJson = (await olRes.json()) as {
+            docs?: Array<{ cover_i?: number; isbn?: string[] }>;
+          };
+          for (const doc of olJson.docs || []) {
+            if (typeof doc.cover_i === 'number' && doc.cover_i > 0) {
+              addDynamic(`https://covers.openlibrary.org/b/id/${doc.cover_i}-L.jpg?default=false`);
+            }
+            if (Array.isArray(doc.isbn) && doc.isbn[0]) {
+              addDynamic(
+                `https://covers.openlibrary.org/b/isbn/${encodeURIComponent(doc.isbn[0])}-L.jpg?default=false`
+              );
+            }
+          }
+        })(),
+        (async () => {
+          const gbQuery = safeIsbn ? `isbn:${safeIsbn}` : searchQuery;
+          if (!gbQuery) return;
+          const gbRes = await fetch(
+            `https://www.googleapis.com/books/v1/volumes?q=${encodeURIComponent(gbQuery)}&maxResults=4`,
+            {
+              signal: AbortSignal.timeout(4500),
+              headers: { 'User-Agent': 'BhashaBook/2.0 (+book-cover-lookup)' },
+            }
+          );
+          if (!gbRes.ok) return;
+          const gbJson = (await gbRes.json()) as {
+            items?: Array<{
+              volumeInfo?: {
+                imageLinks?: {
+                  large?: string;
+                  medium?: string;
+                  thumbnail?: string;
+                  smallThumbnail?: string;
+                };
+              };
+            }>;
+          };
+          for (const item of gbJson.items || []) {
+            const links = item?.volumeInfo?.imageLinks;
+            if (!links) continue;
+            addDynamic(links.large || links.medium || links.thumbnail || links.smallThumbnail);
+          }
+        })(),
+        (async () => {
+          if (!searchQuery) return;
+          const iaRes = await fetch(
+            `https://archive.org/advancedsearch.php?q=${encodeURIComponent(searchQuery)}+AND+mediatype%3Atexts&fl%5B%5D=identifier&rows=3&output=json`,
+            {
+              signal: AbortSignal.timeout(4500),
+              headers: { 'User-Agent': 'BhashaBook/2.0 (+book-cover-lookup)' },
+            }
+          );
+          if (!iaRes.ok) return;
+          const iaJson = (await iaRes.json()) as {
+            response?: { docs?: Array<{ identifier?: string }> };
+          };
+          for (const doc of iaJson.response?.docs || []) {
+            if (doc.identifier && /^[a-zA-Z0-9._-]+$/.test(doc.identifier)) {
+              addDynamic(`https://archive.org/services/img/${encodeURIComponent(doc.identifier)}`);
+            }
+          }
+        })(),
+      ]);
+
+      for (const dynUrl of dynamicUrls.slice(0, 6)) {
+        const img = await tryDownloadValidImage(dynUrl, 4500);
+        if (img) {
+          sendAndDiskCacheCover(img.buffer, img.contentType);
+          return;
+        }
       }
     }
 
