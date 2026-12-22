@@ -87,10 +87,19 @@ export function isSpeechSynthesisSupported(): boolean {
   );
 }
 
-export const ROBOTIC_VOICE_REGEX = /espeak|mbrola|festival|flite|pico|rhvoice|sapi4/i;
+export const ROBOTIC_VOICE_REGEX =
+  /espeak|mbrola|festival|flite|pico|rhvoice|sapi4|sapi5|speech[\s_-]?dispatcher|svox|nvda|orca|robotic|\bsynth\b/i;
+
+const LEGACY_ROBOTIC_DESKTOP_VOICE_REGEX =
+  /\b(?:kalpana|heera|hemant|ravi|zira|hazel|mark|george)\b|microsoft\s+david\b/i;
 
 export function isRoboticSpeechVoice(name: string): boolean {
-  return ROBOTIC_VOICE_REGEX.test(name || '');
+  const clean = name || '';
+  if (ROBOTIC_VOICE_REGEX.test(clean)) return true;
+  if (LEGACY_ROBOTIC_DESKTOP_VOICE_REGEX.test(clean) && !/natural|online/i.test(clean)) {
+    return true;
+  }
+  return false;
 }
 
 const FEMALE_VOICE_HINT_REGEX =
@@ -140,12 +149,11 @@ export function listBrowserVoices(
     : '';
   const targetBase = targetSpeechLang.split('-')[0];
 
-  const hasAnyNonRobotic = voices.some((v) => !isRoboticSpeechVoice(v.name));
   const seen = new Set<string>();
   const mapped: BrowserVoiceInfo[] = [];
 
   for (const v of voices) {
-    if (hasAnyNonRobotic && isRoboticSpeechVoice(v.name)) continue;
+    if (isRoboticSpeechVoice(v.name)) continue;
     const dedupKey = `${v.voiceURI}::${v.lang.toLowerCase()}`;
     if (seen.has(dedupKey)) continue;
     seen.add(dedupKey);
@@ -202,19 +210,19 @@ export function pickBestSpeechVoice(
   const voices = window.speechSynthesis.getVoices();
   if (!voices.length) return null;
 
-  // 1. Honor explicit locked voiceURI / voiceName when present on device
+  // 1. Honor explicit locked voiceURI / voiceName strictly with zero fallback
   if (selectedVoiceURI) {
     const normalizedUri = selectedVoiceURI.trim();
     const chosen =
       voices.find((v) => v.voiceURI === normalizedUri) ||
       voices.find((v) => v.name === normalizedUri);
-    if (chosen) return chosen;
+    return chosen || null;
   }
 
-  // 2. Globally exclude robotic engines whenever any human/natural voice exists
+  // 2. Globally exclude robotic engines; never fall back to robotic synths
   const nonRobotic = voices.filter((v) => !isRoboticSpeechVoice(v.name));
-  const eligible = nonRobotic.length > 0 ? nonRobotic : voices;
-  if (eligible.length === 0) return null;
+  if (nonRobotic.length === 0) return null;
+  const eligible = nonRobotic;
 
   const targetLangLower = (speechLang || 'en-US').toLowerCase();
   const targetBase = targetLangLower.split(/[-_]/)[0] || 'en';
@@ -306,8 +314,6 @@ export function pickBestSpeechVoice(
       score += 90;
     }
 
-    if (v.default) score += 40;
-
     return score;
   };
 
@@ -370,8 +376,7 @@ export function createSpeechUtterance(
     binding.category,
     binding.tone
   );
-  const basePitch = settings.pitch ?? binding.pitch ?? 1.0;
-  const effectivePitch = Math.max(0.5, Math.min(2.0, basePitch));
+  const effectivePitch = 1.0;
   const effectiveVolume = Math.max(
     0,
     Math.min(1, settings.volume ?? binding.volume ?? 1.0)
@@ -419,6 +424,9 @@ export class SpeechSynthesisService {
   private pausedBetweenChunks = false;
   private generationId = 0;
   private lockedVoice: SpeechSynthesisVoice | null = null;
+  private sessionLockedVoice: SpeechSynthesisVoice | null = null;
+  private sessionLockedVoiceURI: string | null = null;
+  private sessionLockScopeKey: string | null = null;
   private pauseTimer: number | null = null;
   private watchdogTimer: number | null = null;
   private watchdogIntervalTimer: number | null = null;
@@ -468,8 +476,96 @@ export class SpeechSynthesisService {
     this.callbacks = callbacks;
   }
 
+  public getLockedVoiceURI(): string | null {
+    return this.sessionLockedVoiceURI || this.lockedVoice?.voiceURI || null;
+  }
+
+  public clearSessionLock(): void {
+    this.sessionLockedVoice = null;
+    this.sessionLockedVoiceURI = null;
+    this.sessionLockScopeKey = null;
+    this.lockedVoice = null;
+  }
+
+  private computeSessionScopeKey(s: SpeechSynthesisSettings): string {
+    return [
+      s.voiceMode || 'neural',
+      (s.voiceURI || '').trim(),
+      s.persona?.id || DEFAULT_PERSONA.id,
+      s.studioCategory || '',
+      s.studioTone || '',
+    ].join('::');
+  }
+
+  private syncSessionLockForIncomingSettings(s: SpeechSynthesisSettings): void {
+    const nextScope = this.computeSessionScopeKey(s);
+    if (s.voice !== undefined) {
+      const incomingUri = s.voice?.voiceURI || null;
+      if (incomingUri !== this.sessionLockedVoiceURI) {
+        this.sessionLockedVoice = s.voice ?? null;
+        this.sessionLockedVoiceURI = incomingUri;
+        this.sessionLockScopeKey = nextScope;
+      }
+      return;
+    }
+    if (this.sessionLockScopeKey && this.sessionLockScopeKey !== nextScope) {
+      this.sessionLockedVoice = null;
+      this.sessionLockedVoiceURI = null;
+      this.sessionLockScopeKey = null;
+      this.lockedVoice = null;
+    }
+  }
+
+  private resolveLockedSessionVoice(s: SpeechSynthesisSettings): SpeechSynthesisVoice | null {
+    if (!this.isSupported()) return null;
+    const nextScope = this.computeSessionScopeKey(s);
+    if (s.voice !== undefined) {
+      this.sessionLockedVoice = s.voice;
+      this.sessionLockedVoiceURI = s.voice?.voiceURI || null;
+      this.sessionLockScopeKey = nextScope;
+      return s.voice;
+    }
+
+    const voices = window.speechSynthesis.getVoices();
+    const targetUri = this.sessionLockedVoiceURI || (s.voiceURI ? s.voiceURI.trim() : null);
+    if (targetUri) {
+      const match =
+        voices.find((v) => v.voiceURI === targetUri) ||
+        voices.find((v) => v.name === targetUri) ||
+        null;
+      if (match) {
+        this.sessionLockedVoice = match;
+        this.sessionLockedVoiceURI = match.voiceURI;
+        this.sessionLockScopeKey = nextScope;
+        return match;
+      }
+      if (voices.length === 0 && this.sessionLockedVoice?.voiceURI === targetUri) {
+        return this.sessionLockedVoice;
+      }
+      // Zero fallback policy: requested/locked voice URI missing -> never substitute another voice
+      return null;
+    }
+
+    const picked = pickBestSpeechVoice(
+      resolveSpeechLang(s.lang || 'en-US'),
+      s.voiceMode || 'neural',
+      null,
+      s.persona || DEFAULT_PERSONA,
+      s.studioCategory,
+      s.studioTone
+    );
+    if (picked) {
+      this.sessionLockedVoice = picked;
+      this.sessionLockedVoiceURI = picked.voiceURI;
+      this.sessionLockScopeKey = nextScope;
+    }
+    return picked;
+  }
+
   public configure(settings: SpeechSynthesisSettings): void {
-    this.settings = { ...this.settings, ...settings };
+    const merged = { ...this.settings, ...settings };
+    this.syncSessionLockForIncomingSettings(merged);
+    this.settings = merged;
     if (this.state !== 'idle') {
       this.activeSettings = { ...this.activeSettings, ...settings };
     }
@@ -502,10 +598,22 @@ export class SpeechSynthesisService {
 
   public selectVoice(settingsOverride?: SpeechSynthesisSettings): SpeechSynthesisVoice | null {
     const merged = { ...this.settings, ...settingsOverride };
+    const hasCustomVoiceAxis = Boolean(
+      settingsOverride &&
+        (settingsOverride.voice !== undefined ||
+          settingsOverride.voiceURI !== undefined ||
+          settingsOverride.lang !== undefined ||
+          settingsOverride.voiceMode !== undefined ||
+          settingsOverride.persona !== undefined ||
+          settingsOverride.studioCategory !== undefined ||
+          settingsOverride.studioTone !== undefined)
+    );
+    if (!hasCustomVoiceAxis && this.sessionLockedVoiceURI) {
+      return this.resolveLockedSessionVoice(merged);
+    }
     if (merged.voice !== undefined) return merged.voice;
-    const speechLang = resolveSpeechLang(merged.lang || 'en-US');
     return pickBestSpeechVoice(
-      speechLang,
+      resolveSpeechLang(resolveFixedSpeechLangCode(merged.lang || 'en-US')),
       merged.voiceMode || 'neural',
       merged.voiceURI ?? null,
       merged.persona || DEFAULT_PERSONA,
@@ -518,7 +626,13 @@ export class SpeechSynthesisService {
     text: string,
     settingsOverride?: SpeechSynthesisSettings
   ): SpeechSynthesisUtterance {
-    return createSpeechUtterance(text, { ...this.settings, ...settingsOverride });
+    const merged = { ...this.settings, ...settingsOverride };
+    const resolvedVoice = this.selectVoice(settingsOverride);
+    return createSpeechUtterance(text, {
+      ...merged,
+      voice: resolvedVoice,
+      voiceURI: resolvedVoice?.voiceURI || merged.voiceURI || null,
+    });
   }
 
   public start(
@@ -536,6 +650,7 @@ export class SpeechSynthesisService {
       ...this.settings,
       ...settingsOverride,
     };
+    this.syncSessionLockForIncomingSettings(merged);
     if (settingsOverride) {
       this.settings = merged;
     }
@@ -556,7 +671,7 @@ export class SpeechSynthesisService {
     }
 
     const persona = merged.persona || DEFAULT_PERSONA;
-    const binding = resolveVoiceProfileBinding(
+    resolveVoiceProfileBinding(
       persona,
       merged.studioCategory,
       merged.studioTone
@@ -566,10 +681,14 @@ export class SpeechSynthesisService {
     const finePunctuation = false;
     const maxLen = merged.maxChunkLength ?? 165;
     const effectiveLang = resolveFixedSpeechLangCode(merged.lang || 'en');
-    this.lockedVoice =
-      merged.voice !== undefined
-        ? merged.voice
-        : this.selectVoice({ ...merged, lang: effectiveLang });
+    const resolvedVoice = this.resolveLockedSessionVoice({ ...merged, lang: effectiveLang });
+    if (!resolvedVoice) {
+      this.callbacks.onError?.(
+        new Error('Locked speech voice unavailable; refusing fallback to system default voice.')
+      );
+      return Promise.resolve(false);
+    }
+    this.lockedVoice = resolvedVoice;
 
     const builtSegments: InternalSegment[] = [];
     let runningOffset = 0;
@@ -589,7 +708,6 @@ export class SpeechSynthesisService {
     }
 
     if (builtSegments.length === 0) {
-      this.lockedVoice = null;
       return Promise.resolve(false);
     }
 
@@ -603,7 +721,8 @@ export class SpeechSynthesisService {
       lang: effectiveLang,
       autoTone: false,
       finePunctuation: false,
-      voice: this.lockedVoice ?? merged.voice,
+      voice: resolvedVoice,
+      voiceURI: resolvedVoice.voiceURI,
     };
     this.state = 'playing';
 
@@ -751,7 +870,6 @@ export class SpeechSynthesisService {
 
     if (chunkIdx >= this.segments.length) {
       this.state = 'idle';
-      this.lockedVoice = null;
       this.clearAllTimers();
       this.currentUtterance = null;
       const doneResolve = this.activeRunResolve;
@@ -765,10 +883,27 @@ export class SpeechSynthesisService {
     this.currentChunkIndex = chunkIdx;
     const item = this.segments[chunkIdx];
     const segment = item.prosody;
+    const effectiveVoice =
+      this.lockedVoice ?? this.resolveLockedSessionVoice(this.activeSettings);
+    if (!effectiveVoice) {
+      this.state = 'idle';
+      this.clearAllTimers();
+      this.currentUtterance = null;
+      const failResolve = this.activeRunResolve;
+      this.activeRunResolve = null;
+      this.callbacks.onError?.(
+        new Error('Locked speech voice unavailable; refusing OS default fallback.')
+      );
+      this.callbacks.onStateChange?.('idle', 'system');
+      failResolve?.(false);
+      return;
+    }
+    this.lockedVoice = effectiveVoice;
     const effective = {
       ...this.settings,
       ...this.activeSettings,
-      voice: this.lockedVoice ?? this.activeSettings.voice ?? this.settings.voice,
+      voice: effectiveVoice,
+      voiceURI: effectiveVoice.voiceURI,
     };
     const persona = effective.persona || DEFAULT_PERSONA;
     const binding = resolveVoiceProfileBinding(
@@ -783,7 +918,18 @@ export class SpeechSynthesisService {
       binding.tone
     );
 
-    const utterance = this.createUtterance(segment.text, effective);
+    const prevUtterance = this.currentUtterance;
+    if (prevUtterance) {
+      prevUtterance.onstart = null;
+      prevUtterance.onboundary = null;
+      prevUtterance.onpause = null;
+      prevUtterance.onresume = null;
+      prevUtterance.onend = null;
+      prevUtterance.onerror = null;
+    }
+
+    const utterance = createSpeechUtterance(segment.text, effective);
+    utterance.voice = effectiveVoice;
     this.currentUtterance = utterance;
 
     let settled = false;
@@ -946,10 +1092,14 @@ export class SpeechSynthesisService {
     };
 
     try {
-      if (window.speechSynthesis.paused) {
-        window.speechSynthesis.resume();
+      const synth = window.speechSynthesis;
+      if (synth.speaking || synth.pending || synth.paused) {
+        synth.cancel();
       }
-      window.speechSynthesis.speak(utterance);
+      if (synth.paused) {
+        synth.resume();
+      }
+      synth.speak(utterance);
     } catch (err) {
       this.clearWatchdog();
       this.clearStartVerifyTimer();

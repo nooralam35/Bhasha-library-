@@ -25,13 +25,11 @@ import {
   WifiOff,
   X,
 } from 'lucide-react';
-import { findWorldLanguage } from '../data/languages';
 import {
   estimateSentenceSeconds,
   type BrowserVoiceInfo,
 } from '../services/audiobookEngine';
 import { resolveVoiceProfileBinding } from '../services/customizationStore';
-import { formatPitchDisplay } from '../services/pitchShiftProcessor';
 import { useAsyncActionLock } from '../utils/actionLock';
 import type {
   AmbientSoundSettings,
@@ -124,7 +122,7 @@ interface AudiobookDockProps {
   isTranslatedAudio: boolean;
   activeSpeechLangCode: string;
   rate: number;
-  pitch: number;
+  pitch?: number;
   volume: number;
   personaId: string;
   personas: VoicePersona[];
@@ -152,7 +150,7 @@ interface AudiobookDockProps {
   onResumeAudio?: () => void;
   onCacheChapterOffline?: () => void;
   onChangeRate: (rate: number) => void;
-  onChangePitch: (pitch: number) => void;
+  onChangePitch?: (pitch: number) => void;
   onChangeVolume: (volume: number) => void;
   onChangePersona: (personaId: string) => void;
   onChangeVoiceMode: (mode: VoiceMode) => void;
@@ -178,17 +176,17 @@ export const AudiobookDock: React.FC<AudiobookDockProps> = ({
   sentenceIndex,
   isPlaying,
   isTranslatedAudio,
-  activeSpeechLangCode,
+  activeSpeechLangCode: _activeSpeechLangCode,
   rate,
-  pitch,
+  pitch: _pitch = 1.0,
   volume,
   personaId,
   personas,
   studioCategory,
   studioTone,
-  voiceMode,
-  selectedVoiceURI,
-  availableVoices,
+  voiceMode: _voiceMode,
+  selectedVoiceURI: _selectedVoiceURI,
+  availableVoices: _availableVoices,
   sleepOption,
   sleepMinutes,
   sleepRemainingSeconds,
@@ -208,11 +206,11 @@ export const AudiobookDock: React.FC<AudiobookDockProps> = ({
   onResumeAudio,
   onCacheChapterOffline,
   onChangeRate,
-  onChangePitch,
+  onChangePitch: _onChangePitch,
   onChangeVolume,
   onChangePersona,
-  onChangeVoiceMode,
-  onChangeVoiceURI,
+  onChangeVoiceMode: _onChangeVoiceMode,
+  onChangeVoiceURI: _onChangeVoiceURI,
   onChangeSleepOption,
   onChangeAmbientSettings,
   onDownloadAudio,
@@ -278,11 +276,6 @@ export const AudiobookDock: React.FC<AudiobookDockProps> = ({
   const safeIndex = Math.max(0, Math.min(sentenceIndex, maxVal));
   const displayCurrent = totalSentences > 0 ? safeIndex + 1 : 0;
 
-  const langMeta = useMemo(
-    () => findWorldLanguage(activeSpeechLangCode || 'en'),
-    [activeSpeechLangCode]
-  );
-
   const timing = useMemo(() => {
     if (totalSentences === 0) {
       return { elapsed: 0, remaining: 0, total: 0, pct: 0 };
@@ -299,8 +292,7 @@ export const AudiobookDock: React.FC<AudiobookDockProps> = ({
     return { elapsed, remaining, total, pct };
   }, [sentences, totalSentences, safeIndex, rate]);
 
-  const showSlidersRow =
-    dockModules.showSpeed || dockModules.showPitch || dockModules.showVolume;
+  const showSlidersRow = dockModules.showSpeed || dockModules.showVolume;
   const showAmbientBtn = dockModules.showAmbientMixer !== false;
 
   const hasAmbientLevels =
@@ -393,76 +385,35 @@ export const AudiobookDock: React.FC<AudiobookDockProps> = ({
               </button>
 
               {dockModules.showVoiceModeToggle && (
-                <div className="flex items-center rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#201D1A] p-0.5 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => onChangeVoiceMode('neural')}
-                    className={`h-[24px] px-2 rounded text-[11px] font-medium whitespace-nowrap cursor-pointer transition-colors ${
-                      voiceMode === 'neural'
-                        ? 'bg-[#1C1917] dark:bg-[#F5F2EB] text-[#FBF9F5] dark:text-[#161412]'
-                        : 'text-[#57534E] dark:text-[#B8B0A4]'
-                    }`}
-                  >
-                    Natural
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onChangeVoiceMode('system')}
-                    className={`h-[24px] px-2 rounded text-[11px] font-medium whitespace-nowrap cursor-pointer transition-colors ${
-                      voiceMode === 'system'
-                        ? 'bg-[#1C1917] dark:bg-[#F5F2EB] text-[#FBF9F5] dark:text-[#161412]'
-                        : 'text-[#57534E] dark:text-[#B8B0A4]'
-                    }`}
-                  >
-                    Device
-                  </button>
-                </div>
+                <span className="h-[24px] px-2 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#201D1A] text-[11px] font-medium text-[#1C1917] dark:text-[#F5F2EB] inline-flex items-center whitespace-nowrap shrink-0">
+                  100% Natural Voices
+                </span>
               )}
 
               {dockModules.showVoiceSelector && (
                 <div className="flex flex-wrap items-center gap-1.5 shrink-0">
                   <Mic className="w-3.5 h-3.5 text-[#78716C] shrink-0" />
-                  {voiceMode === 'neural' ? (
-                    <>
-                      <select
-                        aria-label="Select Natural Voice profile"
-                        value={personaId}
-                        onChange={(e) => onChangePersona(e.target.value)}
-                        className="h-[28px] max-w-[225px] px-2 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] text-xs text-[#1C1917] dark:text-[#F5F2EB] cursor-pointer truncate"
-                      >
-                        {personas.map((p) => (
-                          <option key={p.id} value={p.id}>
-                            {p.label}
-                          </option>
-                        ))}
-                      </select>
-                      {activeVoiceBinding && (
-                        <span className="text-[11px] font-medium text-[#78716C] dark:text-[#B8B0A4] whitespace-nowrap">
-                          {activeVoiceBinding.roleProfile === 'teacher'
-                            ? 'Teacher · Breaths'
-                            : activeVoiceBinding.roleProfile === 'narrator'
-                            ? 'Narrator · Deep'
-                            : 'Balanced · Steady'}{' '}
-                          · ID {activeVoiceBinding.neuralVoiceName}
-                        </span>
-                      )}
-                    </>
-                  ) : (
-                    <select
-                      aria-label="Device speech voice"
-                      value={selectedVoiceURI}
-                      onChange={(e) => onChangeVoiceURI(e.target.value)}
-                      className="h-[28px] max-w-[205px] px-2 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] text-xs text-[#1C1917] dark:text-[#F5F2EB] cursor-pointer truncate"
-                    >
-                      <option value="">
-                        {`${langMeta.name} (${langMeta.speechLang.replace('-', '_')}) · Device`}
+                  <select
+                    aria-label="Select Natural Voice profile"
+                    value={personaId}
+                    onChange={(e) => onChangePersona(e.target.value)}
+                    className="h-[28px] max-w-[225px] px-2 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] text-xs text-[#1C1917] dark:text-[#F5F2EB] cursor-pointer truncate"
+                  >
+                    {personas.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.label}
                       </option>
-                      {availableVoices.map((v, idx) => (
-                        <option key={`${v.voiceURI}::${v.lang}::${idx}`} value={v.voiceURI}>
-                          {v.displayLabel}
-                        </option>
-                      ))}
-                    </select>
+                    ))}
+                  </select>
+                  {activeVoiceBinding && (
+                    <span className="text-[11px] font-medium text-[#78716C] dark:text-[#B8B0A4] whitespace-nowrap">
+                      {activeVoiceBinding.roleProfile === 'teacher'
+                        ? 'Teacher · Natural'
+                        : activeVoiceBinding.roleProfile === 'narrator'
+                        ? 'Narrator · Natural'
+                        : 'Balanced · Normal'}{' '}
+                      · ID {activeVoiceBinding.neuralVoiceName}
+                    </span>
                   )}
                 </div>
               )}
@@ -481,7 +432,7 @@ export const AudiobookDock: React.FC<AudiobookDockProps> = ({
           {showSlidersRow && (
             <div className="flex flex-wrap items-center gap-x-4 sm:gap-x-5 gap-y-2">
               {dockModules.showSpeed && (
-                <div className="flex items-center gap-1.5 shrink-0" title="Adjusts reading pace only without changing voice pitch">
+                <div className="flex items-center gap-1.5 shrink-0" title="Adjusts reading speed while keeping natural voice">
                   <span className="text-[10px] uppercase tracking-wider text-[#78716C] dark:text-[#B8B0A4] font-medium">
                     Speed
                   </span>
@@ -505,35 +456,6 @@ export const AudiobookDock: React.FC<AudiobookDockProps> = ({
                     }`}
                   >
                     {Math.max(0.7, Math.min(1.35, rate)).toFixed(2).replace(/0$/, '')}x
-                  </button>
-                </div>
-              )}
-
-              {dockModules.showPitch && (
-                <div className="flex items-center gap-1.5 shrink-0" title="Adjusts voice depth & tone only without changing speed">
-                  <span className="text-[10px] uppercase tracking-wider text-[#78716C] dark:text-[#B8B0A4] font-medium">
-                    Pitch
-                  </span>
-                  <AmberSlider
-                    min={0.75}
-                    max={1.25}
-                    step={0.02}
-                    value={Math.max(0.75, Math.min(1.25, pitch))}
-                    ariaLabel="Voice pitch"
-                    widthClass="w-20 sm:w-24"
-                    onChange={onChangePitch}
-                  />
-                  <button
-                    type="button"
-                    onClick={() => onChangePitch(1.0)}
-                    title="Reset Pitch to Normal"
-                    className={`text-[11px] font-mono tabular-nums min-w-[48px] text-left cursor-pointer hover:underline ${
-                      Math.abs(pitch - 1.0) >= 0.02
-                        ? 'text-[#9A3412] dark:text-[#FDBA74] font-semibold'
-                        : 'text-[#1C1917] dark:text-[#F5F2EB]'
-                    }`}
-                  >
-                    {formatPitchDisplay(pitch)}
                   </button>
                 </div>
               )}
@@ -567,21 +489,19 @@ export const AudiobookDock: React.FC<AudiobookDockProps> = ({
                 </div>
               )}
 
-              {(dockModules.showSpeed || dockModules.showPitch) &&
-                (Math.abs(rate - 1.0) >= 0.02 || Math.abs(pitch - 1.0) >= 0.02) && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onChangeRate(1.0);
-                      onChangePitch(1.0);
-                    }}
-                    title="Reset Speed & Pitch to Normal natural voice"
-                    className="h-[24px] px-2 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#201D1A] hover:bg-[#EBE6DF] dark:hover:bg-[#2A2622] text-[10px] font-medium text-[#1C1917] dark:text-[#F5F2EB] inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
-                  >
-                    <RotateCcw className="w-2.5 h-2.5 text-[#9A3412] dark:text-[#EA580C]" />
-                    Normal
-                  </button>
-                )}
+              {dockModules.showSpeed && Math.abs(rate - 1.0) >= 0.02 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onChangeRate(1.0);
+                  }}
+                  title="Reset Speed to 1.0x Normal"
+                  className="h-[24px] px-2 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#201D1A] hover:bg-[#EBE6DF] dark:hover:bg-[#2A2622] text-[10px] font-medium text-[#1C1917] dark:text-[#F5F2EB] inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
+                >
+                  <RotateCcw className="w-2.5 h-2.5 text-[#9A3412] dark:text-[#EA580C]" />
+                  Normal
+                </button>
+              )}
             </div>
           )}
 

@@ -105,82 +105,92 @@ export const TopNav: React.FC<TopNavProps> = ({
   const busy = isImporting || isPending('upload-files');
 
   return (
-    <header className="h-[44px] shrink-0 w-full bg-[#FBF9F5] dark:bg-[#161412] border-b border-[#D6CEBE] dark:border-[#3A342E] px-3 sm:px-5 flex items-center justify-between gap-3 sm:gap-6 z-30">
-      {/* Zone 1: Custom Bhasha Library Logo Mark + Single-Line Editorial Wordmark */}
-      <button
-        type="button"
-        onClick={() => onSelectTab('reader')}
-        aria-label="Bhasha Library home"
-        className="flex items-center gap-2 shrink-0 cursor-pointer text-left rounded-md focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#9A3412] dark:focus-visible:outline-[#EA580C]"
+    <header className="flex flex-col shrink-0 w-full bg-[#FBF9F5] dark:bg-[#161412] border-b border-[#D6CEBE] dark:border-[#3A342E] z-30">
+      {/* Tier 1: Primary Brand Row — Brand Logo, Sign In, and Go Pro */}
+      <div
+        data-testid="topnav-primary-row"
+        className="h-[44px] w-full px-3 sm:px-5 flex items-center justify-between gap-3"
       >
-        <BhashaLibraryMark className="w-6 h-6 shrink-0" />
-        <span className="font-serif text-[15px] sm:text-[16px] font-semibold tracking-tight text-[#1C1917] dark:text-[#F5F2EB] whitespace-nowrap shrink-0">
-          Bhasha Library
-        </span>
-      </button>
+        <button
+          type="button"
+          onClick={() => onSelectTab('reader')}
+          aria-label="Bhasha Library home"
+          className="flex items-center gap-2 shrink-0 cursor-pointer text-left rounded-md focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#9A3412] dark:focus-visible:outline-[#EA580C]"
+        >
+          <BhashaLibraryMark className="w-6 h-6 shrink-0" />
+          <span className="font-serif text-[15px] sm:text-[16px] font-semibold tracking-tight text-[#1C1917] dark:text-[#F5F2EB] whitespace-nowrap shrink-0">
+            Bhasha Library
+          </span>
+        </button>
 
-      {/* Zone 2: Clean Single-Line Navigation Links */}
-      <nav
-        aria-label="Primary navigation"
-        className="flex items-center gap-3 sm:gap-5 h-full overflow-x-auto no-scrollbar min-w-0"
-      >
-        {TABS.map((tab) => {
-          const isActive = activeTab === tab.id;
-          return (
+        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+          {onOpenAuthModal && (
             <button
-              key={tab.id}
               type="button"
-              onClick={() => onSelectTab(tab.id)}
-              aria-current={isActive ? 'page' : undefined}
-              className={`h-full px-1 text-[12.5px] font-medium whitespace-nowrap shrink-0 border-b-2 transition-colors duration-150 cursor-pointer flex items-center focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#9A3412] dark:focus-visible:outline-[#EA580C] ${
-                isActive
-                  ? 'border-[#9A3412] dark:border-[#EA580C] text-[#1C1917] dark:text-[#F5F2EB]'
-                  : 'border-transparent text-[#57534E] dark:text-[#B8B0A4] hover:text-[#1C1917] dark:hover:text-[#F5F2EB]'
+              onClick={onOpenAuthModal}
+              aria-label={authUser ? 'Manage cloud account' : 'Sign in to sync across devices'}
+              className={`h-[30px] px-2.5 rounded-md border text-[11.5px] font-medium flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer transition-colors duration-150 ${
+                authUser
+                  ? 'border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#201D1A] text-[#1C1917] dark:text-[#F5F2EB]'
+                  : 'border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] text-[#57534E] dark:text-[#B8B0A4] hover:text-[#1C1917] dark:hover:text-[#F5F2EB]'
               }`}
             >
-              {tab.label}
+              <Cloud className="w-3 h-3 text-[#9A3412] dark:text-[#EA580C] shrink-0" aria-hidden="true" />
+              <span className="max-w-[110px] truncate">
+                {authUser
+                  ? authUser.displayName?.split(' ')[0] || authUser.email?.split('@')[0] || 'Synced'
+                  : 'Sign In'}
+              </span>
             </button>
-          );
-        })}
-      </nav>
+          )}
+          {onOpenProModal && (
+            <button
+              type="button"
+              onClick={onOpenProModal}
+              aria-label={isProUser ? 'Manage Bhasha Pro subscription' : 'Upgrade to Bhasha Pro'}
+              className={`h-[30px] px-2.5 rounded-md text-[11.5px] font-medium flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer transition-colors duration-150 ${
+                isProUser
+                  ? 'border border-[#9A3412]/40 bg-[#9A3412]/10 text-[#9A3412] dark:text-[#FDBA74]'
+                  : 'bg-[#9A3412] hover:bg-[#7C2D12] text-[#FBF9F5]'
+              }`}
+            >
+              <Crown className="w-3 h-3 shrink-0" aria-hidden="true" />
+              <span>{isProUser ? 'Pro Active' : 'Go Pro'}</span>
+            </button>
+          )}
+        </div>
+      </div>
 
-      {/* Zone 3: Account, Go Pro, Install & Upload PDF */}
-      <div className="flex items-center gap-1.5 shrink-0">
-        {onOpenAuthModal && (
-          <button
-            type="button"
-            onClick={onOpenAuthModal}
-            aria-label={authUser ? 'Manage cloud account' : 'Sign in to sync across devices'}
-            className={`h-[30px] px-2.5 rounded-md border text-[11.5px] font-medium flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer transition-colors duration-150 ${
-              authUser
-                ? 'border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#201D1A] text-[#1C1917] dark:text-[#F5F2EB]'
-                : 'border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] text-[#57534E] dark:text-[#B8B0A4] hover:text-[#1C1917] dark:hover:text-[#F5F2EB]'
-            }`}
-          >
-            <Cloud className="w-3 h-3 text-[#9A3412] dark:text-[#EA580C] shrink-0" aria-hidden="true" />
-            <span className="max-w-[90px] truncate">
-              {authUser
-                ? authUser.displayName?.split(' ')[0] || authUser.email?.split('@')[0] || 'Synced'
-                : 'Sign In'}
-            </span>
-          </button>
-        )}
-        {onOpenProModal && (
-          <button
-            type="button"
-            onClick={onOpenProModal}
-            aria-label={isProUser ? 'Manage Bhasha Pro subscription' : 'Upgrade to Bhasha Pro'}
-            className={`h-[30px] px-2.5 rounded-md text-[11.5px] font-medium flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer transition-colors duration-150 ${
-              isProUser
-                ? 'border border-[#9A3412]/40 bg-[#9A3412]/10 text-[#9A3412] dark:text-[#FDBA74]'
-                : 'bg-[#9A3412] hover:bg-[#7C2D12] text-[#FBF9F5]'
-            }`}
-          >
-            <Crown className="w-3 h-3 shrink-0" aria-hidden="true" />
-            <span>{isProUser ? 'Pro Active' : 'Go Pro'}</span>
-          </button>
-        )}
-        <PWAInstallButton />
+      {/* Tier 2: Centered Inline Secondary Navigation Row */}
+      <div
+        data-testid="topnav-secondary-row"
+        className="min-h-[40px] w-full px-3 sm:px-5 py-1.5 border-t border-[#D6CEBE]/75 dark:border-[#3A342E]/80 bg-[#F3EFE6]/45 dark:bg-[#1B1815] flex flex-wrap items-center justify-center gap-x-4 gap-y-1.5 sm:gap-x-5"
+      >
+        <nav
+          aria-label="Primary navigation"
+          className="contents"
+        >
+          {TABS.map((tab) => {
+            const isActive = activeTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => onSelectTab(tab.id)}
+                aria-current={isActive ? 'page' : undefined}
+                className={`h-[30px] px-1.5 text-[12.5px] font-medium whitespace-nowrap shrink-0 border-b-2 transition-colors duration-150 cursor-pointer inline-flex items-center focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#9A3412] dark:focus-visible:outline-[#EA580C] ${
+                  isActive
+                    ? 'border-[#9A3412] dark:border-[#EA580C] text-[#1C1917] dark:text-[#F5F2EB]'
+                    : 'border-transparent text-[#57534E] dark:text-[#B8B0A4] hover:text-[#1C1917] dark:hover:text-[#F5F2EB]'
+                }`}
+              >
+                {tab.label}
+              </button>
+            );
+          })}
+        </nav>
+
+        <PWAInstallButton compact />
 
         <input
           ref={fileInputRef}
@@ -205,16 +215,14 @@ export const TopNav: React.FC<TopNavProps> = ({
           disabled={busy}
           aria-busy={busy}
           onClick={() => fileInputRef.current?.click()}
-          className="h-[30px] px-2.5 sm:px-3 rounded-md bg-[#1C1917] hover:bg-[#292524] dark:bg-[#F5F2EB] dark:hover:bg-[#E5DEC9] dark:text-[#161412] disabled:opacity-50 text-[#FBF9F5] text-[11.5px] font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors duration-150 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#9A3412] dark:focus-visible:outline-[#EA580C]"
+          className="h-[28px] px-2.5 sm:px-3 rounded-md bg-[#1C1917] hover:bg-[#292524] dark:bg-[#F5F2EB] dark:hover:bg-[#E5DEC9] dark:text-[#161412] disabled:opacity-50 text-[#FBF9F5] text-[11.5px] font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors duration-150 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#9A3412] dark:focus-visible:outline-[#EA580C]"
         >
           {busy ? (
             <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
           ) : (
             <Upload className="w-3.5 h-3.5" aria-hidden="true" />
           )}
-          <span className="hidden min-[440px]:inline">
-            {busy ? 'Uploading…' : 'Upload PDF'}
-          </span>
+          <span>{busy ? 'Uploading…' : 'Upload PDF'}</span>
         </button>
       </div>
     </header>

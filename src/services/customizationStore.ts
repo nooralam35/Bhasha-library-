@@ -11,14 +11,36 @@ import type {
 } from '../types';
 
 export const VALID_NEURAL_VOICE_MODELS: readonly NeuralVoiceModel[] = [
-  'Kore',
+  'Achernar',
+  'Achird',
+  'Algenib',
+  'Algieba',
+  'Alnilam',
   'Aoede',
-  'Zephyr',
-  'Vindemiatrix',
-  'Puck',
-  'Fenrir',
-  'Orus',
+  'Autonoe',
+  'Callirrhoe',
   'Charon',
+  'Despina',
+  'Enceladus',
+  'Erinome',
+  'Fenrir',
+  'Gacrux',
+  'Iapetus',
+  'Kore',
+  'Laomedeia',
+  'Leda',
+  'Orus',
+  'Puck',
+  'Pulcherrima',
+  'Rasalgethi',
+  'Sadachbia',
+  'Sadaltager',
+  'Schedar',
+  'Sulafat',
+  'Umbriel',
+  'Vindemiatrix',
+  'Zephyr',
+  'Zubenelgenubi',
 ] as const;
 
 export const DEFAULT_VOICE_PERSONAS: VoicePersona[] = [
@@ -31,15 +53,15 @@ export const DEFAULT_VOICE_PERSONAS: VoicePersona[] = [
     studioCategory: 'teacher',
     defaultTone: 'teacher',
     neuralVoiceName: 'Orus',
-    fallbackVoiceName: 'Charon',
-    modulationStyle: 'Deep, calm teacher modulation with patient pauses and warm emphasis',
+    fallbackVoiceName: 'Orus',
+    modulationStyle: 'Natural warm male teacher voice (Antariksh) — relaxed 1.0x human conversation with warm chest resonance and clear everyday flow',
     tags: ['Hindi', 'Natural', 'Teacher', 'Deep', 'Male'],
     description:
-      'Deep, calm & genuine teacher voice explaining every line patiently with clear Hindi-English warmth, steady pacing, and natural breaths',
+      'Natural, warm Indian male teacher voice speaking smoothly at normal 1.0x speed with clear Hindi-English diction and calm human flow',
     gender: 'male',
-    pitchOffset: -0.06,
-    rateMultiplier: 0.96,
-    defaultPitch: 0.94,
+    pitchOffset: 0,
+    rateMultiplier: 1.0,
+    defaultPitch: 1.0,
     defaultVolume: 1.0,
   },
   {
@@ -50,16 +72,16 @@ export const DEFAULT_VOICE_PERSONAS: VoicePersona[] = [
     label: 'आश्लेषा (Ashlesha) · Female · Gentle Teacher',
     studioCategory: 'teacher',
     defaultTone: 'teacher',
-    neuralVoiceName: 'Vindemiatrix',
-    fallbackVoiceName: 'Kore',
-    modulationStyle: 'Empathetic, soft mentor cadence with gentle pitch lift on key points',
+    neuralVoiceName: 'Leda',
+    fallbackVoiceName: 'Leda',
+    modulationStyle: 'Warm, kindhearted female mentor voice (Ashlesha) — natural 1.0x conversational comfort, gentle warmth, and clear diction',
     tags: ['Hindi', 'Natural', 'Teacher', 'Calm', 'Female'],
     description:
-      'Empathetic, patient mentor voice explaining concepts softly and clearly for children, seniors, and relaxed family listening',
+      'Warm, approachable female mentor voice explaining concepts naturally at normal speed for family and focused reading',
     gender: 'female',
-    pitchOffset: 0.02,
-    rateMultiplier: 0.96,
-    defaultPitch: 1.02,
+    pitchOffset: 0,
+    rateMultiplier: 1.0,
+    defaultPitch: 1.0,
     defaultVolume: 1.0,
   },
   {
@@ -70,16 +92,16 @@ export const DEFAULT_VOICE_PERSONAS: VoicePersona[] = [
     label: 'रुचिर (Ruchir) · Male · Expressive Mentor',
     studioCategory: 'energetic',
     defaultTone: 'balanced',
-    neuralVoiceName: 'Puck',
-    fallbackVoiceName: 'Puck',
-    modulationStyle: 'Bright, enthusiastic storytelling inflection with crisp dynamic peaks',
+    neuralVoiceName: 'Sadachbia',
+    fallbackVoiceName: 'Sadachbia',
+    modulationStyle: 'Bright, friendly male mentor voice (Ruchir) — natural 1.0x storytelling warmth, crisp articulation, and effortless human spark',
     tags: ['Hindi', 'Natural', 'Expressive', 'Teacher', 'Male'],
     description:
-      'Bright, engaging storyteller who explains stories and lessons with lively human warmth, natural emphasis, and clear diction',
+      'Bright, engaging storyteller who speaks naturally at normal speed with warm human inflection and clear diction',
     gender: 'male',
-    pitchOffset: 0.03,
+    pitchOffset: 0,
     rateMultiplier: 1.0,
-    defaultPitch: 1.03,
+    defaultPitch: 1.0,
     defaultVolume: 1.0,
   },
   {
@@ -90,16 +112,16 @@ export const DEFAULT_VOICE_PERSONAS: VoicePersona[] = [
     label: 'तपन (Tapan) · Male · Warm Educator',
     studioCategory: 'teacher',
     defaultTone: 'teacher',
-    neuralVoiceName: 'Fenrir',
-    fallbackVoiceName: 'Fenrir',
-    modulationStyle: 'Steady, articulate educator modulation with structured clause phrasing',
+    neuralVoiceName: 'Algieba',
+    fallbackVoiceName: 'Algieba',
+    modulationStyle: 'Confident, welcoming male educator voice (Tapan) — natural 1.0x classroom warmth with clean everyday pronunciation',
     tags: ['Hindi', 'Natural', 'Teacher', 'Male'],
     description:
-      'Warm, grounded educator voice with steady instructional flow, crisp Devanagari & English clarity, and natural pauses',
+      'Warm, grounded educator voice with natural conversational flow and crisp Devanagari & English clarity',
     gender: 'male',
-    pitchOffset: -0.03,
-    rateMultiplier: 0.97,
-    defaultPitch: 0.97,
+    pitchOffset: 0,
+    rateMultiplier: 1.0,
+    defaultPitch: 1.0,
     defaultVolume: 1.0,
   },
   {
@@ -111,15 +133,15 @@ export const DEFAULT_VOICE_PERSONAS: VoicePersona[] = [
     studioCategory: 'energetic',
     defaultTone: 'balanced',
     neuralVoiceName: 'Aoede',
-    fallbackVoiceName: 'Zephyr',
-    modulationStyle: 'Vivid, expressive dramatic range with crisp conversational flow',
+    fallbackVoiceName: 'Aoede',
+    modulationStyle: 'Vivid, expressive female storyteller voice (Chitra) — natural 1.0x emotional warmth, engaging phrasing, and conversational ease',
     tags: ['Hindi', 'Natural', 'Expressive', 'Female'],
     description:
-      'Crystal-clear, vivid storyteller bringing chapters alive with expressive human phrasing and smooth conversational ease',
+      'Crystal-clear, vivid female storyteller bringing chapters alive at normal speed with smooth conversational ease',
     gender: 'female',
-    pitchOffset: 0.04,
-    rateMultiplier: 0.99,
-    defaultPitch: 1.04,
+    pitchOffset: 0,
+    rateMultiplier: 1.0,
+    defaultPitch: 1.0,
     defaultVolume: 1.0,
   },
   {
@@ -130,17 +152,17 @@ export const DEFAULT_VOICE_PERSONAS: VoicePersona[] = [
     label: 'अंबर (Ambar) · Female · Calm Narrator',
     studioCategory: 'narrator',
     defaultTone: 'calm',
-    neuralVoiceName: 'Zephyr',
-    fallbackVoiceName: 'Kore',
-    modulationStyle: 'Serene, soothing breathy cadence for relaxed continuous reading',
+    neuralVoiceName: 'Callirrhoe',
+    fallbackVoiceName: 'Callirrhoe',
+    modulationStyle: 'Calm, pleasant female narrator voice (Ambar) — natural 1.0x peaceful clarity and smooth effortless flow',
     tags: ['Hindi', 'Natural', 'Calm', 'Female'],
     description:
-      'Serene, soothing voice with gentle breathy cadence designed for long, peaceful reading and bedtime audiobook sessions',
+      'Serene, natural female voice at normal 1.0x speed with gentle warmth for comfortable long reading sessions',
     gender: 'female',
-    pitchOffset: 0.01,
-    rateMultiplier: 0.95,
-    defaultPitch: 1.01,
-    defaultVolume: 0.96,
+    pitchOffset: 0,
+    rateMultiplier: 1.0,
+    defaultPitch: 1.0,
+    defaultVolume: 1.0,
   },
   {
     id: 'swarit',
@@ -150,15 +172,15 @@ export const DEFAULT_VOICE_PERSONAS: VoicePersona[] = [
     label: 'स्वरित (Swarit) · Female · Melodic Teacher',
     studioCategory: 'teacher',
     defaultTone: 'teacher',
-    neuralVoiceName: 'Kore',
-    fallbackVoiceName: 'Kore',
-    modulationStyle: 'Melodic, balanced teaching modulation with graceful tonal curves',
+    neuralVoiceName: 'Despina',
+    fallbackVoiceName: 'Despina',
+    modulationStyle: 'Smooth, pleasant female teacher voice (Swarit) — natural 1.0x melodic warmth and effortless everyday clarity',
     tags: ['Hindi', 'Natural', 'Teacher', 'Female'],
     description:
-      'Melodic, well-paced teacher voice with balanced tonal modulation that makes explanations effortless to follow',
+      'Melodic, natural female teacher voice at normal speed with clear pronunciation that is easy to follow',
     gender: 'female',
-    pitchOffset: 0.0,
-    rateMultiplier: 0.98,
+    pitchOffset: 0,
+    rateMultiplier: 1.0,
     defaultPitch: 1.0,
     defaultVolume: 1.0,
   },
@@ -170,16 +192,16 @@ export const DEFAULT_VOICE_PERSONAS: VoicePersona[] = [
     label: 'आभास (Aabhas) · Male · Calm & Deep',
     studioCategory: 'narrator',
     defaultTone: 'calm',
-    neuralVoiceName: 'Charon',
-    fallbackVoiceName: 'Charon',
-    modulationStyle: 'Thoughtful, resonant baritone cadence with deliberate calm breaths',
+    neuralVoiceName: 'Umbriel',
+    fallbackVoiceName: 'Umbriel',
+    modulationStyle: 'Thoughtful, composed male narrator voice (Aabhas) — natural 1.0x warm baritone clarity and calm conversational presence',
     tags: ['Hindi', 'Natural', 'Calm', 'Deep', 'Male'],
     description:
-      'Thoughtful, resonant narrator who reads carefully with calm authority, clear pauses, and reflective human warmth',
+      'Thoughtful, clear male narrator reading smoothly at normal speed with calm natural warmth',
     gender: 'male',
-    pitchOffset: -0.07,
-    rateMultiplier: 0.95,
-    defaultPitch: 0.93,
+    pitchOffset: 0,
+    rateMultiplier: 1.0,
+    defaultPitch: 1.0,
     defaultVolume: 1.0,
   },
   {
@@ -190,16 +212,16 @@ export const DEFAULT_VOICE_PERSONAS: VoicePersona[] = [
     label: 'अर्चिस् (Archis) · Female · Clear Narrator',
     studioCategory: 'narrator',
     defaultTone: 'balanced',
-    neuralVoiceName: 'Aoede',
-    fallbackVoiceName: 'Kore',
-    modulationStyle: 'Poised, balanced articulation with clear conversational poise',
+    neuralVoiceName: 'Erinome',
+    fallbackVoiceName: 'Erinome',
+    modulationStyle: 'Poised, luminous female narrator voice (Archis) — crisp 1.0x studio clarity, refined warmth, and natural balance',
     tags: ['Hindi', 'Natural', 'Balanced', 'Female'],
     description:
-      'Poised, radiant narrator with sharp articulation and natural conversational warmth across Hindi and world languages',
+      'Poised, radiant female narrator with sharp articulation and natural conversational warmth across languages',
     gender: 'female',
-    pitchOffset: 0.03,
-    rateMultiplier: 0.98,
-    defaultPitch: 1.03,
+    pitchOffset: 0,
+    rateMultiplier: 1.0,
+    defaultPitch: 1.0,
     defaultVolume: 1.0,
   },
   {
@@ -210,16 +232,16 @@ export const DEFAULT_VOICE_PERSONAS: VoicePersona[] = [
     label: 'प्रत्यक्ष (Pratyaksh) · Male · Direct Guide',
     studioCategory: 'teacher',
     defaultTone: 'teacher',
-    neuralVoiceName: 'Orus',
-    fallbackVoiceName: 'Fenrir',
-    modulationStyle: 'Direct, grounded explanatory modulation with natural emphasis',
+    neuralVoiceName: 'Sadaltager',
+    fallbackVoiceName: 'Sadaltager',
+    modulationStyle: 'Candid, down-to-earth male guide voice (Pratyaksh) — natural 1.0x everyday conversational honesty and clear diction',
     tags: ['Hindi', 'Natural', 'Teacher', 'Male'],
     description:
-      'Direct, authentic everyday guide explaining books in plain, approachable human language with zero stiffness',
+      'Direct, authentic everyday male guide explaining books at normal speed in approachable human language',
     gender: 'male',
-    pitchOffset: -0.04,
-    rateMultiplier: 0.98,
-    defaultPitch: 0.96,
+    pitchOffset: 0,
+    rateMultiplier: 1.0,
+    defaultPitch: 1.0,
     defaultVolume: 1.0,
   },
   {
@@ -230,16 +252,16 @@ export const DEFAULT_VOICE_PERSONAS: VoicePersona[] = [
     label: 'Dipper · Male · Natural Companion',
     studioCategory: 'narrator',
     defaultTone: 'balanced',
-    neuralVoiceName: 'Fenrir',
-    fallbackVoiceName: 'Puck',
-    modulationStyle: 'Relaxed, conversational narrator flow with warm balanced phrasing',
+    neuralVoiceName: 'Achird',
+    fallbackVoiceName: 'Achird',
+    modulationStyle: 'Friendly, easygoing male companion voice (Dipper) — natural 1.0x podcast warmth and relaxed storytelling',
     tags: ['Natural', 'Balanced', 'Expressive', 'Male'],
     description:
-      'Friendly, genuine conversational companion with relaxed pacing and clear storytelling tone for every book',
+      'Friendly, genuine conversational male companion speaking at normal speed for every book',
     gender: 'male',
-    pitchOffset: -0.01,
-    rateMultiplier: 0.99,
-    defaultPitch: 0.99,
+    pitchOffset: 0,
+    rateMultiplier: 1.0,
+    defaultPitch: 1.0,
     defaultVolume: 1.0,
   },
   {
@@ -250,15 +272,15 @@ export const DEFAULT_VOICE_PERSONAS: VoicePersona[] = [
     label: 'Zainab · Female · Urdu Original',
     studioCategory: 'narrator',
     defaultTone: 'balanced',
-    neuralVoiceName: 'Kore',
-    fallbackVoiceName: 'Kore',
-    modulationStyle: 'Graceful Urdu Adab cadence with warm, natural balanced intonation',
+    neuralVoiceName: 'Gacrux',
+    fallbackVoiceName: 'Gacrux',
+    modulationStyle: 'Graceful Urdu female voice (Zainab) — natural 1.0x Lakhnawi tehzeeb, nuanced Urdu diction, and warm human elegance',
     tags: ['Urdu', 'Female', 'Natural', 'Balanced'],
     description:
-      'Authentic native Urdu translator & narrator with graceful Fasih pronunciation, warm intonation, and natural Adab cadence',
+      'Authentic native Urdu narrator speaking naturally at normal speed with graceful pronunciation and warm cadence',
     gender: 'female',
-    pitchOffset: 0.0,
-    rateMultiplier: 0.98,
+    pitchOffset: 0,
+    rateMultiplier: 1.0,
     defaultPitch: 1.0,
     defaultVolume: 1.0,
     preferredLangCode: 'ur',
@@ -271,16 +293,16 @@ export const DEFAULT_VOICE_PERSONAS: VoicePersona[] = [
     label: 'Tariq · Male · Urdu Original',
     studioCategory: 'narrator',
     defaultTone: 'calm',
-    neuralVoiceName: 'Charon',
-    fallbackVoiceName: 'Charon',
-    modulationStyle: 'Dignified, deep literary Urdu cadence with measured scholarly pauses',
+    neuralVoiceName: 'Alnilam',
+    fallbackVoiceName: 'Alnilam',
+    modulationStyle: 'Dignified Urdu male scholar voice (Tariq) — natural 1.0x literary poise, warm resonance, and refined tehzeeb',
     tags: ['Urdu', 'Male', 'Deep', 'Calm'],
     description:
-      'Dignified native Urdu scholar & translator with deep resonant voice, refined diction, and clear literary pauses',
+      'Dignified native Urdu narrator with clear human resonance, refined diction, and natural literary flow',
     gender: 'male',
-    pitchOffset: -0.05,
-    rateMultiplier: 0.96,
-    defaultPitch: 0.95,
+    pitchOffset: 0,
+    rateMultiplier: 1.0,
+    defaultPitch: 1.0,
     defaultVolume: 1.0,
     preferredLangCode: 'ur',
   },
@@ -292,16 +314,16 @@ export const DEFAULT_VOICE_PERSONAS: VoicePersona[] = [
     label: 'Layla · Female · Arabic Original',
     studioCategory: 'narrator',
     defaultTone: 'balanced',
-    neuralVoiceName: 'Kore',
-    fallbackVoiceName: 'Kore',
-    modulationStyle: 'Crisp Arabic Fusha makharij with poised, warm conversational rhythm',
+    neuralVoiceName: 'Achernar',
+    fallbackVoiceName: 'Achernar',
+    modulationStyle: 'Eloquent Arabic female voice (Layla) — natural 1.0x Fusha clarity, crisp makharij, and poised human warmth',
     tags: ['Arabic', 'Female', 'Natural', 'Balanced'],
     description:
-      'Authentic native Arabic (Fusha) translator with crisp Arabic makharij, poised rhythm, and warm human clarity',
+      'Authentic native Arabic narrator speaking at normal speed with crisp makharij and warm human clarity',
     gender: 'female',
-    pitchOffset: 0.02,
-    rateMultiplier: 0.98,
-    defaultPitch: 1.02,
+    pitchOffset: 0,
+    rateMultiplier: 1.0,
+    defaultPitch: 1.0,
     defaultVolume: 1.0,
     preferredLangCode: 'ar',
   },
@@ -313,16 +335,16 @@ export const DEFAULT_VOICE_PERSONAS: VoicePersona[] = [
     label: 'Umar · Male · Arabic Original',
     studioCategory: 'narrator',
     defaultTone: 'calm',
-    neuralVoiceName: 'Charon',
-    fallbackVoiceName: 'Charon',
-    modulationStyle: 'Resonant Arabic Fusha delivery with calm authority and steady pacing',
+    neuralVoiceName: 'Schedar',
+    fallbackVoiceName: 'Schedar',
+    modulationStyle: 'Clear Arabic male scholar voice (Umar) — natural 1.0x Fusha broadcast poise, exact phonetics, and steady warmth',
     tags: ['Arabic', 'Male', 'Calm'],
     description:
-      'Resonant native Arabic (Fusha) scholar & broadcaster with exact Arabic phonetics, deep warmth, and calm authority',
+      'Resonant native Arabic narrator speaking smoothly at normal speed with exact phonetics and calm clarity',
     gender: 'male',
-    pitchOffset: -0.06,
-    rateMultiplier: 0.96,
-    defaultPitch: 0.94,
+    pitchOffset: 0,
+    rateMultiplier: 1.0,
+    defaultPitch: 1.0,
     defaultVolume: 1.0,
     preferredLangCode: 'ar',
   },
@@ -333,16 +355,16 @@ export const DEFAULT_VOICE_PERSONAS: VoicePersona[] = [
     label: 'Meera · Female · Teacher',
     studioCategory: 'teacher',
     defaultTone: 'teacher',
-    neuralVoiceName: 'Kore',
-    fallbackVoiceName: 'Kore',
-    modulationStyle: 'Warm, patient 0.9x teacher modulation with gentle comma & period breaths',
+    neuralVoiceName: 'Sulafat',
+    fallbackVoiceName: 'Sulafat',
+    modulationStyle: 'Warm, affectionate female teacher voice (Meera) — natural 1.0x everyday clarity, gentle smile, and friendly conversation',
     tags: ['Teacher', 'Female', 'Natural'],
     description:
-      'Warm, patient teacher explaining to children at 0.9x pace with brief comma pauses and natural breaths at each period',
+      'Warm, natural female teacher explaining clearly at normal 1.0x speed with friendly pauses and genuine human ease',
     gender: 'female',
-    pitchOffset: 0.02,
+    pitchOffset: 0,
     rateMultiplier: 1.0,
-    defaultPitch: 1.02,
+    defaultPitch: 1.0,
     defaultVolume: 1.0,
   },
   {
@@ -352,16 +374,16 @@ export const DEFAULT_VOICE_PERSONAS: VoicePersona[] = [
     label: 'Aarav · Male · Teacher',
     studioCategory: 'teacher',
     defaultTone: 'teacher',
-    neuralVoiceName: 'Fenrir',
-    fallbackVoiceName: 'Fenrir',
-    modulationStyle: 'Patient, expressive 0.9x mentor tone with clear emphasis & calm breaths',
+    neuralVoiceName: 'Iapetus',
+    fallbackVoiceName: 'Iapetus',
+    modulationStyle: 'Friendly, reassuring male teacher voice (Aarav) — natural 1.0x relaxed warmth with clear steady emphasis',
     tags: ['Teacher', 'Male', 'Natural'],
     description:
-      'Warm, patient teacher explaining clearly at 0.9x pace with expressive pitch, brief comma pauses, and natural breaths at periods',
+      'Warm, natural male teacher explaining smoothly at normal 1.0x speed with comfortable human phrasing',
     gender: 'male',
-    pitchOffset: -0.04,
-    rateMultiplier: 0.98,
-    defaultPitch: 0.96,
+    pitchOffset: 0,
+    rateMultiplier: 1.0,
+    defaultPitch: 1.0,
     defaultVolume: 1.0,
   },
   {
@@ -373,15 +395,15 @@ export const DEFAULT_VOICE_PERSONAS: VoicePersona[] = [
     defaultTone: 'balanced',
     neuralVoiceName: 'Zephyr',
     fallbackVoiceName: 'Zephyr',
-    modulationStyle: 'Vibrant, lively emotional intonation with agile storytelling lift',
+    modulationStyle: 'Breezy, spirited female storyteller voice (Zephyr) — natural 1.0x lively intonation and uplifting charm',
     tags: ['Expressive', 'Female'],
     description:
-      'Vibrant storyteller with lively intonation, warmth, and emotional phrasing',
+      'Vibrant female storyteller speaking at normal speed with natural warmth and uplifting phrasing',
     gender: 'female',
-    pitchOffset: 0.05,
+    pitchOffset: 0,
     rateMultiplier: 1.0,
-    defaultPitch: 1.05,
-    defaultVolume: 0.95,
+    defaultPitch: 1.0,
+    defaultVolume: 1.0,
   },
   {
     id: 'puck',
@@ -392,15 +414,15 @@ export const DEFAULT_VOICE_PERSONAS: VoicePersona[] = [
     defaultTone: 'balanced',
     neuralVoiceName: 'Puck',
     fallbackVoiceName: 'Puck',
-    modulationStyle: 'Charismatic, energetic mentor modulation with crisp dynamic arcs',
+    modulationStyle: 'Lively, charismatic male voice (Puck) — natural 1.0x conversational spark and expressive human timing',
     tags: ['Expressive', 'Male'],
     description:
-      'Energetic, charismatic mentor voice with vivid emphasis and natural flow',
+      'Energetic, natural male voice speaking at normal speed with crisp emphasis and human flow',
     gender: 'male',
-    pitchOffset: 0.02,
-    rateMultiplier: 1.01,
-    defaultPitch: 1.02,
-    defaultVolume: 0.95,
+    pitchOffset: 0,
+    rateMultiplier: 1.0,
+    defaultPitch: 1.0,
+    defaultVolume: 1.0,
   },
   {
     id: 'kore',
@@ -411,15 +433,15 @@ export const DEFAULT_VOICE_PERSONAS: VoicePersona[] = [
     defaultTone: 'balanced',
     neuralVoiceName: 'Kore',
     fallbackVoiceName: 'Kore',
-    modulationStyle: 'Balanced, natural conversational cadence for long effortless listening',
+    modulationStyle: 'Balanced, everyday human female voice (Kore) — pure natural 1.0x tone, conversational warmth, and smooth flow',
     tags: ['Natural', 'Balanced', 'Female'],
     description:
-      'Balanced, warm conversational voice with organic cadence for long reading',
+      'Balanced, warm conversational female voice at normal speed with organic cadence for long reading',
     gender: 'female',
-    pitchOffset: 0.0,
+    pitchOffset: 0,
     rateMultiplier: 1.0,
     defaultPitch: 1.0,
-    defaultVolume: 0.95,
+    defaultVolume: 1.0,
   },
   {
     id: 'fenrir',
@@ -430,15 +452,15 @@ export const DEFAULT_VOICE_PERSONAS: VoicePersona[] = [
     defaultTone: 'balanced',
     neuralVoiceName: 'Fenrir',
     fallbackVoiceName: 'Fenrir',
-    modulationStyle: 'Articulate, balanced conversational pacing with natural clause pauses',
+    modulationStyle: 'Articulate, grounded modern male narrator voice (Fenrir) — clean 1.0x natural speech and crisp human diction',
     tags: ['Natural', 'Balanced', 'Male'],
     description:
-      'Articulate, conversational narrator with natural pauses and crisp diction',
+      'Articulate, conversational male narrator speaking at normal speed with natural pauses and crisp diction',
     gender: 'male',
-    pitchOffset: -0.05,
-    rateMultiplier: 0.99,
-    defaultPitch: 0.95,
-    defaultVolume: 0.95,
+    pitchOffset: 0,
+    rateMultiplier: 1.0,
+    defaultPitch: 1.0,
+    defaultVolume: 1.0,
   },
   {
     id: 'aria',
@@ -447,17 +469,17 @@ export const DEFAULT_VOICE_PERSONAS: VoicePersona[] = [
     label: 'Aria · Female · Calm',
     studioCategory: 'narrator',
     defaultTone: 'calm',
-    neuralVoiceName: 'Kore',
-    fallbackVoiceName: 'Kore',
-    modulationStyle: 'Gentle, soothing melodic cadence tailored for quiet evening listening',
+    neuralVoiceName: 'Vindemiatrix',
+    fallbackVoiceName: 'Vindemiatrix',
+    modulationStyle: 'Soothing, gentle female voice (Aria) — natural 1.0x melodic warmth and relaxed evening comfort',
     tags: ['Calm', 'Female'],
     description:
-      'Gentle, soothing mentor voice with melodic cadence for evening listening',
+      'Gentle, soothing female voice speaking smoothly at normal 1.0x speed for comfortable listening',
     gender: 'female',
-    pitchOffset: 0.02,
-    rateMultiplier: 0.94,
-    defaultPitch: 1.02,
-    defaultVolume: 0.85,
+    pitchOffset: 0,
+    rateMultiplier: 1.0,
+    defaultPitch: 1.0,
+    defaultVolume: 1.0,
   },
   {
     id: 'charon',
@@ -468,14 +490,14 @@ export const DEFAULT_VOICE_PERSONAS: VoicePersona[] = [
     defaultTone: 'calm',
     neuralVoiceName: 'Charon',
     fallbackVoiceName: 'Charon',
-    modulationStyle: 'Resonant documentary baritone with deliberate rhetorical cadence',
+    modulationStyle: 'Rich, natural documentary baritone voice (Charon) — steady 1.0x clear warmth and composed authority',
     tags: ['Deep', 'Male', 'Calm'],
     description:
-      'Resonant lecture and documentary baritone with deliberate rhetorical cadence',
+      'Resonant, natural male baritone speaking clearly at normal speed for lectures and books',
     gender: 'male',
-    pitchOffset: -0.12,
-    rateMultiplier: 0.93,
-    defaultPitch: 0.88,
+    pitchOffset: 0,
+    rateMultiplier: 1.0,
+    defaultPitch: 1.0,
     defaultVolume: 1.0,
   },
 ];
@@ -522,15 +544,15 @@ function buildPreferredSystemVoiceNames(
   const baseByGender: string[] =
     gender === 'female'
       ? roleProfile === 'teacher'
-        ? ['Swara', 'Neerja', 'Jenny', 'Aria', 'Samantha', 'Kalpana', 'Heera', 'Zira', 'Google US English']
+        ? ['Swara', 'Neerja', 'Jenny', 'Aria', 'Samantha', 'Google US English']
         : roleProfile === 'balanced'
-        ? ['Neerja', 'Jenny', 'Google US English', 'Samantha', 'Swara', 'Karen', 'Hazel', 'Zira']
-        : ['Aria', 'Swara', 'Samantha', 'Moira', 'Tessa', 'Kalpana', 'Serena', 'Jenny']
+        ? ['Neerja', 'Jenny', 'Google US English', 'Samantha', 'Swara', 'Karen']
+        : ['Aria', 'Swara', 'Samantha', 'Moira', 'Tessa', 'Serena', 'Jenny']
       : roleProfile === 'narrator'
-      ? ['Prabhat', 'Madhur', 'Daniel', 'George', 'Arthur', 'Ravi', 'Guy', 'David']
+      ? ['Prabhat', 'Madhur', 'Daniel', 'Arthur', 'Guy']
       : roleProfile === 'teacher'
-      ? ['Prabhat', 'Madhur', 'Guy', 'Daniel', 'Mark', 'Rishi', 'Hemant', 'David']
-      : ['Guy', 'Mark', 'Prabhat', 'Daniel', 'Alex', 'Oliver', 'Madhur', 'David'];
+      ? ['Prabhat', 'Madhur', 'Guy', 'Daniel', 'Rishi']
+      : ['Guy', 'Prabhat', 'Daniel', 'Alex', 'Oliver', 'Madhur'];
 
   const langSpecific: string[] =
     preferredLangCode === 'ur'
@@ -590,10 +612,14 @@ export function resolveVoiceProfileBinding(
       : 'balanced');
 
   const roleProfile: RoleProfileType =
-    category === 'teacher' || tone === 'teacher'
+    tone === 'calm'
+      ? 'narrator'
+      : tone === 'teacher'
       ? 'teacher'
       : tone === 'balanced'
       ? 'balanced'
+      : category === 'teacher'
+      ? 'teacher'
       : 'narrator';
 
   let neuralVoiceName: NeuralVoiceModel;
@@ -625,13 +651,7 @@ export function resolveVoiceProfileBinding(
 
   const fallbackVoiceName: NeuralVoiceModel = neuralVoiceName;
 
-  const rawPitch =
-    typeof persona?.defaultPitch === 'number'
-      ? persona.defaultPitch
-      : typeof known?.defaultPitch === 'number' && Math.abs(persona?.pitchOffset ?? 0) < 0.001
-      ? known.defaultPitch
-      : 1 + (typeof persona?.pitchOffset === 'number' ? persona.pitchOffset : known?.pitchOffset ?? 0);
-  const pitch = Math.round(Math.max(0.65, Math.min(1.5, rawPitch)) * 100) / 100;
+  const pitch = 1.0;
 
   const rateMultiplier = Math.max(
     0.7,
@@ -657,16 +677,14 @@ export function resolveVoiceProfileBinding(
     roleProfile === 'teacher' ? 0.9 : roleProfile === 'narrator' ? 0.95 : 1.0;
 
   const expressive =
-    category === 'teacher' ||
     tone === 'teacher' ||
-    category === 'energetic' ||
-    tone === 'balanced';
+    tone === 'balanced' ||
+    (tone !== 'calm' && (category === 'teacher' || category === 'energetic'));
 
   const interSentencePauseMs =
     roleProfile === 'teacher' ? 185 : roleProfile === 'narrator' ? 310 : 90;
 
-  const pitchModulationAmount =
-    roleProfile === 'teacher' ? 0.025 : roleProfile === 'narrator' ? -0.02 : 0.0;
+  const pitchModulationAmount = 0;
 
   const voiceName =
     persona?.name?.trim() ||
@@ -716,7 +734,7 @@ export function resolveVoiceProfileBinding(
 export const DEFAULT_DOCK_MODULES: DockModuleConfig = {
   showTimeline: true,
   showSpeed: true,
-  showPitch: true,
+  showPitch: false,
   showVolume: true,
   showPersona: true,
   showVoiceModeToggle: true,

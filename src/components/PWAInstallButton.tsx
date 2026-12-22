@@ -2,9 +2,10 @@ import React, { useState } from 'react';
 import { Download, Share, WifiOff, X } from 'lucide-react';
 import { useOnlineStatus, usePWAInstall } from '../hooks/usePWA';
 
-export const PWAInstallButton: React.FC = () => {
+export const PWAInstallButton: React.FC<{ compact?: boolean }> = ({ compact = false }) => {
   const { canInstall, isInstalled, isIOS, promptInstall } = usePWAInstall();
   const [showIOSPrompt, setShowIOSPrompt] = useState(false);
+  const btnHeightClass = compact ? 'h-[28px] px-2.5 text-[11.5px]' : 'h-[36px] px-2.5 sm:px-3 text-xs';
 
   if (isInstalled) return null;
 
@@ -16,7 +17,7 @@ export const PWAInstallButton: React.FC = () => {
           void promptInstall();
         }}
         title="Install Bhasha Library for offline access"
-        className="h-[36px] px-2.5 sm:px-3 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#201D1A] hover:bg-[#EBE6DF] dark:hover:bg-[#2A2622] text-[#1C1917] dark:text-[#F5F2EB] text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+        className={`${btnHeightClass} rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#201D1A] hover:bg-[#EBE6DF] dark:hover:bg-[#2A2622] text-[#1C1917] dark:text-[#F5F2EB] font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors`}
       >
         <Download className="w-3.5 h-3.5 text-[#9A3412] dark:text-[#EA580C]" aria-hidden="true" />
         <span className="hidden md:inline">Install App</span>
@@ -31,7 +32,7 @@ export const PWAInstallButton: React.FC = () => {
           type="button"
           onClick={() => setShowIOSPrompt(true)}
           title="Install Bhasha Library on iPhone or iPad"
-          className="h-[36px] px-2.5 sm:px-3 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#201D1A] hover:bg-[#EBE6DF] dark:hover:bg-[#2A2622] text-[#1C1917] dark:text-[#F5F2EB] text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+          className={`${btnHeightClass} rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#201D1A] hover:bg-[#EBE6DF] dark:hover:bg-[#2A2622] text-[#1C1917] dark:text-[#F5F2EB] font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors`}
         >
           <Download className="w-3.5 h-3.5 text-[#9A3412] dark:text-[#EA580C]" aria-hidden="true" />
           <span className="hidden md:inline">Install</span>

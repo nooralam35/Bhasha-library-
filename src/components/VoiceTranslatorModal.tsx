@@ -158,7 +158,7 @@ export const VoiceTranslatorModal: React.FC<VoiceTranslatorModalProps> = ({
   open,
   languages,
   defaultTargetLang,
-  voiceMode,
+  voiceMode: _voiceMode,
   rate,
   pitch,
   volume,
@@ -172,7 +172,7 @@ export const VoiceTranslatorModal: React.FC<VoiceTranslatorModalProps> = ({
   onToggleSimpleOutput,
   onChangeTranslationMode,
   onClose,
-  onChangeVoiceMode,
+  onChangeVoiceMode: _onChangeVoiceMode,
 }) => {
   const [sourceLang, setSourceLang] = useState<string>(
     () => loadSessionPrefs().voiceTranslatorSourceLang
@@ -350,7 +350,7 @@ export const VoiceTranslatorModal: React.FC<VoiceTranslatorModalProps> = ({
     unlockAudioPlayback();
     setSpeaking(true);
     try {
-      await speakPhraseOnce(clean, langCode, rate, voiceMode, {
+      await speakPhraseOnce(clean, langCode, rate, 'neural', {
         pitch: pitch ?? voiceBinding.pitch,
         volume: volume ?? voiceBinding.volume,
         persona,
@@ -854,30 +854,9 @@ export const VoiceTranslatorModal: React.FC<VoiceTranslatorModalProps> = ({
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
-            <div className="flex items-center rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#161412] p-0.5">
-              <button
-                type="button"
-                onClick={() => onChangeVoiceMode('neural')}
-                className={`h-[26px] px-2 rounded text-[11px] font-medium cursor-pointer ${
-                  voiceMode === 'neural'
-                    ? 'bg-[#1C1917] dark:bg-[#F5F2EB] text-[#FBF9F5] dark:text-[#161412]'
-                    : 'text-[#57534E] dark:text-[#B8B0A4]'
-                }`}
-              >
-                Natural
-              </button>
-              <button
-                type="button"
-                onClick={() => onChangeVoiceMode('system')}
-                className={`h-[26px] px-2 rounded text-[11px] font-medium cursor-pointer ${
-                  voiceMode === 'system'
-                    ? 'bg-[#1C1917] dark:bg-[#F5F2EB] text-[#FBF9F5] dark:text-[#161412]'
-                    : 'text-[#57534E] dark:text-[#B8B0A4]'
-                }`}
-              >
-                Device
-              </button>
-            </div>
+            <span className="h-[26px] px-2.5 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#161412] text-[11px] font-medium text-[#1C1917] dark:text-[#F5F2EB] inline-flex items-center">
+              100% Natural Voices
+            </span>
 
             <button
               type="button"

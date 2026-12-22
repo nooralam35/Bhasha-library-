@@ -521,7 +521,7 @@ test('DEFAULT_VOICE_PERSONAS includes all 11 Natural Voice Studio voices with va
 });
 
 test('splitProsodySegments and TEACHER_VOICE_STYLE_INSTRUCTION enforce patient-teacher conversational pauses and expressive modulation', () => {
-  assert.match(TEACHER_VOICE_STYLE_INSTRUCTION, /0\.9x/i);
+  assert.match(TEACHER_VOICE_STYLE_INSTRUCTION, /1\.0x/i);
   assert.match(TEACHER_VOICE_STYLE_INSTRUCTION, /conversational/i);
   assert.match(TEACHER_VOICE_STYLE_INSTRUCTION, /commas/i);
 
@@ -550,7 +550,8 @@ test('splitProsodySegments and TEACHER_VOICE_STYLE_INSTRUCTION enforce patient-t
   assert.ok(questionSeg.pauseAfterMs > semicolonSeg.pauseAfterMs);
   assert.ok(semicolonSeg.pauseAfterMs > commaSeg.pauseAfterMs);
   assert.equal(questionSeg.contour, 'question');
-  assert.ok(questionSeg.pitchOffsetSemitones > commaSeg.pitchOffsetSemitones);
+  assert.equal(questionSeg.pitchOffsetSemitones, 0);
+  assert.equal(commaSeg.pitchOffsetSemitones, 0);
   assert.equal(emphasisPeriodSeg.contour, 'emphasis');
   assert.ok(emphasisPeriodSeg.rateFactor < 1.0);
 });
@@ -723,12 +724,12 @@ test('all 23 voice personas bind to valid Neural Voice Studio models with accura
   assert.deepEqual(Array.from(seenStyles).sort(), ['energetic', 'narrator', 'teacher']);
   assert.deepEqual(Array.from(seenTones).sort(), ['balanced', 'calm', 'teacher']);
 
-  // Verify specific Teacher, Balanced, and Calm Narrator profiles apply distinct model, pitch, tone & pace
+  // Verify all Teacher, Balanced, and Calm Narrator profiles bind to natural 1.0 pitch
   const antariksh = resolveVoiceProfileBinding(DEFAULT_VOICE_PERSONAS.find((p) => p.id === 'antariksh'));
   assert.equal(antariksh.neuralVoiceName, 'Orus');
   assert.equal(antariksh.category, 'teacher');
   assert.equal(antariksh.tone, 'teacher');
-  assert.equal(antariksh.pitch, 0.94);
+  assert.equal(antariksh.pitch, 1.0);
   assert.equal(antariksh.defaultPace, 0.9);
   assert.equal(antariksh.expressive, true);
 
@@ -744,11 +745,11 @@ test('all 23 voice personas bind to valid Neural Voice Studio models with accura
   assert.equal(charon.neuralVoiceName, 'Charon');
   assert.equal(charon.category, 'narrator');
   assert.equal(charon.tone, 'calm');
-  assert.equal(charon.pitch, 0.88);
+  assert.equal(charon.pitch, 1.0);
   assert.equal(charon.defaultPace, 0.95);
   assert.equal(charon.expressive, false);
 
-  // Manual tone/style override respects override while preserving persona pitch & synthesis model
+  // Manual tone/style override respects override while keeping natural 1.0 pitch & synthesis model
   const charonAsTeacher = resolveVoiceProfileBinding(
     DEFAULT_VOICE_PERSONAS.find((p) => p.id === 'charon'),
     'teacher',
@@ -757,11 +758,11 @@ test('all 23 voice personas bind to valid Neural Voice Studio models with accura
   assert.equal(charonAsTeacher.neuralVoiceName, 'Charon');
   assert.equal(charonAsTeacher.category, 'teacher');
   assert.equal(charonAsTeacher.tone, 'teacher');
-  assert.equal(charonAsTeacher.pitch, 0.88);
+  assert.equal(charonAsTeacher.pitch, 1.0);
   assert.equal(charonAsTeacher.defaultPace, 0.9);
   assert.equal(charonAsTeacher.expressive, true);
 
-  // Backward compatibility: legacy custom persona from older localStorage without new fields
+  // Backward compatibility: legacy custom persona from older localStorage normalizes pitch to natural 1.0
   const legacyCustomFemale = resolveVoiceProfileBinding({
     id: 'custom-legacy-1',
     label: 'Ananya · Female · Calm',
@@ -773,7 +774,7 @@ test('all 23 voice personas bind to valid Neural Voice Studio models with accura
   assert.equal(legacyCustomFemale.neuralVoiceName, 'Zephyr');
   assert.equal(legacyCustomFemale.category, 'narrator');
   assert.equal(legacyCustomFemale.tone, 'calm');
-  assert.equal(legacyCustomFemale.pitch, 1.04);
+  assert.equal(legacyCustomFemale.pitch, 1.0);
   assert.equal(legacyCustomFemale.volume, 1.0);
 
   const legacyCustomMaleTeacher = resolveVoiceProfileBinding({
@@ -787,7 +788,7 @@ test('all 23 voice personas bind to valid Neural Voice Studio models with accura
   assert.equal(legacyCustomMaleTeacher.neuralVoiceName, 'Orus');
   assert.equal(legacyCustomMaleTeacher.category, 'teacher');
   assert.equal(legacyCustomMaleTeacher.tone, 'teacher');
-  assert.equal(legacyCustomMaleTeacher.pitch, 0.95);
+  assert.equal(legacyCustomMaleTeacher.pitch, 1.0);
   assert.equal(legacyCustomMaleTeacher.defaultPace, 0.9);
 });
 

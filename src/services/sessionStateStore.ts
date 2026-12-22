@@ -344,7 +344,7 @@ export function sanitizeSessionPreferences(
         : DEFAULT_SESSION_PREFERENCES.showTranslatedText,
 
     rate: clampNumber(raw.rate, 0.7, 1.35, DEFAULT_SESSION_PREFERENCES.rate),
-    pitch: clampNumber(raw.pitch, 0.5, 2.0, DEFAULT_SESSION_PREFERENCES.pitch),
+    pitch: 1.0,
     volume: clampNumber(raw.volume, 0, 1, DEFAULT_SESSION_PREFERENCES.volume),
     personaId:
       typeof raw.personaId === 'string' && raw.personaId.trim()
@@ -361,12 +361,8 @@ export function sanitizeSessionPreferences(
       ? raw.studioTone
       : DEFAULT_SESSION_PREFERENCES.studioTone,
     autoTone: false,
-    voiceMode:
-      raw.voiceMode === 'neural' || raw.voiceMode === 'system'
-        ? raw.voiceMode
-        : DEFAULT_SESSION_PREFERENCES.voiceMode,
-    selectedVoiceURI:
-      typeof raw.selectedVoiceURI === 'string' ? raw.selectedVoiceURI : '',
+    voiceMode: 'neural',
+    selectedVoiceURI: '',
     sleepOption: sanitizeSleepOption(raw.sleepOption),
 
     converterSourceLang:

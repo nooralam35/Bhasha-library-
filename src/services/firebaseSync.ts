@@ -7,9 +7,6 @@ import {
   sendPasswordResetEmail,
   setPersistence,
   signInWithCredential,
-  signInWithEmailAndPassword,
-  signInWithPopup,
-  signOut,
   updateProfile,
   type User,
 } from 'firebase/auth';
@@ -26,7 +23,16 @@ import {
   updateDoc,
   where,
 } from 'firebase/firestore';
-import { auth, db, googleProvider, handleFirestoreError, OperationType } from '../firebase';
+import {
+  auth,
+  db,
+  googleProvider,
+  handleFirestoreError,
+  OperationType,
+  signInUser,
+  signInWithGoogle as signInWithGooglePopupRaw,
+  signOutUser,
+} from '../firebase';
 import type {
   BookRecord,
   ProPlanTier,
@@ -87,7 +93,7 @@ export function initAuthPersistence(): Promise<void> {
 
 export async function signInWithGoogle(): Promise<User> {
   await initAuthPersistence();
-  const cred = await signInWithPopup(auth, googleProvider);
+  const cred = await signInWithGooglePopupRaw();
   return cred.user;
 }
 
@@ -100,7 +106,7 @@ export async function signInWithGoogleCredential(idToken: string): Promise<User>
 
 export async function signInWithEmailPassword(email: string, password: string): Promise<User> {
   await initAuthPersistence();
-  const cred = await signInWithEmailAndPassword(auth, email.trim(), password);
+  const cred = await signInUser(email, password);
   return cred.user;
 }
 
@@ -132,8 +138,10 @@ export async function resendVerificationForCurrentUser(): Promise<void> {
 }
 
 export async function signOutAccount(): Promise<void> {
-  await signOut(auth);
+  await signOutUser();
 }
+
+export { signInUser, signOutUser };
 
 // ── User Profile & Pro Plan Cloud Sync ──────────────────────────────────────
 

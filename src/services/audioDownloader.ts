@@ -4,7 +4,6 @@ import {
   splitSpeechChunks,
 } from './audiobookEngine';
 import { DEFAULT_VOICE_PERSONAS, resolveVoiceProfileBinding } from './customizationStore';
-import { resolveNaturalVoicePitchRatio, shiftPitchWsolaPcm } from './pitchShiftProcessor';
 import { triggerBlobDownload } from '../utils/sandboxDownload';
 import type { NeuralVoiceModel, StudioTone, StudioVoiceCategory } from '../types';
 
@@ -22,6 +21,7 @@ interface DownloadedChunk {
   bytes: ArrayBuffer;
   isWav: boolean;
   engine: 'gemini' | 'fallback';
+  model?: 'lite' | 'flash';
 }
 
 function encodeFloat32ToWav(channels: Float32Array[], sampleRate: number): Blob {
@@ -62,10 +62,7 @@ function encodeFloat32ToWav(channels: Float32Array[], sampleRate: number): Blob 
   return new Blob([buffer], { type: 'audio/wav' });
 }
 
-async function renderUniformVoiceWav(
-  chunks: DownloadedChunk[],
-  pitchRatio: number
-): Promise<Blob | null> {
+async function renderUniformVoiceWav(chunks: DownloadedChunk[]): Promise<Blob | null> {
   if (typeof window === 'undefined') return null;
   const AudioCtx =
     window.AudioContext ||
@@ -82,7 +79,6 @@ async function renderUniformVoiceWav(
     if (decoded.length === 0) return null;
 
     const targetRate = decoded[0].sampleRate;
-    const shouldShift = Math.abs(pitchRatio - 1.0) >= 0.012;
     const processedParts: Float32Array[] = [];
 
     for (const b of decoded) {
@@ -98,12 +94,7 @@ async function renderUniformVoiceWav(
           mono[i] = src[Math.min(src.length - 1, Math.floor(i * ratio))];
         }
       }
-      if (shouldShift && mono.length >= 256) {
-        const shifted = shiftPitchWsolaPcm([mono], targetRate, pitchRatio);
-        processedParts.push(shifted[0]);
-      } else {
-        processedParts.push(mono);
-      }
+      processedParts.push(mono);
     }
 
     const totalSamples = processedParts.reduce((sum, p) => sum + p.length, 0);
@@ -125,7 +116,8 @@ async function fetchTtsChunkWithRetry(
   text: string,
   lang: string,
   voiceOpts?: AudioDownloadVoiceOptions,
-  engineLock: 'fallback' = 'fallback'
+  engineLock: 'auto' | 'gemini' | 'fallback' = 'auto',
+  modelLock: 'auto' | 'lite' | 'flash' = 'auto'
 ): Promise<DownloadedChunk> {
   const personaId = voiceOpts?.personaId || 'meera';
   const known = DEFAULT_VOICE_PERSONAS.find((p) => p.id === personaId);
@@ -165,15 +157,45 @@ async function fetchTtsChunkWithRetry(
           autoTone,
           cue,
           engineLock,
+          modelLock: engineLock === 'gemini' ? modelLock : 'auto',
         }),
       });
       if (!res.ok) {
+        if (engineLock === 'gemini' && (res.status === 502 || res.status === 503 || res.status === 429)) {
+          const fbRes = await fetch('/api/tts', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            signal: controller.signal,
+            body: JSON.stringify({
+              tl: lang,
+              q: text,
+              persona: personaId,
+              voice,
+              gender,
+              category,
+              tone,
+              autoTone,
+              cue,
+              engineLock: 'fallback',
+              modelLock: 'auto',
+            }),
+          });
+          if (fbRes.ok) {
+            const fbBytes = await fbRes.arrayBuffer();
+            if (fbBytes.byteLength >= 64) {
+              return { bytes: fbBytes, isWav: false, engine: 'fallback' };
+            }
+          }
+        }
         throw new Error(`Audio synthesis unavailable (${res.status}).`);
       }
       const ctype = (res.headers.get('content-type') || '').toLowerCase();
       const engineHeader = (res.headers.get('x-tts-engine') || '').toLowerCase();
+      const modelHeader = (res.headers.get('x-tts-model') || '').toLowerCase();
       const engine: 'gemini' | 'fallback' =
         engineHeader === 'gemini' || ctype.includes('wav') ? 'gemini' : 'fallback';
+      const model: 'lite' | 'flash' | undefined =
+        modelHeader === 'lite' ? 'lite' : modelHeader === 'flash' ? 'flash' : undefined;
       const audioData = await res.arrayBuffer();
       if (audioData.byteLength < 64) {
         throw new Error('Received empty audio segment from speech server.');
@@ -182,6 +204,7 @@ async function fetchTtsChunkWithRetry(
         bytes: audioData,
         isWav: engine === 'gemini',
         engine,
+        model,
       };
     } catch (err) {
       lastError = err instanceof Error ? err : new Error('Audio chunk fetch failed.');
@@ -233,17 +256,10 @@ export async function downloadChapterAudioMp3(
     throw new Error('No text available to export as audio.');
   }
 
-  const personaId = voiceOpts?.personaId || 'meera';
-  const known = DEFAULT_VOICE_PERSONAS.find((p) => p.id === personaId);
-  const binding = resolveVoiceProfileBinding(
-    known || { id: personaId, gender: voiceOpts?.gender || 'female' },
-    voiceOpts?.category,
-    voiceOpts?.tone
-  );
-  const effectiveGender = voiceOpts?.gender || known?.gender || 'female';
-
   const downloaded: DownloadedChunk[] = new Array(bounded.length);
-  downloaded[0] = await fetchTtsChunkWithRetry(bounded[0], resolvedLang, voiceOpts, 'fallback');
+  downloaded[0] = await fetchTtsChunkWithRetry(bounded[0], resolvedLang, voiceOpts, 'auto');
+  const lockedDownloadEngine = downloaded[0].engine;
+  const lockedModelLock = downloaded[0].model || 'auto';
   let completed = 1;
   onProgress?.(Math.min(99, Math.round((completed / bounded.length) * 100)));
 
@@ -257,7 +273,8 @@ export async function downloadChapterAudioMp3(
         chunkText,
         resolvedLang,
         voiceOpts,
-        'fallback'
+        lockedDownloadEngine,
+        lockedModelLock
       );
       completed++;
       onProgress?.(Math.min(99, Math.round((completed / bounded.length) * 100)));
@@ -271,18 +288,11 @@ export async function downloadChapterAudioMp3(
   }
   onProgress?.(100);
 
-  const targetPitchRatio = resolveNaturalVoicePitchRatio({
-    pitch: voiceOpts?.pitch ?? binding.pitch,
-    gender: effectiveGender,
-    engine: downloaded[0].engine,
-    isCloudNaturalVoice: true,
-  });
-
   let outBlob: Blob;
   let ext: 'mp3' | 'wav' = 'mp3';
 
-  if (Math.abs(targetPitchRatio - 1.0) >= 0.012 || downloaded.some((d) => d.isWav)) {
-    const unified = await renderUniformVoiceWav(downloaded, targetPitchRatio);
+  if (downloaded.some((d) => d.isWav)) {
+    const unified = await renderUniformVoiceWav(downloaded);
     if (unified) {
       outBlob = unified;
       ext = 'wav';

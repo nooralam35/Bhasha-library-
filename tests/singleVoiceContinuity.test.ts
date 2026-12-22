@@ -120,8 +120,8 @@ test('single-voice continuity: AudiobookEngine locks one voice ID & fixed langua
     return new Response(fakeAudioBytes, {
       status: 200,
       headers: {
-        'Content-Type': 'audio/mpeg',
-        'X-TTS-Engine': 'fallback',
+        'Content-Type': 'audio/wav',
+        'X-TTS-Engine': 'gemini',
       },
     });
   }) as typeof fetch;
@@ -190,10 +190,11 @@ test('single-voice continuity: AudiobookEngine locks one voice ID & fixed langua
       assert.equal(parsed.searchParams.get('tl'), 'hi');
       assert.equal(parsed.searchParams.get('autoTone'), '0');
       assert.equal(parsed.searchParams.get('cue'), 'statement');
+      const expectedEngine = i === 0 ? 'auto' : 'gemini';
       assert.equal(
         parsed.searchParams.get('engineLock'),
-        'fallback',
-        `Expected request #${i} to lock strictly to Natural cloud engineLock=fallback (no AI voice)`
+        expectedEngine,
+        `Expected request #${i} to lock strictly (${expectedEngine}) without mid-stream engine switching`
       );
     }
 
@@ -334,7 +335,7 @@ test('single-voice continuity: SpeechSynthesisService locks voiceURI, disables s
   }
 });
 
-test('single-voice continuity: server.ts defaults to pure Natural voice without AI mixing & disables fallback swapping', () => {
+test('single-voice continuity: server.ts enables name-matched Gemini persona voices by default & disables fallback swapping on locked streams', () => {
   const serverPath = path.resolve(process.cwd(), 'server.ts');
   const source = fs.readFileSync(serverPath, 'utf8');
 
@@ -346,17 +347,39 @@ test('single-voice continuity: server.ts defaults to pure Natural voice without 
     /if \(canonicalExplicit\)\s*\{\s*return \{ primary: canonicalExplicit, fallback: canonicalExplicit \};\s*\}/
   );
   assert.match(source, /const autoToneEnabled = false;\s*const cue = 'statement';/);
-  assert.match(source, /const rawEngineLock = \(opts\?\.engineLock \|\| 'fallback'\)/);
-  assert.match(source, /engineLock === 'gemini' &&/);
+  assert.match(source, /const rawEngineLock = \(opts\?\.engineLock \|\| 'auto'\)/);
+  assert.match(source, /\(engineLock === 'auto' \|\| engineLock === 'gemini'\) &&/);
   assert.match(source, /if \(!finalBuf && engineLock !== 'gemini'\)/);
   assert.match(source, /X-TTS-Voice-Locked/);
   assert.match(source, /X-TTS-Engine-Lock/);
+  assert.match(source, /X-TTS-Model/);
+  assert.match(source, /modelLock/);
   assert.match(source, /enqueueGeminiTtsCall/);
-  assert.match(source, /geminiTtsCooldownUntil = Date\.now\(\) \+ 300_000/);
+  assert.match(source, /12_000/);
   assert.doesNotMatch(source, /synthesizeGeminiSpeech\(voiceTarget\.fallback\)/);
+
+  const uniqueStyles = new Set<string>();
+  const uniqueSpeakers = new Set<string>();
+  for (const persona of DEFAULT_VOICE_PERSONAS) {
+    assert.ok(
+      source.includes(`${persona.id}:`),
+      `Expected PERSONA_VERBATIM_DELIVERY_STYLE entry for persona ${persona.id}`
+    );
+    assert.ok(
+      persona.modulationStyle && !uniqueStyles.has(persona.modulationStyle),
+      `Expected unique name-matched modulationStyle for ${persona.id}`
+    );
+    uniqueStyles.add(persona.modulationStyle!);
+    assert.ok(
+      persona.neuralVoiceName && !uniqueSpeakers.has(persona.neuralVoiceName),
+      `Expected unique Gemini speaker ID for persona ${persona.id} (got duplicate ${persona.neuralVoiceName})`
+    );
+    uniqueSpeakers.add(persona.neuralVoiceName!);
+  }
+  assert.equal(uniqueSpeakers.size, 23);
 });
 
-test('natural voice differentiation & filtering: acoustic register shifts Male vs Female and excludes robotic eSpeak voices', () => {
+test('natural voice normalization & filtering: keeps Male and Female voices at natural 1.0 pitch and excludes robotic eSpeak voices', () => {
   const femalePitch = resolveNaturalVoicePitchRatio({
     pitch: 1.0,
     gender: 'female',
@@ -370,7 +393,7 @@ test('natural voice differentiation & filtering: acoustic register shifts Male v
     isCloudNaturalVoice: true,
   });
   assert.equal(femalePitch, 1.0);
-  assert.ok(malePitch < 0.85, `Expected distinct natural male register shift, got ${malePitch}`);
+  assert.equal(malePitch, 1.0);
 
   const origWindow = (globalThis as { window?: unknown }).window;
   const origUtterance = (globalThis as { SpeechSynthesisUtterance?: unknown }).SpeechSynthesisUtterance;
@@ -395,7 +418,7 @@ test('natural voice differentiation & filtering: acoustic register shifts Male v
   }
 });
 
-test('strict voice profile binding: Teacher, Balanced, and Narrator bind dedicated pauses, modulation, and preferred voices', () => {
+test('strict voice profile binding: Teacher, Balanced, and Narrator bind dedicated pauses, natural 1.0 pitch, and preferred voices', () => {
   const meera = DEFAULT_VOICE_PERSONAS.find((p) => p.id === 'meera')!;
   const kore = DEFAULT_VOICE_PERSONAS.find((p) => p.id === 'kore')!;
   const charon = DEFAULT_VOICE_PERSONAS.find((p) => p.id === 'charon')!;
@@ -404,13 +427,22 @@ test('strict voice profile binding: Teacher, Balanced, and Narrator bind dedicat
   assert.equal(teacherBind.roleProfile, 'teacher');
   assert.equal(teacherBind.voiceName, 'Meera');
   assert.equal(teacherBind.gender, 'female');
-  assert.equal(teacherBind.neuralVoiceName, 'Kore');
+  assert.equal(teacherBind.neuralVoiceName, 'Sulafat');
   assert.ok(teacherBind.interSentencePauseMs >= 160);
-  assert.ok(teacherBind.pitchModulationAmount > 0);
+  assert.equal(teacherBind.pitch, 1.0);
+  assert.equal(teacherBind.pitchModulationAmount, 0);
   assert.ok(teacherBind.preferredSystemVoiceNames.includes('Meera'));
+
+  // Choosing explicit 'calm' tone must override default 'teacher' category cleanly
+  const meeraCalmBind = resolveVoiceProfileBinding(meera, 'narrator', 'calm');
+  assert.equal(meeraCalmBind.tone, 'calm');
+  assert.equal(meeraCalmBind.roleProfile, 'narrator');
+  assert.equal(meeraCalmBind.neuralVoiceName, 'Sulafat');
+  assert.equal(meeraCalmBind.expressive, false);
 
   const balancedBind = resolveVoiceProfileBinding(kore);
   assert.equal(balancedBind.roleProfile, 'balanced');
+  assert.equal(balancedBind.pitch, 1.0);
   assert.equal(balancedBind.pitchModulationAmount, 0);
   assert.ok(balancedBind.interSentencePauseMs < teacherBind.interSentencePauseMs);
 
@@ -418,7 +450,8 @@ test('strict voice profile binding: Teacher, Balanced, and Narrator bind dedicat
   assert.equal(narratorBind.roleProfile, 'narrator');
   assert.equal(narratorBind.gender, 'male');
   assert.equal(narratorBind.neuralVoiceName, 'Charon');
-  assert.ok(narratorBind.pitchModulationAmount < 0);
+  assert.equal(narratorBind.pitch, 1.0);
+  assert.equal(narratorBind.pitchModulationAmount, 0);
   assert.ok(narratorBind.interSentencePauseMs > teacherBind.interSentencePauseMs);
 });
 
@@ -593,17 +626,19 @@ test('fixed voice lock across page turns & role pitch modulation in AudiobookEng
     assert.equal(spokenUtterances[0].voice?.voiceURI, 'ms-neerja-en');
     assert.equal(spokenUtterances[1].voice?.voiceURI, 'ms-neerja-en');
     assert.equal(spokenUtterances[2].voice?.voiceURI, 'ms-neerja-en');
-    // Teacher question sentence has slightly expressive pitch lift above neutral 1.0
-    assert.ok(spokenUtterances[1].pitch > 1.0);
+    // Every sentence speaks at natural 1.0 pitch without artificial pitch shifts
+    assert.equal(spokenUtterances[0].pitch, 1.0);
+    assert.equal(spokenUtterances[1].pitch, 1.0);
+    assert.equal(spokenUtterances[2].pitch, 1.0);
     assert.equal(engine.getLockedVoiceProfileState().lockedSpeechVoiceURI, 'ms-neerja-en');
 
-    // UI verification: NeuralVoiceStudioModal includes Balanced tab & proper per-card Test resolution
+    // UI verification: NeuralVoiceStudioModal includes Balanced tab & proper per-card Test resolution without pitch shifting
     const modalSrc = fs.readFileSync(
       path.resolve(process.cwd(), 'src/components/NeuralVoiceStudioModal.tsx'),
       'utf8'
     );
     assert.ok(modalSrc.includes("id: 'balanced', label: 'Balanced'"));
-    assert.ok(modalSrc.includes('computeRoleCalibratedPitch'));
+    assert.ok(!modalSrc.includes('computeRoleCalibratedPitch'));
     assert.ok(modalSrc.includes('isCurrentDraft\n      ? resolveVoiceProfileBinding(persona, draftCategory, draftTone)\n      : resolveVoiceProfileBinding(persona)'));
 
     engine.destroy();
@@ -641,7 +676,7 @@ test('real-time pitch pipeline: SSML prosody helpers, server headers, and [0.5, 
   assert.match(serverSrc, /<prosody pitch="/);
 });
 
-test('real-time pitch pipeline: live pitch slider drag restarts cleanly from spoken word boundary without resetting reading index, speed, or locked voice', async () => {
+test('AudiobookEngine keeps pitch locked at natural 1.0 and preserves sentence index & locked voice on settings update', async () => {
   const { AudiobookEngine } = await import('../src/services/audiobookEngine');
   const origWindow = (globalThis as { window?: unknown }).window;
   const origUtterance = (globalThis as { SpeechSynthesisUtterance?: unknown }).SpeechSynthesisUtterance;
@@ -683,16 +718,11 @@ test('real-time pitch pipeline: live pitch slider drag restarts cleanly from spo
       globalThis.setTimeout(() => {
         if (activeUtt !== utt) return;
         utt.onstart?.();
-        // Emit word boundary partway through first utterance so char offset is recorded
-        if (spoken.length === 1) {
-          utt.onboundary?.({ charIndex: 14, charLength: 6 });
-        } else {
-          globalThis.setTimeout(() => {
-            if (activeUtt !== utt) return;
-            mockSynth.speaking = false;
-            utt.onend?.();
-          }, 8);
-        }
+        globalThis.setTimeout(() => {
+          if (activeUtt !== utt) return;
+          mockSynth.speaking = false;
+          utt.onend?.();
+        }, 8);
       }, 4);
     },
     pause() {
@@ -744,34 +774,21 @@ test('real-time pitch pipeline: live pitch slider drag restarts cleanly from spo
       studioCategory: 'narrator',
       studioTone: 'balanced',
       rate: 1.15,
-      pitch: 1.0,
+      pitch: 1.18,
     });
 
     engine.setQueue(
-      ['Sentence zero skipped.', 'Real time pitch adjustment keeps steady speed and position across sentences.'],
+      ['Sentence zero skipped.', 'Natural voices stay at 1.0 pitch while keeping steady speed and position across sentences.'],
       'en-IN',
       1
     );
     engine.play(1);
 
-    await new Promise((r) => globalThis.setTimeout(r, 25));
+    await new Promise((r) => globalThis.setTimeout(r, 40));
     assert.equal(spoken.length, 1);
     assert.equal(spoken[0].pitch, 1.0);
-
-    // Drag pitch slider live during active playback
-    engine.setSettings({ pitch: 1.18 });
-    await new Promise((r) => globalThis.setTimeout(r, 60));
-
-    assert.ok(spoken.length >= 2, 'Expected debounced restart utterance with updated pitch');
-    const updatedUtt = spoken[spoken.length - 1];
-    assert.equal(updatedUtt.pitch, 1.18);
-    assert.equal(updatedUtt.voice?.voiceURI, 'ms-neerja-en');
-    // Resumed cleanly from spoken boundary rather than repeating from character 0
-    assert.ok(
-      !updatedUtt.text.startsWith('Real time'),
-      `Expected utterance to resume from spoken boundary, got: ${updatedUtt.text}`
-    );
-    assert.ok(engine.getLockedVoiceProfileState().pitch === 1.18);
+    assert.equal(spoken[0].voice?.voiceURI, 'ms-neerja-en');
+    assert.equal(engine.getLockedVoiceProfileState().pitch, 1.0);
     assert.ok(!sentenceChanges.includes(0), 'Must never reset reading sentenceIndex back to 0');
 
     engine.destroy();
@@ -784,7 +801,7 @@ test('real-time pitch pipeline: live pitch slider drag restarts cleanly from spo
   }
 });
 
-test('persistent voice profile state: SafeStorage & IndexedDB helpers store and restore Voice Profile Name and exact Pitch', async () => {
+test('persistent voice profile state: SafeStorage & IndexedDB helpers store and restore Voice Profile Name and normalize Pitch to 1.0', async () => {
   const { loadSessionPrefs, saveSessionPrefs } = await import('../src/services/sessionStateStore');
   const { loadPersistedVoiceProfilePrefs, savePersistedVoiceProfilePrefs } = await import(
     '../src/services/db'
@@ -819,7 +836,7 @@ test('persistent voice profile state: SafeStorage & IndexedDB helpers store and 
   const restoredSession = loadSessionPrefs(mockStorage);
   assert.equal(restoredSession.personaId, 'charon');
   assert.equal(restoredSession.personaName, 'Charon');
-  assert.equal(restoredSession.pitch, 1.72);
+  assert.equal(restoredSession.pitch, 1.0);
 
   await savePersistedVoiceProfilePrefs({
     personaId: 'kore',
@@ -836,6 +853,322 @@ test('persistent voice profile state: SafeStorage & IndexedDB helpers store and 
   assert.ok(restoredDb);
   assert.equal(restoredDb.personaId, 'kore');
   assert.equal(restoredDb.personaName, 'Kore');
-  assert.equal(restoredDb.pitch, 0.62);
+  assert.equal(restoredDb.pitch, 1.0);
 });
+
+test('continuous flow recovery & Strict Voice Lock: seamless Gemini 502 fallback continuity, disabled inferSpeechLangCode detection, cancel-before-speak, and zero OS default fallback', async () => {
+  const { inferSpeechLangCode } = await import('../src/services/speechProsody');
+  assert.equal(inferSpeechLangCode('Hello नमस्ते مرحبا world', 'en-US'), 'en');
+  assert.equal(inferSpeechLangCode('Pure English sentence here', 'hi-IN'), 'hi');
+
+  const { AudiobookEngine } = await import('../src/services/audiobookEngine');
+  const { pickBestSpeechVoice, SpeechSynthesisService } = await import(
+    '../src/services/speechSynthesisService'
+  );
+
+  const origWindow = (globalThis as { window?: unknown }).window;
+  const origUtterance = (globalThis as { SpeechSynthesisUtterance?: unknown }).SpeechSynthesisUtterance;
+  const origNavigatorDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  const origAudio = (globalThis as { Audio?: unknown }).Audio;
+  const origFetch = globalThis.fetch;
+  const origCreateObjectUrl = URL.createObjectURL;
+  const origRevokeObjectUrl = URL.revokeObjectURL;
+
+  const fakeAudioBytes = new Uint8Array(256).fill(1).buffer;
+  const requestedParams: Array<{ engineLock: string | null; modelLock: string | null }> = [];
+  let unexpectedStops = 0;
+
+  class MockAudio {
+    src = '';
+    muted = false;
+    volume = 1;
+    playbackRate = 1;
+    duration = 1;
+    currentTime = 0;
+    paused = true;
+    ended = false;
+    onplay: (() => void) | null = null;
+    oncanplay: (() => void) | null = null;
+    onplaying: (() => void) | null = null;
+    onloadedmetadata: (() => void) | null = null;
+    onended: (() => void) | null = null;
+    onerror: (() => void) | null = null;
+    onpause: (() => void) | null = null;
+    onstalled: (() => void) | null = null;
+    onwaiting: (() => void) | null = null;
+    setAttribute() {}
+    removeAttribute() {}
+    load() {}
+    pause() {
+      this.paused = true;
+    }
+    play() {
+      this.paused = false;
+      this.onplay?.();
+      globalThis.setTimeout(() => {
+        this.ended = true;
+        this.onended?.();
+      }, 4);
+      return Promise.resolve();
+    }
+  }
+
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: { onLine: true, userAgent: 'node-test' },
+  });
+  (globalThis as { Audio?: unknown }).Audio = MockAudio;
+  URL.createObjectURL = () => 'blob:mock-cont';
+  URL.revokeObjectURL = () => {};
+
+  let callCount = 0;
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const parsed = new URL(typeof input === 'string' ? input : String(input), 'http://localhost');
+    const engineLock = parsed.searchParams.get('engineLock');
+    const modelLock = parsed.searchParams.get('modelLock');
+    requestedParams.push({ engineLock, modelLock });
+    callCount++;
+
+    // Sentence 1: Gemini responds with lite model.
+    // Sentence 2 (engineLock=gemini): simulate full Gemini quota 502 (both Lite & Live upgrade) -> engine must lock ONE-WAY to 'fallback' cleanly and NOT halt!
+    if (engineLock === 'gemini') {
+      return new Response(JSON.stringify({ error: 'Quota' }), { status: 502 });
+    }
+    const isFallback = engineLock === 'fallback';
+    return new Response(fakeAudioBytes, {
+      status: 200,
+      headers: {
+        'Content-Type': isFallback ? 'audio/mpeg' : 'audio/wav',
+        'X-TTS-Engine': isFallback ? 'fallback' : 'gemini',
+        ...(isFallback ? {} : { 'X-TTS-Model': 'lite' }),
+      },
+    });
+  }) as typeof fetch;
+
+  (globalThis as { window?: unknown }).window = {
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    setTimeout: (fn: (...args: unknown[]) => void, ms?: number) =>
+      globalThis.setTimeout(fn, (ms ?? 0) >= 1000 ? ms : Math.min(ms ?? 0, 5)),
+    clearTimeout: (id: ReturnType<typeof setTimeout>) => globalThis.clearTimeout(id),
+    setInterval: (fn: (...args: unknown[]) => void, ms?: number) =>
+      globalThis.setInterval(fn, Math.max(20, ms ?? 50)),
+    clearInterval: (id: ReturnType<typeof setInterval>) => globalThis.clearInterval(id),
+  };
+
+  try {
+    let completed = 0;
+    const engine = new AudiobookEngine({
+      onSentenceChange: () => {},
+      onWordChange: () => {},
+      onPlayStateChange: (playing, reason) => {
+        if (!playing && reason === 'system') unexpectedStops++;
+      },
+      onChapterComplete: () => {
+        completed++;
+      },
+    });
+
+    const meera = DEFAULT_VOICE_PERSONAS.find((p) => p.id === 'meera')!;
+    engine.setSettings({
+      speechLang: 'hi-IN',
+      voiceMode: 'neural',
+      persona: meera,
+      studioCategory: 'teacher',
+      studioTone: 'teacher',
+    });
+
+    engine.setQueue(
+      ['First sentence uses Gemini Lite.', 'Second sentence triggers quota recovery smoothly.', 'Third sentence stays locked on fallback stream.'],
+      'hi-IN',
+      0
+    );
+    engine.play(0);
+
+    const deadline = Date.now() + 1200;
+    while (completed < 1 && Date.now() < deadline) {
+      await new Promise((r) => globalThis.setTimeout(r, 15));
+    }
+
+    assert.equal(completed, 1, 'Book chapter must finish uninterrupted despite Gemini 502 quota');
+    assert.equal(unexpectedStops, 0, 'Listen playback must NOT stop on transient Gemini 502');
+    assert.ok(requestedParams.some((r) => r.engineLock === 'gemini' && r.modelLock === 'lite'));
+    assert.ok(requestedParams.some((r) => r.engineLock === 'fallback'));
+    engine.destroy();
+
+    // Browser TTS Strict Lock, cancel-before-speak & Zero Fallback tests
+    class MockUtterance {
+      text: string;
+      lang = '';
+      rate = 1;
+      pitch = 1;
+      volume = 1;
+      voice: SpeechSynthesisVoice | null = null;
+      onstart: (() => void) | null = null;
+      onboundary: (() => void) | null = null;
+      onpause: (() => void) | null = null;
+      onresume: (() => void) | null = null;
+      onend: (() => void) | null = null;
+      onerror: ((ev: { error?: string }) => void) | null = null;
+      constructor(text = '') {
+        this.text = text;
+      }
+    }
+
+    let browserVoices = [
+      { voiceURI: 'espeak-default', name: 'eSpeak Default', lang: 'en-US', localService: true, default: true },
+      { voiceURI: 'locked-swara', name: 'Microsoft Swara Natural', lang: 'hi-IN', localService: false, default: false },
+    ] as unknown as SpeechSynthesisVoice[];
+
+    const opLog: string[] = [];
+    const mockSynth = {
+      speaking: true,
+      paused: false,
+      pending: false,
+      getVoices: () => browserVoices,
+      speak(utt: MockUtterance) {
+        opLog.push(`speak:${utt.voice?.voiceURI || 'null'}`);
+        mockSynth.speaking = true;
+        globalThis.setTimeout(() => {
+          utt.onstart?.();
+          globalThis.setTimeout(() => {
+            mockSynth.speaking = false;
+            utt.onend?.();
+          }, 4);
+        }, 2);
+      },
+      pause() {},
+      resume() {},
+      cancel() {
+        opLog.push('cancel');
+        mockSynth.speaking = false;
+        mockSynth.paused = false;
+      },
+    };
+
+    (globalThis as { SpeechSynthesisUtterance?: unknown }).SpeechSynthesisUtterance = MockUtterance;
+    (globalThis as { window?: unknown }).window = {
+      speechSynthesis: mockSynth,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      setTimeout: (fn: (...args: unknown[]) => void, ms?: number) =>
+        globalThis.setTimeout(fn, Math.min(ms ?? 0, 5)),
+      clearTimeout: (id: ReturnType<typeof setTimeout>) => globalThis.clearTimeout(id),
+      setInterval: (fn: (...args: unknown[]) => void, ms?: number) =>
+        globalThis.setInterval(fn, Math.max(20, ms ?? 50)),
+      clearInterval: (id: ReturnType<typeof setInterval>) => globalThis.clearInterval(id),
+    };
+
+    // Missing explicit URI returns null (Zero OS Default Fallback)
+    assert.equal(pickBestSpeechVoice('hi-IN', 'neural', 'non-existent-uri'), null);
+
+    let errCount = 0;
+    const strictService = new SpeechSynthesisService(
+      { lang: 'hi-IN', voiceURI: 'locked-swara', voiceMode: 'neural' },
+      { onError: () => errCount++ }
+    );
+
+    const ok1 = await strictService.speak('First chunk in Hindi.');
+    assert.equal(ok1, true);
+    assert.equal(strictService.getLockedVoiceURI(), 'locked-swara');
+    const speakIdx = opLog.indexOf('speak:locked-swara');
+    assert.ok(speakIdx > 0 && opLog[speakIdx - 1] === 'cancel', 'Must cancel() immediately before speak()');
+
+    // Even if locked voice disappears later, NEVER fall back to eSpeak / system default
+    browserVoices = [
+      { voiceURI: 'espeak-default', name: 'eSpeak Default', lang: 'en-US', localService: true, default: true },
+    ] as unknown as SpeechSynthesisVoice[];
+    const ok2 = await strictService.speak('Second chunk must refuse OS default.');
+    assert.equal(ok2, false);
+    assert.ok(errCount >= 1);
+    strictService.destroy();
+  } finally {
+    globalThis.fetch = origFetch;
+    URL.createObjectURL = origCreateObjectUrl;
+    URL.revokeObjectURL = origRevokeObjectUrl;
+    (globalThis as { window?: unknown }).window = origWindow;
+    (globalThis as { Audio?: unknown }).Audio = origAudio;
+    (globalThis as { SpeechSynthesisUtterance?: unknown }).SpeechSynthesisUtterance = origUtterance;
+    if (origNavigatorDesc) {
+      Object.defineProperty(globalThis, 'navigator', origNavigatorDesc);
+    }
+  }
+});
+
+test('all 23 voice personas run at normal 1.0x speed, 1.0 pitch, 1.0 volume and robotic OS voices stay completely blocked', async () => {
+  assert.equal(DEFAULT_VOICE_PERSONAS.length, 23);
+
+  const seenSpeakers = new Set<string>();
+  const seenStyles = new Set<string>();
+  for (const p of DEFAULT_VOICE_PERSONAS) {
+    assert.equal(p.rateMultiplier, 1.0, `${p.id} rateMultiplier must be 1.0`);
+    assert.equal(p.defaultPitch, 1.0, `${p.id} defaultPitch must be 1.0`);
+    assert.equal(p.defaultVolume, 1.0, `${p.id} defaultVolume must be 1.0`);
+    assert.equal(p.pitchOffset, 0, `${p.id} pitchOffset must be 0`);
+    assert.ok(p.neuralVoiceName && !seenSpeakers.has(p.neuralVoiceName), `${p.id} must have unique speaker`);
+    seenSpeakers.add(p.neuralVoiceName!);
+    assert.ok(p.modulationStyle && !seenStyles.has(p.modulationStyle), `${p.id} must have unique modulationStyle`);
+    seenStyles.add(p.modulationStyle!);
+  }
+
+  const { computeEffectiveSpeechRate } = await import('../src/services/speechProsody');
+  for (const cat of ['teacher', 'narrator', 'energetic'] as const) {
+    for (const tone of ['teacher', 'balanced', 'calm'] as const) {
+      assert.equal(
+        computeEffectiveSpeechRate(1.0, 1.0, cat, tone),
+        1.0,
+        `${cat}/${tone} normal speed must stay exact 1.0x`
+      );
+    }
+  }
+
+  const { listBrowserVoices, pickBestSpeechVoice } = await import(
+    '../src/services/speechSynthesisService'
+  );
+  const origWindow = (globalThis as { window?: unknown }).window;
+  try {
+    const onlyRoboticVoices = [
+      { voiceURI: 'espeak-hi', name: 'eSpeak Hindi', lang: 'hi-IN', localService: true, default: true },
+      { voiceURI: 'ms-zira', name: 'Microsoft Zira Desktop - English (United States)', lang: 'en-US', localService: true, default: false },
+      { voiceURI: 'ms-kalpana', name: 'Microsoft Kalpana - Hindi (India)', lang: 'hi-IN', localService: true, default: false },
+      { voiceURI: 'ms-david', name: 'Microsoft David Desktop - English (United States)', lang: 'en-US', localService: true, default: false },
+    ] as unknown as SpeechSynthesisVoice[];
+
+    (globalThis as { window?: unknown }).window = {
+      speechSynthesis: {
+        getVoices: () => onlyRoboticVoices,
+      },
+    };
+
+    assert.deepEqual(listBrowserVoices(), []);
+    assert.equal(pickBestSpeechVoice('hi-IN', 'system', null), null);
+    assert.equal(pickBestSpeechVoice('en-US', 'system', 'ms-zira'), null);
+  } finally {
+    (globalThis as { window?: unknown }).window = origWindow;
+  }
+});
+
+test('server integrates Gemini Live 23-voice engine and client never serves stale fallback clips under Gemini lock', () => {
+  const serverSource = fs.readFileSync(path.resolve(process.cwd(), 'server.ts'), 'utf8');
+  assert.ok(serverSource.includes('synthesizeGeminiLiveSpeech'), 'server must define synthesizeGeminiLiveSpeech');
+  assert.ok(serverSource.includes("'gemini-4-live'"), 'server must support gemini-4-live audio synthesis');
+  assert.ok(serverSource.includes('createWavBufferFromPcm24k'), 'server must wrap 24kHz PCM into valid WAV audio');
+  assert.ok(serverSource.includes("persona-voice-v8"), 'server cache key must bump to persona-voice-v8');
+
+  const engineSource = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/services/audiobookEngine.ts'),
+    'utf8'
+  );
+  assert.ok(engineSource.includes("persona-voice-v8"), 'client IDB cache key must bump to persona-voice-v8');
+  assert.ok(
+    engineSource.includes("dbCached.engine === 'gemini' && (engineLockKey === 'auto' || engineLockKey === 'gemini')"),
+    'client must not serve cached robotic fallback clips unless explicitly locked to fallback'
+  );
+  assert.ok(
+    engineSource.includes("this.lockedModelLock"),
+    'client must retry gemini with auto modelLock (allowing Live upgrade) before falling back'
+  );
+});
+
+
 

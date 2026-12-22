@@ -170,6 +170,19 @@ test('Auth architecture contracts: AuthProvider wraps root App and zero regressi
   assert.match(modalSrc, /Continue as Guest/);
   assert.match(modalSrc, /sendPasswordReset/);
   assert.match(modalSrc, /validatePasswordStrength/);
+
+  const firebaseSrc = fs.readFileSync(path.join(process.cwd(), 'src/firebase.ts'), 'utf8');
+  for (const sym of [
+    'export const auth',
+    'export const googleProvider',
+    'export const signInUser',
+    'export const signInWithGoogle',
+    'export const signOutUser',
+    'onAuthStateChanged',
+  ]) {
+    assert.ok(firebaseSrc.includes(sym), `src/firebase.ts must export ${sym}`);
+  }
+  assert.equal(firebaseSrc.includes('YOUR_API_KEY'), false);
 });
 
 test('isOneTapPromptSupported skips FedCM One-Tap when identity-credentials-get policy is disabled or non-browser', () => {

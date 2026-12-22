@@ -1,8 +1,4 @@
-// Pure TypeScript WSOLA + Catmull-Rom Cubic Pitch Shifter
-// Alters vocal pitch independently while preserving exact audio duration and playback speed.
-
-const PITCH_CACHE_MAX = 48;
-const pitchBlobUrlCache = new Map<string, string>();
+// Pure TypeScript WSOLA + Catmull-Rom Cubic Pitch Shifter (normalized to natural 1.0 pitch)
 
 export function clampPitchRatio(ratio: number): number {
   if (!Number.isFinite(ratio)) return 1.0;
@@ -14,22 +10,13 @@ export function clampPitchRatio(ratio: number): number {
  * and full-book audio export so Male vs Female and distinct personas sound clearly
  * differentiated while preserving natural speech speed and zero AI synthesis.
  */
-export function resolveNaturalVoicePitchRatio(options: {
+export function resolveNaturalVoicePitchRatio(_options: {
   pitch?: number;
   gender?: 'female' | 'male';
   engine?: 'gemini' | 'fallback';
   isCloudNaturalVoice?: boolean;
 }): number {
-  const basePitch = clampPitchRatio(typeof options.pitch === 'number' ? options.pitch : 1.0);
-  const usesCloudBase = options.isCloudNaturalVoice !== false && options.engine !== 'gemini';
-  if (!usesCloudBase) {
-    return basePitch;
-  }
-  // Cloud fallback base voice is naturally high-register; apply a gentle, natural male
-  // vocal register shift (~-2.4 semitones) so male personas sound authentically masculine
-  // without muddiness, and preserve proportional responsiveness to user pitch adjustments.
-  const genderShift = options.gender === 'male' ? 0.87 : 1.0;
-  return clampPitchRatio(basePitch * genderShift);
+  return 1.0;
 }
 
 export function pitchRatioToSemitones(ratio: number): number {
@@ -335,111 +322,13 @@ export function encodePcmToWavBytes(channels: Float32Array[], sampleRate: number
   return buffer;
 }
 
-async function decodeAudioToPcm(
-  bytes: ArrayBuffer,
-  fallbackAudioContext?: () => AudioContext | null
-): Promise<DecodedPcm | null> {
-  const wav = parsePcmWav(bytes);
-  if (wav) return wav;
-
-  if (typeof window === 'undefined') return null;
-
-  // Prefer OfflineAudioContext: works cleanly even when screen is off or hardware AudioContext is suspended
-  const OfflineCtx =
-    window.OfflineAudioContext ||
-    (window as unknown as { webkitOfflineAudioContext?: typeof OfflineAudioContext })
-      .webkitOfflineAudioContext;
-
-  if (OfflineCtx) {
-    try {
-      const offline = new OfflineCtx(1, 1, 24000);
-      const decoded = await offline.decodeAudioData(bytes.slice(0));
-      const channels: Float32Array[] = [];
-      for (let ch = 0; ch < Math.min(2, decoded.numberOfChannels); ch++) {
-        channels.push(decoded.getChannelData(ch).slice());
-      }
-      return { sampleRate: decoded.sampleRate, channels };
-    } catch {
-      // fall through to AudioContext if available
-    }
-  }
-
-  const ctx = fallbackAudioContext?.() ?? null;
-  if (ctx) {
-    try {
-      const decoded = await ctx.decodeAudioData(bytes.slice(0));
-      const channels: Float32Array[] = [];
-      for (let ch = 0; ch < Math.min(2, decoded.numberOfChannels); ch++) {
-        channels.push(decoded.getChannelData(ch).slice());
-      }
-      return { sampleRate: decoded.sampleRate, channels };
-    } catch {
-      return null;
-    }
-  }
-
-  return null;
-}
-
-function computeBytesSignature(bytes: ArrayBuffer): string {
-  const view = new Uint8Array(bytes);
-  let hash = 2166136261;
-  const step = Math.max(1, Math.floor(view.length / 64));
-  for (let i = 0; i < view.length; i += step) {
-    hash ^= view[i];
-    hash = Math.imul(hash, 16777619);
-  }
-  return `${view.length}:${(hash >>> 0).toString(36)}`;
-}
-
 /**
- * Returns a Blob URL whose vocal pitch is shifted to `pitchRatio` with exact
- * original duration/speed preserved. Returns null if no pitch shift is needed
- * (`|pitchRatio - 1.0| < 0.012`) or decoding is unavailable.
+ * Natural playback: pitch shifting is disabled so every voice plays at its natural timbre.
  */
 export async function createPitchShiftedBlobUrl(
-  bytes: ArrayBuffer,
-  pitchRatio: number,
-  fallbackAudioContext?: () => AudioContext | null
+  _bytes: ArrayBuffer,
+  _pitchRatio: number,
+  _fallbackAudioContext?: () => AudioContext | null
 ): Promise<string | null> {
-  const safeRatio = clampPitchRatio(pitchRatio);
-  if (Math.abs(safeRatio - 1.0) < 0.012) return null;
-  if (typeof Blob === 'undefined' || typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') {
-    return null;
-  }
-
-  const pitchKey = safeRatio.toFixed(2);
-  const cacheKey = `${computeBytesSignature(bytes)}::${pitchKey}`;
-  const cached = pitchBlobUrlCache.get(cacheKey);
-  if (cached) {
-    pitchBlobUrlCache.delete(cacheKey);
-    pitchBlobUrlCache.set(cacheKey, cached);
-    return cached;
-  }
-
-  const decoded = await decodeAudioToPcm(bytes, fallbackAudioContext);
-  if (!decoded || decoded.channels.length === 0 || decoded.channels[0].length < 256) {
-    return null;
-  }
-
-  const shiftedChannels = shiftPitchWsolaPcm(decoded.channels, decoded.sampleRate, safeRatio);
-  const wavBytes = encodePcmToWavBytes(shiftedChannels, decoded.sampleRate);
-  const blobUrl = URL.createObjectURL(new Blob([wavBytes], { type: 'audio/wav' }));
-
-  if (pitchBlobUrlCache.size >= PITCH_CACHE_MAX) {
-    const oldestKey = pitchBlobUrlCache.keys().next().value;
-    if (oldestKey) {
-      const oldestUrl = pitchBlobUrlCache.get(oldestKey);
-      if (oldestUrl) {
-        try {
-          URL.revokeObjectURL(oldestUrl);
-        } catch {
-          // ignore
-        }
-      }
-      pitchBlobUrlCache.delete(oldestKey);
-    }
-  }
-  pitchBlobUrlCache.set(cacheKey, blobUrl);
-  return blobUrl;
+  return null;
 }

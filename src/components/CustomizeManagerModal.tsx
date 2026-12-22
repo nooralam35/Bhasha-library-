@@ -44,11 +44,10 @@ type ManagerTab = 'controls' | 'voices' | 'languages' | 'sleep';
 const DOCK_CONTROL_LABELS: Array<{ key: keyof DockModuleConfig; label: string; desc: string }> = [
   { key: 'showTimeline', label: 'Progress & Scrubber Bar', desc: 'Elapsed time, chapter name & seek bar' },
   { key: 'showSpeed', label: 'Speed Control', desc: '0.5x – 2.0x narration speed slider' },
-  { key: 'showPitch', label: 'Pitch Control', desc: '0.5x – 1.5x vocal pitch slider' },
   { key: 'showVolume', label: 'Volume & Mute', desc: '0% – 100% loudness slider & mute button' },
   { key: 'showPersona', label: 'Voice Persona Picker', desc: 'Select female/male narrator style' },
-  { key: 'showVoiceModeToggle', label: 'Natural / Device Switch', desc: 'Toggle cloud natural voice vs device voice' },
-  { key: 'showVoiceSelector', label: 'Voice Engine Dropdown', desc: 'Pick natural or device voices per language' },
+  { key: 'showVoiceModeToggle', label: 'Natural Voice Badge', desc: 'Display 100% Natural Voices indicator' },
+  { key: 'showVoiceSelector', label: 'Natural Voice Dropdown', desc: 'Pick from the 23 natural voice profiles' },
   { key: 'showCounter', label: 'Sentence Counter', desc: 'Show active sentence index (e.g. 13/23)' },
   { key: 'showAudioDownload', label: 'Audio MP3 Download', desc: 'Download chapter narration as MP3' },
   { key: 'showSleepTimer', label: 'Sleep Timer', desc: 'Auto-pause after N minutes or chapter' },
@@ -70,7 +69,6 @@ export const CustomizeManagerModal: React.FC<CustomizeManagerModalProps> = ({
   const [pCategory, setPCategory] = useState<StudioVoiceCategory>('narrator');
   const [pTone, setPTone] = useState<StudioTone>('balanced');
   const [pNeuralVoice, setPNeuralVoice] = useState<NeuralVoiceModel | 'auto'>('auto');
-  const [pPitch, setPPitch] = useState(0);
   const [pRate, setPRate] = useState(1.0);
 
   // Add Language form state
@@ -113,7 +111,7 @@ export const CustomizeManagerModal: React.FC<CustomizeManagerModalProps> = ({
       studioCategory: pCategory,
       defaultTone: pTone,
       neuralVoiceName: pNeuralVoice === 'auto' ? undefined : pNeuralVoice,
-      pitchOffset: pPitch,
+      pitchOffset: 0,
       rateMultiplier: pRate,
     });
     addCustomPersona({
@@ -126,9 +124,9 @@ export const CustomizeManagerModal: React.FC<CustomizeManagerModalProps> = ({
       fallbackVoiceName: resolved.fallbackVoiceName,
       modulationStyle: resolved.modulationStyle,
       gender: pGender,
-      pitchOffset: pPitch,
+      pitchOffset: 0,
       rateMultiplier: pRate,
-      defaultPitch: resolved.pitch,
+      defaultPitch: 1.0,
       defaultVolume: 1.0,
     });
     setPName('');
@@ -353,18 +351,6 @@ export const CustomizeManagerModal: React.FC<CustomizeManagerModalProps> = ({
 
                 <div className="flex flex-wrap items-center gap-4 text-xs">
                   <label className="flex items-center gap-2">
-                    <span className="text-[#57534E] dark:text-[#B8B0A4]">Pitch Offset:</span>
-                    <input
-                      type="number"
-                      min={-0.4}
-                      max={0.4}
-                      step={0.02}
-                      value={pPitch}
-                      onChange={(e) => setPPitch(Number(e.target.value))}
-                      className="w-16 h-[30px] px-2 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] text-[#1C1917] dark:text-[#F5F2EB] font-mono text-xs"
-                    />
-                  </label>
-                  <label className="flex items-center gap-2">
                     <span className="text-[#57534E] dark:text-[#B8B0A4]">Speed Multiplier:</span>
                     <input
                       type="number"
@@ -401,7 +387,7 @@ export const CustomizeManagerModal: React.FC<CustomizeManagerModalProps> = ({
                           {p.label}
                         </span>
                         <span className="ml-2 font-mono text-[11px] text-[#78716C]">
-                          {binding.neuralVoiceName} · {binding.tone} · pitch {binding.pitch.toFixed(2)}x · {binding.rateMultiplier}x
+                          {binding.neuralVoiceName} · {binding.tone} · Natural · {binding.rateMultiplier}x
                         </span>
                       </div>
 

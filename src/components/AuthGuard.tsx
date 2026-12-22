@@ -42,7 +42,7 @@ export const AuthGuard: React.FC<AuthGuardProps> = ({
         </div>
         <p className="text-xs text-[#57534E] dark:text-[#B8B0A4] leading-relaxed">
           Sign in with Google or Email to sync your saved books, reading position, bookmarks, and
-          Neural Voice Studio pitch across devices.
+          Natural Voice preferences across devices.
         </p>
         <div className="flex flex-wrap items-center gap-2">
           <button

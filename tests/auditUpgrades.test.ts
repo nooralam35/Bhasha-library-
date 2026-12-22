@@ -296,7 +296,7 @@ test('Speed and Pitch stay decoupled in defaults and SpeechSynthesis utterances'
 
   try {
     const meera = DEFAULT_VOICE_PERSONAS.find((p) => p.id === 'meera')!;
-    // Changing Pitch must NOT double-add persona.pitchOffset and must NOT change rate
+    // Utterances stay normalized at natural 1.0 pitch regardless of custom pitch overrides
     const u1 = createSpeechUtterance('Hello world.', {
       persona: meera,
       rate: 1.0,
@@ -309,8 +309,8 @@ test('Speed and Pitch stay decoupled in defaults and SpeechSynthesis utterances'
       pitch: 1.15,
       lang: 'en-US',
     });
-    assert.equal(u1.pitch, 0.9);
-    assert.equal(u2.pitch, 1.15);
+    assert.equal(u1.pitch, 1.0);
+    assert.equal(u2.pitch, 1.0);
     assert.equal(u1.rate, u2.rate);
 
     // Changing Speed must NOT change Pitch

@@ -1,5 +1,5 @@
 import 'dotenv/config';
-import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import { GoogleGenAI, Modality, ThinkingLevel, Type } from '@google/genai';
 import crypto from 'crypto';
 import dns from 'dns/promises';
 import express from 'express';
@@ -3590,12 +3590,12 @@ async function createServer() {
 
   const ttsAudioCache = new Map<
     string,
-    { buf: Buffer; mime: string; engine: 'gemini' | 'fallback' }
+    { buf: Buffer; mime: string; engine: 'gemini' | 'fallback'; model?: 'lite' | 'flash' | 'live' }
   >();
   const inFlightTtsRequests = new Map<
     string,
     Promise<
-      | { ok: true; buf: Buffer; mime: string; engine: 'gemini' | 'fallback' }
+      | { ok: true; buf: Buffer; mime: string; engine: 'gemini' | 'fallback'; model?: 'lite' | 'flash' | 'live' }
       | { ok: false; status: number; error: string }
     >
   >();
@@ -3698,14 +3698,36 @@ async function createServer() {
   };
 
   const VALID_SERVER_TTS_VOICES = new Set([
-    'Kore',
+    'Achernar',
+    'Achird',
+    'Algenib',
+    'Algieba',
+    'Alnilam',
     'Aoede',
-    'Zephyr',
-    'Vindemiatrix',
-    'Puck',
-    'Fenrir',
-    'Orus',
+    'Autonoe',
+    'Callirrhoe',
     'Charon',
+    'Despina',
+    'Enceladus',
+    'Erinome',
+    'Fenrir',
+    'Gacrux',
+    'Iapetus',
+    'Kore',
+    'Laomedeia',
+    'Leda',
+    'Orus',
+    'Puck',
+    'Pulcherrima',
+    'Rasalgethi',
+    'Sadachbia',
+    'Sadaltager',
+    'Schedar',
+    'Sulafat',
+    'Umbriel',
+    'Vindemiatrix',
+    'Zephyr',
+    'Zubenelgenubi',
   ]);
 
   const resolveGeminiTtsVoice = (
@@ -3724,26 +3746,28 @@ async function createServer() {
     }
 
     if (p === 'antariksh') return { primary: 'Orus', fallback: 'Orus' };
-    if (p === 'ashlesha') return { primary: 'Vindemiatrix', fallback: 'Vindemiatrix' };
-    if (p === 'ruchir') return { primary: 'Puck', fallback: 'Puck' };
-    if (p === 'tapan') return { primary: 'Fenrir', fallback: 'Fenrir' };
+    if (p === 'ashlesha') return { primary: 'Leda', fallback: 'Leda' };
+    if (p === 'ruchir') return { primary: 'Sadachbia', fallback: 'Sadachbia' };
+    if (p === 'tapan') return { primary: 'Algieba', fallback: 'Algieba' };
     if (p === 'chitra') return { primary: 'Aoede', fallback: 'Aoede' };
-    if (p === 'ambar') return { primary: 'Zephyr', fallback: 'Zephyr' };
-    if (p === 'swarit') return { primary: 'Kore', fallback: 'Kore' };
-    if (p === 'aabhas') return { primary: 'Charon', fallback: 'Charon' };
-    if (p === 'archis') return { primary: 'Aoede', fallback: 'Aoede' };
-    if (p === 'pratyaksh') return { primary: 'Orus', fallback: 'Orus' };
-    if (p === 'dipper') return { primary: 'Fenrir', fallback: 'Fenrir' };
-
-    if (p === 'puck') return { primary: 'Puck', fallback: 'Puck' };
+    if (p === 'ambar') return { primary: 'Callirrhoe', fallback: 'Callirrhoe' };
+    if (p === 'swarit') return { primary: 'Despina', fallback: 'Despina' };
+    if (p === 'aabhas') return { primary: 'Umbriel', fallback: 'Umbriel' };
+    if (p === 'archis') return { primary: 'Erinome', fallback: 'Erinome' };
+    if (p === 'pratyaksh') return { primary: 'Sadaltager', fallback: 'Sadaltager' };
+    if (p === 'dipper') return { primary: 'Achird', fallback: 'Achird' };
+    if (p === 'zainab') return { primary: 'Gacrux', fallback: 'Gacrux' };
+    if (p === 'tariq') return { primary: 'Alnilam', fallback: 'Alnilam' };
+    if (p === 'layla') return { primary: 'Achernar', fallback: 'Achernar' };
+    if (p === 'umar') return { primary: 'Schedar', fallback: 'Schedar' };
+    if (p === 'meera') return { primary: 'Sulafat', fallback: 'Sulafat' };
+    if (p === 'aarav') return { primary: 'Iapetus', fallback: 'Iapetus' };
     if (p === 'zephyr') return { primary: 'Zephyr', fallback: 'Zephyr' };
-    if (p === 'charon' || p === 'tariq' || p === 'umar') {
-      return { primary: 'Charon', fallback: 'Charon' };
-    }
-    if (p === 'fenrir' || p === 'aarav') return { primary: 'Fenrir', fallback: 'Fenrir' };
-    if (p === 'kore' || p === 'meera' || p === 'aria' || p === 'zainab' || p === 'layla') {
-      return { primary: 'Kore', fallback: 'Kore' };
-    }
+    if (p === 'puck') return { primary: 'Puck', fallback: 'Puck' };
+    if (p === 'kore') return { primary: 'Kore', fallback: 'Kore' };
+    if (p === 'fenrir') return { primary: 'Fenrir', fallback: 'Fenrir' };
+    if (p === 'aria') return { primary: 'Vindemiatrix', fallback: 'Vindemiatrix' };
+    if (p === 'charon') return { primary: 'Charon', fallback: 'Charon' };
 
     const core = (gender || '').toLowerCase() === 'male' ? 'Fenrir' : 'Kore';
     return { primary: core, fallback: core };
@@ -3786,88 +3810,65 @@ async function createServer() {
 
   const PERSONA_VERBATIM_DELIVERY_STYLE: Record<string, string> = {
     antariksh:
-      'Use Antariksh’s deep, calm, warm Indian voice to read every visible word strictly verbatim with natural breaths and steady clarity.',
+      'Vocal Persona Antariksh: Natural, warm Indian male teacher speaking at normal 1.0x everyday speed and natural pitch with friendly conversational clarity—never robotic or stiff.',
     ashlesha:
-      'Use Ashlesha’s empathetic, gentle, soothing voice to read every visible word strictly verbatim with soft clarity and brief comma pauses.',
+      'Vocal Persona Ashlesha: Warm, kindhearted female mentor speaking naturally at normal 1.0x speed and normal pitch with gentle reassurance—never robotic or flat.',
     ruchir:
-      'Use Ruchir’s bright, clear, warm voice to read every visible word strictly verbatim with crisp pronunciation and lively natural cadence.',
+      'Vocal Persona Ruchir: Bright, friendly male mentor speaking naturally at normal 1.0x speed and normal pitch with lively warmth and clear diction—never artificial.',
     tapan:
-      'Use Tapan’s warm, steady, confident voice to read every visible word strictly verbatim with crisp pronunciation and calm poise.',
+      'Vocal Persona Tapan: Confident, welcoming male educator speaking naturally at normal 1.0x speed and normal pitch with warm classroom clarity—never monotonous.',
     chitra:
-      'Use Chitra’s vivid, crystal-clear narrator voice to read every visible word strictly verbatim with natural intonation and smooth rhythm.',
+      'Vocal Persona Chitra: Vivid, expressive female storyteller speaking naturally at normal 1.0x speed and normal pitch with engaging conversational warmth—never synthetic.',
     ambar:
-      'Use Ambar’s serene, unhurried, soothing narrator voice to read every visible word strictly verbatim at a calm, effortless pace.',
+      'Vocal Persona Ambar: Calm, pleasant female narrator speaking smoothly at normal 1.0x speed and normal pitch with peaceful human clarity—never whispery or robotic.',
     swarit:
-      'Use Swarit’s melodic, clear Indian narrator voice to read every visible word strictly verbatim with warm modulation and natural rhythm.',
+      'Vocal Persona Swarit: Smooth, pleasant female teacher speaking naturally at normal 1.0x speed and normal pitch with melodic warmth and effortless diction.',
     aabhas:
-      'Use Aabhas’s thoughtful, deep baritone narrator voice to read every visible word strictly verbatim with calm, deliberate clarity.',
+      'Vocal Persona Aabhas: Thoughtful, composed male narrator speaking naturally at normal 1.0x speed and normal pitch with warm baritone clarity—never dragging or stiff.',
     archis:
-      'Use Archis’s poised, radiant, clear voice to read every visible word strictly verbatim with crisp articulation and smooth flow.',
+      'Vocal Persona Archis: Poised, luminous female narrator speaking smoothly at normal 1.0x speed and normal pitch with crisp natural clarity and refined warmth.',
     pratyaksh:
-      'Use Pratyaksh’s direct, clear, grounded voice to read every visible word strictly verbatim in natural speech with zero stiffness.',
+      'Vocal Persona Pratyaksh: Candid, down-to-earth male guide speaking naturally at normal 1.0x speed and normal pitch like an approachable human friend.',
     dipper:
-      'Use Dipper’s friendly, relaxed narrator voice to read every visible word strictly verbatim with steady rhythm and clear emphasis.',
+      'Vocal Persona Dipper: Friendly, easygoing male companion speaking naturally at normal 1.0x speed and normal pitch with relaxed conversational warmth.',
     zainab:
-      'Use Zainab’s authentic Urdu narrator voice to read every visible word strictly verbatim with graceful pronunciation and warm poise.',
+      'Vocal Persona Zainab: Graceful native Urdu female narrator speaking smoothly at normal 1.0x speed and normal pitch with warm Lakhnawi tehzeeb and natural Adab clarity.',
     tariq:
-      'Use Tariq’s dignified, deep literary voice to read every visible word strictly verbatim with refined diction and unhurried cadence.',
+      'Vocal Persona Tariq: Dignified native Urdu male narrator speaking smoothly at normal 1.0x speed and normal pitch with warm resonance and cultured diction.',
     layla:
-      'Use Layla’s authentic, crisp narrator voice to read every visible word strictly verbatim with poised rhythm and warm clarity.',
+      'Vocal Persona Layla: Eloquent native Arabic female narrator speaking cleanly at normal 1.0x speed and normal pitch with crisp Fusha makharij and natural human warmth.',
     umar:
-      'Use Umar’s resonant broadcaster voice to read every visible word strictly verbatim with exact phonetics and calm, steady pacing.',
+      'Vocal Persona Umar: Clear native Arabic male narrator speaking smoothly at normal 1.0x speed and normal pitch with exact Fusha phonetics and steady human calm.',
     meera:
-      'Use Meera’s warm, calm, clear narrator voice to read every visible word strictly verbatim at a gentle pace with natural punctuation pauses.',
+      'Vocal Persona Meera: Warm, natural female teacher speaking comfortably at normal 1.0x speed and normal pitch with friendly clarity and genuine human ease.',
     aarav:
-      'Use Aarav’s calm, clear male narrator voice to read every visible word strictly verbatim with expressive pitch, steady cadence, and crisp diction.',
+      'Vocal Persona Aarav: Friendly, reassuring male teacher speaking comfortably at normal 1.0x speed and normal pitch with warm natural human phrasing.',
     zephyr:
-      'Use Zephyr’s vibrant, clear narrator voice to read every visible word strictly verbatim with warm natural phrasing.',
+      'Vocal Persona Zephyr: Breezy, spirited female storyteller speaking naturally at normal 1.0x speed and normal pitch with uplifting human warmth.',
     puck:
-      'Use Puck’s lively, crisp voice to read every visible word strictly verbatim with clear emphasis and smooth rhythm.',
+      'Vocal Persona Puck: Lively, charismatic male voice speaking naturally at normal 1.0x speed and normal pitch with crisp timing and conversational spark.',
     kore:
-      'Use Kore’s balanced, warm narrator voice to read every visible word strictly verbatim with organic cadence.',
+      'Vocal Persona Kore: Balanced, everyday human female voice speaking naturally at normal 1.0x speed and normal pitch with smooth conversational warmth.',
     fenrir:
-      'Use Fenrir’s articulate, balanced voice to read every visible word strictly verbatim with natural clause pauses and crisp diction.',
+      'Vocal Persona Fenrir: Articulate, grounded modern male narrator speaking naturally at normal 1.0x speed and normal pitch with clean human diction.',
     aria:
-      'Use Aria’s gentle, soothing narrator voice to read every visible word strictly verbatim with calm, reassuring breaths.',
+      'Vocal Persona Aria: Soothing, gentle female voice speaking smoothly at normal 1.0x speed and normal pitch with clear natural comfort—never whispery or robotic.',
     charon:
-      'Use Charon’s resonant baritone narrator voice to read every visible word strictly verbatim with deliberate cadence and calm composure.',
+      'Vocal Persona Charon: Rich, natural documentary baritone speaking clearly at normal 1.0x speed and normal pitch with steady warm authority.',
   };
 
   const buildServerSsmlProsody = (
     text: string,
-    rawPitch?: string | number,
-    rawPitchSt?: string
+    _rawPitch?: string | number,
+    _rawPitchSt?: string
   ): { pitchRatio: number; pitchSt: string; ssml: string } => {
-    const parsedNum =
-      typeof rawPitch === 'number'
-        ? rawPitch
-        : typeof rawPitch === 'string' && rawPitch.trim()
-        ? Number.parseFloat(rawPitch)
-        : NaN;
-    let pitchRatio = Number.isFinite(parsedNum)
-      ? Math.max(0.5, Math.min(2.0, parsedNum))
-      : 1.0;
-
-    let pitchSt = '';
-    if (typeof rawPitchSt === 'string' && /^[+-]?\d+(?:\.\d+)?st$/i.test(rawPitchSt.trim())) {
-      pitchSt = rawPitchSt.trim();
-      if (!Number.isFinite(parsedNum)) {
-        const stVal = Number.parseFloat(pitchSt.replace(/st$/i, ''));
-        if (Number.isFinite(stVal)) {
-          pitchRatio = Math.max(0.5, Math.min(2.0, Math.pow(2, stVal / 12)));
-        }
-      }
-    } else {
-      const semitones = 12 * Math.log2(pitchRatio);
-      const roundedSt = Math.round(semitones * 10) / 10;
-      pitchSt = Math.abs(roundedSt) < 0.1 ? '0st' : `${roundedSt > 0 ? '+' : ''}${roundedSt.toFixed(1)}st`;
-    }
-
+    const pitchRatio = 1.0;
+    const pitchSt = '0st';
     const escaped = (text || '')
       .replace(/&/g, '&amp;')
       .replace(/</g, '&lt;')
       .replace(/>/g, '&gt;');
-    const ssml = `<prosody pitch="${pitchSt}">${escaped}</prosody>`;
+    const ssml = `<prosody pitch="0st">${escaped}</prosody>`;
     return { pitchRatio, pitchSt, ssml };
   };
 
@@ -3877,8 +3878,8 @@ async function createServer() {
     tl: string,
     customStyle?: string,
     persona?: string,
-    autoToneEnabled = true,
-    cue?: string
+    _autoToneEnabled = true,
+    _cue?: string
   ): string => {
     if (customStyle && customStyle.trim()) {
       return buildVerbatimTtsStyleInstruction('', tl, customStyle);
@@ -3886,70 +3887,72 @@ async function createServer() {
     const pKey = (persona || '').toLowerCase().trim();
     const cat = (category || 'teacher').toLowerCase().trim();
     const t = (tone || 'teacher').toLowerCase().trim();
-    const langLower = (tl || 'en').toLowerCase();
-    const cueKey = (cue || 'statement').toLowerCase().trim();
 
-    const modulationCue =
-      'Articulate the exact written text with natural intonation—rising gently at question marks and pausing strictly at written commas, semicolons, colons, and periods/danda—without adding, changing, or omitting any word.';
+    const toneDirection =
+      t === 'calm'
+        ? 'Speak in a normal, calm, clear conversational human voice at comfortable 1.0x speed and natural pitch (never robotic, whispery, or artificially slowed).'
+        : t === 'teacher'
+        ? 'Speak naturally like a real human teacher at comfortable 1.0x speed and normal pitch—warm, clear, conversational, never robotic or stiff.'
+        : t === 'balanced' && cat === 'energetic'
+        ? 'Speak with natural, lively human warmth at comfortable 1.0x speed and normal pitch—clear everyday flow, never robotic.'
+        : t === 'balanced'
+        ? 'Speak with genuine everyday human warmth at normal 1.0x speed and normal pitch—relaxed natural punctuation pauses, never robotic.'
+        : cat === 'teacher'
+        ? 'Speak naturally like a real human teacher at comfortable 1.0x speed and normal pitch—warm, clear, conversational, never robotic or stiff.'
+        : cat === 'energetic'
+        ? 'Speak with natural, lively human warmth at comfortable 1.0x speed and normal pitch—clear everyday flow, never robotic.'
+        : 'Speak with genuine everyday human warmth at normal 1.0x speed and normal pitch—relaxed natural punctuation pauses, never robotic.';
 
-    let structuralCue = '';
-    if (autoToneEnabled) {
-      if (cueKey === 'heading') {
-        structuralCue = 'Read this heading verbatim with clear vocal poise and a pause afterward.';
-      } else if (cueKey === 'question') {
-        structuralCue = 'Read this question verbatim with natural upward inflection at the question mark.';
-      } else if (cueKey === 'list') {
-        structuralCue = 'Read this list item verbatim with crisp, clear articulation.';
-      } else if (cueKey === 'explanation') {
-        structuralCue = 'Read every visible word verbatim with warm, steady articulation.';
-      }
-    }
+    const baseStyle = PERSONA_VERBATIM_DELIVERY_STYLE[pKey]
+      ? `${PERSONA_VERBATIM_DELIVERY_STYLE[pKey]} ${toneDirection}`
+      : toneDirection;
 
-    let baseStyle: string;
-    if (PERSONA_VERBATIM_DELIVERY_STYLE[pKey]) {
-      const paceHint =
-        cat === 'teacher' || t === 'teacher'
-          ? `Maintain a calm, unhurried verbatim reading pace with brief pauses at commas, beats at colons and semicolons, and natural breaths at each period. ${modulationCue}`
-          : t === 'calm'
-          ? `Keep a serene, calm, unhurried verbatim audiobook pace with gentle comma pauses and natural breaths at each period. ${modulationCue}`
-          : cat === 'energetic'
-          ? `Keep an engaging, lively, crystal-clear verbatim reading pace with crisp comma pauses and natural breaths. ${modulationCue}`
-          : `Keep a balanced, warm, natural verbatim reading pace with steady articulation, clear comma pauses, and natural breaths at each period. ${modulationCue}`;
-      baseStyle = `${PERSONA_VERBATIM_DELIVERY_STYLE[pKey]} ${paceHint}`;
-    } else if (cat === 'teacher' || t === 'teacher') {
-      baseStyle = `Read the text strictly verbatim in a warm, natural, calm narrator voice. Pause briefly at written commas and semicolons, and take a relaxed breath at each period or danda. ${modulationCue}`;
-    } else if (t === 'calm') {
-      baseStyle = `Read the text strictly verbatim in a calm, soothing audiobook narrator tone with serene phrasing, brief comma pauses, and a relaxed breath at each period. ${modulationCue}`;
-    } else if (cat === 'energetic') {
-      baseStyle = `Read the text strictly verbatim in a bright, clear narrator tone with crisp articulation, brief comma pauses, and a natural breath at each period. ${modulationCue}`;
-    } else {
-      baseStyle = `Read the text strictly verbatim in a balanced, warm narrator tone with steady pacing, clear articulation, brief comma pauses, and a relaxed breath at each period. ${modulationCue}`;
-    }
-
-    const withStructural = structuralCue ? `${baseStyle} ${structuralCue}` : baseStyle;
-    const langHint =
-      langLower === 'ur' || langLower === 'ar'
-        ? `${withStructural} Articulate every visible word strictly verbatim with crisp, accurate pronunciation.`
-        : withStructural;
-
-    return buildVerbatimTtsStyleInstruction(langHint, tl);
+    return buildVerbatimTtsStyleInstruction(baseStyle, tl);
   };
 
-  let geminiTtsCooldownUntil = 0;
-  let geminiTtsQueue: Promise<void> = Promise.resolve();
+  let geminiLiteTtsCooldownUntil = 0;
+  let geminiFlashTtsCooldownUntil = 0;
+  let geminiLiveTtsCooldownUntil = 0;
+  let geminiLiteConsecutiveErrors = 0;
+  let geminiFlashConsecutiveErrors = 0;
+  let geminiLiveConsecutiveErrors = 0;
+  let activeGeminiTtsCount = 0;
+  const geminiTtsWaitQueue: Array<() => void> = [];
+
+  const createWavBufferFromPcm24k = (pcm: Buffer): Buffer => {
+    const sampleRate = 24000;
+    const numChannels = 1;
+    const bitsPerSample = 16;
+    const byteRate = sampleRate * numChannels * (bitsPerSample / 8);
+    const blockAlign = numChannels * (bitsPerSample / 8);
+    const header = Buffer.alloc(44);
+    header.write('RIFF', 0);
+    header.writeUInt32LE(36 + pcm.length, 4);
+    header.write('WAVE', 8);
+    header.write('fmt ', 12);
+    header.writeUInt32LE(16, 16);
+    header.writeUInt16LE(1, 20);
+    header.writeUInt16LE(numChannels, 22);
+    header.writeUInt32LE(sampleRate, 24);
+    header.writeUInt32LE(byteRate, 28);
+    header.writeUInt16LE(blockAlign, 32);
+    header.writeUInt16LE(bitsPerSample, 34);
+    header.write('data', 36);
+    header.writeUInt32LE(pcm.length, 40);
+    return Buffer.concat([header, pcm]);
+  };
 
   const enqueueGeminiTtsCall = async <T>(fn: () => Promise<T>): Promise<T> => {
-    let release!: () => void;
-    const nextTurn = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    const prevTurn = geminiTtsQueue;
-    geminiTtsQueue = nextTurn;
-    await prevTurn.catch(() => {});
+    if (activeGeminiTtsCount >= 2) {
+      await new Promise<void>((resolve) => geminiTtsWaitQueue.push(resolve));
+    }
+    activeGeminiTtsCount++;
     try {
       return await fn();
     } finally {
-      release();
+      activeGeminiTtsCount = Math.max(0, activeGeminiTtsCount - 1);
+      const next = geminiTtsWaitQueue.shift();
+      if (next) next();
     }
   };
 
@@ -3967,6 +3970,7 @@ async function createServer() {
       autoTone?: string;
       cue?: string;
       engineLock?: string;
+      modelLock?: string;
       pitch?: string | number;
       pitchSt?: string;
     }
@@ -3983,9 +3987,22 @@ async function createServer() {
     const gender = (opts?.gender || 'female').trim().toLowerCase();
     const category = (opts?.category || 'teacher').trim().toLowerCase();
     const tone = (opts?.tone || 'teacher').trim().toLowerCase();
-    const rawEngineLock = (opts?.engineLock || 'fallback').trim().toLowerCase();
-    const engineLock: 'gemini' | 'fallback' =
-      rawEngineLock === 'gemini' ? 'gemini' : 'fallback';
+    const rawEngineLock = (opts?.engineLock || 'auto').trim().toLowerCase();
+    const engineLock: 'auto' | 'gemini' | 'fallback' =
+      rawEngineLock === 'gemini'
+        ? 'gemini'
+        : rawEngineLock === 'fallback'
+        ? 'fallback'
+        : 'auto';
+    const rawModelLock = (opts?.modelLock || 'auto').trim().toLowerCase();
+    const modelLock: 'auto' | 'lite' | 'flash' | 'live' =
+      rawModelLock === 'lite'
+        ? 'lite'
+        : rawModelLock === 'flash'
+        ? 'flash'
+        : rawModelLock === 'live'
+        ? 'live'
+        : 'auto';
     // Enforce single-voice continuity: disable dynamic per-sentence tone switching
     const autoToneEnabled = false;
     const cue = 'statement';
@@ -4000,13 +4017,9 @@ async function createServer() {
       autoToneEnabled,
       cue
     );
-    const resolvedStyle =
-      engineLock === 'gemini' && prosody.pitchSt !== '0st'
-        ? `${baseStyle} Match target pitch prosody ${prosody.ssml} naturally without altering pacing.`
-        : baseStyle;
+    const resolvedStyle = baseStyle;
 
-    const pitchCacheSuffix = engineLock === 'gemini' ? `::${prosody.pitchSt}` : '';
-    const cacheKey = `verbatim-v2::${tl}::${persona}::${voiceTarget.primary}::${category}::${tone}::locked-v4::${engineLock}${pitchCacheSuffix}::${opts?.style || ''}::${q}`;
+    const cacheKey = `verbatim-v2::${tl}::${persona}::${voiceTarget.primary}::${category}::${tone}::persona-voice-v8::${engineLock}::${modelLock}::${opts?.style || ''}::${q}`;
     const cached = ttsAudioCache.get(cacheKey);
     if (cached) {
       // Refresh LRU entry on cache hit for instant repeated previews & sentences
@@ -4017,6 +4030,9 @@ async function createServer() {
       res.setHeader('X-TTS-Voice', voiceTarget.primary);
       res.setHeader('X-TTS-Voice-Locked', '1');
       res.setHeader('X-TTS-Engine-Lock', cached.engine);
+      if (cached.model) {
+        res.setHeader('X-TTS-Model', cached.model);
+      }
       res.setHeader('X-TTS-Lang', tl);
       res.setHeader('X-TTS-Category', category);
       res.setHeader('X-TTS-Tone', tone);
@@ -4031,49 +4047,57 @@ async function createServer() {
 
     let pending = inFlightTtsRequests.get(cacheKey);
     if (!pending) {
-      pending = (async () => {
+      const createdPending = (async () => {
         const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), 28000);
+        const timeout = setTimeout(() => controller.abort(), 44000);
 
         try {
           let finalBuf: Buffer | null = null;
           let finalMime = 'audio/mpeg';
           let finalEngine: 'gemini' | 'fallback' = 'fallback';
+          let finalModel: 'lite' | 'flash' | 'live' | undefined;
 
           const ttsAi = getServerTtsGeminiClient();
-          const synthesizeGeminiSpeech = async (voiceName: string, callTimeoutMs: number) => {
+          const liveAi = getServerLiveGeminiClient();
+          const synthesizeGeminiSpeech = async (
+            voiceName: string,
+            callTimeoutMs: number,
+            modelName: 'gemini-3.8-flash-lite-tts' | 'gemini-3.8-flash-tts' = 'gemini-3.8-flash-lite-tts'
+          ) => {
             if (!ttsAi) return null;
             return enqueueGeminiTtsCall(async () => {
-              const interaction = await ttsAi.interactions.create(
-                {
-                  model: 'gemini-3.8-flash-lite-tts',
-                  input: [
-                    {
-                      type: 'text',
-                      text: q,
-                      annotations: [
-                        {
-                          type: 'speech_metadata',
-                          style: resolvedStyle,
-                        },
-                      ],
-                    },
-                  ],
-                  response_format: { type: 'audio' },
-                  generation_config: {
-                    speech_config: [
+              const payload = {
+                input: [
+                  {
+                    type: 'text' as const,
+                    text: q,
+                    annotations: [
                       {
-                        language: toBcp47ServerTtsLang(tl),
-                        voice: voiceName,
+                        type: 'speech_metadata' as const,
+                        style: resolvedStyle,
                       },
                     ],
                   },
-                  store: false,
+                ],
+                response_format: { type: 'audio' as const },
+                generation_config: {
+                  speech_config: [
+                    {
+                      language: toBcp47ServerTtsLang(tl),
+                      voice: voiceName,
+                    },
+                  ],
                 },
-                {
-                  signal: AbortSignal.any([controller.signal, AbortSignal.timeout(callTimeoutMs)]),
-                }
-              );
+                store: false,
+              };
+              const reqOpts = {
+                maxRetries: 0,
+                signal: AbortSignal.any([controller.signal, AbortSignal.timeout(callTimeoutMs)]),
+              };
+              const interaction =
+                modelName === 'gemini-3.8-flash-tts'
+                  ? await ttsAi.interactions.create({ model: 'gemini-3.8-flash-tts', ...payload }, reqOpts)
+                  : await ttsAi.interactions.create({ model: 'gemini-3.8-flash-lite-tts', ...payload }, reqOpts);
               const b64 = interaction.output_audio?.data;
               if (b64) {
                 const wav = Buffer.from(b64, 'base64');
@@ -4083,26 +4107,191 @@ async function createServer() {
             });
           };
 
-          // Strictly exclude AI/Gemini synthesis unless explicitly requested by engineLock='gemini'.
-          // Default streams use the consistent Natural cloud engine with zero AI-voice mixing.
+          const synthesizeGeminiLiveSpeech = async (
+            voiceName: string,
+            callTimeoutMs: number
+          ): Promise<Buffer | null> => {
+            if (!liveAi) return null;
+            return enqueueGeminiTtsCall(async () => {
+              if (controller.signal.aborted) return null;
+              return await new Promise<Buffer | null>((resolve, reject) => {
+                const chunks: Buffer[] = [];
+                let settled = false;
+                let session: { close?: () => void; sendClientContent?: (p: unknown) => void } | null = null;
+                let timer: ReturnType<typeof setTimeout> | null = null;
+
+                const onAbort = () => {
+                  finish(false, new Error('Aborted'));
+                };
+
+                const finish = (ok: boolean, err?: unknown) => {
+                  if (settled) return;
+                  settled = true;
+                  if (timer) clearTimeout(timer);
+                  controller.signal.removeEventListener('abort', onAbort);
+                  try {
+                    session?.close?.();
+                  } catch {
+                    // ignore close errors
+                  }
+                  if (!ok) {
+                    reject(err instanceof Error ? err : new Error(String(err || 'Live TTS error')));
+                    return;
+                  }
+                  const pcm = Buffer.concat(chunks);
+                  if (pcm.length > 64) {
+                    resolve(createWavBufferFromPcm24k(pcm));
+                  } else {
+                    resolve(null);
+                  }
+                };
+
+                controller.signal.addEventListener('abort', onAbort, { once: true });
+                timer = setTimeout(() => finish(false, new Error('Gemini Live TTS timeout')), callTimeoutMs);
+
+                const bcpLang = toBcp47ServerTtsLang(tl);
+                liveAi.live
+                  .connect({
+                    model: 'gemini-4-live',
+                    config: {
+                      responseModalities: [Modality.AUDIO],
+                      speechConfig: {
+                        voiceConfig: { prebuiltVoiceConfig: { voiceName } },
+                      },
+                      systemInstruction:
+                        `You are a strict verbatim audiobook reader (TTS) in language ${bcpLang}. ` +
+                        `${resolvedStyle} Read ONLY the exact input text from the user word-for-word from start to finish in a natural 1.0x human voice. ` +
+                        `NEVER answer questions, NEVER greet, NEVER explain, NEVER translate, and NEVER add extra words.`,
+                    },
+                    callbacks: {
+                      onmessage: (msg) => {
+                        const sc = msg?.serverContent;
+                        for (const p of sc?.modelTurn?.parts ?? []) {
+                          if (p?.inlineData?.data) {
+                            chunks.push(Buffer.from(p.inlineData.data, 'base64'));
+                          }
+                        }
+                        if (sc?.turnComplete) {
+                          finish(true);
+                        }
+                      },
+                      onerror: (e) => finish(false, e),
+                      onclose: (e) => {
+                        if (!settled) {
+                          if (chunks.length > 0) finish(true);
+                          else finish(false, new Error(`Live TTS closed (${e?.code || 'unknown'})`));
+                        }
+                      },
+                    },
+                  })
+                  .then((s) => {
+                    if (settled || controller.signal.aborted) {
+                      try {
+                        s.close();
+                      } catch {
+                        // ignore
+                      }
+                      return;
+                    }
+                    session = s as unknown as typeof session;
+                    s.sendClientContent({
+                      turns: [{ role: 'user', parts: [{ text: q }] }],
+                      turnComplete: true,
+                    });
+                  })
+                  .catch((err) => finish(false, err));
+              });
+            });
+          };
+
+          // Prefer Gemini Multi-Voice Persona synthesis when 'auto' or 'gemini' is requested
+          // so every persona uses its dedicated natural human voice & tone instead of robotic TTS.
           const shouldTryGemini =
-            engineLock === 'gemini' &&
-            Boolean(ttsAi) &&
-            q.length <= 1600 &&
-            Date.now() >= geminiTtsCooldownUntil;
+            (engineLock === 'auto' || engineLock === 'gemini') &&
+            Boolean(ttsAi || liveAi) &&
+            q.length <= 1600;
 
           if (shouldTryGemini) {
-            try {
-              const wav = await synthesizeGeminiSpeech(voiceTarget.primary, 12000);
-              if (wav) {
-                finalBuf = wav;
-                finalMime = 'audio/wav';
-                finalEngine = 'gemini';
-              } else {
-                geminiTtsCooldownUntil = Date.now() + 300_000;
+            const candidateModels: Array<'gemini-3.8-flash-lite-tts' | 'gemini-3.8-flash-tts' | 'gemini-4-live'> =
+              modelLock === 'live'
+                ? ['gemini-4-live']
+                : modelLock === 'lite'
+                ? ['gemini-3.8-flash-lite-tts', 'gemini-4-live']
+                : modelLock === 'flash'
+                ? ['gemini-3.8-flash-tts', 'gemini-4-live']
+                : ['gemini-3.8-flash-lite-tts', 'gemini-3.8-flash-tts', 'gemini-4-live'];
+            for (const modelName of candidateModels) {
+              const cooldownUntil =
+                modelName === 'gemini-3.8-flash-lite-tts'
+                  ? geminiLiteTtsCooldownUntil
+                  : modelName === 'gemini-3.8-flash-tts'
+                  ? geminiFlashTtsCooldownUntil
+                  : geminiLiveTtsCooldownUntil;
+              if (Date.now() < cooldownUntil) continue;
+              let modelErr: unknown = null;
+              for (let retry = 0; retry < 2; retry++) {
+                try {
+                  const wav =
+                    modelName === 'gemini-4-live'
+                      ? await synthesizeGeminiLiveSpeech(voiceTarget.primary, 20000)
+                      : await synthesizeGeminiSpeech(voiceTarget.primary, 20000, modelName);
+                  if (wav) {
+                    finalBuf = wav;
+                    finalMime = 'audio/wav';
+                    finalEngine = 'gemini';
+                    finalModel =
+                      modelName === 'gemini-4-live'
+                        ? 'live'
+                        : modelName === 'gemini-3.8-flash-tts'
+                        ? 'flash'
+                        : 'lite';
+                    if (modelName === 'gemini-3.8-flash-lite-tts') {
+                      geminiLiteConsecutiveErrors = 0;
+                    } else if (modelName === 'gemini-3.8-flash-tts') {
+                      geminiFlashConsecutiveErrors = 0;
+                    } else {
+                      geminiLiveConsecutiveErrors = 0;
+                    }
+                    break;
+                  }
+                  modelErr = new Error('Empty Gemini TTS audio');
+                } catch (geminiErr) {
+                  modelErr = geminiErr;
+                  const errMsg = geminiErr instanceof Error ? geminiErr.message : String(geminiErr || '');
+                  if (/429|resource_exhausted|quota|rate limit/i.test(errMsg)) {
+                    break;
+                  }
+                }
+                if (retry === 0 && !controller.signal.aborted) {
+                  await waitTransientBackoff(250);
+                }
               }
-            } catch {
-              geminiTtsCooldownUntil = Date.now() + 300_000;
+              if (finalBuf) break;
+
+              const errMsg = modelErr instanceof Error ? modelErr.message : String(modelErr || '');
+              const isRateLimit = /429|resource_exhausted|quota|rate limit/i.test(errMsg);
+              if (modelName === 'gemini-3.8-flash-lite-tts') {
+                geminiLiteConsecutiveErrors++;
+                if (isRateLimit) {
+                  geminiLiteTtsCooldownUntil = Date.now() + 600_000;
+                } else if (geminiLiteConsecutiveErrors >= 2) {
+                  geminiLiteTtsCooldownUntil = Date.now() + 12_000;
+                }
+              } else if (modelName === 'gemini-3.8-flash-tts') {
+                geminiFlashConsecutiveErrors++;
+                if (isRateLimit) {
+                  geminiFlashTtsCooldownUntil = Date.now() + 600_000;
+                } else if (geminiFlashConsecutiveErrors >= 2) {
+                  geminiFlashTtsCooldownUntil = Date.now() + 12_000;
+                }
+              } else {
+                geminiLiveConsecutiveErrors++;
+                if (isRateLimit) {
+                  geminiLiveTtsCooldownUntil = Date.now() + 60_000;
+                } else if (geminiLiveConsecutiveErrors >= 2) {
+                  geminiLiveTtsCooldownUntil = Date.now() + 12_000;
+                }
+              }
             }
           }
 
@@ -4175,13 +4364,26 @@ async function createServer() {
             };
           }
 
-          if (ttsAudioCache.size >= MAX_SERVER_TTS_CACHE) {
-            const oldest = ttsAudioCache.keys().next().value;
-            if (oldest) ttsAudioCache.delete(oldest);
+          if (finalEngine === 'gemini' || engineLock === 'fallback') {
+            if (ttsAudioCache.size >= MAX_SERVER_TTS_CACHE) {
+              const oldest = ttsAudioCache.keys().next().value;
+              if (oldest) ttsAudioCache.delete(oldest);
+            }
+            ttsAudioCache.set(cacheKey, {
+              buf: finalBuf,
+              mime: finalMime,
+              engine: finalEngine,
+              model: finalModel,
+            });
           }
-          ttsAudioCache.set(cacheKey, { buf: finalBuf, mime: finalMime, engine: finalEngine });
 
-          return { ok: true as const, buf: finalBuf, mime: finalMime, engine: finalEngine };
+          return {
+            ok: true as const,
+            buf: finalBuf,
+            mime: finalMime,
+            engine: finalEngine,
+            model: finalModel,
+          };
         } catch (err) {
           return {
             ok: false as const,
@@ -4193,7 +4395,8 @@ async function createServer() {
           inFlightTtsRequests.delete(cacheKey);
         }
       })();
-      inFlightTtsRequests.set(cacheKey, pending);
+      inFlightTtsRequests.set(cacheKey, createdPending);
+      pending = createdPending;
     }
 
     const result = await pending;
@@ -4203,6 +4406,9 @@ async function createServer() {
       res.setHeader('X-TTS-Voice', voiceTarget.primary);
       res.setHeader('X-TTS-Voice-Locked', '1');
       res.setHeader('X-TTS-Engine-Lock', result.engine);
+      if (result.model) {
+        res.setHeader('X-TTS-Model', result.model);
+      }
       res.setHeader('X-TTS-Lang', tl);
       res.setHeader('X-TTS-Category', category);
       res.setHeader('X-TTS-Tone', tone);
@@ -4210,7 +4416,12 @@ async function createServer() {
       res.setHeader('X-TTS-Pitch-St', prosody.pitchSt);
       res.setHeader('X-TTS-Ssml-Prosody', `<prosody pitch="${prosody.pitchSt}" />`);
       res.setHeader('X-TTS-Cache', 'MISS');
-      res.setHeader('Cache-Control', 'public, max-age=86400');
+      res.setHeader(
+        'Cache-Control',
+        result.engine === 'gemini' || engineLock === 'fallback'
+          ? 'public, max-age=86400'
+          : 'no-store'
+      );
       res.send(result.buf);
     } else {
       res.status(result.status).json({ error: result.error });
@@ -4229,6 +4440,7 @@ async function createServer() {
     const autoTone = typeof req.query.autoTone === 'string' ? req.query.autoTone : undefined;
     const cue = typeof req.query.cue === 'string' ? req.query.cue : undefined;
     const engineLock = typeof req.query.engineLock === 'string' ? req.query.engineLock : undefined;
+    const modelLock = typeof req.query.modelLock === 'string' ? req.query.modelLock : undefined;
     const pitch = typeof req.query.pitch === 'string' ? req.query.pitch : undefined;
     const pitchSt = typeof req.query.pitchSt === 'string' ? req.query.pitchSt : undefined;
     await handleTtsRequest(rawTl, rawQ, res, {
@@ -4241,6 +4453,7 @@ async function createServer() {
       autoTone,
       cue,
       engineLock,
+      modelLock,
       pitch,
       pitchSt,
     });
@@ -4266,6 +4479,8 @@ async function createServer() {
     const cue = typeof req.body?.cue === 'string' ? req.body.cue : undefined;
     const engineLock =
       typeof req.body?.engineLock === 'string' ? req.body.engineLock : undefined;
+    const modelLock =
+      typeof req.body?.modelLock === 'string' ? req.body.modelLock : undefined;
     const pitch =
       typeof req.body?.pitch === 'string' || typeof req.body?.pitch === 'number'
         ? req.body.pitch
@@ -4281,6 +4496,7 @@ async function createServer() {
       autoTone,
       cue,
       engineLock,
+      modelLock,
       pitch,
       pitchSt,
     });
@@ -4289,6 +4505,7 @@ async function createServer() {
   let cachedGeminiKey = '';
   let cachedGeminiClient: GoogleGenAI | null = null;
   let cachedTtsGeminiClient: GoogleGenAI | null = null;
+  let cachedLiveGeminiClient: GoogleGenAI | null = null;
   const getServerGeminiClient = (): GoogleGenAI | null => {
     const key = (process.env.GEMINI_API_KEY || '').trim();
     if (!key) return null;
@@ -4311,12 +4528,25 @@ async function createServer() {
           },
         },
       });
+      cachedLiveGeminiClient = new GoogleGenAI({
+        apiKey: key,
+        apiVersion: 'v1beta',
+        httpOptions: {
+          headers: {
+            'User-Agent': 'aistudio-build',
+          },
+        },
+      });
     }
     return cachedGeminiClient;
   };
   const getServerTtsGeminiClient = (): GoogleGenAI | null => {
     getServerGeminiClient();
     return cachedTtsGeminiClient;
+  };
+  const getServerLiveGeminiClient = (): GoogleGenAI | null => {
+    getServerGeminiClient();
+    return cachedLiveGeminiClient;
   };
 
   const normalizeAudioMimeType = (rawMime: string): string => {

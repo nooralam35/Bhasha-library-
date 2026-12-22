@@ -2439,139 +2439,136 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
   return (
     <div className="w-full">
-      {/* Compact Reader Action Toolbar: View Controls + Dual Pane on left; Language + Tools + Theme on right */}
+      {/* Compact Tertiary Reader Action Toolbar: All controls centered and flowing inline */}
       <div className="bg-[#FBF9F5] dark:bg-[#161412] border-b border-[#D6CEBE] dark:border-[#3A342E] px-2.5 sm:px-4 py-1.5 relative z-20">
-        <div className="flex flex-wrap items-center justify-between gap-1.5">
-          {/* Group 1: View Controls (Original PDF, {Target} Reader, Chapters, Text Converter) + Dual Pane + TOC Drawer */}
-          <div className="flex items-center gap-1 flex-wrap min-w-0">
+        <div
+          data-testid="reader-tertiary-row"
+          className="flex flex-wrap items-center justify-center gap-1.5 sm:gap-2"
+        >
+          <button
+            type="button"
+            onClick={onOpenDrawer}
+            aria-label="Open chapters and bookmarks drawer"
+            title="Chapters & Bookmarks Drawer"
+            className="h-[28px] w-[28px] rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2622] text-[#57534E] dark:text-[#B8B0A4] hover:text-[#1C1917] dark:hover:text-[#F5F2EB] inline-flex items-center justify-center shrink-0 cursor-pointer"
+          >
+            <BookOpen className="w-3.5 h-3.5" />
+          </button>
+
+          <div
+            role="group"
+            aria-label="Reader view modes"
+            className="inline-flex flex-wrap items-center justify-center rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#201D1A] p-0.5 gap-0.5"
+          >
             <button
               type="button"
-              onClick={onOpenDrawer}
-              aria-label="Open chapters and bookmarks drawer"
-              title="Chapters & Bookmarks Drawer"
-              className="h-[28px] w-[28px] rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2622] text-[#57534E] dark:text-[#B8B0A4] hover:text-[#1C1917] dark:hover:text-[#F5F2EB] flex items-center justify-center shrink-0 cursor-pointer"
-            >
-              <BookOpen className="w-3.5 h-3.5" />
-            </button>
-
-            <div
-              role="group"
-              aria-label="Reader view modes"
-              className="inline-flex items-center rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#201D1A] p-0.5 overflow-x-auto no-scrollbar max-w-full"
-            >
-              <button
-                type="button"
-                onClick={() => onChangeSubTab('original')}
-                className={`h-[24px] px-2 rounded text-[11px] font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
-                  subTab === 'original' && !isDualPane
-                    ? 'bg-[#1C1917] dark:bg-[#F5F2EB] text-[#FBF9F5] dark:text-[#161412]'
-                    : 'text-[#57534E] dark:text-[#B8B0A4] hover:text-[#1C1917] dark:hover:text-[#F5F2EB]'
-                }`}
-              >
-                Original PDF
-              </button>
-
-              <button
-                type="button"
-                onClick={() => onChangeSubTab('translated')}
-                className={`h-[24px] px-2 rounded text-[11px] font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
-                  subTab === 'translated' && !isDualPane
-                    ? 'bg-[#9A3412] text-[#FBF9F5]'
-                    : 'text-[#57534E] dark:text-[#B8B0A4] hover:text-[#1C1917] dark:hover:text-[#F5F2EB]'
-                }`}
-              >
-                {targetMeta.name} Reader
-              </button>
-
-              <button
-                type="button"
-                onClick={() => onChangeSubTab('chapters')}
-                className={`h-[24px] px-2 rounded text-[11px] font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
-                  subTab === 'chapters' && !isDualPane
-                    ? 'bg-[#1C1917] dark:bg-[#F5F2EB] text-[#FBF9F5] dark:text-[#161412]'
-                    : 'text-[#57534E] dark:text-[#B8B0A4] hover:text-[#1C1917] dark:hover:text-[#F5F2EB]'
-                }`}
-              >
-                Chapters
-              </button>
-
-              <button
-                type="button"
-                onClick={() => onChangeSubTab('converter')}
-                className={`h-[24px] px-2 rounded text-[11px] font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
-                  subTab === 'converter' && !isDualPane
-                    ? 'bg-[#1C1917] dark:bg-[#F5F2EB] text-[#FBF9F5] dark:text-[#161412]'
-                    : 'text-[#57534E] dark:text-[#B8B0A4] hover:text-[#1C1917] dark:hover:text-[#F5F2EB]'
-                }`}
-              >
-                Text Converter
-              </button>
-            </div>
-
-            <button
-              type="button"
-              aria-pressed={isDualPane}
-              onClick={onToggleDualPane}
-              className={`h-[28px] px-2 rounded border text-[11px] font-medium flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
-                isDualPane
-                  ? 'border-[#9A3412] bg-[#9A3412]/12 text-[#9A3412] dark:text-[#FDBA74]'
-                  : 'border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] text-[#1C1917] dark:text-[#F5F2EB] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2622]'
+              onClick={() => onChangeSubTab('original')}
+              className={`h-[24px] px-2 rounded text-[11px] font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                subTab === 'original' && !isDualPane
+                  ? 'bg-[#1C1917] dark:bg-[#F5F2EB] text-[#FBF9F5] dark:text-[#161412]'
+                  : 'text-[#57534E] dark:text-[#B8B0A4] hover:text-[#1C1917] dark:hover:text-[#F5F2EB]'
               }`}
             >
-              <Columns2 className="w-3 h-3" />
-              <span className="hidden sm:inline">Dual Pane</span>
-              <span className="sm:hidden">Dual</span>
+              Original PDF
+            </button>
+
+            <button
+              type="button"
+              onClick={() => onChangeSubTab('translated')}
+              className={`h-[24px] px-2 rounded text-[11px] font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                subTab === 'translated' && !isDualPane
+                  ? 'bg-[#9A3412] text-[#FBF9F5]'
+                  : 'text-[#57534E] dark:text-[#B8B0A4] hover:text-[#1C1917] dark:hover:text-[#F5F2EB]'
+              }`}
+            >
+              {targetMeta.name} Reader
+            </button>
+
+            <button
+              type="button"
+              onClick={() => onChangeSubTab('chapters')}
+              className={`h-[24px] px-2 rounded text-[11px] font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                subTab === 'chapters' && !isDualPane
+                  ? 'bg-[#1C1917] dark:bg-[#F5F2EB] text-[#FBF9F5] dark:text-[#161412]'
+                  : 'text-[#57534E] dark:text-[#B8B0A4] hover:text-[#1C1917] dark:hover:text-[#F5F2EB]'
+              }`}
+            >
+              Chapters
+            </button>
+
+            <button
+              type="button"
+              onClick={() => onChangeSubTab('converter')}
+              className={`h-[24px] px-2 rounded text-[11px] font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                subTab === 'converter' && !isDualPane
+                  ? 'bg-[#1C1917] dark:bg-[#F5F2EB] text-[#FBF9F5] dark:text-[#161412]'
+                  : 'text-[#57534E] dark:text-[#B8B0A4] hover:text-[#1C1917] dark:hover:text-[#F5F2EB]'
+              }`}
+            >
+              Text Converter
             </button>
           </div>
 
-          {/* Group 2: Target Language + Collapsible Reader Tools + Theme Toggle */}
-          <div className="flex items-center gap-1 shrink-0">
-            <div className="flex items-center gap-1 shrink-0">
-              <Languages className="w-3.5 h-3.5 text-[#9A3412] dark:text-[#EA580C] shrink-0" />
-              <select
-                aria-label="Target world language"
-                value={targetLang}
-                onChange={(e) => onChangeTargetLang(e.target.value)}
-                className="h-[28px] max-w-[120px] sm:max-w-[165px] px-1.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] text-[11px] font-medium text-[#1C1917] dark:text-[#F5F2EB] cursor-pointer"
-              >
-                {activeLanguages.map((lang) => (
-                  <option key={lang.code} value={lang.code}>
-                    {lang.label}
-                  </option>
-                ))}
-              </select>
-            </div>
+          <button
+            type="button"
+            aria-pressed={isDualPane}
+            onClick={onToggleDualPane}
+            className={`h-[28px] px-2 rounded border text-[11px] font-medium inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+              isDualPane
+                ? 'border-[#9A3412] bg-[#9A3412]/12 text-[#9A3412] dark:text-[#FDBA74]'
+                : 'border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] text-[#1C1917] dark:text-[#F5F2EB] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2622]'
+            }`}
+          >
+            <Columns2 className="w-3 h-3" />
+            <span className="hidden sm:inline">Dual Pane</span>
+            <span className="sm:hidden">Dual</span>
+          </button>
 
-            <button
-              type="button"
-              aria-expanded={toolsExpanded}
-              aria-controls="reader-collapsible-tools"
-              onClick={() => setToolsExpanded((v) => !v)}
-              className={`h-[28px] px-2 rounded border text-[11px] font-medium inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
-                toolsExpanded
-                  ? 'border-[#9A3412] bg-[#9A3412]/10 text-[#9A3412] dark:text-[#FDBA74]'
-                  : 'border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] text-[#1C1917] dark:text-[#F5F2EB] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2622]'
-              }`}
+          <div className="inline-flex items-center gap-1 shrink-0">
+            <Languages className="w-3.5 h-3.5 text-[#9A3412] dark:text-[#EA580C] shrink-0" />
+            <select
+              aria-label="Target world language"
+              value={targetLang}
+              onChange={(e) => onChangeTargetLang(e.target.value)}
+              className="h-[28px] max-w-[120px] sm:max-w-[165px] px-1.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] text-[11px] font-medium text-[#1C1917] dark:text-[#F5F2EB] cursor-pointer"
             >
-              <SlidersHorizontal className="w-3 h-3" />
-              <span>Tools</span>
-              <span className="hidden lg:inline text-[10px] font-mono tabular-nums text-[#78716C] dark:text-[#A8A095]">
-                · {modeShortLabel}
-              </span>
-              <ChevronDown
-                className={`w-3 h-3 transition-transform ${toolsExpanded ? 'rotate-180' : ''}`}
-              />
-            </button>
-
-            <button
-              type="button"
-              onClick={onToggleDarkMode}
-              aria-label="Toggle Light/Dark reading theme"
-              className="h-[28px] w-[28px] rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2622] flex items-center justify-center text-[#1C1917] dark:text-[#F5F2EB] shrink-0 cursor-pointer"
-            >
-              {darkMode ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
-            </button>
+              {activeLanguages.map((lang) => (
+                <option key={lang.code} value={lang.code}>
+                  {lang.label}
+                </option>
+              ))}
+            </select>
           </div>
+
+          <button
+            type="button"
+            aria-expanded={toolsExpanded}
+            aria-controls="reader-collapsible-tools"
+            onClick={() => setToolsExpanded((v) => !v)}
+            className={`h-[28px] px-2 rounded border text-[11px] font-medium inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+              toolsExpanded
+                ? 'border-[#9A3412] bg-[#9A3412]/10 text-[#9A3412] dark:text-[#FDBA74]'
+                : 'border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] text-[#1C1917] dark:text-[#F5F2EB] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2622]'
+            }`}
+          >
+            <SlidersHorizontal className="w-3 h-3" />
+            <span>Tools</span>
+            <span className="hidden lg:inline text-[10px] font-mono tabular-nums text-[#78716C] dark:text-[#A8A095]">
+              · {modeShortLabel}
+            </span>
+            <ChevronDown
+              className={`w-3 h-3 transition-transform ${toolsExpanded ? 'rotate-180' : ''}`}
+            />
+          </button>
+
+          <button
+            type="button"
+            onClick={onToggleDarkMode}
+            aria-label="Toggle Light/Dark reading theme"
+            className="h-[28px] w-[28px] rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2622] inline-flex items-center justify-center text-[#1C1917] dark:text-[#F5F2EB] shrink-0 cursor-pointer"
+          >
+            {darkMode ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
+          </button>
         </div>
 
         {/* Collapsible Reader Tools Panel (Translation Modes, Font Scale, Library Actions, Reading Pace) */}

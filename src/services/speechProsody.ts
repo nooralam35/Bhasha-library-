@@ -5,7 +5,7 @@ export const STRICT_VERBATIM_TTS_RULE =
   'STRICT VERBATIM READING: Read ONLY the exact input text word-for-word, strictly verbatim. Do NOT interpret, explain, paraphrase, translate, summarize, add commentary or greetings, or introduce hallucinations. Only articulate the visible words and follow the written punctuation marks.';
 
 export const TEACHER_VOICE_STYLE_INSTRUCTION =
-  'Read the exact visible text strictly verbatim in a warm, natural, conversational tone at a gentle 0.9x pace—do not introduce interpretations, explanations, or hallucinations. Articulate only the visible words with brief breath pauses at commas, reflective beats at colons and semicolons, and a relaxed breath at each period.';
+  'Read the exact visible text strictly verbatim in a normal, clear, natural conversational human voice at a comfortable 1.0x pace—do not sound robotic, flat, or artificial, and do not introduce interpretations, explanations, or hallucinations. Articulate the visible words cleanly with gentle natural pauses at commas and periods.';
 
 export function buildVerbatimTtsStyleInstruction(
   baseDeliveryStyle: string,
@@ -15,12 +15,12 @@ export function buildVerbatimTtsStyleInstruction(
   const langLower = (langCode || 'en').split(/[-_]/)[0].toLowerCase().trim();
   const hindiDirective =
     langLower === 'hi' || langLower === 'sa' || langLower === 'mr' || langLower === 'ne'
-      ? 'Read the exact translated Hindi Devanagari text strictly verbatim—pronounce every visible Devanagari word and punctuation mark accurately without adding, omitting, interpreting, or altering any word.'
+      ? 'Pronounce every Hindi Devanagari word and punctuation mark cleanly and naturally without adding or altering any word.'
       : '';
   const delivery = customStyle?.trim()
-    ? customStyle.trim().slice(0, 220)
+    ? customStyle.trim().slice(0, 260)
     : (baseDeliveryStyle || '').trim();
-  return [STRICT_VERBATIM_TTS_RULE, delivery, hindiDirective].filter(Boolean).join(' ');
+  return [delivery, STRICT_VERBATIM_TTS_RULE, hindiDirective].filter(Boolean).join(' ');
 }
 
 export interface WordToken {
@@ -85,96 +85,12 @@ export function resolveFixedSpeechLangCode(hintLangCode?: string): string {
   return resolveTtsQueryLang(rawHint || 'en');
 }
 
-const DEVANAGARI_LANGS = new Set([
-  'hi',
-  'mr',
-  'ne',
-  'sa',
-  'bho',
-  'mai',
-  'kok',
-  'doi',
-  'brx',
-  'sat',
-  'mag',
-  'hne',
-]);
-
 /**
- * Inspect actual Unicode script in the spoken text so Hindi (Devanagari), Urdu,
- * Arabic, Bengali, Tamil, Odia, etc. never get routed to an incompatible TTS voice
- * (e.g. `tl=en` when metadata says English/Auto).
+ * Strictly enforce single-voice continuity by disabling dynamic mid-sentence
+ * script auto-detection; always delegate directly to the locked speech language.
  */
-export function inferSpeechLangCode(text: string, hintLangCode?: string): string {
-  const rawHint = (hintLangCode || '').trim();
-  const baseHint = resolveTtsQueryLang(rawHint || 'en');
-  const sample = (text || '').slice(0, 600);
-  if (!sample) return baseHint;
-
-  const devanagariCount = (sample.match(/[\u0900-\u097F]/g) || []).length;
-  if (devanagariCount >= 2) {
-    if (DEVANAGARI_LANGS.has(baseHint)) {
-      return rawHint.toLowerCase().startsWith('mr') || rawHint.toLowerCase().startsWith('ne')
-        ? baseHint
-        : 'hi';
-    }
-    return 'hi';
-  }
-
-  const arabicCount = (
-    sample.match(/[\u0600-\u06FF\u0750-\u077F\uFB50-\uFDFF\uFE70-\uFEFF]/g) || []
-  ).length;
-  if (arabicCount >= 2) {
-    if (baseHint === 'ur' || baseHint === 'ar' || baseHint === 'fa' || baseHint === 'sd') {
-      return baseHint;
-    }
-    const urduMarkers = (
-      sample.match(/[\u0679\u0688\u0691\u06BA\u06C1\u06D2\u06BE\u06AF\u0686\u067E\u0698]/g) ||
-      []
-    ).length;
-    return urduMarkers >= 1 ? 'ur' : 'ar';
-  }
-
-  const bengaliCount = (sample.match(/[\u0980-\u09FF\uABC0-\uABFF]/g) || []).length;
-  if (bengaliCount >= 2) return baseHint === 'as' ? 'as' : 'bn';
-
-  const odiaCount = (sample.match(/[\u0B00-\u0B7F]/g) || []).length;
-  if (odiaCount >= 2) return 'or';
-
-  const tamilCount = (sample.match(/[\u0B80-\u0BFF]/g) || []).length;
-  if (tamilCount >= 2) return 'ta';
-
-  const teluguCount = (sample.match(/[\u0C00-\u0C7F]/g) || []).length;
-  if (teluguCount >= 2) return 'te';
-
-  const gujaratiCount = (sample.match(/[\u0A80-\u0AFF]/g) || []).length;
-  if (gujaratiCount >= 2) return 'gu';
-
-  const gurmukhiCount = (sample.match(/[\u0A00-\u0A7F]/g) || []).length;
-  if (gurmukhiCount >= 2) return 'pa';
-
-  const kannadaCount = (sample.match(/[\u0C80-\u0CFF]/g) || []).length;
-  if (kannadaCount >= 2) return 'kn';
-
-  const malayalamCount = (sample.match(/[\u0D00-\u0D7F]/g) || []).length;
-  if (malayalamCount >= 2) return 'ml';
-
-  const sinhalaCount = (sample.match(/[\u0D80-\u0DFF]/g) || []).length;
-  if (sinhalaCount >= 2) return 'si';
-
-  const cjkCount = (sample.match(/[\u4E00-\u9FFF]/g) || []).length;
-  if (cjkCount >= 2) {
-    if (baseHint.startsWith('zh') || baseHint === 'ja') return baseHint;
-    return /[\u3040-\u30FF]/.test(sample) ? 'ja' : 'zh-CN';
-  }
-
-  const koreanCount = (sample.match(/[\uAC00-\uD7AF]/g) || []).length;
-  if (koreanCount >= 2) return 'ko';
-
-  const cyrillicCount = (sample.match(/[\u0400-\u04FF]/g) || []).length;
-  if (cyrillicCount >= 2) return baseHint === 'uk' ? 'uk' : 'ru';
-
-  return baseHint;
+export function inferSpeechLangCode(_text: string, hintLangCode?: string): string {
+  return resolveFixedSpeechLangCode(hintLangCode);
 }
 
 /**
@@ -236,22 +152,17 @@ export function estimateSentenceSeconds(sentence: string, rate = 1.0): number {
 export function computeEffectiveSpeechRate(
   baseRate: number,
   rateMultiplier = 1.0,
-  category: StudioVoiceCategory = 'teacher',
-  tone: StudioTone = 'teacher'
+  _category: StudioVoiceCategory = 'teacher',
+  _tone: StudioTone = 'teacher'
 ): number {
-  const safeBase = Math.max(0.7, Math.min(1.35, Number.isFinite(baseRate) ? baseRate : 0.9));
+  const safeBase = Math.max(0.7, Math.min(1.35, Number.isFinite(baseRate) ? baseRate : 1.0));
   const safePersonaMult = Math.max(
     0.85,
     Math.min(1.06, Number.isFinite(rateMultiplier) ? rateMultiplier : 1.0)
   );
-  const catFactor =
-    category === 'energetic' ? 1.02 : category === 'narrator' ? 1.0 : 0.99;
-  const toneFactor =
-    tone === 'calm' ? 0.96 : tone === 'balanced' ? 1.0 : 0.98;
-  return Math.max(
-    0.65,
-    Math.min(1.35, safeBase * safePersonaMult * catFactor * toneFactor)
-  );
+  const effective = safeBase * safePersonaMult;
+  if (Math.abs(effective - 1.0) < 0.005) return 1.0;
+  return Math.max(0.65, Math.min(1.35, effective));
 }
 
 export function isSpeakableChunk(chunk: string): boolean {
@@ -451,8 +362,8 @@ function classifyClauseProsody(
 
   return {
     pauseAfterMs,
-    pitchOffsetSemitones,
-    speechPitchDelta,
+    pitchOffsetSemitones: 0,
+    speechPitchDelta: 0,
     rateFactor,
     contour,
   };

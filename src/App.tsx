@@ -243,7 +243,7 @@ export default function App() {
 
   // Full Audio Dock controls
   const [rate, setRate] = useState<number>(initialSessionPrefs.rate);
-  const [pitch, setPitch] = useState<number>(() => initialSessionPrefs.pitch ?? 1.0);
+  const pitch = 1.0;
   const [volume, setVolume] = useState<number>(initialSessionPrefs.volume);
   const [personaId, setPersonaId] = useState<string>(() => {
     const targetName = (initialSessionPrefs.personaName || '').trim().toLowerCase();
@@ -266,10 +266,8 @@ export default function App() {
   );
   const [studioTone, setStudioTone] = useState<StudioTone>(initialSessionPrefs.studioTone);
   const [autoTone, setAutoTone] = useState<boolean>(false);
-  const [voiceMode, setVoiceMode] = useState<VoiceMode>(initialSessionPrefs.voiceMode);
-  const [selectedVoiceURI, setSelectedVoiceURI] = useState<string>(
-    initialSessionPrefs.selectedVoiceURI
-  );
+  const [voiceMode, setVoiceMode] = useState<VoiceMode>('neural');
+  const [selectedVoiceURI, setSelectedVoiceURI] = useState<string>('');
   const [availableVoices, setAvailableVoices] = useState<BrowserVoiceInfo[]>([]);
   const [sleepOption, setSleepOption] = useState<SleepTimerOption>(initialSessionPrefs.sleepOption);
   const [sleepRemainingSeconds, setSleepRemainingSeconds] = useState<number | null>(null);
@@ -1065,13 +1063,12 @@ export default function App() {
           if (matchedPersona) {
             setPersonaId(matchedPersona.id);
           }
-          setPitch(persistedVoicePrefs.pitch);
           setRate(persistedVoicePrefs.rate);
           setVolume(persistedVoicePrefs.volume);
           setStudioCategory(persistedVoicePrefs.studioCategory);
           setStudioTone(persistedVoicePrefs.studioTone);
-          setVoiceMode(persistedVoicePrefs.voiceMode);
-          setSelectedVoiceURI(persistedVoicePrefs.selectedVoiceURI || '');
+          setVoiceMode('neural');
+          setSelectedVoiceURI('');
         }
         if (loadedBooks.length === 0) {
           await seedInitialBooksIfEmpty();
@@ -1412,20 +1409,24 @@ export default function App() {
       const pageSents = buildChapterSentenceModel(pageParas, activeBook.language).flatSentences;
       if (pageSents.length > 0) {
         setCustomOriginalSentences(pageSents);
-        engineRef.current?.setQueue(
-          pageSents,
-          resolveSpeechLang(activeBook.language),
-          sentenceIndex
-        );
+        if (!stateRef.current.isPlaying) {
+          engineRef.current?.setQueue(
+            pageSents,
+            resolveSpeechLang(activeBook.language),
+            stateRef.current.sentenceIndex
+          );
+        }
         return;
       }
     }
     setCustomOriginalSentences(null);
-    engineRef.current?.setQueue(
-      originalSentenceModel.flatSentences,
-      resolveSpeechLang(activeBook.language),
-      sentenceIndex
-    );
+    if (!stateRef.current.isPlaying) {
+      engineRef.current?.setQueue(
+        originalSentenceModel.flatSentences,
+        resolveSpeechLang(activeBook.language),
+        stateRef.current.sentenceIndex
+      );
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeBook?.id, chapterIndex, isTranslatedAudio, originalSentenceModel.flatSentences]);
 
@@ -1452,8 +1453,8 @@ export default function App() {
       pitch,
       volume,
       speechLang: lang,
-      voiceMode,
-      voiceURI: selectedVoiceURI || null,
+      voiceMode: 'neural',
+      voiceURI: null,
       persona,
       studioCategory,
       studioTone,
@@ -1493,10 +1494,7 @@ export default function App() {
         payload.category,
         payload.tone
       );
-      const nextPitch =
-        typeof payload.pitch === 'number' && Number.isFinite(payload.pitch)
-          ? payload.pitch
-          : binding.pitch;
+      const nextPitch = 1.0;
       const nextVol = binding.volume;
       const nextRate = typeof payload.paceOverride === 'number' ? payload.paceOverride : rate;
       const rawLang = isTranslatedAudio
@@ -1514,7 +1512,6 @@ export default function App() {
       setVoiceMode('neural');
       setSelectedVoiceURI('');
       setRate(nextRate);
-      setPitch(nextPitch);
       setVolume(nextVol);
 
       engineRef.current?.setSettings({
@@ -1744,12 +1741,6 @@ export default function App() {
             (cp) => cp.bookId === safeActiveId || cp.bookId === activeBook.id
           );
           if (matchedCloudProg) {
-            if (
-              typeof matchedCloudProg.voicePitch === 'number' &&
-              !userModifiedVoicePrefsRef.current
-            ) {
-              setPitch(matchedCloudProg.voicePitch);
-            }
             if (
               typeof matchedCloudProg.voiceRate === 'number' &&
               !userModifiedVoicePrefsRef.current
@@ -2087,6 +2078,7 @@ export default function App() {
       const clamped = Math.max(0, Math.min(nextChapter, activeBook.chapters.length - 1));
       if (!preserveAudio) {
         cancelContinuationRef.current?.();
+        preserveOriginalPageQueueRef.current = false;
         engineRef.current?.pause();
         if (readerSubTab !== 'translated' && lastReadingSubTab !== 'translated') {
           setIsTranslatedAudio(false);
@@ -3907,7 +3899,7 @@ export default function App() {
                   unlockAudioPlayback();
                   setIsTranslatedAudio(false);
                   if (customSents && customSents.length > 0) {
-                    preserveOriginalPageQueueRef.current = Boolean(activeBook?.rawPdfBlob);
+                    preserveOriginalPageQueueRef.current = true;
                     setCustomOriginalSentences(customSents);
                     const origLang =
                       !activeBook?.language || activeBook.language === 'auto'
@@ -3966,7 +3958,7 @@ export default function App() {
               <AuthGuard
                 mode="guest-allowed"
                 showGuestBanner
-                guestMessage="Guest Mode active — your books work offline, and signing in saves reading progress, bookmarks, and voice pitch across devices."
+                guestMessage="Guest Mode active — your books work offline, and signing in saves reading progress, bookmarks, and voice preferences across devices."
               >
                 <LibraryView
                   books={books}
@@ -4143,10 +4135,6 @@ export default function App() {
             userModifiedVoicePrefsRef.current = true;
             setRate(nextRate);
           }}
-          onChangePitch={(nextPitch) => {
-            userModifiedVoicePrefsRef.current = true;
-            setPitch(nextPitch);
-          }}
           onChangeVolume={(nextVol) => {
             userModifiedVoicePrefsRef.current = true;
             setVolume(nextVol);
@@ -4159,13 +4147,12 @@ export default function App() {
               const binding = resolveVoiceProfileBinding(chosen);
               setVoiceMode('neural');
               setSelectedVoiceURI('');
-              setPitch(binding.pitch);
               setVolume(binding.volume);
               setStudioCategory(binding.category);
               setStudioTone(binding.tone);
               engineRef.current?.setSettings({
                 rate,
-                pitch: binding.pitch,
+                pitch: 1.0,
                 volume: binding.volume,
                 voiceMode: 'neural',
                 voiceURI: null,
@@ -4178,20 +4165,16 @@ export default function App() {
               showNotice(`Voice switched to ${chosen.label}.`, 'info');
             }
           }}
-          onChangeVoiceMode={(m) => {
+          onChangeVoiceMode={() => {
             userModifiedVoicePrefsRef.current = true;
-            setVoiceMode(m);
+            setVoiceMode('neural');
             setSelectedVoiceURI('');
-            showNotice(
-              m === 'neural'
-                ? 'Switched to Natural Voice engine.'
-                : 'Switched to Device Natural voice.',
-              'info'
-            );
+            showNotice('Natural Voice engine locked.', 'info');
           }}
-          onChangeVoiceURI={(nextUri) => {
+          onChangeVoiceURI={() => {
             userModifiedVoicePrefsRef.current = true;
-            setSelectedVoiceURI(nextUri);
+            setVoiceMode('neural');
+            setSelectedVoiceURI('');
           }}
           onChangeSleepOption={handleChangeSleepOption}
           onChangeAmbientSettings={(next) => {
@@ -4472,7 +4455,7 @@ export default function App() {
         onSyncNow={async () => {
           if (authUser) {
             await runCloudHydrationAndSync(authUser);
-            showNotice('Cloud Library, Progress, Pitch & Translations synced.', 'success');
+            showNotice('Cloud Library, Progress, Voice & Translations synced.', 'success');
           }
         }}
         onNotify={showNotice}

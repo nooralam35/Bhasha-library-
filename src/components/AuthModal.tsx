@@ -296,7 +296,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                   {user.emailVerified ? (
                     <span className="inline-flex items-center gap-1 text-[#15803D] dark:text-[#86EFAC] font-medium">
                       <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                      Verified · Syncing Library, Progress, Pitch &amp; Translations
+                      Verified · Syncing Library, Progress, Voice &amp; Translations
                     </span>
                   ) : (
                     <span className="inline-flex items-center gap-1 text-[#9A3412] dark:text-[#FDBA74] font-medium">
@@ -443,7 +443,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           ) : (
             <div className="space-y-4">
               <p className="text-[#57534E] dark:text-[#B8B0A4] leading-relaxed">
-                Keep your Library books, reading page, bookmarks, Neural Voice Studio pitch,
+                Keep your Library books, reading page, bookmarks, Natural Voice preferences,
                 Hindi/Urdu translation cache, and Pro plan synced across devices.
               </p>
 

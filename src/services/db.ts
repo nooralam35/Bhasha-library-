@@ -816,9 +816,6 @@ export interface PersistedVoicePreferences {
 export async function savePersistedVoiceProfilePrefs(
   prefs: Omit<PersistedVoicePreferences, 'key' | 'updatedAt'>
 ): Promise<void> {
-  const clampedPitch = Number.isFinite(prefs.pitch)
-    ? Math.max(0.5, Math.min(2.0, prefs.pitch))
-    : 1.0;
   const clampedRate = Number.isFinite(prefs.rate)
     ? Math.max(0.7, Math.min(1.35, prefs.rate))
     : 1.0;
@@ -831,13 +828,13 @@ export async function savePersistedVoiceProfilePrefs(
       key: VOICE_PROFILE_PREFS_IDB_KEY,
       personaId: (prefs.personaId || 'meera').trim() || 'meera',
       personaName: (prefs.personaName || 'Meera').trim() || 'Meera',
-      pitch: clampedPitch,
+      pitch: 1.0,
       rate: clampedRate,
       volume: clampedVol,
       studioCategory: prefs.studioCategory || 'teacher',
       studioTone: prefs.studioTone || 'teacher',
-      voiceMode: prefs.voiceMode === 'system' ? 'system' : 'neural',
-      selectedVoiceURI: typeof prefs.selectedVoiceURI === 'string' ? prefs.selectedVoiceURI : '',
+      voiceMode: 'neural',
+      selectedVoiceURI: '',
       updatedAt: Date.now(),
     },
     180
@@ -854,9 +851,11 @@ export async function loadPersistedVoiceProfilePrefs(): Promise<PersistedVoicePr
     ...found,
     personaId: (found.personaId || 'meera').trim() || 'meera',
     personaName: (found.personaName || 'Meera').trim() || 'Meera',
-    pitch: Number.isFinite(found.pitch) ? Math.max(0.5, Math.min(2.0, found.pitch)) : 1.0,
+    pitch: 1.0,
     rate: Number.isFinite(found.rate) ? Math.max(0.7, Math.min(1.35, found.rate)) : 1.0,
     volume: Number.isFinite(found.volume) ? Math.max(0, Math.min(1, found.volume)) : 1.0,
+    voiceMode: 'neural',
+    selectedVoiceURI: '',
   };
 }
 

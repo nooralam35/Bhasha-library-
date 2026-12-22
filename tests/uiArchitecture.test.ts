@@ -7,20 +7,45 @@ import { sanitizeBookTitle } from '../src/utils/bookTitle';
 const readComponent = (name: string) =>
   fs.readFileSync(path.resolve(process.cwd(), 'src/components', name), 'utf8');
 
-test('TopNav collapses actions into a clean 3-zone bar with the six primary navigation items', () => {
+test('TopNav separates brand/Sign In/Go Pro onto primary row and moves navigation links + Upload PDF onto dedicated second Flexbox row', () => {
   const topNav = readComponent('TopNav.tsx');
 
-  for (const label of ['World Books', 'Reader', 'Library', 'Export PDF', 'Quran', 'Upload PDF']) {
+  for (const label of ['World Books', 'Reader', 'Library', 'Buy Books', 'Export PDF', 'Quran', 'Upload PDF']) {
     assert.ok(topNav.includes(label), `TopNav must include ${label}`);
   }
+
+  assert.ok(topNav.includes('flex flex-col'), 'TopNav header must stack two Flexbox rows');
+  const primaryIdx = topNav.indexOf('data-testid="topnav-primary-row"');
+  const secondaryIdx = topNav.indexOf('data-testid="topnav-secondary-row"');
+  assert.ok(primaryIdx !== -1 && secondaryIdx > primaryIdx, 'TopNav must define primary row above secondary row');
+
+  const primaryRowSlice = topNav.slice(primaryIdx, secondaryIdx);
+  assert.ok(primaryRowSlice.includes('Bhasha Library'), 'Primary row must contain brand logo');
+  assert.ok(primaryRowSlice.includes('Sign In'), 'Primary row must contain Sign In button');
+  assert.ok(primaryRowSlice.includes('Go Pro'), 'Primary row must contain Go Pro button');
+  assert.ok(!primaryRowSlice.includes('Upload PDF'), 'Upload PDF must be moved off primary row');
+  assert.ok(!primaryRowSlice.includes('<nav'), 'Navigation links must be moved off primary row');
+
+  const secondaryRowSlice = topNav.slice(secondaryIdx);
+  assert.ok(secondaryRowSlice.includes('<nav'), 'Secondary row must contain navigation links');
+  assert.ok(secondaryRowSlice.includes('Upload PDF'), 'Secondary row must contain Upload PDF button');
+  assert.ok(secondaryRowSlice.includes('justify-center'), 'Secondary row must center navigation items');
+  assert.ok(secondaryRowSlice.includes('flex-wrap'), 'Secondary row must wrap inline naturally');
 
   // Ensures Upload PDF uses synchronous action lock against double clicks
   assert.ok(topNav.includes("useAsyncActionLock()"), 'TopNav should use useAsyncActionLock');
   assert.ok(topNav.includes("runLocked(\n                'upload-files'") || topNav.includes("'upload-files'"), 'Upload action should be locked');
 });
 
-test('ReaderView groups view controls and Dual Pane at top, collapses secondary tools, and keeps Edit Text & Re-center non-blocking', () => {
+test('ReaderView groups view controls and Dual Pane at top, centers tertiary row inline, collapses secondary tools, and keeps Edit Text & Re-center non-blocking', () => {
   const reader = readComponent('ReaderView.tsx');
+
+  // Tertiary row centered & inline
+  const tertiaryIdx = reader.indexOf('data-testid="reader-tertiary-row"');
+  assert.ok(tertiaryIdx !== -1, 'ReaderView must expose reader-tertiary-row');
+  const tertiaryRowSlice = reader.slice(tertiaryIdx, tertiaryIdx + 240);
+  assert.ok(tertiaryRowSlice.includes('justify-center'), 'Tertiary row must center all controls');
+  assert.ok(tertiaryRowSlice.includes('flex-wrap'), 'Tertiary row must flow inline without forced breaks');
 
   // View controls grouped together with Dual Pane
   const viewGroupStart = reader.indexOf('aria-label="Reader view modes"');
@@ -70,9 +95,10 @@ test('ToastViewport uses clean uniform borders without clipped corner border-l a
   assert.equal(sanitizeBookTitle('مختلف باغوں (z-lib.org).pdf'), 'مختلف باغوں');
 });
 
-test('Natural Voice Studio, Speed, and Pitch stay wired across modal, dock, and audio engine', async () => {
+test('Natural Voice Studio and Speed stay wired across modal and dock with Pitch normalized and hidden', async () => {
   const modalSrc = readComponent('NeuralVoiceStudioModal.tsx');
   const dockSrc = readComponent('AudiobookDock.tsx');
+  const customizeSrc = readComponent('CustomizeManagerModal.tsx');
   const engineSrc = fs.readFileSync(
     path.resolve(process.cwd(), 'src/services/audiobookEngine.ts'),
     'utf8'
@@ -80,7 +106,9 @@ test('Natural Voice Studio, Speed, and Pitch stay wired across modal, dock, and 
   const { resolveNaturalVoicePitchRatio } = await import('../src/services/pitchShiftProcessor');
 
   assert.ok(modalSrc.includes('aria-label="Studio speech speed"'), 'Voice Studio modal must expose Speed slider');
-  assert.ok(modalSrc.includes('aria-label="Studio voice pitch"'), 'Voice Studio modal must expose Pitch slider');
+  assert.ok(!modalSrc.includes('aria-label="Studio voice pitch"'), 'Voice Studio modal must NOT expose Pitch slider');
+  assert.ok(!dockSrc.includes('ariaLabel="Voice pitch"'), 'AudiobookDock must NOT expose Pitch slider');
+  assert.ok(!customizeSrc.includes('Pitch Offset:'), 'CustomizeManagerModal must NOT expose Pitch Offset input');
   assert.ok(dockSrc.includes('aria-label="Select Natural Voice profile"'), 'Dock must select Natural Voice personas in Natural mode');
   assert.ok(!dockSrc.includes('onChangePersona: _onChangePersona'), 'Dock must wire onChangePersona');
   assert.ok(engineSrc.includes('applyAudioSpeedAndPitchLock'), 'Audio engine must lock defaultPlaybackRate & preservesPitch across src swaps');
@@ -98,7 +126,8 @@ test('Natural Voice Studio, Speed, and Pitch stay wired across modal, dock, and 
     engine: 'fallback',
     isCloudNaturalVoice: true,
   });
-  assert.ok(maleDeep < maleNormal - 0.15, `Expected full downward pitch range for male voice (${maleDeep} vs ${maleNormal})`);
+  assert.equal(maleDeep, 1.0);
+  assert.equal(maleNormal, 1.0);
 });
 
 test('Voice Studio preview, Text Converter, mobile unlock, and Listen-with-Persona pipeline are properly wired', () => {

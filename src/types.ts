@@ -26,14 +26,36 @@ export type SleepTimerOption = 'off' | 'chapter' | `${number}`;
 export type StudioVoiceCategory = 'teacher' | 'narrator' | 'energetic';
 export type StudioTone = 'calm' | 'balanced' | 'teacher';
 export type NeuralVoiceModel =
-  | 'Kore'
+  | 'Achernar'
+  | 'Achird'
+  | 'Algenib'
+  | 'Algieba'
+  | 'Alnilam'
   | 'Aoede'
-  | 'Zephyr'
-  | 'Vindemiatrix'
-  | 'Puck'
+  | 'Autonoe'
+  | 'Callirrhoe'
+  | 'Charon'
+  | 'Despina'
+  | 'Enceladus'
+  | 'Erinome'
   | 'Fenrir'
+  | 'Gacrux'
+  | 'Iapetus'
+  | 'Kore'
+  | 'Laomedeia'
+  | 'Leda'
   | 'Orus'
-  | 'Charon';
+  | 'Puck'
+  | 'Pulcherrima'
+  | 'Rasalgethi'
+  | 'Sadachbia'
+  | 'Sadaltager'
+  | 'Schedar'
+  | 'Sulafat'
+  | 'Umbriel'
+  | 'Vindemiatrix'
+  | 'Zephyr'
+  | 'Zubenelgenubi';
 
 export interface VoicePersona {
   id: string;
