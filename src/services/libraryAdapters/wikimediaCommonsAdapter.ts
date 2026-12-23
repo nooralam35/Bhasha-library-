@@ -1,4 +1,8 @@
-import { findWorldLanguage, normalizeWorldLanguageCode } from '../../data/languages.ts';
+import {
+  findWorldLanguage,
+  normalizeWorldLanguageCode,
+  resolvePreferredBookLanguageCode,
+} from '../../data/languages.ts';
 import type { WorldBookResult } from '../../types.ts';
 import { cleanBookSearchInput } from '../searchRelevance.ts';
 import {
@@ -58,20 +62,17 @@ function cleanWikimediaBookTitle(rawTitle: string): string {
 }
 
 function inferLanguageHint(lang?: string, title = '', desc = ''): string {
-  if (lang && lang !== 'all' && lang !== 'auto') {
-    return normalizeWorldLanguageCode(lang) || 'en';
-  }
   const combined = `${title} ${desc}`;
-  if (/[\u0900-\u097F]/.test(combined)) return 'hi';
-  if (/[\u0600-\u06FF]/.test(combined)) return 'ur';
-  if (/[\u0980-\u09FF]/.test(combined)) return 'bn';
-  if (/[\u0B80-\u0BFF]/.test(combined)) return 'ta';
-  const langMatch = combined.match(/\b(hindi|urdu|sanskrit|arabic|bengali|marathi|tamil|telugu|french|german|spanish|russian)\b/i);
-  if (langMatch) {
-    const code = normalizeWorldLanguageCode(langMatch[1]);
-    if (code) return code;
-  }
-  return 'en';
+  const langMatch = combined.match(
+    /\b(hindi|urdu|sanskrit|arabic|persian|farsi|bengali|marathi|gujarati|punjabi|tamil|telugu|kannada|malayalam|odia|oriya|nepali|french|german|spanish|portuguese|italian|russian|ukrainian|turkish|japanese|chinese|korean|indonesian|polish|dutch|greek|hebrew|latin)\b/i
+  );
+  const resolved = resolvePreferredBookLanguageCode(
+    langMatch ? normalizeWorldLanguageCode(langMatch[1]) : undefined,
+    lang,
+    title,
+    desc
+  );
+  return resolved || 'en';
 }
 
 function mapWikimediaPageToBook(page: WikimediaPage, lang?: string): WorldBookResult | null {
@@ -125,13 +126,14 @@ function buildCommonsSearchString(ctx: LibraryQueryContext): string {
     ctx.expansion?.isExpandedEducationQuery ? ctx.expansion.coreQuery : ctx.query
   ).trim();
   const cleanQ = cleanBookSearchInput(baseQ || ctx.categoryTerm || '');
-  if (!cleanQ) return '';
-  const langName =
-    ctx.lang && ctx.lang !== 'all' && ctx.lang !== 'auto'
-      ? findWorldLanguage(normalizeWorldLanguageCode(ctx.lang))?.name?.replace(/\s*\(.*\)$/, '') || ''
-      : '';
-  const langToken = langName && !cleanQ.toLowerCase().includes(langName.toLowerCase()) ? ` ${langName}` : '';
-  return `filetype:pdf ${cleanQ}${langToken}`.trim();
+  if (!cleanQ) {
+    const langName =
+      ctx.lang && ctx.lang !== 'all' && ctx.lang !== 'auto'
+        ? findWorldLanguage(normalizeWorldLanguageCode(ctx.lang))?.name?.replace(/\s*\(.*\)$/, '') || ''
+        : '';
+    return langName ? `filetype:pdf ${langName} book` : '';
+  }
+  return `filetype:pdf ${cleanQ}`.trim();
 }
 
 export const wikimediaCommonsAdapter: DigitalLibraryAdapter = {

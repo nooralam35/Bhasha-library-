@@ -250,6 +250,13 @@ export const libreTextsAdapter: DigitalLibraryAdapter = {
     const q = (
       ctx.expansion?.isExpandedEducationQuery ? ctx.expansion.coreQuery : ctx.query
     ).trim();
+    const targetLang =
+      ctx.lang && ctx.lang !== 'all' && ctx.lang !== 'auto'
+        ? normalizeWorldLanguageCode(ctx.lang).split('-')[0]
+        : '';
+    if ((targetLang && targetLang !== 'en') || (q && /[^\x00-\x7F]/.test(q))) {
+      return [];
+    }
     const cat = ctx.categoryTerm.trim().split(/\s+/)[0] || '';
     const searchParam = q || cat || 'textbook';
 

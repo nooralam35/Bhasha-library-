@@ -22,7 +22,12 @@ import {
 } from './src/services/libraryAdapters/httpClient.ts';
 import { transliterateTextLocally, transliterateUrduToDevanagari } from './src/services/transliterator.ts';
 import { buildVerbatimTtsStyleInstruction } from './src/services/speechProsody.ts';
-import { findWorldLanguage, normalizeWorldLanguageCode } from './src/data/languages.ts';
+import {
+  detectQueryScriptLanguage,
+  findWorldLanguage,
+  normalizeWorldLanguageCode,
+  resolvePreferredBookLanguageCode,
+} from './src/data/languages.ts';
 import { formatCleanApiError, isTransientAiError } from './src/utils/errorFormatter.ts';
 import {
   parseStrictJsonBlocks,
@@ -643,23 +648,26 @@ async function createServer() {
     candAuthor?: string
   ): boolean {
     const normCandTitle = cleanBookSearchInput(candTitle)
+      .normalize('NFKC')
       .toLowerCase()
       .replace(/[:(\[].*$/, '')
-      .replace(/[^a-z0-9\u0900-\u097f]+/g, ' ')
+      .replace(/[^\p{L}\p{N}]+/gu, ' ')
       .trim();
     if (!normCandTitle) return false;
     const candSurname = (candAuthor || '')
+      .normalize('NFKC')
       .toLowerCase()
-      .replace(/[^a-z0-9\u0900-\u097f\s]/g, ' ')
+      .replace(/[^\p{L}\p{N}\s]/gu, ' ')
       .trim()
       .split(/\s+/)
       .slice(-1)[0];
 
     return results.some((book) => {
       const normBookTitle = cleanBookSearchInput(book.title)
+        .normalize('NFKC')
         .toLowerCase()
         .replace(/[:(\[].*$/, '')
-        .replace(/[^a-z0-9\u0900-\u097f]+/g, ' ')
+        .replace(/[^\p{L}\p{N}]+/gu, ' ')
         .trim();
       if (!normBookTitle) return false;
       const titleMatch =
@@ -816,10 +824,15 @@ async function createServer() {
         }
       }
 
-      // 2) Run Global Web & Digital Library Scan search when requested or when strong title matches < 3
+      // 2) Run Global Web & Digital Library Scan search when requested, for non-English/non-ASCII queries, or when strong title matches < 3
+      const hasNonEnglishLangOrScript =
+        (lang !== 'all' && lang !== 'en') || /[^\x00-\x7F]/.test(cleanQ);
       const shouldRunGlobalWeb =
         req.query.globalWeb !== '0' &&
-        (wantsExplicitGlobalWeb || strongMatchCount < 3 || payload.results.length < 4);
+        (wantsExplicitGlobalWeb ||
+          strongMatchCount < 3 ||
+          payload.results.length < 4 ||
+          (hasNonEnglishLangOrScript && strongMatchCount < 5));
 
       if (shouldRunGlobalWeb) {
         globalWebRan = true;
@@ -1483,12 +1496,23 @@ async function createServer() {
         const candidates: RawWebCandidate[] = [];
         const directVerifiedBooks: WorldBookResult[] = [];
 
-        const langMeta = normLang !== 'all' ? findWorldLanguage(normLang) : undefined;
-        const langClause = langMeta ? ` in or related to ${langMeta.name} language` : '';
+        const detectedScriptLang = detectQueryScriptLanguage(cleanQ);
+        const effectiveLangHint =
+          normLang !== 'all' && normLang !== 'auto'
+            ? normalizeWorldLanguageCode(normLang)
+            : detectedScriptLang || 'all';
+        const langMeta =
+          effectiveLangHint !== 'all' ? findWorldLanguage(effectiveLangHint) : undefined;
+        const langClause = langMeta ? ` in ${langMeta.name} (${langMeta.shortLabel}) or matching language` : '';
+        const wikiSubdomain = (
+          effectiveLangHint !== 'all' ? effectiveLangHint : 'en'
+        )
+          .split('-')[0]
+          .toLowerCase();
 
         // Run Gemini Search Grounding AND keyless worldwide library searchers in parallel
         await Promise.allSettled([
-          // A) Gemini Search Grounding (global web & library locator)
+          // A) Gemini Search Grounding (global web & multilingual library locator)
           (async () => {
             const ai = getServerGeminiClient();
             if (!ai || signal?.aborted) return;
@@ -1498,8 +1522,8 @@ async function createServer() {
                 store: false,
                 tools: [{ type: 'google_search' }],
                 system_instruction:
-                  'You are a global digital librarian and original scanned book locator. Search worldwide websites, Internet Archive, Digital Library of India, Wikimedia Commons, Wikisource, Rekhta, Kavita Kosh, Hindi Samay, NCERT, university archives, and open-access PDF libraries for full original books and original scanned PDF copies. NEVER fabricate URLs—only cite URLs found in your search results.',
-                input: `Find downloadable original books and original scanned PDF/EPUB copies for "${cleanQ}"${langClause}. Return strict JSON with key "books": an array of up to 8 objects with fields: title, author, sourceSite, url, pdfUrl, coverUrl, year, language, description.`,
+                  'You are a global multilingual digital librarian and original scanned book locator. Search worldwide archives in ALL languages—including Internet Archive, Digital Library of India, Rekhta, Kavita Kosh, Hindi Samay, Al-Maktaba Al-Shamela, Waqfeya, Gallica BnF, Europeana, Deutsche Digitale Bibliothek, Biblioteca Nacional, Aozora Bunko, Wikisource, Wikimedia Commons, Project Gutenberg, DOAB/OAPEN, HathiTrust, and university repositories—for original books and original scanned PDF/EPUB copies in their original language. NEVER fabricate URLs—only cite URLs found in your search results.',
+                input: `Find downloadable original books and original scanned PDF/EPUB copies in ANY language for "${cleanQ}"${langClause}. Return strict JSON with key "books": an array of up to 8 objects with fields: title, author, sourceSite, url, pdfUrl, coverUrl, year, language, description.`,
               });
 
               const textChunks: string[] = [];
@@ -1595,46 +1619,61 @@ async function createServer() {
             }
           })(),
 
-          // C) Wikipedia External Links Crawler (uncovers official Archive, Wikisource, DLI & direct book scan URLs)
+          // C) Multilingual Wikipedia External Links Crawler (native-language edition + English edition)
           (async () => {
             if (signal?.aborted) return;
-            try {
-              const wikiUrl = `https://en.wikipedia.org/w/api.php?action=query&generator=search&gsrsearch=${encodeURIComponent(
-                `${cleanQ} book`
-              )}&gsrlimit=2&prop=extlinks&ellimit=20&format=json&origin=*`;
-              const wikiData = await fetchJsonWithTimeout<{
-                query?: {
-                  pages?: Record<
-                    string,
-                    {
-                      title?: string;
-                      extlinks?: Array<{ url?: string; '*'?: string }>;
-                    }
-                  >;
-                };
-              }>(wikiUrl, 3000, signal);
-              for (const pg of Object.values(wikiData.query?.pages || {})) {
-                for (const ext of pg.extlinks || []) {
-                  const link = ext.url || ext['*'] || '';
-                  if (
-                    /(?:\.pdf(?:\?|$)|archive\.org\/(?:details|download)\/|commons\.wikimedia\.org\/wiki\/File:|gutenberg\.org|openlibrary\.org\/(?:works|books)\/)/i.test(
-                      link
-                    )
-                  ) {
-                    candidates.push({
-                      title: pg.title || cleanQ,
-                      sourceSite: 'Wikipedia Book Citation',
-                      url: link,
-                    });
-                  }
-                }
-              }
-            } catch {
-              // Non-fatal Wikipedia timeout
+            const wikiTargets: Array<{ host: string; q: string; lang: string }> = [
+              { host: 'en.wikipedia.org', q: `${cleanQ} book`, lang: 'en' },
+            ];
+            if (wikiSubdomain && wikiSubdomain !== 'en' && /^[a-z]{2,3}$/.test(wikiSubdomain)) {
+              wikiTargets.unshift({
+                host: `${wikiSubdomain}.wikipedia.org`,
+                q: cleanQ,
+                lang: wikiSubdomain,
+              });
             }
+            await Promise.allSettled(
+              wikiTargets.map(async (target) => {
+                try {
+                  const wikiUrl = `https://${target.host}/w/api.php?action=query&generator=search&gsrsearch=${encodeURIComponent(
+                    target.q
+                  )}&gsrlimit=2&prop=extlinks&ellimit=20&format=json&origin=*`;
+                  const wikiData = await fetchJsonWithTimeout<{
+                    query?: {
+                      pages?: Record<
+                        string,
+                        {
+                          title?: string;
+                          extlinks?: Array<{ url?: string; '*'?: string }>;
+                        }
+                      >;
+                    };
+                  }>(wikiUrl, 3000, signal);
+                  for (const pg of Object.values(wikiData.query?.pages || {})) {
+                    for (const ext of pg.extlinks || []) {
+                      const link = ext.url || ext['*'] || '';
+                      if (
+                        /(?:\.pdf(?:\?|$)|archive\.org\/(?:details|download)\/|commons\.wikimedia\.org\/wiki\/File:|wikisource\.org\/wiki\/|gallica\.bnf\.fr\/ark:|rekhta\.org|gutenberg\.org|openlibrary\.org\/(?:works|books)\/)/i.test(
+                          link
+                        )
+                      ) {
+                        candidates.push({
+                          title: pg.title || cleanQ,
+                          sourceSite: `${target.lang.toUpperCase()} Wikipedia Book Citation`,
+                          url: link,
+                          language: target.lang !== 'en' ? target.lang : undefined,
+                        });
+                      }
+                    }
+                  }
+                } catch {
+                  // Non-fatal Wikipedia timeout
+                }
+              })
+            );
           })(),
 
-          // D) Broad Archive.org Original Scan Inspection (captures DLI, HathiTrust public scans, DjVu/JP2/Scandata)
+          // D) Broad Archive.org Original Scan Inspection (captures DLI, HathiTrust public scans, DjVu/JP2/Scandata across all languages)
           (async () => {
             if (signal?.aborted) return;
             try {
@@ -1671,7 +1710,6 @@ async function createServer() {
                   if (!info.pdf && !info.epub && !info.txt) return null;
                   const titleStr = cleanWhitespace(Array.isArray(d.title) ? d.title[0] : d.title) || cleanQ;
                   const authorStr = cleanWhitespace(Array.isArray(d.creator) ? d.creator[0] : d.creator) || 'Internet Archive Scan';
-                  const langRaw = Array.isArray(d.language) ? d.language[0] : d.language;
                   const valid = normalizeAndValidateWorldBook({
                     id: `gweb-ia-${id}`,
                     title: titleStr,
@@ -1685,7 +1723,7 @@ async function createServer() {
                     },
                     coverUrl: info.coverUrl,
                     iaIdentifier: id,
-                    language: normalizeWorldLanguageCode(langRaw || (normLang !== 'all' ? normLang : 'en')) || 'en',
+                    language: resolvePreferredBookLanguageCode(d.language, normLang, titleStr),
                     downloadCount: Number(d.downloads || 450),
                     pageCount: info.pageCount || (d.imagecount ? Number(d.imagecount) : undefined),
                     pageCountSource: info.pageCount || d.imagecount ? 'ia-imagecount' : undefined,
@@ -1785,7 +1823,12 @@ async function createServer() {
             },
             coverUrl,
             iaIdentifier,
-            language: normalizeWorldLanguageCode(cand.language || (normLang !== 'all' ? normLang : 'en')) || 'en',
+            language: resolvePreferredBookLanguageCode(
+              cand.language,
+              normLang,
+              resolvedTitle,
+              cand.description
+            ),
             downloadCount: 320,
             pageCount,
             pageCountSource: pageCount ? 'catalog-estimate' : undefined,
@@ -1891,7 +1934,7 @@ async function createServer() {
               formats: suggestion.formats,
               coverUrl: suggestion.coverUrl,
               iaIdentifier: suggestion.iaIdentifier,
-              language: normalizeWorldLanguageCode(suggestion.language || (lang !== 'all' ? lang : 'en')) || 'en',
+              language: resolvePreferredBookLanguageCode(suggestion.language, lang, suggestion.title),
               downloadCount: 600,
               publishedYear: suggestion.publishedYear,
               pageCount: suggestion.pageCount,

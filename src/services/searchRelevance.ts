@@ -897,7 +897,10 @@ function stripSubtitlePart(title: string): string {
 }
 
 function stripLeadingArticle(normTitle: string): string {
-  return normTitle.replace(/^(the|a|an|al|el|la|le|les)\s+/i, '').trim();
+  return normTitle
+    .replace(/^(?:the|a|an|al|el|la|le|les|un|une|des|der|die|das|ein|eine|los|las|il|lo|i|gli)\s+/i, '')
+    .replace(/^al-/i, '')
+    .trim();
 }
 
 export type TitleMatchType = 'exact' | 'prefix' | 'phrase' | 'tokens' | 'partial' | 'none';
@@ -968,8 +971,8 @@ export function parseBookSearchQuery(raw: string): ParsedBookQuery {
   const cleaned = cleanBookSearchInput(raw);
   if (!cleaned) return { cleaned: '', titleQuery: '', authorQuery: '' };
 
-  // Detect pasted "<Book Title> by <Author Name>"
-  const byMatch = cleaned.match(/^(.{3,}?)\s+\bby\b\s+([A-Za-z\u0900-\u097F\u0600-\u06FF].{1,})$/i);
+  // Detect pasted "<Book Title> by <Author Name>" across any Unicode script
+  const byMatch = cleaned.match(/^(.{3,}?)\s+\bby\b\s+([\p{L}\p{N}].{1,})$/iu);
   if (byMatch) {
     const titlePart = byMatch[1].trim();
     const authorPart = byMatch[2].trim();
@@ -1019,22 +1022,48 @@ const EDUCATION_BOARD_OR_STUDY_RE =
   /\b(?:ncert|cbse|icse|state board|epgpathshala|openstax|libretexts|textbook|syllabus|notes|study guide|solved|mcq|mcqs|phonics|grammar|evs|dsa|dbms|oops|basic)\b/i;
 
 const QUERY_LANGUAGE_SYNONYMS: Array<{ re: RegExp; code: string; tokenRe: RegExp }> = [
-  { re: /\bhindi(?:\s+medium)?\b/i, code: 'hi', tokenRe: /\bhindi(?:\s+medium)?\b/gi },
-  { re: /\burdu(?:\s+medium)?\b/i, code: 'ur', tokenRe: /\burdu(?:\s+medium)?\b/gi },
-  { re: /\bsanskrit\b/i, code: 'sa', tokenRe: /\bsanskrit\b/gi },
-  { re: /\b(?:bengali|bangla)\b/i, code: 'bn', tokenRe: /\b(?:bengali|bangla)\b/gi },
-  { re: /\btamil\b/i, code: 'ta', tokenRe: /\btamil\b/gi },
-  { re: /\btelugu\b/i, code: 'te', tokenRe: /\btelugu\b/gi },
-  { re: /\bmarathi\b/i, code: 'mr', tokenRe: /\bmarathi\b/gi },
-  { re: /\bgujarati\b/i, code: 'gu', tokenRe: /\bgujarati\b/gi },
-  { re: /\bpunjabi\b/i, code: 'pa', tokenRe: /\bpunjabi\b/gi },
-  { re: /\bkannada\b/i, code: 'kn', tokenRe: /\bkannada\b/gi },
-  { re: /\bmalayalam\b/i, code: 'ml', tokenRe: /\bmalayalam\b/gi },
-  { re: /\bodia\b/i, code: 'or', tokenRe: /\bodia\b/gi },
-  { re: /\barabic\b/i, code: 'ar', tokenRe: /\barabic\b/gi },
-  { re: /\bfrench\b/i, code: 'fr', tokenRe: /\bfrench\b/gi },
-  { re: /\bgerman\b/i, code: 'de', tokenRe: /\bgerman\b/gi },
-  { re: /\bspanish\b/i, code: 'es', tokenRe: /\bspanish\b/gi },
+  { re: /(?:\bhindi(?:\s+medium)?\b|हिंदी|हिन्दी)/iu, code: 'hi', tokenRe: /(?:\bhindi(?:\s+medium)?\b|हिंदी|हिन्दी)/giu },
+  { re: /(?:\burdu(?:\s+medium)?\b|اردو)/iu, code: 'ur', tokenRe: /(?:\burdu(?:\s+medium)?\b|اردو)/giu },
+  { re: /(?:\bsanskrit\b|संस्कृत(?:म्)?)/iu, code: 'sa', tokenRe: /(?:\bsanskrit\b|संस्कृत(?:म्)?)/giu },
+  { re: /(?:\b(?:bengali|bangla)\b|বাংলা)/iu, code: 'bn', tokenRe: /(?:\b(?:bengali|bangla)\b|বাংলা)/giu },
+  { re: /(?:\btamil\b|தமிழ்)/iu, code: 'ta', tokenRe: /(?:\btamil\b|தமிழ்)/giu },
+  { re: /(?:\btelugu\b|తెలుగు)/iu, code: 'te', tokenRe: /(?:\btelugu\b|తెలుగు)/giu },
+  { re: /(?:\bmarathi\b|मराठी)/iu, code: 'mr', tokenRe: /(?:\bmarathi\b|मराठी)/giu },
+  { re: /(?:\bgujarati\b|ગુજરાતી)/iu, code: 'gu', tokenRe: /(?:\bgujarati\b|ગુજરાતી)/giu },
+  { re: /(?:\bpunjabi\b|ਪੰਜਾਬੀ)/iu, code: 'pa', tokenRe: /(?:\bpunjabi\b|ਪੰਜਾਬੀ)/giu },
+  { re: /(?:\bkannada\b|ಕನ್ನಡ)/iu, code: 'kn', tokenRe: /(?:\bkannada\b|ಕನ್ನಡ)/giu },
+  { re: /(?:\bmalayalam\b|മലയാളം)/iu, code: 'ml', tokenRe: /(?:\bmalayalam\b|മലയാളം)/giu },
+  { re: /(?:\b(?:odia|oriya)\b|ଓଡ଼ିଆ)/iu, code: 'or', tokenRe: /(?:\b(?:odia|oriya)\b|ଓଡ଼ିଆ)/giu },
+  { re: /(?:\bassamese\b|অসমীয়া)/iu, code: 'as', tokenRe: /(?:\bassamese\b|অসমীয়া)/giu },
+  { re: /(?:\bnepali\b|नेपाली)/iu, code: 'ne', tokenRe: /(?:\bnepali\b|नेपाली)/giu },
+  { re: /(?:\bsindhi\b|سنڌي)/iu, code: 'sd', tokenRe: /(?:\bsindhi\b|سنڌي)/giu },
+  { re: /\bkashmiri\b/i, code: 'ks', tokenRe: /\bkashmiri\b/gi },
+  { re: /(?:\barabic\b|العربية|عربي)/iu, code: 'ar', tokenRe: /(?:\barabic\b|العربية|عربي)/giu },
+  { re: /(?:\b(?:persian|farsi)\b|فارسی)/iu, code: 'fa', tokenRe: /(?:\b(?:persian|farsi)\b|فارسی)/giu },
+  { re: /(?:\bpashto\b|پښتو)/iu, code: 'ps', tokenRe: /(?:\bpashto\b|پښتو)/giu },
+  { re: /(?:\bfrench\b|français)/iu, code: 'fr', tokenRe: /(?:\bfrench\b|français)/giu },
+  { re: /(?:\bgerman\b|deutsch)/iu, code: 'de', tokenRe: /(?:\bgerman\b|deutsch)/giu },
+  { re: /(?:\bspanish\b|español)/iu, code: 'es', tokenRe: /(?:\bspanish\b|español)/giu },
+  { re: /(?:\bportuguese\b|português)/iu, code: 'pt', tokenRe: /(?:\bportuguese\b|português)/giu },
+  { re: /(?:\bitalian\b|italiano)/iu, code: 'it', tokenRe: /(?:\bitalian\b|italiano)/giu },
+  { re: /(?:\brussian\b|русский)/iu, code: 'ru', tokenRe: /(?:\brussian\b|русский)/giu },
+  { re: /(?:\bukrainian\b|українська)/iu, code: 'uk', tokenRe: /(?:\bukrainian\b|українська)/giu },
+  { re: /(?:\bturkish\b|türkçe)/iu, code: 'tr', tokenRe: /(?:\bturkish\b|türkçe)/giu },
+  { re: /(?:\bjapanese\b|日本語)/iu, code: 'ja', tokenRe: /(?:\bjapanese\b|日本語)/giu },
+  { re: /(?:\b(?:chinese|mandarin)\b|中文|简体中文|繁體中文)/iu, code: 'zh-CN', tokenRe: /(?:\b(?:chinese|mandarin)\b|中文|简体中文|繁體中文)/giu },
+  { re: /(?:\bkorean\b|한국어)/iu, code: 'ko', tokenRe: /(?:\bkorean\b|한국어)/giu },
+  { re: /(?:\bindonesian\b|bahasa\s+indonesia)/iu, code: 'id', tokenRe: /(?:\bindonesian\b|bahasa\s+indonesia)/giu },
+  { re: /\bmalay\b/i, code: 'ms', tokenRe: /\bmalay\b/gi },
+  { re: /(?:\bvietnamese\b|tiếng\s+việt)/iu, code: 'vi', tokenRe: /(?:\bvietnamese\b|tiếng\s+việt)/giu },
+  { re: /(?:\bthai\b|ไทย)/iu, code: 'th', tokenRe: /(?:\bthai\b|ไทย)/giu },
+  { re: /(?:\bdutch\b|nederlands)/iu, code: 'nl', tokenRe: /(?:\bdutch\b|nederlands)/giu },
+  { re: /(?:\bpolish\b|polski)/iu, code: 'pl', tokenRe: /(?:\bpolish\b|polski)/giu },
+  { re: /(?:\bswedish\b|svenska)/iu, code: 'sv', tokenRe: /(?:\bswedish\b|svenska)/giu },
+  { re: /(?:\bgreek\b|ελληνικά)/iu, code: 'el', tokenRe: /(?:\bgreek\b|ελληνικά)/giu },
+  { re: /(?:\bhebrew\b|עברית)/iu, code: 'he', tokenRe: /(?:\bhebrew\b|עברית)/giu },
+  { re: /\blatin\b/i, code: 'la', tokenRe: /\blatin\b/gi },
+  { re: /\bswahili\b/i, code: 'sw', tokenRe: /\bswahili\b/gi },
+  { re: /(?:\bsinhala\b|සිංහල)/iu, code: 'si', tokenRe: /(?:\bsinhala\b|සිංහල)/giu },
 ];
 
 const SUBJECT_EXPANSION_RULES: Array<{

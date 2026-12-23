@@ -1,4 +1,8 @@
-import { findWorldLanguage, normalizeWorldLanguageCode } from '../../data/languages.ts';
+import {
+  findWorldLanguage,
+  normalizeWorldLanguageCode,
+  resolvePreferredBookLanguageCode,
+} from '../../data/languages.ts';
 import type { WorldBookResult } from '../../types.ts';
 import { detectPartialVolumeMarker, formatVolumeBadgeLabel, parseBookSearchQuery } from '../searchRelevance.ts';
 import {
@@ -33,7 +37,10 @@ interface InternetArchiveApiResponse {
   };
 }
 
-export function mapInternetArchiveDoc(doc: InternetArchiveRawDoc): WorldBookResult {
+export function mapInternetArchiveDoc(
+  doc: InternetArchiveRawDoc,
+  preferredLang?: string
+): WorldBookResult {
   const id = doc.identifier;
   const restricted =
     String(doc['access-restricted-item'] || '').toLowerCase() === 'true';
@@ -52,7 +59,6 @@ export function mapInternetArchiveDoc(doc: InternetArchiveRawDoc): WorldBookResu
     : doc.subject
     ? [doc.subject]
     : [];
-  const langRaw = Array.isArray(doc.language) ? doc.language[0] : doc.language;
   const parsedRating = doc.avg_rating ? Number(doc.avg_rating) : undefined;
   const volMeta = detectPartialVolumeMarker(doc.title, doc.volume, id);
 
@@ -78,7 +84,7 @@ export function mapInternetArchiveDoc(doc: InternetArchiveRawDoc): WorldBookResu
     coverUrl: sanitizeExternalHttpUrl(
       `https://archive.org/services/img/${encodeURIComponent(id)}`
     ),
-    language: normalizeWorldLanguageCode(langRaw) || 'en',
+    language: resolvePreferredBookLanguageCode(doc.language, preferredLang, doc.title),
     downloadCount: doc.downloads || 0,
     iaIdentifier: id,
     pageCount: hasImageCount ? doc.imagecount : undefined,
@@ -180,6 +186,23 @@ function buildArchiveTitleClause(
     strictClause = `(title:("${safeTitle}")^16 OR (${allInTitle})^8 OR creator:("${safeTitle}")^4)`;
   } else {
     strictClause = `(title:(${titleTokens[0]})^8 OR creator:(${titleTokens[0]})^4)`;
+  }
+
+  // Add ASCII-folded fallback for accented European/Turkish/Vietnamese titles (e.g. "Les Misérables")
+  const foldedTitle = safeTitle.normalize('NFD').replace(/\p{M}+/gu, '');
+  if (
+    foldedTitle &&
+    foldedTitle !== safeTitle &&
+    /[a-zA-Z]{2,}/.test(foldedTitle)
+  ) {
+    const foldedTokens = foldedTitle
+      .split(/\s+/)
+      .filter((w) => w.length >= 2 && !IA_STOPWORDS.has(w.toLowerCase()));
+    const asciiClause =
+      foldedTokens.length >= 2
+        ? `title:("${foldedTitle}")^12 OR (${foldedTokens.map((w) => `title:(${w})`).join(' AND ')})^6`
+        : `title:("${foldedTitle}")^10`;
+    strictClause = `(${strictClause} OR ${asciiClause})`;
   }
 
   if (safeAuthor) {
@@ -292,7 +315,7 @@ export const internetArchiveAdapter: DigitalLibraryAdapter = {
       }
     }
 
-    return primaryDocs.map(mapInternetArchiveDoc);
+    return primaryDocs.map((doc) => mapInternetArchiveDoc(doc, ctx.lang));
   },
   suggest: async (ctx: LibraryQueryContext): Promise<UnifiedBookSuggestionCandidate[]> => {
     const { strictClause, wantsArchiveNoise } = buildArchiveTitleClause(ctx.query);
@@ -325,7 +348,7 @@ export const internetArchiveAdapter: DigitalLibraryAdapter = {
           String(d['access-restricted-item'] || '').toLowerCase() !== 'true'
       )
       .map((d) => {
-        const mapped = mapInternetArchiveDoc(d);
+        const mapped = mapInternetArchiveDoc(d, ctx.lang);
         return {
           id: mapped.id,
           title: mapped.title,

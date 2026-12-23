@@ -2,12 +2,15 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { resolvePreferredBookLanguageCode } from '../src/data/languages';
+import { wikisourceAdapter } from '../src/services/libraryAdapters/academicAndCuratedAdapters';
 import { wikimediaCommonsAdapter } from '../src/services/libraryAdapters/wikimediaCommonsAdapter';
 import { internetArchiveAdapter } from '../src/services/libraryAdapters/internetArchiveAdapter';
 import { aggregateBookTitleSuggestions } from '../src/services/libraryAdapters/aggregator';
 import { hasWorkingBookLink } from '../src/services/libraryAdapters/httpClient';
 import { openLibraryAdapter, expandOpenLibraryDocVolumes } from '../src/services/libraryAdapters/openLibraryAdapter';
 import {
+  expandStudentSearchQuery,
   extractNormalizedVolumeKey,
   formatVolumeBadgeLabel,
 } from '../src/services/searchRelevance';
@@ -253,6 +256,8 @@ test('WorldBooksView preserves All Categories during search and wires suggestion
   assert.ok(src.includes('Search Worldwide Web & Libraries'));
   assert.ok(src.includes('Search by Book Cover'));
   assert.ok(src.includes('handleCoverImageFile'));
+  assert.ok(src.includes('CornerDownLeft'));
+  assert.ok(src.includes('aria-label="Enter search"'));
   assert.ok(src.includes('formatVolumeBadgeLabel'));
 });
 
@@ -389,6 +394,87 @@ test('searchBooksByCoverImage sends cover image payload and returns matching ful
       () => searchBooksByCoverImage('ZmFrZWNvdmVy', 'image/jpeg', 'all'),
       /Cover image AI quota/
     );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('multilingual language resolution preserves non-English editions and detects native scripts accurately', async () => {
+  assert.equal(resolvePreferredBookLanguageCode(['eng', 'ara'], 'ar', 'Al-Muqaddimah'), 'ar');
+  assert.equal(resolvePreferredBookLanguageCode(undefined, 'all', 'ألف ليلة وليلة'), 'ar');
+  assert.equal(resolvePreferredBookLanguageCode(['eng'], 'all', 'Кобзар Український'), 'uk');
+  assert.equal(resolvePreferredBookLanguageCode(['fra'], 'all', 'Les Misérables'), 'fr');
+
+  assert.equal(expandStudentSearchQuery('Persian literature', 'All Books').inferredLang, 'fa');
+  assert.equal(expandStudentSearchQuery('Russian physics textbook', 'All Books').inferredLang, 'ru');
+
+  const originalFetch = globalThis.fetch;
+  const capturedUrls: string[] = [];
+
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    capturedUrls.push(url);
+    if (url.includes('commons.wikimedia.org/w/api.php')) {
+      return new Response(
+        JSON.stringify({
+          query: {
+            pages: {
+              '77': {
+                pageid: 77,
+                title: 'File:गोदान.pdf',
+                imageinfo: [
+                  {
+                    url: 'https://upload.wikimedia.org/wikipedia/commons/7/77/Godan_Hindi.pdf',
+                    mime: 'application/pdf',
+                    pagecount: 320,
+                  },
+                ],
+              },
+            },
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.includes('.wikisource.org/')) {
+      return new Response(
+        JSON.stringify({
+          query: {
+            search: [{ pageid: 501, title: 'ألف ليلة وليلة', wordcount: 4200, snippet: 'كتاب تراثي' }],
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } });
+  }) as typeof fetch;
+
+  try {
+    const commonsBooks = await wikimediaCommonsAdapter.search({
+      query: 'गोदान',
+      category: 'All Books',
+      categoryTerm: '',
+      categoryKeywords: [],
+      lang: 'hi',
+      page: 1,
+    });
+    assert.equal(commonsBooks.length, 1);
+    assert.equal(commonsBooks[0].language, 'hi');
+    assert.ok(
+      capturedUrls.some((u) => u.includes('commons.wikimedia.org') && !u.includes('Hindi')),
+      'Title search on Commons should not append English language name onto native script queries'
+    );
+
+    const wikiArabic = await wikisourceAdapter.search({
+      query: 'ألف ليلة وليلة',
+      category: 'All Books',
+      categoryTerm: '',
+      categoryKeywords: [],
+      lang: 'all',
+      page: 1,
+    });
+    assert.ok(capturedUrls.some((u) => u.includes('ar.wikisource.org')));
+    assert.ok(wikiArabic.some((b) => b.language === 'ar'));
   } finally {
     globalThis.fetch = originalFetch;
   }

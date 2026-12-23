@@ -5,6 +5,7 @@ import {
   Camera,
   ChevronRight,
   Clock,
+  CornerDownLeft,
   Download,
   Eye,
   Globe,
@@ -1609,10 +1610,10 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
                   ? 'Search & filter by language (e.g. Hindi, Urdu, French), or paste any book URL...'
                   : 'Search by book title, author, topic, genre, ISBN, or paste any website book URL (.pdf, .epub, .txt)...'
               }
-              className="w-full h-[44px] pl-10 pr-14 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] text-sm text-[#1C1917] dark:text-[#F5F2EB] placeholder:text-[#78716C] focus:outline-none focus:ring-2 focus:ring-[#B45309]/30"
+              className="w-full h-[44px] pl-10 pr-24 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] text-sm text-[#1C1917] dark:text-[#F5F2EB] placeholder:text-[#78716C] focus:outline-none focus:ring-2 focus:ring-[#B45309]/30"
             />
 
-            <div className="absolute right-2.5 top-1/2 -translate-y-1/2 flex items-center gap-1">
+            <div className="absolute right-2 top-1/2 -translate-y-1/2 flex items-center gap-1">
               {(suggestLoading || coverSearching) && (
                 <Loader2 className="w-3.5 h-3.5 animate-spin text-[#B45309]" />
               )}
@@ -1644,6 +1645,15 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
                 className="w-7 h-7 rounded hover:bg-[#EBE6DF] dark:hover:bg-[#2A2622] flex items-center justify-center text-[#9A3412] dark:text-[#FDBA74] cursor-pointer disabled:opacity-50"
               >
                 <Camera className="w-4 h-4" />
+              </button>
+              <button
+                type="submit"
+                disabled={loading || coverSearching || (Boolean(detectedDirectUrl) && isAnyTransferActive)}
+                aria-label="Enter search"
+                title="Search (Enter)"
+                className="w-7 h-7 rounded bg-[#B45309] hover:bg-[#9A3412] text-[#FBF9F5] flex items-center justify-center cursor-pointer disabled:opacity-50 transition-colors"
+              >
+                <CornerDownLeft className="w-3.5 h-3.5" />
               </button>
             </div>
 

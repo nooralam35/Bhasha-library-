@@ -232,6 +232,54 @@ const ISO_639_TO_APP_CODE: Record<string, string> = {
   sq: 'sq', alb: 'sq', sqi: 'sq',
   mk: 'mk', mac: 'mk', mkd: 'mk',
   bs: 'bs', bos: 'bs',
+  gla: 'gd', gaelic: 'gd',
+  irish: 'ga',
+  galician: 'gl',
+  ltz: 'lb', luxembourgish: 'lb',
+  mlt: 'mt', maltese: 'mt',
+  epo: 'eo', esperanto: 'eo',
+  que: 'qu', quechua: 'qu',
+  mri: 'mi', mao: 'mi', maori: 'mi',
+  kur: 'ku', kurdish: 'ku',
+  ckb: 'ckb', sorani: 'ckb',
+  hau: 'ha', hausa: 'ha',
+  yor: 'yo', yoruba: 'yo',
+  ibo: 'ig', igbo: 'ig',
+  zul: 'zu', zulu: 'zu',
+  xho: 'xh', xhosa: 'xh',
+  som: 'so', somali: 'so',
+  orm: 'om', oromo: 'om',
+  tir: 'ti', tigrinya: 'ti',
+  kin: 'rw', kinyarwanda: 'rw',
+  mlg: 'mg', malagasy: 'mg',
+  sna: 'sn', shona: 'sn',
+  sot: 'st', sesotho: 'st',
+  tso: 'ts', tsonga: 'ts',
+  aka: 'ak', twi: 'ak',
+  ewe: 'ee',
+  lin: 'ln', lingala: 'ln',
+  lug: 'lg', luganda: 'lg',
+  bam: 'bm', bambara: 'bm',
+  nya: 'ny', chichewa: 'ny',
+  ceb: 'ceb', cebuano: 'ceb',
+  ilo: 'ilo', ilocano: 'ilo',
+  jav: 'jv', javanese: 'jv',
+  sun: 'su', sundanese: 'su',
+  khmer: 'km',
+  myanmar: 'my', burmese: 'my',
+  sinhalese: 'si',
+  armenian: 'hy',
+  georgian: 'ka',
+  afrikaans: 'af',
+  haw: 'haw', hawaiian: 'haw',
+  smo: 'sm', samoan: 'sm',
+  hmn: 'hmn', hmong: 'hmn',
+  hat: 'ht', 'haitian creole': 'ht',
+  fry: 'fy', frisian: 'fy',
+  cos: 'co', corsican: 'co',
+  grn: 'gn', guarani: 'gn',
+  aym: 'ay', aymara: 'ay',
+  nso: 'nso', sepedi: 'nso',
   mnm: 'mni-Mtei',
 };
 
@@ -273,16 +321,89 @@ export function detectQueryScriptLanguage(text: string): string | undefined {
     return 'ar';
   }
   if (/[\u0590-\u05FF]/.test(clean)) return 'he';
-  if (/[\u0400-\u04FF]/.test(clean)) return 'ru';
+  if (/[\u0400-\u04FF]/.test(clean)) {
+    if (/[іїєґ]/i.test(clean)) return 'uk';
+    if (/[ћђљњџ]/i.test(clean)) return 'sr';
+    if (/[ў]/i.test(clean)) return 'be';
+    if (/[қғңүұһөә]/i.test(clean)) return 'kk';
+    return 'ru';
+  }
   if (/[\u0370-\u03FF]/.test(clean)) return 'el';
   if (/[\u3040-\u30FF]/.test(clean)) return 'ja';
   if (/[\uAC00-\uD7AF\u1100-\u11FF]/.test(clean)) return 'ko';
   if (/[\u4E00-\u9FFF]/.test(clean)) return 'zh-CN';
   if (/[\u0E00-\u0E7F]/.test(clean)) return 'th';
+  if (/[\u0E80-\u0EFF]/.test(clean)) return 'lo';
+  if (/[\u1000-\u109F]/.test(clean)) return 'my';
+  if (/[\u1780-\u17FF]/.test(clean)) return 'km';
   if (/[\u10A0-\u10FF]/.test(clean)) return 'ka';
   if (/[\u0530-\u058F]/.test(clean)) return 'hy';
   if (/[\u1200-\u137F]/.test(clean)) return 'am';
+  if (/[\u0780-\u07BF]/.test(clean)) return 'dv';
   return undefined;
+}
+
+const IGNORED_CATALOG_LANG_CODES = new Set(['und', 'mul', 'zxx', 'mis', 'unknown', 'auto', 'all', '']);
+
+/**
+ * Resolves the true book language across multi-language catalog arrays (e.g. ['eng', 'ara'])
+ * without mislabeling non-English or multilingual editions as 'en'.
+ */
+export function resolvePreferredBookLanguageCode(
+  rawLangs?: string | string[] | null,
+  preferredLang?: string,
+  title?: string,
+  extraText?: string
+): string {
+  const rawList = Array.isArray(rawLangs)
+    ? rawLangs
+    : rawLangs
+    ? [rawLangs]
+    : [];
+  const normalizedList: string[] = [];
+  for (const item of rawList) {
+    const rawClean = (item || '').trim().toLowerCase();
+    if (!rawClean || IGNORED_CATALOG_LANG_CODES.has(rawClean)) continue;
+    const norm = normalizeWorldLanguageCode(rawClean);
+    if (norm && !IGNORED_CATALOG_LANG_CODES.has(norm) && !normalizedList.includes(norm)) {
+      normalizedList.push(norm);
+    }
+  }
+
+  const cleanPref = (preferredLang || '').trim().toLowerCase();
+  const normPref =
+    cleanPref && cleanPref !== 'all' && cleanPref !== 'auto'
+      ? normalizeWorldLanguageCode(cleanPref)
+      : '';
+
+  if (normPref && normPref !== 'all' && normPref !== 'auto') {
+    const matchedPref = normalizedList.find(
+      (code) => code === normPref || (normPref.startsWith('zh') && code.startsWith('zh'))
+    );
+    if (matchedPref) return matchedPref;
+  }
+
+  const scriptLang = detectQueryScriptLanguage(`${title || ''} ${extraText || ''}`);
+  if (scriptLang) {
+    const matchedScript = normalizedList.find(
+      (code) => code === scriptLang || (scriptLang.startsWith('zh') && code.startsWith('zh'))
+    );
+    if (matchedScript) return matchedScript;
+    // If catalog omitted language or wrongly tagged a non-Latin title as Latin/English, trust script
+    if (normalizedList.length === 0 || (normalizedList.length === 1 && normalizedList[0] === 'en')) {
+      return scriptLang;
+    }
+  }
+
+  if (normalizedList.length > 0) {
+    return normalizedList[0];
+  }
+
+  if (normPref && normPref !== 'all' && normPref !== 'auto') {
+    return normPref;
+  }
+
+  return scriptLang || 'en';
 }
 
 export const INDIAN_LANGUAGE_CODES = new Set(

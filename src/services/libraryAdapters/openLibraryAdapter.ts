@@ -1,4 +1,8 @@
-import { normalizeWorldLanguageCode } from '../../data/languages.ts';
+import {
+  findWorldLanguage,
+  normalizeWorldLanguageCode,
+  resolvePreferredBookLanguageCode,
+} from '../../data/languages.ts';
 import type { WorldBookResult } from '../../types.ts';
 import {
   extractNormalizedVolumeKey,
@@ -62,13 +66,73 @@ const APP_TO_OPEN_LIBRARY_LANG: Record<string, string> = {
   ro: 'rum',
   hu: 'hun',
   la: 'lat',
+  af: 'afr',
+  am: 'amh',
+  az: 'aze',
+  be: 'bel',
+  bg: 'bul',
+  bs: 'bos',
+  ca: 'cat',
+  ceb: 'ceb',
+  cy: 'wel',
+  dv: 'div',
+  eo: 'epo',
+  et: 'est',
+  eu: 'baq',
+  ga: 'gle',
+  gd: 'gla',
+  gl: 'glg',
+  ha: 'hau',
+  hr: 'hrv',
+  hy: 'arm',
+  ig: 'ibo',
+  is: 'ice',
+  jv: 'jav',
+  ka: 'geo',
+  kk: 'kaz',
+  km: 'khm',
+  ku: 'kur',
+  ky: 'kir',
+  lb: 'ltz',
+  lo: 'lao',
+  lt: 'lit',
+  lv: 'lav',
+  mi: 'mao',
+  mk: 'mac',
+  mn: 'mon',
+  mt: 'mlt',
+  my: 'bur',
+  ps: 'pus',
+  qu: 'que',
+  si: 'sin',
+  sk: 'slo',
+  sl: 'slv',
+  so: 'som',
+  sq: 'alb',
+  sr: 'srp',
+  su: 'sun',
+  sw: 'swa',
+  tg: 'tgk',
+  tl: 'tgl',
+  ug: 'uig',
+  uz: 'uzb',
+  xh: 'xho',
+  yi: 'yid',
+  yo: 'yor',
+  zu: 'zul',
 };
 
 function resolveOpenLibraryLangCode(lang?: string): string | undefined {
   if (!lang || lang === 'all' || lang === 'auto') return undefined;
   const norm = normalizeWorldLanguageCode(lang);
   const short = norm.split('-')[0];
-  return APP_TO_OPEN_LIBRARY_LANG[norm] || APP_TO_OPEN_LIBRARY_LANG[short];
+  const explicit = APP_TO_OPEN_LIBRARY_LANG[norm] || APP_TO_OPEN_LIBRARY_LANG[short];
+  if (explicit) return explicit;
+  const meta = findWorldLanguage(norm);
+  if (meta?.ocrLang && /^[a-z]{3}$/i.test(meta.ocrLang)) {
+    return meta.ocrLang.toLowerCase();
+  }
+  return undefined;
 }
 
 interface OpenLibraryRawDoc {
@@ -140,7 +204,10 @@ export function pickPreferredOpenLibraryIaId(iaList?: string[]): string | undefi
   );
 }
 
-export function mapOpenLibraryDoc(doc: OpenLibraryRawDoc): WorldBookResult {
+export function mapOpenLibraryDoc(
+  doc: OpenLibraryRawDoc,
+  preferredLang?: string
+): WorldBookResult {
   const iaId = pickPreferredOpenLibraryIaId(doc.ia);
   const accessRestricted =
     doc.ebook_access === 'borrowable' ||
@@ -167,7 +234,7 @@ export function mapOpenLibraryDoc(doc: OpenLibraryRawDoc): WorldBookResult {
           }
         : {},
     coverUrl: sanitizeExternalHttpUrl(resolveOpenLibraryCover(doc, 'M')),
-    language: normalizeWorldLanguageCode(doc.language?.[0]) || 'en',
+    language: resolvePreferredBookLanguageCode(doc.language, preferredLang, doc.title),
     downloadCount: (doc.edition_count || 0) * 1200,
     iaIdentifier: iaId,
     volumeInfo: volLabel,
@@ -182,8 +249,11 @@ export function mapOpenLibraryDoc(doc: OpenLibraryRawDoc): WorldBookResult {
   };
 }
 
-export function expandOpenLibraryDocVolumes(doc: OpenLibraryRawDoc): WorldBookResult[] {
-  const primary = mapOpenLibraryDoc(doc);
+export function expandOpenLibraryDocVolumes(
+  doc: OpenLibraryRawDoc,
+  preferredLang?: string
+): WorldBookResult[] {
+  const primary = mapOpenLibraryDoc(doc, preferredLang);
   const list: WorldBookResult[] = [primary];
 
   const accessRestricted =
@@ -313,7 +383,9 @@ export async function searchOpenLibrary(
 
   const shouldExpandVolumes = ctx.query.trim().length >= 2;
   const results = Array.from(dedupedDocs.values()).flatMap((doc) =>
-    shouldExpandVolumes ? expandOpenLibraryDocVolumes(doc) : [mapOpenLibraryDoc(doc)]
+    shouldExpandVolumes
+      ? expandOpenLibraryDocVolumes(doc, ctx.lang)
+      : [mapOpenLibraryDoc(doc, ctx.lang)]
   );
   return results.filter((book) => hasWorkingBookLink(book));
 }
@@ -358,7 +430,7 @@ export const openLibraryAdapter: DigitalLibraryAdapter = {
       if (res.status !== 'fulfilled') continue;
       for (const doc of res.value) {
         if (!doc.title) continue;
-        const mapped = mapOpenLibraryDoc(doc);
+        const mapped = mapOpenLibraryDoc(doc, ctx.lang);
         const hasFormats = hasWorkingBookLink(mapped);
         candidates.push({
           id: mapped.id,

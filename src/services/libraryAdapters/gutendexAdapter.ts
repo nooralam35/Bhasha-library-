@@ -1,4 +1,7 @@
-import { normalizeWorldLanguageCode } from '../../data/languages.ts';
+import {
+  normalizeWorldLanguageCode,
+  resolvePreferredBookLanguageCode,
+} from '../../data/languages.ts';
 import type { WorldBookResult } from '../../types.ts';
 import { fetchJsonWithTimeout, sanitizeExternalHttpUrl } from './httpClient.ts';
 import type {
@@ -29,7 +32,10 @@ interface GutendexApiResponse {
   results?: GutendexRawBook[];
 }
 
-export function mapGutendexBook(item: GutendexRawBook): WorldBookResult {
+export function mapGutendexBook(
+  item: GutendexRawBook,
+  preferredLang?: string
+): WorldBookResult {
   const fmts = item.formats || {};
   const epub = sanitizeExternalHttpUrl(
     fmts['application/epub+zip'] ||
@@ -63,7 +69,7 @@ export function mapGutendexBook(item: GutendexRawBook): WorldBookResult {
     sources: ['Gutendex'],
     formats: { epub, txt, pdf },
     coverUrl,
-    language: normalizeWorldLanguageCode(item.languages?.[0]) || 'en',
+    language: resolvePreferredBookLanguageCode(item.languages, preferredLang, item.title),
     downloadCount: item.download_count || 0,
     description: item.summaries?.[0],
     authorDetails: lifespan ? `Lifespan: ${lifespan}` : undefined,
@@ -174,7 +180,7 @@ export async function searchArchiveGutenbergMirror(
             : undefined,
         },
         coverUrl: sanitizeExternalHttpUrl(`https://archive.org/services/img/${encodeURIComponent(id)}`),
-        language: normalizeWorldLanguageCode(langRaw) || 'en',
+        language: resolvePreferredBookLanguageCode(d.language, ctx.lang, d.title),
         downloadCount: d.downloads || 250,
         iaIdentifier: id,
         previewUrl: `https://archive.org/details/${encodeURIComponent(id)}`,
@@ -192,7 +198,7 @@ export async function searchGutendex(
       timeoutMs,
       ctx.signal
     );
-    return (data.results || []).slice(0, 24).map(mapGutendexBook);
+    return (data.results || []).slice(0, 24).map((item) => mapGutendexBook(item, ctx.lang));
   } catch (err) {
     if (ctx.signal?.aborted) throw err;
     return searchArchiveGutenbergMirror(ctx, 4200);

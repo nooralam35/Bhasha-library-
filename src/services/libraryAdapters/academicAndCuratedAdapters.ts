@@ -1,4 +1,8 @@
-import { detectQueryScriptLanguage, normalizeWorldLanguageCode } from '../../data/languages.ts';
+import {
+  detectQueryScriptLanguage,
+  normalizeWorldLanguageCode,
+  resolvePreferredBookLanguageCode,
+} from '../../data/languages.ts';
 import type { WorldBookResult } from '../../types.ts';
 import {
   DEFAULT_HTTP_TIMEOUT_MS,
@@ -577,7 +581,7 @@ export const googleBooksAdapter: DigitalLibraryAdapter = {
               epub: sanitizeExternalHttpUrl(v.accessInfo?.epub?.downloadLink),
             },
             coverUrl: thumb,
-            language: normalizeWorldLanguageCode(info.language) || 'en',
+            language: resolvePreferredBookLanguageCode(info.language, ctx.lang, info.title),
             downloadCount: 450,
             pageCount: info.pageCount,
             pageCountSource: info.pageCount ? 'catalog-estimate' : undefined,
@@ -633,7 +637,7 @@ export const googleBooksAdapter: DigitalLibraryAdapter = {
             epub: sanitizeExternalHttpUrl(v.accessInfo?.epub?.downloadLink),
           };
           const previewUrl = sanitizeExternalHttpUrl(info.previewLink);
-          const langCode = normalizeWorldLanguageCode(info.language) || 'en';
+          const langCode = resolvePreferredBookLanguageCode(info.language, ctx.lang, info.title);
           const candidateBook: WorldBookResult | undefined =
             fmts.pdf || fmts.epub
               ? {
@@ -728,6 +732,7 @@ function buildWikisourceFormats(wikiLang: string, title: string): WorldBookResul
 }
 
 const CORE_MULTILINGUAL_WIKISOURCE_LANGS = ['en', 'hi', 'ur', 'sa'] as const;
+const GLOBAL_LITERARY_WIKISOURCE_LANGS = ['ar', 'fr'] as const;
 
 function resolveWikisourceTargets(
   lang?: string,
@@ -737,15 +742,26 @@ function resolveWikisourceTargets(
   if (lang && lang !== 'all' && lang !== 'auto') {
     return [resolveWikisourceSubdomain(lang, query)];
   }
-  const scriptLang = detectQueryScriptLanguage(query || '') || inferredLang;
+  const scriptLang = detectQueryScriptLanguage(query || '');
   if (scriptLang === 'hi') {
-    return ['hi', 'sa', 'en'];
+    return ['hi', 'sa', 'mr', 'ne', 'en'];
   }
-  if (scriptLang === 'ur' || scriptLang === 'ar') {
-    return [scriptLang, 'en'];
+  if (scriptLang === 'ur' || scriptLang === 'ar' || scriptLang === 'fa') {
+    return Array.from(new Set([scriptLang, 'ar', 'ur', 'fa', 'en']));
   }
-  if (scriptLang && SUPPORTED_WIKISOURCE_SUBDOMAINS.has(scriptLang)) {
-    return [scriptLang, 'en'];
+  if (scriptLang === 'bn') {
+    return ['bn', 'as', 'en'];
+  }
+  const shortScript = scriptLang ? scriptLang.split('-')[0].toLowerCase() : '';
+  if (shortScript && SUPPORTED_WIKISOURCE_SUBDOMAINS.has(shortScript)) {
+    return Array.from(new Set([shortScript, 'en']));
+  }
+  const shortInferred = inferredLang ? inferredLang.split('-')[0].toLowerCase() : '';
+  if (shortInferred && SUPPORTED_WIKISOURCE_SUBDOMAINS.has(shortInferred)) {
+    return Array.from(new Set([shortInferred, ...CORE_MULTILINGUAL_WIKISOURCE_LANGS]));
+  }
+  if ((query || '').trim().length >= 2) {
+    return [...CORE_MULTILINGUAL_WIKISOURCE_LANGS, ...GLOBAL_LITERARY_WIKISOURCE_LANGS];
   }
   return [...CORE_MULTILINGUAL_WIKISOURCE_LANGS];
 }
@@ -822,7 +838,7 @@ export const wikisourceAdapter: DigitalLibraryAdapter = {
     const targets = resolveWikisourceTargets(ctx.lang, ctx.query, ctx.expansion?.inferredLang);
     const catWords = cat.split(/\s+/).filter(Boolean).slice(0, 3);
     const term = q || (catWords.length > 1 ? catWords.join(' OR ') : cat);
-    const perLangLimit = targets.length > 1 ? 6 : 10;
+    const perLangLimit = targets.length > 5 ? 4 : targets.length > 1 ? 6 : 10;
 
     const settled = await Promise.allSettled(
       targets.map((wikiLang) =>
