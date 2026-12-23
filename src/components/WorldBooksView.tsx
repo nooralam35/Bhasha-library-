@@ -240,6 +240,7 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
   }));
   const [loading, setLoading] = useState(false);
   const [globalWebLoading, setGlobalWebLoading] = useState(false);
+  const [globalWebNotice, setGlobalWebNotice] = useState<string | null>(null);
   const [isBackgroundRefreshing, setIsBackgroundRefreshing] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [retryingFailed, setRetryingFailed] = useState(false);
@@ -377,6 +378,7 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
     setLoading(!canRefreshInBackground);
     setIsBackgroundRefreshing(canRefreshInBackground);
     setLoadingMore(false);
+    setGlobalWebNotice(null);
     setError(null);
     setLoadMoreError(null);
     setUpstreamPage(1);
@@ -452,14 +454,12 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
             ? filterBooksStrictlyByGenre(syncCached.results, primaryGenre)
             : syncCached.results;
         if (strictCached.length > 0) {
-          const withPinned = pinnedSuggestionBookRef.current
-            ? deduplicateAndRank(
-                [pinnedSuggestionBookRef.current, ...strictCached],
-                effectiveQuery,
-                primaryGenre,
-                effectiveLang
-              )
-            : strictCached;
+          const withPinned = mergeWithLockedBooks(
+            strictCached,
+            effectiveQuery,
+            primaryGenre,
+            effectiveLang
+          );
           setResults(withPinned);
           setSettledQuery(rawTrimmed);
           setSourceCounts(syncCached.sourceCounts);
@@ -532,14 +532,12 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
               primaryGenre !== 'All Books'
                 ? filterBooksStrictlyByGenre(partial.results, primaryGenre)
                 : partial.results;
-            const withPinnedPartial = pinnedSuggestionBookRef.current
-              ? deduplicateAndRank(
-                  [pinnedSuggestionBookRef.current, ...strictPartial],
-                  effectiveQuery,
-                  primaryGenre,
-                  effectiveLang
-                )
-              : strictPartial;
+            const withPinnedPartial = mergeWithLockedBooks(
+              strictPartial,
+              effectiveQuery,
+              primaryGenre,
+              effectiveLang
+            );
             if (withPinnedPartial.length === 0) return;
             latestPrimaryForRecs = withPinnedPartial;
             setResults(withPinnedPartial);
@@ -559,14 +557,12 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
         primaryGenre !== 'All Books'
           ? filterBooksStrictlyByGenre(response.results, primaryGenre)
           : response.results;
-      const mergedFinalResults = pinnedSuggestionBookRef.current
-        ? deduplicateAndRank(
-            [pinnedSuggestionBookRef.current, ...strictPrimaryResults],
-            effectiveQuery,
-            primaryGenre,
-            effectiveLang
-          )
-        : strictPrimaryResults;
+      const mergedFinalResults = mergeWithLockedBooks(
+        strictPrimaryResults,
+        effectiveQuery,
+        primaryGenre,
+        effectiveLang
+      );
       latestPrimaryForRecs = mergedFinalResults;
 
       setResults(mergedFinalResults);
@@ -625,7 +621,9 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
           signal: controller.signal,
         });
         if (controller.signal.aborted) return;
-        setResults(merged.results);
+        setResults(
+          mergeWithLockedBooks(merged.results, query, activeCategory, languageFilter)
+        );
         setSourceCounts(merged.sourceCounts);
         setFailedSources(merged.failedSources);
         setFailedSourceIds(merged.failedSourceIds);
@@ -851,94 +849,172 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
   }, [query, searchScope, isActive]);
 
   const pinnedSuggestionBookRef = useRef<WorldBookResult | null>(null);
-  const syncedSuggestionIdsRef = useRef<Set<string>>(new Set());
+  const lockedBooksByBucketRef = useRef<Map<string, WorldBookResult[]>>(new Map());
+  const settledResolveKeysRef = useRef<Set<string>>(new Set());
+  const inFlightResolveKeysRef = useRef<Set<string>>(new Set());
+  const autoGlobalWebRanBucketRef = useRef<Set<string>>(new Set());
 
-  // Sync Matching Book Titles directly into the live All Categories results grid whenever suggestions load
+  const getSyncBucketKey = (q: string, lang: string) =>
+    `${normalizeSearchText(q)}::${(lang || 'all').trim().toLowerCase() || 'all'}`;
+
+  const addLockedBooksToBucket = (q: string, lang: string, incoming: WorldBookResult[]) => {
+    const key = getSyncBucketKey(q, lang);
+    if (!key || incoming.length === 0) return;
+    const existing = lockedBooksByBucketRef.current.get(key) || [];
+    const seen = new Set(existing.map((b) => b.id));
+    const next = [...existing];
+    for (const book of incoming) {
+      if (book?.id && !seen.has(book.id)) {
+        seen.add(book.id);
+        next.push(book);
+      }
+    }
+    lockedBooksByBucketRef.current.set(key, next);
+  };
+
+  const mergeWithLockedBooks = (
+    baseItems: WorldBookResult[],
+    q: string,
+    category: string,
+    lang: string
+  ): WorldBookResult[] => {
+    const key = getSyncBucketKey(q, lang);
+    const locked = q.trim().length >= 2 ? lockedBooksByBucketRef.current.get(key) || [] : [];
+    const extras = [
+      ...(pinnedSuggestionBookRef.current ? [pinnedSuggestionBookRef.current] : []),
+      ...locked,
+    ];
+    if (extras.length === 0) return baseItems;
+    const merged = deduplicateAndRank([...extras, ...baseItems], q, category, lang);
+    return category !== 'All Books' ? filterBooksStrictlyByGenre(merged, category) : merged;
+  };
+
+  // Lock ALL Matching Book Titles into All Categories without aborting on loading toggles or dropping >3 entries
   useEffect(() => {
     const trimmed = query.trim();
-    if (!isActive || loading || trimmed.length < 2 || suggestions.length === 0) return;
+    if (!isActive || trimmed.length < 2 || suggestions.length === 0) return;
 
+    const bucketKey = getSyncBucketKey(trimmed, languageFilter);
     const currentItems = resultsRef.current;
+
     const isPresentInResults = (cand: BookTitleSuggestion) => {
       const candNorm = normalizeSearchText(cand.title.split(/[:(\[]/)[0]);
       const candVol = extractNormalizedVolumeKey(cand.title, undefined, cand.iaIdentifier);
       if (!candNorm) return true;
+      const candSurname = normalizeSearchText(cand.author || '').split(/\s+/).filter((w) => w.length > 2).slice(-1)[0] || '';
       return currentItems.some((book) => {
         if (book.id === cand.id) return true;
         const bookVol = extractNormalizedVolumeKey(book.title, book.volumeInfo, book.iaIdentifier);
         if (candVol && bookVol && candVol !== bookVol) return false;
         const bookNorm = normalizeSearchText(book.title.split(/[:(\[]/)[0]);
-        return (
-          bookNorm === candNorm ||
-          bookNorm.includes(candNorm) ||
-          candNorm.includes(bookNorm)
-        );
+        if (bookNorm !== candNorm) return false;
+        if (!candSurname || /^(author|unknown|archive)$/.test(candSurname)) return true;
+        const bookAuth = normalizeSearchText(book.author || '');
+        return bookAuth.includes(candSurname) || bookAuth.includes('archive') || bookAuth.includes('unknown');
       });
     };
 
     const immediateBooks = suggestions
-      .filter((s) => s.book && !isPresentInResults(s))
+      .filter((s) => Boolean(s.book))
       .map((s) => s.book!)
       .filter(Boolean);
 
     if (immediateBooks.length > 0) {
-      setResults((prev) =>
-        deduplicateAndRank([...immediateBooks, ...prev], trimmed, activeCategory, languageFilter)
-      );
+      addLockedBooksToBucket(trimmed, languageFilter, immediateBooks);
+      const missingImmediate = suggestions.some((s) => s.book && !isPresentInResults(s));
+      if (missingImmediate) {
+        setResults((prev) => mergeWithLockedBooks(prev, trimmed, activeCategory, languageFilter));
+      }
     }
 
     const needResolve = suggestions
-      .filter((s) => !s.book && !isPresentInResults(s) && !syncedSuggestionIdsRef.current.has(s.id))
-      .slice(0, 3);
+      .filter((s) => {
+        const rKey = `${bucketKey}::${s.id}`;
+        return (
+          !s.book &&
+          !isPresentInResults(s) &&
+          !settledResolveKeysRef.current.has(rKey) &&
+          !inFlightResolveKeysRef.current.has(rKey)
+        );
+      })
+      .slice(0, 10);
     if (needResolve.length === 0) return;
 
     const controller = new AbortController();
-    needResolve.forEach((s) => syncedSuggestionIdsRef.current.add(s.id));
+    const resolveKeys = needResolve.map((s) => `${bucketKey}::${s.id}`);
+    resolveKeys.forEach((k) => inFlightResolveKeysRef.current.add(k));
 
     Promise.allSettled(
       needResolve.map((cand) =>
         resolveSuggestionBook(cand, activeCategory, languageFilter, controller.signal)
       )
-    ).then((settled) => {
-      if (controller.signal.aborted) return;
-      const resolvedBooks = settled
-        .filter(
-          (r): r is PromiseFulfilledResult<WorldBookResult | null> =>
-            r.status === 'fulfilled' && Boolean(r.value)
-        )
-        .map((r) => r.value!)
-        .filter(Boolean);
-      if (resolvedBooks.length > 0) {
-        setResults((prev) =>
-          deduplicateAndRank([...resolvedBooks, ...prev], trimmed, activeCategory, languageFilter)
-        );
-      }
-    });
+    )
+      .then((settled) => {
+        if (controller.signal.aborted) return;
+        resolveKeys.forEach((k) => settledResolveKeysRef.current.add(k));
+        const resolvedBooks = settled
+          .filter(
+            (r): r is PromiseFulfilledResult<WorldBookResult | null> =>
+              r.status === 'fulfilled' && Boolean(r.value)
+          )
+          .map((r) => r.value!)
+          .filter(Boolean);
+        if (resolvedBooks.length > 0) {
+          addLockedBooksToBucket(trimmed, languageFilter, resolvedBooks);
+          setResults((prev) => mergeWithLockedBooks(prev, trimmed, activeCategory, languageFilter));
+        }
+      })
+      .finally(() => {
+        resolveKeys.forEach((k) => inFlightResolveKeysRef.current.delete(k));
+      });
 
     return () => controller.abort();
-  }, [suggestions, query, activeCategory, languageFilter, isActive, loading]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [suggestions, query, activeCategory, languageFilter, isActive]);
 
   const handleSearchGlobalWebScans = async (targetQuery = query) => {
     const cleanQ = targetQuery.trim();
     if (cleanQ.length < 2 || globalWebLoading) return;
     await runLocked('global-web-scan', async () => {
       setGlobalWebLoading(true);
+      setGlobalWebNotice(null);
       try {
         const webResults = await fetchGlobalWebBookScans(cleanQ, languageFilter);
         if (webResults.length > 0) {
-          setResults((prev) =>
-            deduplicateAndRank([...webResults, ...prev], cleanQ, activeCategory, languageFilter)
-          );
+          addLockedBooksToBucket(cleanQ, languageFilter, webResults);
+          setResults((prev) => mergeWithLockedBooks(prev, cleanQ, activeCategory, languageFilter));
           setSourceCounts((prev) => ({
             ...prev,
             globalWeb: Math.max(prev.globalWeb || 0, webResults.length),
           }));
+          setGlobalWebNotice(
+            `Found & locked ${webResults.length} worldwide web/library edition${
+              webResults.length === 1 ? '' : 's'
+            } for “${cleanQ}”.`
+          );
+        } else {
+          setGlobalWebNotice(
+            `Global web scan checked Archive, Wikimedia, OpenAlex & Wikipedia for “${cleanQ}”.`
+          );
         }
       } finally {
         setGlobalWebLoading(false);
       }
     });
   };
+
+  // Auto-run Global Web Scan once per query if live search finishes with empty results
+  useEffect(() => {
+    const cleanQ = query.trim();
+    if (!isActive || loading || globalWebLoading || error || cleanQ.length < 2 || results.length > 0) {
+      return;
+    }
+    const bucketKey = getSyncBucketKey(cleanQ, languageFilter);
+    if (autoGlobalWebRanBucketRef.current.has(bucketKey)) return;
+    autoGlobalWebRanBucketRef.current.add(bucketKey);
+    void handleSearchGlobalWebScans(cleanQ);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [loading, results.length, query, languageFilter, isActive, error]);
 
   const clearCoverSearch = () => {
     coverAbortRef.current?.abort();
@@ -1079,8 +1155,9 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
     suggestAbortRef.current?.abort();
     pinnedSuggestionBookRef.current = item.book || null;
     if (item.book) {
+      addLockedBooksToBucket(item.title, languageFilter, [item.book]);
       setResults((prev) =>
-        deduplicateAndRank([item.book!, ...prev], item.title, activeCategory, languageFilter)
+        mergeWithLockedBooks(prev, item.title, activeCategory, languageFilter)
       );
     }
     setQuery(item.title);
@@ -1095,8 +1172,9 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
       void resolveSuggestionBook(item, activeCategory, languageFilter).then((resolved) => {
         if (!resolved) return;
         pinnedSuggestionBookRef.current = resolved;
+        addLockedBooksToBucket(item.title, languageFilter, [resolved]);
         setResults((prev) =>
-          deduplicateAndRank([resolved, ...prev], item.title, activeCategory, languageFilter)
+          mergeWithLockedBooks(prev, item.title, activeCategory, languageFilter)
         );
       });
     }
@@ -2210,6 +2288,19 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
             )}
           </div>
         </div>
+        {globalWebNotice && (
+          <div className="px-3 py-1.5 rounded border border-[#B45309]/30 bg-[#FEF3C7]/35 dark:bg-[#2D2016] text-xs text-[#9A3412] dark:text-[#FDBA74] flex items-center justify-between gap-2">
+            <span>{globalWebNotice}</span>
+            <button
+              type="button"
+              onClick={() => setGlobalWebNotice(null)}
+              aria-label="Dismiss global web scan notice"
+              className="w-5 h-5 rounded hover:bg-[#EBE6DF] dark:hover:bg-[#3A342E] flex items-center justify-center cursor-pointer"
+            >
+              <X className="w-3 h-3" />
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Featured / Sponsored Study Picks Strip */}

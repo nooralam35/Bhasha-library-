@@ -479,3 +479,60 @@ test('multilingual language resolution preserves non-English editions and detect
     globalThis.fetch = originalFetch;
   }
 });
+
+test('rankSuggestionCandidates prioritizes resolvable full-book editions over metadata-only stubs so Matching Book Titles matches All Categories', async () => {
+  const { rankSuggestionCandidates } = await import('../src/services/libraryAdapters/aggregator');
+  const ranked = rankSuggestionCandidates(
+    [
+      {
+        id: 'ol-stub',
+        title: 'Wings of Fire',
+        author: 'A. P. J. Abdul Kalam',
+        subjects: ['Biography'],
+        source: 'Open Library',
+        popularity: 50_000,
+      },
+      {
+        id: 'ia-full',
+        title: 'Wings of Fire',
+        author: 'A. P. J. Abdul Kalam',
+        subjects: ['Biography', 'Autobiography'],
+        source: 'Internet Archive',
+        iaIdentifier: 'wings_of_fire_full',
+        formats: { pdf: 'https://archive.org/download/wings_of_fire_full/wings_of_fire_full.pdf' },
+        book: {
+          id: 'ia-full',
+          title: 'Wings of Fire',
+          author: 'A. P. J. Abdul Kalam',
+          subjects: ['Biography'],
+          sources: ['Internet Archive'],
+          formats: { pdf: 'https://archive.org/download/wings_of_fire_full/wings_of_fire_full.pdf' },
+          iaIdentifier: 'wings_of_fire_full',
+          language: 'en',
+          downloadCount: 2500,
+        },
+        popularity: 2500,
+      },
+    ],
+    'Wings of Fire',
+    'All Books'
+  );
+
+  assert.equal(ranked.length, 1);
+  assert.equal(ranked[0].id, 'ia-full');
+  assert.ok(ranked[0].book);
+});
+
+test('WorldBooksView locks synced suggestions across partial/final updates without 3-item cap and server runs parallel global enrichment', () => {
+  const viewSrc = readFileSync(join(process.cwd(), 'src/components/WorldBooksView.tsx'), 'utf-8');
+  assert.ok(viewSrc.includes('lockedBooksByBucketRef'));
+  assert.ok(viewSrc.includes('mergeWithLockedBooks'));
+  assert.ok(viewSrc.includes('globalWebNotice'));
+  assert.ok(!viewSrc.includes('needResolve = suggestions\n      .filter((s) => !s.book && !isPresentInResults(s) && !syncedSuggestionIdsRef.current.has(s.id))\n      .slice(0, 3)'));
+
+  const serverSrc = readFileSync(join(process.cwd(), 'server.ts'), 'utf-8');
+  assert.ok(serverSrc.includes('startEagerEnrichment'));
+  assert.ok(serverSrc.includes('rankServerBookResults'));
+  assert.ok(serverSrc.includes('verifiedRelevantWebHits'));
+});
+

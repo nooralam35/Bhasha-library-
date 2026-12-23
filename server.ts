@@ -16,7 +16,9 @@ import {
   aggregateWorldBookSearch,
   defaultLibraryRegistry,
 } from './src/services/libraryAdapters/aggregator.ts';
+import { wikisourceAdapter } from './src/services/libraryAdapters/academicAndCuratedAdapters.ts';
 import { searchGutendex } from './src/services/libraryAdapters/gutendexAdapter.ts';
+import { wikimediaCommonsAdapter } from './src/services/libraryAdapters/wikimediaCommonsAdapter.ts';
 import {
   fetchJsonWithTimeout,
 } from './src/services/libraryAdapters/httpClient.ts';
@@ -52,9 +54,14 @@ import {
   classifyTitleMatch,
   cleanBookSearchInput,
   detectPartialVolumeMarker,
+  expandStudentSearchQuery,
+  extractNormalizedVolumeKey,
   filterBooksStrictlyByGenre,
+  getCategoryMatchKeywords,
+  getCategoryUpstreamTerm,
   identifyPrimaryGenre,
   isWeakExternalPdfUrl,
+  scoreWorldBookRelevance,
 } from './src/services/searchRelevance.ts';
 import { WORLD_BOOK_CATEGORIES, type WorldBookResult } from './src/types.ts';
 import {
@@ -645,8 +652,13 @@ async function createServer() {
   function hasMatchingBookInResults(
     results: WorldBookResult[],
     candTitle: string,
-    candAuthor?: string
+    candAuthor?: string,
+    candId?: string,
+    candIaId?: string
   ): boolean {
+    if (candId && results.some((b) => b.id === candId)) {
+      return true;
+    }
     const normCandTitle = cleanBookSearchInput(candTitle)
       .normalize('NFKC')
       .toLowerCase()
@@ -654,6 +666,7 @@ async function createServer() {
       .replace(/[^\p{L}\p{N}]+/gu, ' ')
       .trim();
     if (!normCandTitle) return false;
+    const candVol = extractNormalizedVolumeKey(candTitle, undefined, candIaId);
     const candSurname = (candAuthor || '')
       .normalize('NFKC')
       .toLowerCase()
@@ -663,6 +676,8 @@ async function createServer() {
       .slice(-1)[0];
 
     return results.some((book) => {
+      const bookVol = extractNormalizedVolumeKey(book.title, book.volumeInfo, book.iaIdentifier);
+      if (candVol && bookVol && candVol !== bookVol) return false;
       const normBookTitle = cleanBookSearchInput(book.title)
         .normalize('NFKC')
         .toLowerCase()
@@ -670,16 +685,42 @@ async function createServer() {
         .replace(/[^\p{L}\p{N}]+/gu, ' ')
         .trim();
       if (!normBookTitle) return false;
-      const titleMatch =
-        normBookTitle === normCandTitle ||
-        normBookTitle.includes(normCandTitle) ||
-        normCandTitle.includes(normBookTitle);
-      if (!titleMatch) return false;
+      const isExact = normBookTitle === normCandTitle;
+      const isLongOverlap =
+        Math.min(normBookTitle.length, normCandTitle.length) >= 10 &&
+        (normBookTitle.includes(normCandTitle) || normCandTitle.includes(normBookTitle));
+      if (!isExact && !isLongOverlap) return false;
       if (!candSurname || candSurname.length < 3 || candSurname === 'unknown' || candSurname === 'author') {
-        return true;
+        return isExact;
       }
       const normAuth = (book.author || '').toLowerCase();
-      return normAuth.includes(candSurname) || normAuth.includes('unknown');
+      return normAuth.includes(candSurname) || normAuth.includes('unknown') || normAuth.includes('archive');
+    });
+  }
+
+  function rankServerBookResults(
+    items: WorldBookResult[],
+    cleanQuery: string,
+    resolvedCat: string,
+    lang: string
+  ): WorldBookResult[] {
+    const seen = new Set<string>();
+    const unique: WorldBookResult[] = [];
+    for (const item of items) {
+      if (!item?.id || seen.has(item.id)) continue;
+      seen.add(item.id);
+      unique.push(item);
+    }
+    if (unique.length <= 1) return unique;
+    if (!cleanQuery || cleanQuery.length < 2) {
+      return unique.sort((a, b) => (b.downloadCount || 0) - (a.downloadCount || 0));
+    }
+    return unique.sort((a, b) => {
+      const diff =
+        scoreWorldBookRelevance(b, cleanQuery, resolvedCat, lang) -
+        scoreWorldBookRelevance(a, cleanQuery, resolvedCat, lang);
+      if (diff !== 0) return diff;
+      return (b.downloadCount || 0) - (a.downloadCount || 0);
     });
   }
 
@@ -690,6 +731,7 @@ async function createServer() {
    */
   app.get(['/api/world-search', '/api/searchBooksProxy'], async (req, res) => {
     const query = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    const cleanQGlobal = cleanBookSearchInput(query);
     const rawCat = typeof req.query.category === 'string' ? req.query.category.trim() : 'All Books';
     const disableAutoGenre = req.query.autoGenre === '0' || req.query.autoGenre === 'false';
     const strictCategory = req.query.strictCategory === '1' || req.query.strictCategory === 'true';
@@ -720,9 +762,27 @@ async function createServer() {
     );
     const cacheKey = `${query.toLowerCase()}::${resolvedCat.toLowerCase()}::${lang.toLowerCase()}::p${page}`;
 
+    type SuggestPayload = {
+      suggestions: Array<{
+        id: string;
+        title: string;
+        author: string;
+        category?: string;
+        coverUrl?: string;
+        publishedYear?: number;
+        source: string;
+        iaIdentifier?: string;
+        formats?: WorldBookResult['formats'];
+        previewUrl?: string;
+        language?: string;
+        pageCount?: number;
+        book?: WorldBookResult;
+      }>;
+    };
+
     const formatStrictPayload = <
       T extends {
-        results: Parameters<typeof filterBooksStrictlyByGenre>[0];
+        results: WorldBookResult[];
       },
     >(
       payload: T
@@ -733,18 +793,47 @@ async function createServer() {
           : payload.results;
       return {
         ...payload,
-        results: filteredResults,
+        results: rankServerBookResults(filteredResults, cleanQGlobal, resolvedCat, lang),
         resolvedCategory: resolvedCat,
       };
     };
 
     type WorldSearchPayload = Awaited<ReturnType<typeof aggregateWorldBookSearch>>;
 
+    const startEagerEnrichment = (signal?: AbortSignal) => {
+      if (cleanQGlobal.length < 2 || page > 1 || isSelectiveRetry) {
+        return null;
+      }
+      const suggestCacheKey = `${cleanQGlobal.toLowerCase()}::${(rawCat || 'All Books').toLowerCase()}::${lang.toLowerCase()}`;
+      const cachedSuggest =
+        getCached<SuggestPayload>(worldSuggestCache, suggestCacheKey) ||
+        getCached<SuggestPayload>(worldSuggestCache, `${cleanQGlobal.toLowerCase()}::all books::${lang.toLowerCase()}`);
+
+      const suggestPromise: Promise<SuggestPayload['suggestions']> = cachedSuggest?.suggestions?.length
+        ? Promise.resolve(cachedSuggest.suggestions)
+        : aggregateBookTitleSuggestions(query, rawCat || 'All Books', signal, undefined, lang)
+            .then((items) => {
+              if (items.length > 0) {
+                setCached(worldSuggestCache, suggestCacheKey, { suggestions: items });
+              }
+              return items;
+            })
+            .catch(() => []);
+
+      const globalWebPromise: Promise<WorldBookResult[]> | null =
+        req.query.globalWeb !== '0'
+          ? searchGlobalWebBooksAndScans(cleanQGlobal, lang, signal).catch(() => [])
+          : null;
+
+      return { suggestPromise, globalWebPromise };
+    };
+
     const augmentWithGlobalAndSuggestions = async (
       payload: WorldSearchPayload,
+      eager?: ReturnType<typeof startEagerEnrichment>,
       signal?: AbortSignal
     ): Promise<WorldSearchPayload> => {
-      const cleanQ = cleanBookSearchInput(query);
+      const cleanQ = cleanQGlobal;
       if (cleanQ.length < 2 || page > 1 || signal?.aborted) {
         return payload;
       }
@@ -757,50 +846,31 @@ async function createServer() {
       const extraBooks: WorldBookResult[] = [];
       let globalWebAddedCount = 0;
       let globalWebRan = false;
-      let globalWebErrored = false;
 
-      // 1) Reconcile any cached/top Matching Book Titles suggestions missing from All Categories
-      const suggestCacheKey = `${cleanQ.toLowerCase()}::${(rawCat || 'All Books').toLowerCase()}::${lang.toLowerCase()}`;
-      const cachedSuggest =
-        getCached<{
-          suggestions: Array<{
-            id: string;
-            title: string;
-            author: string;
-            category?: string;
-            coverUrl?: string;
-            publishedYear?: number;
-            source: string;
-            iaIdentifier?: string;
-            formats?: WorldBookResult['formats'];
-            previewUrl?: string;
-            language?: string;
-            pageCount?: number;
-            book?: WorldBookResult;
-          }>;
-        }>(worldSuggestCache, suggestCacheKey) ||
-        getCached<{
-          suggestions: Array<{
-            id: string;
-            title: string;
-            author: string;
-            category?: string;
-            coverUrl?: string;
-            publishedYear?: number;
-            source: string;
-            iaIdentifier?: string;
-            formats?: WorldBookResult['formats'];
-            previewUrl?: string;
-            language?: string;
-            pageCount?: number;
-            book?: WorldBookResult;
-          }>;
-        }>(worldSuggestCache, `${cleanQ.toLowerCase()}::all books::${lang.toLowerCase()}`);
+      // 1) Reconcile ALL top Matching Book Titles suggestions (not capped at 3) missing from All Categories
+      const suggestList = eager?.suggestPromise
+        ? await Promise.race([
+            eager.suggestPromise,
+            new Promise<SuggestPayload['suggestions']>((resolve) =>
+              setTimeout(() => resolve([]), 1600)
+            ),
+          ])
+        : [];
 
-      if (cachedSuggest?.suggestions?.length) {
-        const missingTop = cachedSuggest.suggestions
-          .filter((s) => !hasMatchingBookInResults(payload.results, s.title, s.author))
-          .slice(0, 3);
+      if (suggestList.length > 0) {
+        const missingTop = suggestList
+          .filter(
+            (s) =>
+              !hasMatchingBookInResults(
+                payload.results,
+                s.title,
+                s.author,
+                s.id,
+                s.iaIdentifier
+              )
+          )
+          .slice(0, 10);
+
         for (const cand of missingTop) {
           if (cand.book) {
             const valid = normalizeAndValidateWorldBook(cand.book, resolvedCat);
@@ -824,27 +894,23 @@ async function createServer() {
         }
       }
 
-      // 2) Run Global Web & Digital Library Scan search when requested, for non-English/non-ASCII queries, or when strong title matches < 3
+      // 2) Merge parallel Global Web & Digital Library Scan results started at t=0
       const hasNonEnglishLangOrScript =
         (lang !== 'all' && lang !== 'en') || /[^\x00-\x7F]/.test(cleanQ);
-      const shouldRunGlobalWeb =
+      const shouldIncludeGlobalWeb =
         req.query.globalWeb !== '0' &&
         (wantsExplicitGlobalWeb ||
-          strongMatchCount < 3 ||
-          payload.results.length < 4 ||
-          (hasNonEnglishLangOrScript && strongMatchCount < 5));
+          strongMatchCount < 5 ||
+          payload.results.length < 8 ||
+          hasNonEnglishLangOrScript);
 
-      if (shouldRunGlobalWeb) {
+      if (shouldIncludeGlobalWeb && eager?.globalWebPromise) {
         globalWebRan = true;
         tasks.push(
           (async () => {
-            try {
-              const webBooks = await searchGlobalWebBooksAndScans(cleanQ, lang, signal);
-              globalWebAddedCount = webBooks.length;
-              extraBooks.push(...webBooks);
-            } catch {
-              globalWebErrored = true;
-            }
+            const webBooks = await eager.globalWebPromise!;
+            globalWebAddedCount = webBooks.length;
+            extraBooks.push(...webBooks);
           })()
         );
       }
@@ -852,12 +918,15 @@ async function createServer() {
       if (tasks.length > 0) {
         await Promise.race([
           Promise.allSettled(tasks),
-          new Promise<void>((resolve) => setTimeout(resolve, 4800)),
+          new Promise<void>((resolve) => setTimeout(resolve, 6500)),
         ]);
       }
 
       if (extraBooks.length === 0 && !globalWebRan) {
-        return payload;
+        return {
+          ...payload,
+          results: rankServerBookResults(payload.results, cleanQ, resolvedCat, lang),
+        };
       }
 
       const validExtras = filterVerifiedWorkingResults(extraBooks, resolvedCat);
@@ -868,18 +937,23 @@ async function createServer() {
         return true;
       });
 
+      const rankedAll = rankServerBookResults(
+        [...newOnes, ...payload.results],
+        cleanQ,
+        resolvedCat,
+        lang
+      );
+
       return {
         ...payload,
-        results: [...newOnes, ...payload.results],
+        results: rankedAll,
         sourceCounts: {
           ...payload.sourceCounts,
           globalWeb: (payload.sourceCounts.globalWeb || 0) + globalWebAddedCount,
         },
         sourceStatus: {
           ...payload.sourceStatus,
-          ...(globalWebRan
-            ? { globalWeb: globalWebErrored ? 'error' : 'ok' }
-            : {}),
+          ...(globalWebRan ? { globalWeb: 'ok' } : {}),
         },
       };
     };
@@ -909,6 +983,9 @@ async function createServer() {
         res.flushHeaders();
       }
 
+      // Kick off suggestion reconciliation + Global Web Scan immediately in parallel with adapters
+      const eager = startEagerEnrichment(streamAbort.signal);
+
       const basePayload = await aggregateWorldBookSearch(
         query,
         resolvedCat,
@@ -937,7 +1014,7 @@ async function createServer() {
 
       const payload = streamAbort.signal.aborted
         ? basePayload
-        : await augmentWithGlobalAndSuggestions(basePayload, streamAbort.signal);
+        : await augmentWithGlobalAndSuggestions(basePayload, eager, streamAbort.signal);
 
       if (!streamAbort.signal.aborted && !res.writableEnded) {
         const hasAnyError = Object.values(payload.sourceStatus).includes('error');
@@ -954,6 +1031,7 @@ async function createServer() {
     if (!pending) {
       pending = (async (): Promise<WorldSearchPayload> => {
         try {
+          const eager = startEagerEnrichment();
           const basePayload =
             wantsExplicitGlobalWeb && selectedAdapters.length === 0
               ? {
@@ -1003,7 +1081,7 @@ async function createServer() {
                   page,
                   lang
                 );
-          const payload = await augmentWithGlobalAndSuggestions(basePayload);
+          const payload = await augmentWithGlobalAndSuggestions(basePayload, eager);
           if (isSelectiveRetry && requestedAdapterIds) {
             const filteredStatus = { ...payload.sourceStatus };
             const filteredCounts = { ...payload.sourceCounts };
@@ -1355,7 +1433,7 @@ async function createServer() {
         if (parsed.pathname.startsWith('/works/')) {
           const eds = await fetchJsonWithTimeout<{
             entries?: Array<{ ocaid?: string; title?: string; number_of_pages?: number }>;
-          }>(`https://openlibrary.org${parsed.pathname.replace(/\/$/, '')}/editions.json?limit=20`, 3800);
+          }>(`https://openlibrary.org${parsed.pathname.replace(/\/$/, '')}/editions.json?limit=25`, 3800);
           const withOcaid = (eds.entries || []).filter((e) => Boolean(e.ocaid));
           withOcaid.sort((a, b) => {
             const aBwb = /^bwb_/i.test(a.ocaid || '') ? 1 : 0;
@@ -1366,14 +1444,16 @@ async function createServer() {
             if (aPart !== bPart) return aPart - bPart;
             return (b.number_of_pages || 0) - (a.number_of_pages || 0);
           });
-          const candidateId = withOcaid[0]?.ocaid || olData.ocaid;
-          if (candidateId) {
+          for (const entry of withOcaid.slice(0, 3)) {
+            const candidateId = entry.ocaid!;
             const info = await inspectInternetArchiveItem(candidateId);
-            return { ...info, iaIdentifier: candidateId };
+            if (info.pdf || info.epub || info.txt) {
+              return { ...info, iaIdentifier: candidateId };
+            }
           }
         } else if (olData.ocaid) {
           const info = await inspectInternetArchiveItem(olData.ocaid);
-          if (info.pdf || info.scanPageUrls) {
+          if (info.pdf || info.epub || info.txt) {
             return { ...info, iaIdentifier: olData.ocaid };
           }
         }
@@ -1517,14 +1597,18 @@ async function createServer() {
             const ai = getServerGeminiClient();
             if (!ai || signal?.aborted) return;
             try {
-              const interaction = await ai.interactions.create({
-                model: 'gemini-helium',
-                store: false,
-                tools: [{ type: 'google_search' }],
-                system_instruction:
-                  'You are a global multilingual digital librarian and original scanned book locator. Search worldwide archives in ALL languages—including Internet Archive, Digital Library of India, Rekhta, Kavita Kosh, Hindi Samay, Al-Maktaba Al-Shamela, Waqfeya, Gallica BnF, Europeana, Deutsche Digitale Bibliothek, Biblioteca Nacional, Aozora Bunko, Wikisource, Wikimedia Commons, Project Gutenberg, DOAB/OAPEN, HathiTrust, and university repositories—for original books and original scanned PDF/EPUB copies in their original language. NEVER fabricate URLs—only cite URLs found in your search results.',
-                input: `Find downloadable original books and original scanned PDF/EPUB copies in ANY language for "${cleanQ}"${langClause}. Return strict JSON with key "books": an array of up to 8 objects with fields: title, author, sourceSite, url, pdfUrl, coverUrl, year, language, description.`,
-              });
+              const interaction = await Promise.race([
+                ai.interactions.create({
+                  model: 'gemini-helium',
+                  store: false,
+                  tools: [{ type: 'google_search' }],
+                  system_instruction:
+                    'You are a global multilingual digital librarian and original scanned book locator. Search worldwide archives in ALL languages—including Internet Archive, Digital Library of India, Rekhta, Kavita Kosh, Hindi Samay, Al-Maktaba Al-Shamela, Waqfeya, Gallica BnF, Europeana, Deutsche Digitale Bibliothek, Biblioteca Nacional, Aozora Bunko, Wikisource, Wikimedia Commons, Project Gutenberg, DOAB/OAPEN, HathiTrust, and university repositories—for original books and original scanned PDF/EPUB copies in their original language. NEVER fabricate URLs—only cite URLs found in your search results.',
+                  input: `Find downloadable original books and original scanned PDF/EPUB copies in ANY language for "${cleanQ}"${langClause}. Return strict JSON with key "books": an array of up to 8 objects with fields: title, author, sourceSite, url, pdfUrl, coverUrl, year, language, description.`,
+                }),
+                new Promise<null>((resolve) => setTimeout(() => resolve(null), 6800)),
+              ]);
+              if (!interaction) return;
 
               const textChunks: string[] = [];
               const groundedUrls: Array<{ url: string; title?: string }> = [];
@@ -1684,10 +1768,10 @@ async function createServer() {
                 .filter((w) => w.length > 1)
                 .slice(0, 6);
               if (safeTerms.length === 0) return;
-              const iaQ = `mediatype:(texts) AND (${safeTerms.join(' AND ')}) AND NOT access-restricted-item:true AND NOT collection:(cia_reading_room)`;
+              const strictIaQ = `mediatype:(texts) AND (${safeTerms.join(' AND ')}) AND NOT access-restricted-item:true AND NOT collection:(cia_reading_room)`;
               const iaUrl = `https://archive.org/advancedsearch.php?q=${encodeURIComponent(
-                iaQ
-              )}&fl[]=identifier,title,creator,year,downloads,language,imagecount&sort[]=downloads+desc&rows=5&page=1&output=json`;
+                strictIaQ
+              )}&fl[]=identifier,title,creator,year,downloads,language,imagecount&sort[]=downloads+desc&rows=7&page=1&output=json`;
               const iaData = await fetchJsonWithTimeout<{
                 response?: {
                   docs?: Array<{
@@ -1702,7 +1786,45 @@ async function createServer() {
                 };
               }>(iaUrl, 3400, signal);
 
-              const topDocs = (iaData.response?.docs || []).filter((d) => Boolean(d.identifier)).slice(0, 4);
+              let rawDocs = (iaData.response?.docs || []).filter((d) => Boolean(d.identifier));
+              if (rawDocs.length < 2 && safeTerms.length >= 2) {
+                try {
+                  const relaxedIaQ = `mediatype:(texts) AND (${safeTerms
+                    .slice(0, 4)
+                    .map((t) => `title:(${t})`)
+                    .join(' OR ')}) AND NOT access-restricted-item:true AND NOT collection:(cia_reading_room)`;
+                  const relaxedData = await fetchJsonWithTimeout<{
+                    response?: {
+                      docs?: Array<{
+                        identifier?: string;
+                        title?: string | string[];
+                        creator?: string | string[];
+                        year?: string | number;
+                        downloads?: number;
+                        language?: string | string[];
+                        imagecount?: number;
+                      }>;
+                    };
+                  }>(
+                    `https://archive.org/advancedsearch.php?q=${encodeURIComponent(
+                      relaxedIaQ
+                    )}&fl[]=identifier,title,creator,year,downloads,language,imagecount&sort[]=downloads+desc&rows=5&page=1&output=json`,
+                    2800,
+                    signal
+                  );
+                  const seenIds = new Set(rawDocs.map((d) => d.identifier));
+                  for (const d of relaxedData.response?.docs || []) {
+                    if (d.identifier && !seenIds.has(d.identifier)) {
+                      seenIds.add(d.identifier);
+                      rawDocs.push(d);
+                    }
+                  }
+                } catch {
+                  // Keep primary IA hits
+                }
+              }
+
+              const topDocs = rawDocs.slice(0, 5);
               const inspected = await Promise.allSettled(
                 topDocs.map(async (d) => {
                   const id = d.identifier!;
@@ -1740,6 +1862,37 @@ async function createServer() {
               }
             } catch {
               // Non-fatal Archive scan timeout
+            }
+          })(),
+
+          // E) Wikimedia Commons Original Scanned PDFs + Multilingual Wikisource / Gutendex direct check
+          (async () => {
+            if (signal?.aborted) return;
+            try {
+              const ctx = {
+                query: cleanQ,
+                category: 'All Books',
+                categoryTerm: '',
+                categoryKeywords: [],
+                expansion: expandStudentSearchQuery(cleanQ, 'All Books'),
+                lang: normLang,
+                page: 1,
+                signal,
+              };
+              const [wmBooks, wsBooks, gtBooks] = await Promise.allSettled([
+                wikimediaCommonsAdapter.search(ctx),
+                wikisourceAdapter.search(ctx),
+                searchGutendex(ctx, 3200),
+              ]);
+              for (const res of [wmBooks, wsBooks, gtBooks]) {
+                if (res.status !== 'fulfilled') continue;
+                for (const b of res.value.slice(0, 4)) {
+                  const valid = normalizeAndValidateWorldBook(b);
+                  if (valid) directVerifiedBooks.push(valid);
+                }
+              }
+            } catch {
+              // Non-fatal adapter fallback
             }
           })(),
         ]);
@@ -1841,33 +1994,37 @@ async function createServer() {
           return normalizeAndValidateWorldBook(candidateBook);
         };
 
-        const settled = candidates.length
-          ? await Promise.race([
-              Promise.allSettled(candidates.slice(0, 8).map((c, idx) => verifyCandidate(c, idx))),
-              new Promise<Array<PromiseSettledResult<WorldBookResult | null>>>((resolve) =>
-                setTimeout(() => resolve([]), 5500)
-              ),
-            ])
-          : [];
+        // Incremental collector so slow webpage fetches never discard already-verified candidates
+        const progressiveVerified: WorldBookResult[] = [];
+        if (candidates.length > 0) {
+          await Promise.race([
+            Promise.allSettled(
+              candidates.slice(0, 10).map(async (c, idx) => {
+                const book = await verifyCandidate(c, idx);
+                if (book) progressiveVerified.push(book);
+              })
+            ),
+            new Promise<void>((resolve) => setTimeout(resolve, 7200)),
+          ]);
+        }
 
         const verified: WorldBookResult[] = [...directVerifiedBooks];
         const seenPdf = new Set(
           directVerifiedBooks.map((b) => b.formats.pdf || b.formats.epub || b.id)
         );
-        for (const entry of settled) {
-          if (entry.status === 'fulfilled' && entry.value) {
-            const key = entry.value.formats.pdf || entry.value.formats.epub || entry.value.id;
-            if (!seenPdf.has(key)) {
-              seenPdf.add(key);
-              verified.push(entry.value);
-            }
+        for (const book of progressiveVerified) {
+          const key = book.formats.pdf || book.formats.epub || book.id;
+          if (!seenPdf.has(key)) {
+            seenPdf.add(key);
+            verified.push(book);
           }
         }
 
-        if (verified.length > 0) {
-          setCached(globalWebSearchCache, cacheKey, verified);
+        const rankedVerified = rankServerBookResults(verified, cleanQ, 'All Books', normLang);
+        if (rankedVerified.length > 0) {
+          setCached(globalWebSearchCache, cacheKey, rankedVerified);
         }
-        return verified;
+        return rankedVerified;
       } catch {
         return [];
       } finally {
@@ -1948,7 +2105,7 @@ async function createServer() {
           }
         }
 
-        // 3. Direct Internet Archive inspection
+        // 3. Direct Internet Archive inspection + previewUrl lookup in parallel
         let iaId = suggestion.iaIdentifier;
         let pdf: string | undefined;
         let epub: string | undefined;
@@ -1969,7 +2126,6 @@ async function createServer() {
           }
         }
 
-        // 4. Inspect previewUrl (Open Library work/edition, Wikimedia Commons, webpage)
         if (!pdf && !epub && !txt && suggestion.previewUrl) {
           try {
             const web = await discoverOriginalPdfFromWebpage(suggestion.previewUrl);
@@ -1984,52 +2140,134 @@ async function createServer() {
           }
         }
 
-        // 5. Fallback federated Archive.org (broad scan formats) + Wikimedia + Global Web search
+        // 4. Multi-candidate Archive.org (strict -> relaxed), Wikimedia Commons, Wikisource, Gutendex
         if (!pdf && !epub && !txt) {
           const cleanTitle = cleanBookSearchInput(suggestion.title.split(/[:(\[]/)[0]);
           const safeTitle = cleanTitle.replace(/[()":^{}[\]~*?\\]/g, ' ').replace(/\s+/g, ' ').trim();
+          const titleTokens = safeTitle.split(/\s+/).filter((w) => w.length >= 2).slice(0, 6);
           const authorLast =
             (suggestion.author || '')
-              .replace(/Open Library Author|Google Books Open|Public Domain Author|Internet Archive/gi, '')
+              .replace(/Open Library Author|Google Books Open|Google Books|Public Domain Author|Internet Archive/gi, '')
               .split(/[\s,]+/)
               .filter((w) => w.length > 2)
               .slice(-1)[0] || '';
 
           if (safeTitle) {
-            const iaQuery = `mediatype:(texts) AND title:("${safeTitle}")${
-              authorLast ? ` AND (${authorLast})` : ''
-            } AND NOT access-restricted-item:true AND (format:(PDF) OR format:("Text PDF") OR format:("Image Container PDF") OR format:("Additional Text PDF") OR format:(DjVu) OR format:("Single Page Processed JP2 ZIP") OR format:(Scandata))`;
-            const iaUrl = `https://archive.org/advancedsearch.php?q=${encodeURIComponent(
-              iaQuery
-            )}&fl[]=identifier,title,creator,imagecount,downloads&sort[]=downloads+desc&rows=5&page=1&output=json`;
+            const inspectFirstWorkingIaDoc = async (docs: Array<{ identifier?: string }>) => {
+              for (const doc of docs.slice(0, 4)) {
+                if (!doc.identifier) continue;
+                try {
+                  const inspected = await inspectInternetArchiveItem(doc.identifier);
+                  if (inspected.pdf || inspected.epub || inspected.txt) {
+                    pdf = inspected.pdf;
+                    epub = inspected.epub;
+                    txt = inspected.txt;
+                    iaId = doc.identifier;
+                    coverUrl = coverUrl || inspected.coverUrl;
+                    pageCount = pageCount || inspected.pageCount;
+                    return true;
+                  }
+                } catch {
+                  // Try next IA candidate
+                }
+              }
+              return false;
+            };
 
+            const strictIaQ = `mediatype:(texts) AND title:("${safeTitle}")${
+              authorLast ? ` AND (${authorLast})` : ''
+            } AND NOT access-restricted-item:true AND NOT collection:(cia_reading_room)`;
             try {
               const iaDocs = await fetchJsonWithTimeout<{
                 response?: { docs?: Array<{ identifier?: string; title?: string; imagecount?: number }> };
-              }>(iaUrl, 3400);
-              const firstId = iaDocs.response?.docs?.[0]?.identifier;
-              if (firstId) {
-                const inspected = await inspectInternetArchiveItem(firstId);
-                pdf = inspected.pdf;
-                epub = inspected.epub;
-                txt = inspected.txt;
-                iaId = firstId;
-                coverUrl = coverUrl || inspected.coverUrl;
-                pageCount = pageCount || inspected.pageCount;
-              }
+              }>(
+                `https://archive.org/advancedsearch.php?q=${encodeURIComponent(
+                  strictIaQ
+                )}&fl[]=identifier,title,creator,imagecount,downloads&sort[]=downloads+desc&rows=6&page=1&output=json`,
+                3200
+              );
+              await inspectFirstWorkingIaDoc(iaDocs.response?.docs || []);
             } catch {
-              // Ignore IA timeout
+              // Ignore IA strict timeout
+            }
+
+            if (!pdf && !epub && !txt && titleTokens.length >= 1) {
+              const relaxedIaQ = `mediatype:(texts) AND (${titleTokens
+                .map((t) => `title:(${t})`)
+                .join(' AND ')}) AND NOT access-restricted-item:true AND NOT collection:(cia_reading_room)`;
+              try {
+                const iaRelaxed = await fetchJsonWithTimeout<{
+                  response?: { docs?: Array<{ identifier?: string; title?: string }> };
+                }>(
+                  `https://archive.org/advancedsearch.php?q=${encodeURIComponent(
+                    relaxedIaQ
+                  )}&fl[]=identifier,title,downloads&sort[]=downloads+desc&rows=6&page=1&output=json`,
+                  3000
+                );
+                const relevantDocs = (iaRelaxed.response?.docs || []).filter(
+                  (d) =>
+                    d.identifier &&
+                    classifyTitleMatch(d.title || '', suggestion.author, cleanTitle).score >= 10_000
+                );
+                await inspectFirstWorkingIaDoc(relevantDocs);
+              } catch {
+                // Ignore relaxed IA timeout
+              }
             }
           }
 
-          if (!pdf && !epub && !txt) {
+          // 5. Wikimedia Commons, Wikisource, Gutendex & title-verified Global Web Scan
+          if (!pdf && !epub && !txt && cleanTitle.length >= 2) {
+            const ctx = {
+              query: cleanTitle,
+              category: category || 'All Books',
+              categoryTerm: '',
+              categoryKeywords: [],
+              expansion: expandStudentSearchQuery(cleanTitle, 'All Books'),
+              lang,
+              page: 1,
+            };
+            const directHits: WorldBookResult[] = [];
+            const [wmRes, wsRes, gtRes] = await Promise.allSettled([
+              wikimediaCommonsAdapter.search(ctx),
+              wikisourceAdapter.search(ctx),
+              searchGutendex(ctx, 2800),
+            ]);
+            for (const r of [wmRes, wsRes, gtRes]) {
+              if (r.status === 'fulfilled') directHits.push(...r.value);
+            }
+            const matchingDirect = directHits
+              .map((book) => ({
+                book,
+                matchScore: classifyTitleMatch(book.title, book.author, cleanTitle).score,
+              }))
+              .filter((x) => x.matchScore >= 10_000)
+              .sort((a, b) => b.matchScore - a.matchScore);
+
+            if (matchingDirect.length > 0) {
+              const bestDirect = normalizeAndValidateWorldBook(matchingDirect[0].book, category);
+              if (bestDirect) {
+                setCached(suggestionResolveCache, cacheKey, bestDirect);
+                return bestDirect;
+              }
+            }
+
             const webHits = await searchGlobalWebBooksAndScans(
               [cleanTitle, authorLast].filter(Boolean).join(' '),
               lang
             );
-            if (webHits.length > 0) {
-              setCached(suggestionResolveCache, cacheKey, webHits[0]);
-              return webHits[0];
+            const verifiedRelevantWebHits = webHits
+              .map((book) => ({
+                book,
+                matchScore: classifyTitleMatch(book.title, book.author, cleanTitle).score,
+              }))
+              .filter((x) => x.matchScore >= 10_000)
+              .sort((a, b) => b.matchScore - a.matchScore);
+
+            if (verifiedRelevantWebHits.length > 0) {
+              const bestWeb = verifiedRelevantWebHits[0].book;
+              setCached(suggestionResolveCache, cacheKey, bestWeb);
+              return bestWeb;
             }
           }
         }

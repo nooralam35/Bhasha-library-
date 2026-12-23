@@ -275,15 +275,22 @@ export function rankSuggestionCandidates(
       1_200,
       Math.round(Math.log10(1 + Math.max(0, cand.popularity)) * 180)
     );
-    const resolvableBonus =
-      cand.book || cand.formats?.pdf || cand.formats?.epub || cand.formats?.txt || cand.iaIdentifier
-        ? 950
-        : 0;
+    const hasDirectBookOrFile = Boolean(
+      cand.book || cand.formats?.pdf || cand.formats?.epub || cand.formats?.txt
+    );
+    const resolvableBonus = hasDirectBookOrFile
+      ? 6_500
+      : cand.iaIdentifier
+      ? 1_400
+      : -3_500;
     const totalScore = titleScore + catBonus + popBonus + resolvableBonus;
 
     const key = normalizeSearchText(cand.title).split(' ').slice(0, 8).join(' ');
     const prev = dedup.get(key);
-    if (!prev || totalScore > prev.score) {
+    const prevHasBook = Boolean(
+      prev?.book || prev?.formats?.pdf || prev?.formats?.epub || prev?.formats?.txt
+    );
+    if (!prev || (hasDirectBookOrFile && !prevHasBook) || (hasDirectBookOrFile === prevHasBook && totalScore > prev.score)) {
       dedup.set(key, {
         ...cand,
         matchType,

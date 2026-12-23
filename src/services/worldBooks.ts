@@ -66,7 +66,7 @@ import {
 import { wikimediaCommonsAdapter } from './libraryAdapters/wikimediaCommonsAdapter';
 import type { ExternalLibraryId, LibraryQueryContext } from './libraryAdapters/types';
 
-const SEARCH_ORCHESTRATOR_TIMEOUT_MS = DEFAULT_HTTP_TIMEOUT_MS + 5500;
+const SEARCH_ORCHESTRATOR_TIMEOUT_MS = DEFAULT_HTTP_TIMEOUT_MS + 12_000;
 
 export {
   filterVerifiedWorkingResults,
