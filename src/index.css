@@ -115,12 +115,20 @@ body,
 }
 
 .bb-chapter-stage {
-  overflow-x: hidden;
+  overflow-x: visible;
 }
 
 .bb-page-stage {
   position: relative;
-  overflow-x: clip;
+  overflow-x: visible;
+}
+
+.bb-translation-bound {
+  overflow-wrap: break-word;
+  word-break: break-word;
+  overflow: auto;
+  max-width: 100%;
+  box-sizing: border-box;
 }
 
 @keyframes bbChapterSlideNext {

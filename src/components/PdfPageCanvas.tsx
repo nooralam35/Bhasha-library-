@@ -54,6 +54,7 @@ interface PdfPageCanvasProps {
   pageNumber: number;
   zoomPercent: number;
   fitWidth?: boolean;
+  bypassResponsiveReflow?: boolean;
   isActive?: boolean;
   fontScaleMultiplier?: number;
   sourceLang?: string;
@@ -147,7 +148,7 @@ export async function recognizeAndCacheScannedPageOverlay(params: {
     keepTechTerms,
     simpleOutput
   );
-  const scanCacheKey = `${getPdfBlobId(pdfBlob)}::scan-v3::${entry.pageNumber}::${translateToLang}::${translationMode}::${
+  const scanCacheKey = `${getPdfBlobId(pdfBlob)}::scan-v4::${entry.pageNumber}::${translateToLang}::${translationMode}::${
     keepTechTerms ? '1' : '0'
   }::${simpleOutput ? '1' : '0'}`;
   let scannedItems = forceRescan ? undefined : scannedOcrLayoutCache.get(scanCacheKey);
@@ -180,8 +181,16 @@ export async function recognizeAndCacheScannedPageOverlay(params: {
     const y = Math.max(0, (item.ymin / 1000) * ch);
     const width = Math.max(24, ((item.xmax - item.xmin) / 1000) * cw);
     const height = Math.max(14, ((item.ymax - item.ymin) / 1000) * ch);
-    const approxLines = Math.max(1, Math.ceil((item.text.length * 11) / Math.max(40, width)));
-    const estFont = Math.max(11, Math.min(22, (height / approxLines) * 0.65));
+    const textLen = Math.max(1, item.text.trim().length);
+    const estFromAspect = Math.round(Math.sqrt((textLen * 0.48 * height) / Math.max(24, width)));
+    const approxLines =
+      textLen <= 42 && height <= cw * 0.052
+        ? 1
+        : Math.max(1, Math.min(Math.max(1, Math.floor(height / Math.max(10, cw * 0.01))), estFromAspect));
+    const estFont = Math.max(
+      cw * 0.0095,
+      Math.min(cw * 0.038, (height / approxLines) * 0.68)
+    );
     const isCentered =
       width < cw * 0.62 &&
       approxLines <= 3 &&
@@ -324,15 +333,15 @@ const FittedOverlayBlock: React.FC<FittedOverlayBlockProps> = ({
 
     if (el.clientHeight <= 2 || el.clientWidth <= 2) return;
 
-    const minFont = Math.max(0.52, baseFontCqw * 0.36);
+    const minFont = Math.max(0.68, baseFontCqw * 0.56);
     let guard = 0;
     while (
-      guard < 24 &&
+      guard < 20 &&
       currentFont > minFont &&
       (el.scrollHeight > el.clientHeight + 1 || el.scrollWidth > el.clientWidth + 1)
     ) {
-      currentFont = Math.max(minFont, currentFont * 0.91);
-      currentLh = Math.max(1.05, currentLh - 0.015);
+      currentFont = Math.max(minFont, currentFont * 0.92);
+      currentLh = Math.max(1.08, currentLh - 0.015);
       el.style.fontSize = `${currentFont.toFixed(3)}cqw`;
       el.style.lineHeight = String(currentLh);
       guard++;
@@ -377,7 +386,7 @@ const FittedOverlayBlock: React.FC<FittedOverlayBlockProps> = ({
         zIndex: 2,
         color: block.isDarkBg ? '#FBF9F5' : '#1C1917',
       }}
-      className={`absolute box-border font-serif px-1.5 py-[2px] rounded-[2px] overflow-hidden ${
+      className={`absolute box-border font-serif px-1.5 py-[2px] rounded-[2px] min-w-0 max-w-full bb-translation-bound whitespace-pre-wrap ${
         isCentered ? 'flex flex-col items-center justify-center' : ''
       }`}
     >
@@ -506,7 +515,7 @@ const DocumentOverlayLayer: React.FC<DocumentOverlayLayerProps> = React.memo(
       aria-hidden={!visible}
       className={
         visible
-          ? 'absolute inset-0 pointer-events-auto select-text overflow-hidden'
+          ? 'absolute inset-0 pointer-events-auto select-text bb-translation-bound'
           : 'hidden'
       }
       dir={isRtl ? 'rtl' : 'ltr'}
@@ -540,6 +549,7 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
   pageNumber,
   zoomPercent,
   fitWidth = false,
+  bypassResponsiveReflow = true,
   isActive = true,
   fontScaleMultiplier = 1,
   sourceLang = 'auto',
@@ -1226,7 +1236,7 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
           keepTechTerms,
           simpleOutput
         );
-        const scanCacheKey = `${pdfBlobId}::scan-v3::${renderedEntry.pageNumber}::${translateToLang}::${translationMode}::${
+        const scanCacheKey = `${pdfBlobId}::scan-v4::${renderedEntry.pageNumber}::${translateToLang}::${translationMode}::${
           keepTechTerms ? '1' : '0'
         }::${simpleOutput ? '1' : '0'}`;
         let scannedItems = shouldForceRescan ? undefined : scannedOcrLayoutCache.get(scanCacheKey);
@@ -1290,8 +1300,16 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
           const y = Math.max(0, (item.ymin / 1000) * ch);
           const width = Math.max(16, ((item.xmax - item.xmin) / 1000) * cw);
           const height = Math.max(14, ((item.ymax - item.ymin) / 1000) * ch);
-          const approxLines = Math.max(1, Math.ceil((item.text.length * 11) / Math.max(32, width)));
-          const estFont = Math.max(11, Math.min(22, (height / approxLines) * 0.65));
+          const textLen = Math.max(1, item.text.trim().length);
+          const estFromAspect = Math.round(Math.sqrt((textLen * 0.48 * height) / Math.max(24, width)));
+          const approxLines =
+            textLen <= 42 && height <= cw * 0.052
+              ? 1
+              : Math.max(1, Math.min(Math.max(1, Math.floor(height / Math.max(10, cw * 0.01))), estFromAspect));
+          const estFont = Math.max(
+            cw * 0.0095,
+            Math.min(cw * 0.038, (height / approxLines) * 0.68)
+          );
           const isCentered =
             width < cw * 0.62 &&
             approxLines <= 3 &&
@@ -1398,17 +1416,22 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
     clearAutoRetryTimer,
   ]);
 
+  const lockedPageWidthPx = pageDims
+    ? Math.max(540, Math.round(pageDims.logicalWidth))
+    : 760;
+
   const containerStyle: React.CSSProperties = pageDims
-    ? fitWidth
+    ? bypassResponsiveReflow || !fitWidth
       ? {
-          width: '100%',
-          maxWidth: zoomPercent > 135 ? `${Math.max(pageDims.logicalWidth, 960)}px` : '100%',
+          width: `${lockedPageWidthPx}px`,
+          minWidth: `${lockedPageWidthPx}px`,
+          maxWidth: 'none',
           aspectRatio: `${pageDims.width} / ${pageDims.height}`,
           containerType: 'inline-size',
         }
       : {
-          width: zoomPercent > 115 ? `${pageDims.logicalWidth}px` : '100%',
-          maxWidth: zoomPercent > 115 ? 'none' : `${pageDims.logicalWidth}px`,
+          width: '100%',
+          maxWidth: zoomPercent > 135 ? `${Math.max(pageDims.logicalWidth, 960)}px` : '100%',
           aspectRatio: `${pageDims.width} / ${pageDims.height}`,
           containerType: 'inline-size',
         }
@@ -1432,14 +1455,16 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
     translatingOverlay,
   });
 
-  const noticeMaxWidthStyle: React.CSSProperties = containerStyle.maxWidth
-    ? { maxWidth: containerStyle.maxWidth }
-    : { maxWidth: '760px' };
+  const noticeMaxWidthStyle: React.CSSProperties =
+    containerStyle.maxWidth && containerStyle.maxWidth !== 'none'
+      ? { maxWidth: containerStyle.maxWidth }
+      : { maxWidth: `${lockedPageWidthPx}px` };
 
   return (
     <div className="relative w-full overflow-x-auto">
       <div
         data-fallback-state={fallbackState}
+        data-strict-layout={bypassResponsiveReflow ? 'true' : 'false'}
         className="relative mx-auto min-h-[220px] sm:min-h-[340px] border border-[#D6CEBE] dark:border-[#3A342E] shadow-sm bg-[#FFFFFF] rounded overflow-hidden bb-pdf-curl-stage"
         style={containerStyle}
       >

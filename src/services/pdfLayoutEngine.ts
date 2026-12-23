@@ -54,9 +54,23 @@ export function detectPageColumnGutters(
 ): ColumnGutter[] {
   if (!spans || spans.length < 4 || pageWidth <= 40) return [];
 
-  const narrowSpans = spans.filter(
-    (s) => s.width > 1 && s.width < pageWidth * 0.48 && s.str.trim().length > 0
-  );
+  const sortedFonts = spans
+    .filter((s) => s.str.trim().length > 0)
+    .map((s) => s.fontSize)
+    .sort((a, b) => a - b);
+  const medFont = sortedFonts[Math.floor(sortedFonts.length / 2)] || 12;
+
+  const narrowSpans = spans.filter((s) => {
+    if (s.width <= 1 || s.width >= pageWidth * 0.78 || s.str.trim().length === 0) return false;
+    // Skip page-centered titles/banners so full-width headings never mask column gutters below them
+    if (s.fontSize >= medFont * 1.28) return false;
+    const leftMargin = Math.max(0, s.x);
+    const rightMargin = Math.max(0, pageWidth - (s.x + s.width));
+    if (s.width >= pageWidth * 0.44 && Math.abs(leftMargin - rightMargin) <= pageWidth * 0.07) {
+      return false;
+    }
+    return true;
+  });
   if (narrowSpans.length < 4) return [];
 
   const bucketCount = Math.max(80, Math.min(360, Math.round(pageWidth / 2)));
@@ -82,7 +96,7 @@ export function detectPageColumnGutters(
   }
 
   const avgFont = fontSum / Math.max(1, narrowSpans.length);
-  const minGutterWidth = Math.max(avgFont * 0.9, pageWidth * 0.014);
+  const minGutterWidth = Math.max(avgFont * 0.62, pageWidth * 0.0085);
   const startBucket = Math.min(bucketCount - 1, Math.ceil((minLeft + avgFont * 1.5) / bucketWidth));
   const endBucket = Math.max(0, Math.floor((maxRight - avgFont * 1.5) / bucketWidth));
   if (endBucket <= startBucket) return [];
@@ -182,15 +196,18 @@ export function buildLayoutBlocksFromSpans(
       const prevRight = Math.max(...activeChunk.map((c) => c.x + c.width));
       const gap = sp.x - prevRight;
       const prevItem = activeChunk[activeChunk.length - 1];
-      const avgFont = Math.max(sp.fontSize, prevItem.fontSize);
+      const maxFont = Math.max(sp.fontSize, prevItem.fontSize);
+      const minFont = Math.min(sp.fontSize, prevItem.fontSize);
+      const fontRatioJump = maxFont / Math.max(1, minFont) >= 1.18;
       const prevRtl = isMostlyRtlText(activeChunk.map((c) => c.str).join(' '));
       const nextRtl = isMostlyRtlText(sp.str);
       const gapCrossesGutter = Boolean(crossesGutter(prevRight - 1, sp.x + 1));
 
       const shouldSplitColumn =
-        gap > Math.max(avgFont * 1.48, 10) ||
-        (gapCrossesGutter && gap > avgFont * 0.65) ||
-        (prevRtl !== nextRtl && gap > avgFont * 0.9);
+        gap > Math.max(minFont * 1.32, 9) ||
+        (fontRatioJump && gap >= minFont * 0.55) ||
+        (gapCrossesGutter && gap >= minFont * 0.35) ||
+        (prevRtl !== nextRtl && gap > minFont * 0.75);
 
       if (!shouldSplitColumn) {
         activeChunk.push(sp);
@@ -268,18 +285,22 @@ export function buildLayoutBlocksFromSpans(
     rowHasMultiSegments.set(seg.rowIndex, arr);
   }
 
-  // Step 2: Merge contiguous lines within the same column & font-size band (supporting left, right, and center alignment)
+  // Step 2: Merge contiguous lines within the same column & font-size band (supporting left, right, and center alignment,
+  // first-line book paragraph indents, and soft-hyphen de-hyphenation)
   const blocks: PdfLayoutBlock[] = [];
+  const blockMeta: Array<{ bodyLeftX: number; lastRight: number; lastText: string }> = [];
+
   for (const seg of lineSegments) {
     if (!seg.text.trim()) continue;
     const segWidth = Math.max(12, seg.right - seg.x);
     const sameRowSegs = rowHasMultiSegments.get(seg.rowIndex) || [seg];
-    let matchedBlock: PdfLayoutBlock | null = null;
+    let matchedIndex = -1;
 
     if (!LIST_START_RE.test(seg.text)) {
       for (let i = blocks.length - 1; i >= Math.max(0, blocks.length - 16); i--) {
         const cand = blocks[i];
-        if (cand.text.length >= 780) continue;
+        const meta = blockMeta[i];
+        if (cand.text.length >= 2600) continue;
         if (Boolean(cand.isRtl) !== seg.isRtl) continue;
 
         const verticalGap = seg.topY - (cand.y + cand.height);
@@ -318,7 +339,19 @@ export function buildLayoutBlocksFromSpans(
         );
         if (siblingConflicts) continue;
 
-        const alignedLeft = Math.abs(seg.x - cand.x) <= seg.fontSize * 2.1;
+        // Guard 4: Detect standard book-paragraph first-line indent when paragraphs have zero extra blank line spacing
+        const indentAmount = seg.x - meta.bodyLeftX;
+        const looksLikeIndentedParaStart =
+          !seg.isRtl &&
+          cand.lineCount >= 1 &&
+          indentAmount >= seg.fontSize * 0.65 &&
+          indentAmount <= Math.max(seg.fontSize * 4.5, cand.width * 0.25) &&
+          (/[.!?।॥"'”’):]$/.test(meta.lastText.trim()) ||
+            meta.lastRight < candRight - seg.fontSize * 1.4 ||
+            cand.width > segWidth * 1.05);
+        if (looksLikeIndentedParaStart) continue;
+
+        const alignedLeft = Math.abs(seg.x - meta.bodyLeftX) <= seg.fontSize * 2.1;
         const alignedRight = Math.abs(candRight - seg.right) <= seg.fontSize * 2.1;
         const alignedCenter =
           Math.abs(cand.x + cand.width / 2 - (seg.x + segWidth / 2)) <= seg.fontSize * 1.4;
@@ -327,19 +360,35 @@ export function buildLayoutBlocksFromSpans(
           ((alignedLeft || alignedRight || alignedCenter) && overlap >= -seg.fontSize * 0.5);
 
         if (sameColumn) {
-          matchedBlock = cand;
+          matchedIndex = i;
           break;
         }
       }
     }
 
-    if (matchedBlock) {
+    if (matchedIndex >= 0) {
+      const matchedBlock = blocks[matchedIndex];
+      const meta = blockMeta[matchedIndex];
       const rightEdge = Math.max(matchedBlock.x + matchedBlock.width, seg.right);
       matchedBlock.x = Math.min(matchedBlock.x, seg.x);
       matchedBlock.width = rightEdge - matchedBlock.x;
       matchedBlock.height = Math.max(matchedBlock.height, seg.bottomY - matchedBlock.y);
-      matchedBlock.text = `${matchedBlock.text} ${seg.text.trim()}`;
+
+      const segText = seg.text.trim();
+      const prevTrim = matchedBlock.text.trimEnd();
+      const dehyphenate =
+        /[A-Za-z\u00C0-\u024F]{2,}-$/.test(prevTrim) &&
+        /^[a-z\u00C0-\u024F]/.test(segText);
+      matchedBlock.text = dehyphenate
+        ? `${prevTrim.slice(0, -1)}${segText}`
+        : `${prevTrim} ${segText}`;
       matchedBlock.lineCount += 1;
+
+      if (seg.x < meta.bodyLeftX) {
+        meta.bodyLeftX = seg.x;
+      }
+      meta.lastRight = seg.right;
+      meta.lastText = segText;
     } else {
       blocks.push({
         index: blocks.length,
@@ -354,6 +403,11 @@ export function buildLayoutBlocksFromSpans(
         lineCount: 1,
         isRtl: seg.isRtl,
         textAlign: seg.isRtl ? 'right' : 'left',
+      });
+      blockMeta.push({
+        bodyLeftX: seg.x,
+        lastRight: seg.right,
+        lastText: seg.text.trim(),
       });
     }
   }
@@ -403,7 +457,7 @@ export function buildLayoutBlocksFromSpans(
         Math.min(cur.x + cur.width, nxt.x + nxt.width) - Math.max(cur.x, nxt.x);
       const minWidth = Math.min(cur.width, nxt.width);
       // Only constrain maxHeight against blocks genuinely stacked in the same column
-      if (horizOverlap > Math.max(6, minWidth * 0.14)) {
+      if (horizOverlap > Math.max(8, minWidth * 0.35)) {
         nextY = Math.min(nextY, nxt.y - 3);
         break;
       }
@@ -665,7 +719,7 @@ export function normalizeOverlayBoundingBoxes<T extends PdfLayoutBlock>(
     }
   }
 
-  // De-overlap pairs strictly within same horizontal band OR same vertical column
+  // De-overlap pairs strictly within same horizontal column OR side-by-side horizontally offset columns
   for (let i = 0; i < cloned.length; i++) {
     const a = cloned[i];
     for (let j = i + 1; j < cloned.length; j++) {
@@ -678,17 +732,26 @@ export function normalizeOverlayBoundingBoxes<T extends PdfLayoutBlock>(
       const vertOverlap = Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y);
       if (vertOverlap <= 0) continue;
 
+      const offsetColumns =
+        Math.abs(a.x - b.x) > 12 &&
+        horizOverlap < minWidth * 0.45 &&
+        vertOverlap > 4;
       const sameRow =
         Math.abs(a.y - b.y) <= minHeight * 0.48 ||
-        (vertOverlap > minHeight * 0.45 && horizOverlap < minWidth * 0.45);
+        offsetColumns;
 
-      if (sameRow && b.x > a.x + 4) {
-        const midX = Math.max(a.x + 12, Math.min(b.x + b.width - 12, (a.x + a.width + b.x) * 0.5));
-        a.width = Math.max(12, midX - 1 - a.x);
-        const bRight = b.x + b.width;
-        b.x = Math.min(bRight - 12, Math.max(b.x, midX + 1));
-        b.width = Math.max(12, bRight - b.x);
-      } else if (!sameRow && horizOverlap > Math.max(4, minWidth * 0.14)) {
+      if (sameRow && (b.x > a.x + 4 || a.x > b.x + 4)) {
+        const leftBlk = a.x <= b.x ? a : b;
+        const rightBlk = a.x <= b.x ? b : a;
+        const midX = Math.max(
+          leftBlk.x + 12,
+          Math.min(rightBlk.x + rightBlk.width - 12, (leftBlk.x + leftBlk.width + rightBlk.x) * 0.5)
+        );
+        leftBlk.width = Math.max(12, midX - 1 - leftBlk.x);
+        const rRight = rightBlk.x + rightBlk.width;
+        rightBlk.x = Math.min(rRight - 12, Math.max(rightBlk.x, midX + 1));
+        rightBlk.width = Math.max(12, rRight - rightBlk.x);
+      } else if (!sameRow && horizOverlap >= Math.max(8, minWidth * 0.45)) {
         const midY = Math.max(
           a.y + 10,
           Math.min(b.y + b.height - 10, (a.y + a.height + b.y) * 0.5)
@@ -707,10 +770,10 @@ export function normalizeOverlayBoundingBoxes<T extends PdfLayoutBlock>(
     let minNextY = pageHeight - 1;
     for (let j = i + 1; j < cloned.length; j++) {
       const nxt = cloned[j];
-      if (nxt.y < cur.y + Math.min(10, cur.height * 0.5)) continue;
+      if (nxt.y < cur.y + Math.min(10, cur.height * 0.65)) continue;
       const horizOverlap = Math.min(cur.x + cur.width, nxt.x + nxt.width) - Math.max(cur.x, nxt.x);
       const minWidth = Math.min(cur.width, nxt.width);
-      if (horizOverlap > Math.max(4, minWidth * 0.14)) {
+      if (horizOverlap > Math.max(8, minWidth * 0.35)) {
         minNextY = Math.min(minNextY, nxt.y);
       }
     }

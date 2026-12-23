@@ -286,6 +286,71 @@ export function groupOcrRegionsToCleanParagraphs(
 
   if (valid.length === 0) return [];
 
+  // Detect persistent vertical column gutters so body text and side marginalia/columns never merge
+  const ocrGutters: Array<{ start: number; end: number; mid: number }> = [];
+  if (valid.length >= 4 && pageWidth > 40) {
+    const heights = valid.map((r) => Math.max(8, r.bbox.y1 - r.bbox.y0)).sort((a, b) => a - b);
+    const medH = heights[Math.floor(heights.length / 2)] || 14;
+    const colCandidates = valid.filter((r) => {
+      const rw = r.bbox.x1 - r.bbox.x0;
+      const rh = Math.max(8, r.bbox.y1 - r.bbox.y0);
+      if (rw <= 2 || rw >= pageWidth * 0.78) return false;
+      if (rh >= medH * 1.32) return false;
+      const leftMargin = Math.max(0, r.bbox.x0);
+      const rightMargin = Math.max(0, pageWidth - r.bbox.x1);
+      if (rw >= pageWidth * 0.44 && Math.abs(leftMargin - rightMargin) <= pageWidth * 0.07) {
+        return false;
+      }
+      return true;
+    });
+    if (colCandidates.length >= 4) {
+      const bucketCount = Math.max(80, Math.min(320, Math.round(pageWidth / 2)));
+      const bucketW = pageWidth / bucketCount;
+      const occupancy = new Uint16Array(bucketCount);
+      let minLeft = pageWidth;
+      let maxRight = 0;
+      let lineHSum = 0;
+      for (const r of colCandidates) {
+        const l = Math.max(0, r.bbox.x0);
+        const rt = Math.min(pageWidth, r.bbox.x1);
+        if (rt <= l) continue;
+        minLeft = Math.min(minLeft, l);
+        maxRight = Math.max(maxRight, rt);
+        lineHSum += Math.max(8, r.bbox.y1 - r.bbox.y0);
+        const b0 = Math.max(0, Math.floor(l / bucketW));
+        const b1 = Math.min(bucketCount - 1, Math.floor((rt - 0.01) / bucketW));
+        for (let b = b0; b <= b1; b++) occupancy[b] += 1;
+      }
+      const avgH = lineHSum / Math.max(1, colCandidates.length);
+      const minGutterW = Math.max(avgH * 0.58, pageWidth * 0.0085);
+      const sB = Math.min(bucketCount - 1, Math.ceil((minLeft + avgH) / bucketW));
+      const eB = Math.max(0, Math.floor((maxRight - avgH) / bucketW));
+      let runStart = -1;
+      for (let b = sB; b <= eB; b++) {
+        if (occupancy[b] === 0) {
+          if (runStart === -1) runStart = b;
+        } else if (runStart !== -1) {
+          const sx = runStart * bucketW;
+          const ex = b * bucketW;
+          if (ex - sx >= minGutterW) {
+            let leftCount = 0;
+            let rightCount = 0;
+            for (const c of colCandidates) {
+              if (c.bbox.x1 <= sx + 2) leftCount++;
+              else if (c.bbox.x0 >= ex - 2) rightCount++;
+            }
+            if (leftCount >= 2 && rightCount >= 2) {
+              ocrGutters.push({ start: sx, end: ex, mid: (sx + ex) * 0.5 });
+            }
+          }
+          runStart = -1;
+        }
+      }
+    }
+  }
+  const ocrCrossesGutter = (x0: number, x1: number) =>
+    ocrGutters.some((g) => x0 < g.mid - 1 && x1 > g.mid + 1);
+
   valid.sort((a, b) => {
     const ah = Math.max(8, a.bbox.y1 - a.bbox.y0);
     const bh = Math.max(8, b.bbox.y1 - b.bbox.y0);
@@ -296,7 +361,14 @@ export function groupOcrRegionsToCleanParagraphs(
   });
 
   const merged: Array<
-    CleanOcrParagraphRegion & { lineHeight: number; count: number; lastLineY1: number }
+    CleanOcrParagraphRegion & {
+      lineHeight: number;
+      count: number;
+      lastLineY1: number;
+      bodyLeftX: number;
+      lastRight: number;
+      lastText: string;
+    }
   > = [];
 
   for (const reg of valid) {
@@ -304,19 +376,37 @@ export function groupOcrRegionsToCleanParagraphs(
     const rh = Math.max(8, reg.bbox.y1 - reg.bbox.y0);
 
     let matchTarget:
-      | (CleanOcrParagraphRegion & { lineHeight: number; count: number; lastLineY1: number })
+      | (CleanOcrParagraphRegion & {
+          lineHeight: number;
+          count: number;
+          lastLineY1: number;
+          bodyLeftX: number;
+          lastRight: number;
+          lastText: string;
+        })
       | null = null;
 
     if (!LIST_OR_HEADING_START_RE.test(reg.text)) {
       let bestScore = Number.POSITIVE_INFINITY;
       for (let i = merged.length - 1; i >= Math.max(0, merged.length - 16); i--) {
         const cand = merged[i];
-        if (cand.text.length + reg.text.length >= 820) continue;
+        if (cand.text.length + reg.text.length >= 2400) continue;
 
         const candW = Math.max(8, cand.bbox.x1 - cand.bbox.x0);
         const gapY = reg.bbox.y0 - cand.lastLineY1;
         const avgLineH = Math.max(8, (cand.lineHeight + rh) * 0.5);
         if (gapY < -avgLineH * 0.4 || gapY > avgLineH * 1.18) continue;
+
+        // Guard 0: Never merge across a detected vertical column gutter
+        const unionX0 = Math.min(cand.bbox.x0, reg.bbox.x0);
+        const unionX1 = Math.max(cand.bbox.x1, reg.bbox.x1);
+        if (
+          ocrCrossesGutter(unionX0, unionX1) &&
+          !ocrCrossesGutter(cand.bbox.x0, cand.bbox.x1) &&
+          !ocrCrossesGutter(reg.bbox.x0, reg.bbox.x1)
+        ) {
+          continue;
+        }
 
         const horizOverlap =
           Math.min(cand.bbox.x1, reg.bbox.x1) - Math.max(cand.bbox.x0, reg.bbox.x0);
@@ -326,8 +416,19 @@ export function groupOcrRegionsToCleanParagraphs(
         // Guard 1: Don't swallow a narrow column under a wide header/title or expand a narrow column across page
         if (widthRatio > 2.35 && Math.max(candW, rw) > pageWidth * 0.58) continue;
 
+        // Guard 1b: Detect indented first line of a new book paragraph
+        const indentAmount = reg.bbox.x0 - cand.bodyLeftX;
+        const looksLikeIndentedPara =
+          cand.count >= 1 &&
+          indentAmount >= avgLineH * 0.65 &&
+          indentAmount <= Math.max(avgLineH * 4.5, candW * 0.25) &&
+          (/[.!?।॥"'”’):]$/.test(cand.lastText.trim()) ||
+            cand.lastRight < cand.bbox.x1 - avgLineH * 1.4 ||
+            candW > rw * 1.05);
+        if (looksLikeIndentedPara) continue;
+
         const leftAligned =
-          Math.abs(reg.bbox.x0 - cand.bbox.x0) <= Math.max(avgLineH * 2.2, pageWidth * 0.045);
+          Math.abs(reg.bbox.x0 - cand.bodyLeftX) <= Math.max(avgLineH * 2.2, pageWidth * 0.045);
         const rightAligned =
           Math.abs(reg.bbox.x1 - cand.bbox.x1) <= Math.max(avgLineH * 2.2, pageWidth * 0.045);
         const centerAligned =
@@ -352,8 +453,6 @@ export function groupOcrRegionsToCleanParagraphs(
         if (terminalShortHeading) continue;
 
         // Guard 2: If merging would swallow horizontally adjacent row siblings on the same band, block it
-        const unionX0 = Math.min(cand.bbox.x0, reg.bbox.x0);
-        const unionX1 = Math.max(cand.bbox.x1, reg.bbox.x1);
         const hasSiblingCrossingUnion = valid.some(
           (other) =>
             other !== reg &&
@@ -370,7 +469,7 @@ export function groupOcrRegionsToCleanParagraphs(
         );
         if (hasSiblingCrossingUnion) continue;
 
-        const score = Math.abs(gapY) + Math.abs(cand.bbox.x0 - reg.bbox.x0) * 0.25;
+        const score = Math.abs(gapY) + Math.abs(cand.bodyLeftX - reg.bbox.x0) * 0.25;
         if (score < bestScore) {
           bestScore = score;
           matchTarget = cand;
@@ -390,6 +489,11 @@ export function groupOcrRegionsToCleanParagraphs(
         y1: Math.min(pageHeight, Math.max(matchTarget.bbox.y1, reg.bbox.y1)),
       };
       matchTarget.lastLineY1 = Math.max(matchTarget.lastLineY1, reg.bbox.y1);
+      if (reg.bbox.x0 < matchTarget.bodyLeftX) {
+        matchTarget.bodyLeftX = reg.bbox.x0;
+      }
+      matchTarget.lastRight = reg.bbox.x1;
+      matchTarget.lastText = reg.text;
       if (typeof matchTarget.confidence === 'number' && typeof reg.confidence === 'number') {
         matchTarget.confidence =
           (matchTarget.confidence * matchTarget.count + reg.confidence) / (matchTarget.count + 1);
@@ -405,6 +509,9 @@ export function groupOcrRegionsToCleanParagraphs(
         lineHeight: rh,
         count: 1,
         lastLineY1: reg.bbox.y1,
+        bodyLeftX: reg.bbox.x0,
+        lastRight: reg.bbox.x1,
+        lastText: reg.text,
       });
     }
   }
@@ -1026,9 +1133,9 @@ export async function recognizeScannedLayoutWithFallback(
             jobSignal
           );
           const attemptRegions =
-            attempt?.data?.paragraphs && attempt.data.paragraphs.length > 0
-              ? attempt.data.paragraphs
-              : attempt?.data?.lines || [];
+            attempt?.data?.lines && attempt.data.lines.length > 0
+              ? attempt.data.lines
+              : attempt?.data?.paragraphs || [];
           const candidateTexts =
             attemptRegions.length > 0
               ? attemptRegions.map((r) => cleanOcrParagraphText(r.text || '')).filter(Boolean)
@@ -1054,9 +1161,9 @@ export async function recognizeScannedLayoutWithFallback(
       const cw = Math.max(1, ocrInputCanvas.width);
       const ch = Math.max(1, ocrInputCanvas.height);
       const rawRegions =
-        result?.data?.paragraphs && result.data.paragraphs.length > 0
-          ? result.data.paragraphs
-          : result?.data?.lines || [];
+        result?.data?.lines && result.data.lines.length > 0
+          ? result.data.lines
+          : result?.data?.paragraphs || [];
 
       let candidateRegions: TesseractRegion[] = rawRegions.filter(
         (r) => typeof r?.text === 'string' && cleanOcrParagraphText(r.text).length > 0 && r.bbox

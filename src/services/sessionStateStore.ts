@@ -138,7 +138,7 @@ export const DEFAULT_SESSION_PREFERENCES: SessionPreferences = {
   audioUpdatedAt: 0,
 
   zoomPercent: 115,
-  pdfFitWidth: true,
+  pdfFitWidth: false,
   textScale: 'normal',
   fontScalePercent: DEFAULT_READER_FONT_SCALE_PERCENT,
   scriptFilter: 'auto',
@@ -701,7 +701,7 @@ function readAllBookViewerStates(
         showTranslationOverlay:
           typeof item.showTranslationOverlay === 'boolean' ? item.showTranslationOverlay : true,
         zoomPercent: clampNumber(item.zoomPercent, 70, 200, 115),
-        pdfFitWidth: typeof item.pdfFitWidth === 'boolean' ? item.pdfFitWidth : true,
+        pdfFitWidth: typeof item.pdfFitWidth === 'boolean' ? item.pdfFitWidth : false,
         fontScalePercent: Math.round(
           clampNumber(
             item.fontScalePercent,

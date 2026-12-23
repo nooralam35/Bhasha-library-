@@ -124,7 +124,7 @@ export function invalidateCachedPdfDocument(pdfBlob: Blob): void {
     }
   }
 
-  const overlayPrefix = `${blobId}::ov::`;
+  const overlayPrefix = `${blobId}::ov2::`;
   for (const key of Array.from(pageOverlayCache.keys())) {
     if (key.startsWith(overlayPrefix)) {
       pageOverlayCache.delete(key);
@@ -598,7 +598,7 @@ export function makeOverlayCacheKey(
   simpleOutput = false
 ): string {
   const { zoomKey } = getZoomCacheKey(zoomPercent);
-  return `${getPdfBlobId(pdfBlob)}::ov::p${pageNumber}::${zoomKey}::${translateToLang}::${translationMode}::${
+  return `${getPdfBlobId(pdfBlob)}::ov2::p${pageNumber}::${zoomKey}::${translateToLang}::${translationMode}::${
     keepTechTerms ? '1' : '0'
   }::${simpleOutput ? '1' : '0'}`;
 }

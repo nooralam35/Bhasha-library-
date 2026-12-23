@@ -184,12 +184,37 @@ test('ReaderView, PdfPageCanvas, server.ts, and App.tsx lock spatial geometry an
 
   assert.ok(
     reader.includes('const isPdfGeometryLocked = hasPdfBlob;') &&
-      reader.includes('const effectivePreservePdfLayout = isPdfGeometryLocked ? true : preservePdfLayout;'),
-    'ReaderView must keep PDF spatial geometry locked on'
+      reader.includes('const effectivePreservePdfLayout = isPdfGeometryLocked ? true : preservePdfLayout;') &&
+      reader.includes('const effectivePdfFitWidth = isPdfGeometryLocked ? false : pdfFitWidth;'),
+    'ReaderView must keep PDF spatial geometry locked and responsive fit-width bypassed'
   );
   assert.ok(
-    reader.includes('sm:grid-cols-2'),
-    'Dual Pane must align Original and Translated panes side-by-side from small/medium screens upward'
+    reader.includes('grid-cols-2 min-w-[780px]') &&
+      !reader.includes('grid-cols-1 sm:grid-cols-2'),
+    'Dual Pane must lock side-by-side layout across all viewport widths without collapsing to 1 column'
+  );
+  assert.ok(
+    reader.includes('whitespace-pre min-w-max') &&
+      reader.includes('bypassResponsiveReflow={true}'),
+    'ReaderView must preserve columnar text lines without wrapping and bypass responsive reflow in PdfPageCanvas'
+  );
+  const css = readProjectFile('src/index.css');
+  assert.ok(
+    css.includes('.bb-translation-bound') &&
+      css.includes('overflow-wrap: break-word;') &&
+      css.includes('word-break: break-word;') &&
+      css.includes('overflow: auto;'),
+    'CSS must define strict container bounds (overflow-wrap: break-word, word-break: break-word, overflow: auto) for the translation layer'
+  );
+  assert.ok(
+    canvas.includes('bb-translation-bound') && reader.includes('bb-translation-bound'),
+    'Both PdfPageCanvas overlay blocks and ReaderView translation containers must apply .bb-translation-bound'
+  );
+  assert.ok(
+    canvas.includes('bypassResponsiveReflow = true') &&
+      canvas.includes('minWidth: `${lockedPageWidthPx}px`') &&
+      canvas.includes('data-strict-layout'),
+    'PdfPageCanvas must lock container dimensions to logicalPageWidthPx instead of shrinking responsively'
   );
   assert.ok(
     reader.includes('isCustomTranslationEdited={editingTranslated}') &&
@@ -203,7 +228,7 @@ test('ReaderView, PdfPageCanvas, server.ts, and App.tsx lock spatial geometry an
   );
   assert.ok(
     server.includes('DOCUMENT GEOMETRY & COLUMN PRESERVATION RULE') &&
-      server.includes('ocrCacheKey = `v4::'),
+      server.includes('ocrCacheKey = `v5::'),
     'Server Vision OCR prompt and cache namespace must enforce column & side-by-side preservation'
   );
   assert.ok(
@@ -212,3 +237,122 @@ test('ReaderView, PdfPageCanvas, server.ts, and App.tsx lock spatial geometry an
     'Full-book translation should extract layout-aligned page paragraphs before flat pageParagraphs fallback'
   );
 });
+
+test('asymmetric 64% main body + 19% right italic margin keeps columns separated, breaks indented paragraphs, and joins soft hyphens', () => {
+  const pageWidth = 800;
+  const pageHeight = 1100;
+
+  // Model exact geometry of Preface screenshot: 64% wide body (x: 88..600) + narrow right margin (x: 615..780, 15px gutter)
+  const spans: RawLayoutSpan[] = [
+    { str: 'Preface', x: 360, baselineY: 160, topY: 138, width: 80, height: 22, fontSize: 19 },
+
+    // Para 1 (indented first line at x=112, body flush left at x=88, zero extra gap before Para 2)
+    { str: 'Thousands of years ago, power was mostly gained through physical vio-', x: 112, baselineY: 220, topY: 205, width: 488, height: 14, fontSize: 12.5 },
+    { str: 'lence and maintained with brute strength. There was little need for', x: 88, baselineY: 237, topY: 222, width: 512, height: 14, fontSize: 12.5 },
+    { str: 'a man do what they wanted in the home.', x: 88, baselineY: 254, topY: 239, width: 300, height: 14, fontSize: 12.5 },
+
+    // Para 2 (indented immediately underneath with same line spacing!) + Right margin note across 15px gutter at smaller 8.5px font
+    { str: 'Of course men had one weakness: their insatiable desire for sex. A', x: 112, baselineY: 271, topY: 256, width: 488, height: 14, fontSize: 12.5 },
+    { str: 'Oppression and scorn,', x: 615, baselineY: 271, topY: 261, width: 140, height: 10, fontSize: 8.5 },
+
+    { str: 'woman could always toy with this desire, and invented a way of turn-', x: 88, baselineY: 288, topY: 273, width: 512, height: 14, fontSize: 12.5 },
+    { str: 'thus, were and must have', x: 615, baselineY: 288, topY: 278, width: 150, height: 10, fontSize: 8.5 },
+
+    { str: 'ing the dynamic around, creating lasting power.', x: 88, baselineY: 305, topY: 290, width: 340, height: 14, fontSize: 12.5 },
+    { str: 'been generally the share of', x: 615, baselineY: 305, topY: 295, width: 155, height: 10, fontSize: 8.5 },
+
+    // Para 3 (long >1100 char paragraph indented underneath must NOT split mid-sentence)
+    { str: 'These women among them Bathsheba from the Old Testament; Helen of Troy; the Chinese siren Hsi Shi; ' +
+        'and the greatest of them all, Cleopatra, invented seduction. First they would draw a man in with an al-',
+      x: 112, baselineY: 322, topY: 307, width: 488, height: 14, fontSize: 12.5 },
+    { str: 'women in emerging', x: 615, baselineY: 322, topY: 312, width: 130, height: 10, fontSize: 8.5 },
+    { str: 'luring appearance, designing their makeup and adornment to fashion the image of a goddess come to life. ' +
+        'By showing only glimpses of flesh, they would tease a man imagination, stimulating the desire for something ' +
+        'greater: the chance to possess a fantasy figure. Once they had their victims interest, these women would lure ' +
+        'them away from the masculine world of war and politics and get them to spend time in the feminine world, ' +
+        'a world of luxury, spectacle, and pleasure. They might also lead them astray literally down the Nile river ' +
+        'until great rulers became the slaves of a woman.',
+      x: 88, baselineY: 339, topY: 324, width: 512, height: 14, fontSize: 12.5 },
+    { str: 'societies until centuries later.', x: 615, baselineY: 339, topY: 329, width: 155, height: 10, fontSize: 8.5 },
+  ];
+
+  const gutters = detectPageColumnGutters(spans, pageWidth);
+  assert.ok(gutters.length >= 1, 'Expected gutter to be detected between 64% main body and right margin');
+
+  const blocks = buildLayoutBlocksFromSpans(spans, pageWidth, pageHeight);
+  const para1 = blocks.find((b) => b.text.includes('Thousands of years ago'));
+  const para2 = blocks.find((b) => b.text.includes('Of course men had one weakness'));
+  const para3 = blocks.find((b) => b.text.includes('These women among them'));
+  const margin = blocks.find((b) => b.text.includes('Oppression and scorn'));
+
+  assert.ok(para1 && para2 && para3 && margin, 'Expected all 3 body paragraphs plus separate margin block');
+  assert.ok(!para2.text.includes('Oppression'), 'Right margin text leaked into body paragraph 2');
+  assert.ok(!margin.text.includes('Of course'), 'Body text leaked into right margin block');
+  assert.ok(para1.text.includes('physical violence'), 'Soft hyphen vio-/lence must join cleanly');
+  assert.ok(para2.text.includes('turning the dynamic'), 'Soft hyphen turn-/ing must join cleanly');
+  assert.ok(para3.text.includes('alluring appearance'), 'Soft hyphen al-/luring must join cleanly');
+  assert.ok(
+    para3.text.includes('slaves of a woman.'),
+    'Long paragraph over 800 chars must stay intact instead of splitting mid-sentence'
+  );
+  assert.ok(para3.x + para3.width <= 605, `Main body bled past margin gutter: ${para3.x + para3.width}`);
+  assert.ok(margin.x >= 610, `Margin crossed left into body column: ${margin.x}`);
+});
+
+test('normalizeOverlayBoundingBoxes never slices a tall body column vertically against an overlapping right-margin note', () => {
+  const blocks: PdfLayoutBlock[] = [
+    {
+      index: 0,
+      x: 88,
+      y: 256,
+      width: 525, // slightly wide edge near 613
+      height: 220, // tall multi-line main paragraph (256..476)
+      maxHeight: 235,
+      fontSize: 12.5,
+      fixedFontSize: 12.5,
+      text: 'Long main column paragraph running down the left column without interruption.',
+      lineCount: 11,
+      textAlign: 'left',
+    },
+    {
+      index: 1,
+      x: 608, // grazes/overlaps by 5-15px horizontally and sits mid-way vertically (330..490)
+      y: 330,
+      width: 170,
+      height: 160,
+      maxHeight: 175,
+      fontSize: 8.5,
+      fixedFontSize: 8.5,
+      text: 'Right margin italic commentary sitting alongside the main body column.',
+      lineCount: 10,
+      textAlign: 'left',
+    },
+  ];
+
+  const normalized = normalizeOverlayBoundingBoxes(blocks, 800, 1100);
+  assert.equal(normalized.length, 2);
+  const [bodyBlk, marginBlk] = normalized;
+  assert.ok(bodyBlk.height >= 215, `Tall main column height was falsely sliced to ${bodyBlk.height}`);
+  assert.ok(bodyBlk.maxHeight >= 215, `Tall main column maxHeight was crushed to ${bodyBlk.maxHeight}`);
+  assert.ok(bodyBlk.x + bodyBlk.width < marginBlk.x, 'Horizontally resolved body and margin must stay disjoint');
+});
+
+test('groupOcrRegionsToCleanParagraphs isolates narrow right margin and indented body paragraphs across page', () => {
+  const lines = [
+    { text: 'First paragraph ends at the home.', confidence: 90, bbox: { x0: 88, y0: 200, x1: 380, y1: 222 } },
+    { text: 'Of course men had one weakness:', confidence: 90, bbox: { x0: 114, y0: 226, x1: 590, y1: 248 } },
+    { text: 'Oppression and scorn,', confidence: 88, bbox: { x0: 615, y0: 228, x1: 775, y1: 244 } },
+    { text: 'their insatiable desire for sex.', confidence: 90, bbox: { x0: 88, y0: 252, x1: 585, y1: 274 } },
+    { text: 'thus were the share of women.', confidence: 88, bbox: { x0: 615, y0: 254, x1: 775, y1: 270 } },
+  ];
+
+  const grouped = groupOcrRegionsToCleanParagraphs(lines, 800, 1100);
+  const body1 = grouped.find((g) => g.text.includes('First paragraph'));
+  const body2 = grouped.find((g) => g.text.includes('Of course men'));
+  const margin = grouped.find((g) => g.text.includes('Oppression and scorn'));
+
+  assert.ok(body1 && body2 && margin, 'Expected separate body paragraphs and separate margin commentary');
+  assert.ok(!body2.text.includes('Oppression'));
+  assert.ok(!margin.text.includes('weakness'));
+});
+

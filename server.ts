@@ -4607,7 +4607,7 @@ async function createServer() {
       return;
     }
 
-    const cacheKey = `${sl}::${tl}::${mode}::${effectiveSimple ? '1' : '0'}::${preferGemini ? 'g1' : 'g0'}::${q}`;
+    const cacheKey = `v2::${sl}::${tl}::${mode}::${effectiveSimple ? '1' : '0'}::${preferGemini ? 'g1' : 'g0'}::${q}`;
     const cached = serverTranslateCache.get(cacheKey);
     if (cached) {
       res.json(cached);
@@ -4635,6 +4635,7 @@ async function createServer() {
           mode === 'literal' ||
           mode === 'tutor' ||
           isIndianGeminiOnly ||
+          (tl === 'hi' && q.trim().length >= 55) ||
           (tl === 'hi' && (sl === 'ar' || containsArabicScript));
 
         const cacheSave = (payload: unknown) => {
@@ -4722,7 +4723,7 @@ async function createServer() {
               : [
                   `Detect the source language internally backstage and translate the source text directly into clear, accurate, natural ${targetDesc} without pivoting through another language.`,
                   isHindiTarget
-                    ? `Translate into standard Hindi in Devanagari script. ${ISLAMIC_HINDI_LEXICON_RULE}`
+                    ? `Translate into fluent, idiomatic, grammatically accurate standard Hindi in Devanagari script — convey idioms, cultural/historical references, and subordinate clauses naturally without stilted word-for-word English calques. ${ISLAMIC_HINDI_LEXICON_RULE}`
                     : tl === 'ks'
                     ? `Write strictly in standard Kashmiri Perso-Arabic script (${targetDesc}) using natural everyday Kashmiri words — never output Gurmukhi, Punjabi, or Devanagari characters.`
                     : `Write strictly in the standard script and natural everyday phrasing of ${targetDesc}.`,
@@ -6255,7 +6256,7 @@ async function createServer() {
     }
 
     const imgHash = crypto.createHash('sha256').update(cleanBase64).digest('hex').slice(0, 32);
-    const ocrCacheKey = `v4::${imgHash}::${sourceLang}::${targetLang}::${mode}::${simple ? '1' : '0'}`;
+    const ocrCacheKey = `v5::${imgHash}::${sourceLang}::${targetLang}::${mode}::${simple ? '1' : '0'}`;
     const cachedOcr = getCached<{ blocks: unknown[] }>(ocrLayoutCache, ocrCacheKey);
     if (cachedOcr) {
       res.setHeader('X-BhashaBook-OCR-Cache', 'HIT');
@@ -6294,8 +6295,8 @@ async function createServer() {
         : [
             'You are a precision multilingual document layout OCR & translation engine.',
             'Inspect the scanned document page image carefully (supporting ALL world scripts including Latin, Devanagari, Arabic, Urdu Nastaliq/Naskh, Persian, Bengali, Tamil, Telugu, Gujarati, Punjabi, Kannada, Malayalam, Odia, Cyrillic, Greek, Hebrew, CJK, Japanese, Korean, etc.).',
-            'DOCUMENT GEOMETRY & COLUMN PRESERVATION RULE: Strictly preserve multi-column layouts, side-by-side bilingual columns, parallel verses, margins, and table cells. NEVER merge distinct columns or side-by-side blocks into a single continuous block across horizontal gaps/gutters. Keep each block bounding box [ymin, xmin, ymax, xmax] strictly bounded to that specific column or cell.',
-            'PARAGRAPH MERGING RULE: Only merge consecutive wrapped lines belonging to the same paragraph, heading, caption, or list item WITHIN THE SAME COLUMN into a coherent paragraph block enclosing that paragraph. Join broken end-of-line hyphens cleanly into complete words.',
+            'DOCUMENT GEOMETRY & COLUMN PRESERVATION RULE: Strictly preserve multi-column layouts, side-by-side bilingual columns, narrow italic margin notes / sidebar commentary, parallel verses, and table cells. NEVER merge main body prose with adjacent margin commentary or side-by-side columns across horizontal gaps/gutters. Keep each block bounding box [ymin, xmin, ymax, xmax] strictly bounded to that specific column, sidebar, or cell.',
+            'PARAGRAPH MERGING RULE: Split separate paragraphs cleanly at blank vertical gaps or first-line indentations (do NOT lump multiple indented paragraphs into one box, and do NOT break a single long paragraph mid-sentence). Only merge consecutive wrapped lines belonging to the same paragraph, heading, or caption WITHIN THE SAME COLUMN into one full bounding box enclosing all lines of that paragraph. Join broken end-of-line hyphens cleanly into complete words (e.g. "vio-/lence" -> "violence").',
             'NO-GIBBERISH RULE: Skip unreadable stains, specks, margin borders, or blurred marks completely. Never invent corrupted strings, random symbols, or phonetic nonsense.',
             'Return bounding boxes normalized to a 0-1000 coordinate grid: ymin, xmin, ymax, xmax. If the image is blank or contains no readable text, return [] without inventing text.',
             `Auto-detect the page language backstage, put clean complete paragraph prose into "text", and put only the final formatted fluent semantic translation in ${targetDesc} into "translatedText" without exposing intermediate steps or detection tags.`,
@@ -6350,7 +6351,7 @@ async function createServer() {
                       }. Target script language: ${targetDesc}. Preserve exact column geometry and side-by-side blocks (never merge across columns). Group wrapped lines inside each column into clean coherent paragraphs with tight 0-1000 bounding boxes [ymin, xmin, ymax, xmax], put clean OCR paragraph text in "text", and put exact phonetic transliteration in "translatedText".`
                     : `Source language hint: ${
                         !sourceLang || sourceLang === 'auto' ? 'auto-detect any language and script on the page' : sourceLang
-                      }. Target language: ${targetDesc}. Preserve exact column geometry and side-by-side blocks (never merge across columns or table cells). Group wrapped lines inside each column into complete coherent paragraphs with tight 0-1000 bounding boxes [ymin, xmin, ymax, xmax], put clean de-hyphenated original paragraphs in "text", and put accurate semantic ${targetDesc} translation (never phonetic transliteration) in "translatedText"${simple ? ' (in clear simple everyday words for children and elderly readers)' : ''}.`,
+                      }. Target language: ${targetDesc}. Preserve exact column geometry, side-by-side blocks, and separate narrow margin/sidebar commentary from the main body column (never merge across columns, gutters, or margins). Break indented paragraphs at paragraph starts while keeping each full paragraph intact without mid-sentence splits, join hyphenated line-wraps cleanly, emit tight complete 0-1000 bounding boxes [ymin, xmin, ymax, xmax] covering every line of each block, put clean original text in "text", and put accurate, natural idiomatic ${targetDesc} translation (never phonetic transliteration) in "translatedText"${simple ? ' (in clear simple everyday words for children and elderly readers)' : ''}.`,
                 },
               ],
             },

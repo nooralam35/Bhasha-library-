@@ -531,6 +531,7 @@ async function fetchGoogleGtxWithRetry(
     SERVER_PREFERRED_INDIAN_LANGS.has(tlBase) || SERVER_PREFERRED_INDIAN_LANGS.has(slBase);
   const isLiterary = mode === 'literary';
   const effectiveSimple = isLiterary ? false : simple;
+  const isLongHindiProse = isHindiTarget && text.trim().length >= 55;
   const preferServerDirect =
     effectiveSimple ||
     isServerIndian ||
@@ -538,6 +539,7 @@ async function fetchGoogleGtxWithRetry(
     isLiterary ||
     mode === 'literal' ||
     mode === 'tutor' ||
+    isLongHindiProse ||
     (isHindiTarget && (slBase === 'ar' || containsArabicScript));
 
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
@@ -557,9 +559,16 @@ async function fetchGoogleGtxWithRetry(
           {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ sl, tl, q: text, mode, simple: effectiveSimple }),
+            body: JSON.stringify({
+              sl,
+              tl,
+              q: text,
+              mode,
+              simple: effectiveSimple,
+              preferGemini: isLongHindiProse,
+            }),
           },
-          9000,
+          11000,
           signal
         );
         if (!res.ok) {
@@ -691,7 +700,7 @@ async function fetchGoogleGtxWithRetry(
   throw new Error(formatCleanApiError('Translation failed after retries', 'translate'));
 }
 
-const PERSISTENT_TRANS_CACHE_KEY = 'bhashabook_trans_cache_v1';
+const PERSISTENT_TRANS_CACHE_KEY = 'bhashabook_trans_cache_v2';
 const MAX_PERSISTENT_ENTRIES = 180;
 const chunkTranslationCache = new Map<string, string>();
 const inFlightChunkRequests = new Map<string, Promise<string>>();
@@ -752,7 +761,7 @@ async function translateRawChunk(
   ensurePersistentCacheLoaded();
   const sl = inferSourceLangForText(chunk, sourceLang);
   const tl = targetLang;
-  const cacheKey = `${sl}::${tl}::${mode}::${simple ? '1' : '0'}::${chunk}`;
+  const cacheKey = `${sl}::${tl}::${mode}::${simple ? '1' : '0'}::v2::${chunk}`;
   const cached = chunkTranslationCache.get(cacheKey);
   if (cached !== undefined) return cached;
 
@@ -782,6 +791,7 @@ async function translateRawChunk(
           mode === 'literary' ||
           mode === 'literal' ||
           mode === 'tutor' ||
+          (isHindiTarget && chunk.trim().length >= 55) ||
           (isHindiTarget && (slBase === 'ar' || /[\u0600-\u06FF\uFB50-\uFDFF\uFE70-\uFEFF]/.test(chunk)));
 
         const onDevice =

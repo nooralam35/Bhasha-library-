@@ -350,6 +350,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const hasPdfBlob = Boolean(book?.rawPdfBlob && book.rawPdfBlob.size >= 64);
   const isPdfGeometryLocked = hasPdfBlob;
   const effectivePreservePdfLayout = isPdfGeometryLocked ? true : preservePdfLayout;
+  const effectivePdfFitWidth = isPdfGeometryLocked ? false : pdfFitWidth;
   const activeViewModeKey: ReaderViewModeKey = resolveReaderViewModeKey(
     subTab,
     isDualPane,
@@ -364,7 +365,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   useEffect(() => {
     saveSessionPrefs({
       zoomPercent,
-      pdfFitWidth,
+      pdfFitWidth: effectivePdfFitWidth,
       textScale,
       fontScalePercent,
       scriptFilter,
@@ -383,7 +384,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         preservePdfLayout: effectivePreservePdfLayout,
         showTranslationOverlay,
         zoomPercent,
-        pdfFitWidth,
+        pdfFitWidth: effectivePdfFitWidth,
         fontScalePercent,
       });
     }
@@ -463,7 +464,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     const savedBookView = loadBookViewerState(book.id);
     if (savedBookView) {
       setZoomPercent(savedBookView.zoomPercent);
-      setPdfFitWidth(savedBookView.pdfFitWidth);
+      setPdfFitWidth(hasPdfBlob ? false : savedBookView.pdfFitWidth);
       setFontScalePercent(savedBookView.fontScalePercent);
       setPreservePdfLayout(hasPdfBlob ? true : savedBookView.preservePdfLayout);
       setShowTranslationOverlay(savedBookView.showTranslationOverlay);
@@ -3063,10 +3064,20 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 <>
                   <button
                     type="button"
-                    onClick={() => setPdfFitWidth((v) => !v)}
-                    title="Fit PDF page cleanly to reader width"
+                    onClick={() => {
+                      if (isPdfGeometryLocked) {
+                        setPdfFitWidth(false);
+                        onNotify?.(
+                          'Strict layout override active — PDF page width is locked to exact document geometry.',
+                          'info'
+                        );
+                        return;
+                      }
+                      setPdfFitWidth((v) => !v);
+                    }}
+                    title="Exact PDF spatial layout width (responsive fit-width bypassed)"
                     className={`h-[26px] px-2 rounded border text-[11px] font-medium inline-flex items-center gap-1 whitespace-nowrap cursor-pointer transition-colors ${
-                      pdfFitWidth
+                      effectivePdfFitWidth
                         ? 'border-[#9A3412] bg-[#9A3412]/10 text-[#9A3412] dark:text-[#FDBA74]'
                         : 'border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] text-[#57534E] dark:text-[#B8B0A4]'
                     }`}
@@ -3506,7 +3517,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                             pdfBlob={book.rawPdfBlob!}
                             pageNumber={pgNum}
                             zoomPercent={zoomPercent}
-                            fitWidth={pdfFitWidth}
+                            fitWidth={effectivePdfFitWidth}
+                            bypassResponsiveReflow={true}
                             isActive={Boolean(isActive) && showOriginalPane}
                             fontScaleMultiplier={fontScaleMultiplier}
                             prefetchStepSize={1}
@@ -3645,36 +3657,57 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                           }
                           className={`font-serif ${textScale === 'normal' ? 'leading-[1.78]' : 'leading-[1.95]'} space-y-3.5 select-text`}
                         >
-                          {originalModel.paragraphSentences.map((para) => (
-                            <p key={para.paraIndex} className="whitespace-pre-wrap">
-                              {para.lines.map((line, lIdx) => (
-                                <React.Fragment key={lIdx}>
-                                  {lIdx > 0 && <br />}
-                                  {line.indent}
-                                  {line.items.map((sent) => {
-                                    const isActive = !isTranslatedAudio && sent.index === activeSentenceIndex;
-                                    return (
-                                      <span
-                                        key={sent.index}
-                                        ref={isActive ? activeSentRef : undefined}
-                                        title="Click to read aloud from this segment"
-                                        onClick={() => {
-                                          if ((window.getSelection()?.toString().trim() || '').length >= 2) {
-                                            return;
-                                          }
-                                          cancelContinuation();
-                                          onClickOriginalSentence(sent.index, originalModel.flatSentences);
-                                        }}
-                                        className={`bb-sentence ${isActive ? 'bb-sentence-active' : ''}`}
-                                      >
-                                        {sent.text}{' '}
-                                      </span>
-                                    );
-                                  })}
-                                </React.Fragment>
-                              ))}
-                            </p>
-                          ))}
+                          {originalModel.paragraphSentences.map((para) => {
+                            const hasColumnAlignment = para.lines.some(
+                              (line) =>
+                                line.indent.length >= 2 ||
+                                line.items.some((sent) => / {2,}|\t|\|/.test(sent.text))
+                            );
+                            const paragraphNode = (
+                              <p
+                                key={para.paraIndex}
+                                className={
+                                  hasColumnAlignment
+                                    ? 'whitespace-pre min-w-max'
+                                    : 'whitespace-pre-wrap'
+                                }
+                              >
+                                {para.lines.map((line, lIdx) => (
+                                  <React.Fragment key={lIdx}>
+                                    {lIdx > 0 && <br />}
+                                    {line.indent}
+                                    {line.items.map((sent) => {
+                                      const isActive = !isTranslatedAudio && sent.index === activeSentenceIndex;
+                                      return (
+                                        <span
+                                          key={sent.index}
+                                          ref={isActive ? activeSentRef : undefined}
+                                          title="Click to read aloud from this segment"
+                                          onClick={() => {
+                                            if ((window.getSelection()?.toString().trim() || '').length >= 2) {
+                                              return;
+                                            }
+                                            cancelContinuation();
+                                            onClickOriginalSentence(sent.index, originalModel.flatSentences);
+                                          }}
+                                          className={`bb-sentence ${isActive ? 'bb-sentence-active' : ''}`}
+                                        >
+                                          {sent.text}{' '}
+                                        </span>
+                                      );
+                                    })}
+                                  </React.Fragment>
+                                ))}
+                              </p>
+                            );
+                            return hasColumnAlignment ? (
+                              <div key={para.paraIndex} className="w-full overflow-x-auto">
+                                {paragraphNode}
+                              </div>
+                            ) : (
+                              paragraphNode
+                            );
+                          })}
                         </div>
                       )}
                       <div className="pt-3 border-t border-[#E5DEC9] dark:border-[#2E2924] text-center font-mono text-[11px] text-[#78716C] tabular-nums">
@@ -3926,7 +3959,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 {book.rawPdfBlob && (
                   <div
                     ref={transPdfStageRef}
-                    className={effectivePreservePdfLayout ? 'w-full block' : 'hidden'}
+                    className={
+                      effectivePreservePdfLayout
+                        ? 'w-full min-w-0 bb-translation-bound block'
+                        : 'hidden'
+                    }
                   >
                     <ErrorBoundary
                       scope="Translated PDF Viewer"
@@ -3946,7 +3983,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                         pdfBlob={book.rawPdfBlob}
                         pageNumber={pdfPage}
                         zoomPercent={zoomPercent}
-                        fitWidth={pdfFitWidth}
+                        fitWidth={effectivePdfFitWidth}
+                        bypassResponsiveReflow={true}
                         isActive={Boolean(isActive) && showTranslatedPane && effectivePreservePdfLayout}
                         fontScaleMultiplier={fontScaleMultiplier}
                         sourceLang={book.language}
@@ -4018,7 +4056,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                   >
                     <div
                       ref={transPaperRef}
-                      className="rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FDFBF7] dark:bg-[#191613] shadow-sm px-5 sm:px-7 py-6 space-y-4"
+                      className="rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FDFBF7] dark:bg-[#191613] shadow-sm px-5 sm:px-7 py-6 space-y-4 min-w-0 bb-translation-bound"
                     >
                       <div className="flex items-center justify-between text-[10px] uppercase tracking-widest text-[#78716C] border-b border-[#E5DEC9] dark:border-[#2E2924] pb-2">
                         <span className="truncate max-w-full">
@@ -4029,7 +4067,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                       <div
                         style={{ fontSize: `${readerFontPx(16)}px` }}
                         dir={targetMeta.rtl ? 'rtl' : 'ltr'}
-                        className={`font-serif ${textScale === 'normal' ? 'leading-[1.82]' : 'leading-[1.98]'} space-y-4 select-text`}
+                        className={`font-serif ${textScale === 'normal' ? 'leading-[1.82]' : 'leading-[1.98]'} space-y-4 select-text min-w-0 bb-translation-bound`}
                       >
                         {translatedModel.byParagraph.length === 0 && !translating ? (
                           <div className="py-8 px-4 text-center space-y-3 border border-dashed border-[#E5DEC9] dark:border-[#2E2924] rounded bg-[#FBF9F5] dark:bg-[#161412]" dir="ltr">
@@ -4089,65 +4127,86 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                             </div>
                           </div>
                         ) : null}
-                        {translatedModel.byParagraph.map((para, pIdx) => (
-                          <p key={pIdx} className="whitespace-pre-wrap">
-                            {para.items.length > 0 ? (
-                              para.lines.map((line, lIdx) => (
-                                <React.Fragment key={lIdx}>
-                                  {lIdx > 0 && <br />}
-                                  {line.indent}
-                                  {line.items.map((sent) => {
-                                    const isActiveSent = isTranslatedAudio && sent.index === activeSentenceIndex;
-                                    const tokens = tokenizeSentenceWords(sent.text);
-                                    return (
-                                      <span
-                                        key={sent.index}
-                                        ref={isActiveSent ? activeTransSentRef : undefined}
-                                        title="Click to read aloud from this segment"
-                                        onClick={() => {
-                                          if ((window.getSelection()?.toString().trim() || '').length >= 2) {
-                                            return;
-                                          }
-                                          cancelContinuation();
-                                          unlockAudioPlayback();
-                                          onListenTranslated(translatedModel.flatSentences, sent.index);
-                                        }}
-                                        onMouseUp={(e) => {
-                                          const sel = window.getSelection()?.toString().trim() || '';
-                                          if (sel.length >= 2 && sel.length <= 80) {
-                                            onWordLookup(sel, sent.text, e.clientX, e.clientY, targetLang);
-                                          }
-                                        }}
-                                        className={`bb-sentence ${isActiveSent ? 'bb-sentence-active' : ''}`}
-                                      >
-                                        {tokens.map((tok, tIdx) =>
-                                          tok.isWord ? (
-                                            <span
-                                              key={tIdx}
-                                              className={`bb-word ${
-                                                isActiveSent && isPlaying && tIdx === activeWordTokenIndex
-                                                  ? 'bb-word-active'
-                                                  : ''
-                                              }`}
-                                            >
-                                              {tok.text}
-                                            </span>
-                                          ) : (
-                                            <React.Fragment key={tIdx}>{tok.text}</React.Fragment>
-                                          )
-                                        )}{' '}
-                                      </span>
-                                    );
-                                  })}
-                                </React.Fragment>
-                              ))
-                            ) : (
-                              <span className="text-xs text-[#78716C] italic">
-                                {translating ? 'Translating paragraph…' : ''}
-                              </span>
-                            )}
-                          </p>
-                        ))}
+                        {translatedModel.byParagraph.map((para, pIdx) => {
+                          const hasColumnAlignment = para.lines.some(
+                            (line) =>
+                              line.indent.length >= 2 ||
+                              line.items.some((sent) => / {2,}|\t|\|/.test(sent.text))
+                          );
+                          const paragraphNode = (
+                            <p
+                              key={pIdx}
+                              className={
+                                hasColumnAlignment
+                                  ? 'whitespace-pre min-w-max bb-translation-bound'
+                                  : 'whitespace-pre-wrap min-w-0 bb-translation-bound'
+                              }
+                            >
+                              {para.items.length > 0 ? (
+                                para.lines.map((line, lIdx) => (
+                                  <React.Fragment key={lIdx}>
+                                    {lIdx > 0 && <br />}
+                                    {line.indent}
+                                    {line.items.map((sent) => {
+                                      const isActiveSent = isTranslatedAudio && sent.index === activeSentenceIndex;
+                                      const tokens = tokenizeSentenceWords(sent.text);
+                                      return (
+                                        <span
+                                          key={sent.index}
+                                          ref={isActiveSent ? activeTransSentRef : undefined}
+                                          title="Click to read aloud from this segment"
+                                          onClick={() => {
+                                            if ((window.getSelection()?.toString().trim() || '').length >= 2) {
+                                              return;
+                                            }
+                                            cancelContinuation();
+                                            unlockAudioPlayback();
+                                            onListenTranslated(translatedModel.flatSentences, sent.index);
+                                          }}
+                                          onMouseUp={(e) => {
+                                            const sel = window.getSelection()?.toString().trim() || '';
+                                            if (sel.length >= 2 && sel.length <= 80) {
+                                              onWordLookup(sel, sent.text, e.clientX, e.clientY, targetLang);
+                                            }
+                                          }}
+                                          className={`bb-sentence ${isActiveSent ? 'bb-sentence-active' : ''}`}
+                                        >
+                                          {tokens.map((tok, tIdx) =>
+                                            tok.isWord ? (
+                                              <span
+                                                key={tIdx}
+                                                className={`bb-word ${
+                                                  isActiveSent && isPlaying && tIdx === activeWordTokenIndex
+                                                    ? 'bb-word-active'
+                                                    : ''
+                                                }`}
+                                              >
+                                                {tok.text}
+                                              </span>
+                                            ) : (
+                                              <React.Fragment key={tIdx}>{tok.text}</React.Fragment>
+                                            )
+                                          )}{' '}
+                                        </span>
+                                      );
+                                    })}
+                                  </React.Fragment>
+                                ))
+                              ) : (
+                                <span className="text-xs text-[#78716C] italic">
+                                  {translating ? 'Translating paragraph…' : ''}
+                                </span>
+                              )}
+                            </p>
+                          );
+                          return hasColumnAlignment ? (
+                            <div key={pIdx} className="w-full bb-translation-bound">
+                              {paragraphNode}
+                            </div>
+                          ) : (
+                            paragraphNode
+                          );
+                        })}
                       </div>
 
                       <div className="pt-3 border-t border-[#E5DEC9] dark:border-[#2E2924] text-center font-mono text-[11px] text-[#78716C] tabular-nums">
@@ -4167,20 +4226,22 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               onTouchStart={handleStageTouchStart}
               onTouchEnd={handleStageTouchEnd}
             >
-              <div
-                className={
-                  isDualPane
-                    ? 'max-w-7xl mx-auto grid grid-cols-1 sm:grid-cols-2 gap-3 sm:gap-4 items-start'
-                    : subTab === 'translated' && !(book.rawPdfBlob && effectivePreservePdfLayout)
-                    ? 'max-w-3xl mx-auto space-y-4'
-                    : 'max-w-4xl mx-auto space-y-4'
-                }
-              >
-                <div className={showOriginalPane ? 'min-w-0 block' : 'hidden'}>
-                  {originalPaneCard}
-                </div>
-                <div className={showTranslatedPane ? 'min-w-0 block' : 'hidden'}>
-                  {translatedPaneCard}
+              <div className={isDualPane ? 'w-full overflow-x-auto' : ''}>
+                <div
+                  className={
+                    isDualPane
+                      ? 'max-w-7xl mx-auto grid grid-cols-2 min-w-[780px] gap-3 sm:gap-4 items-start'
+                      : book.rawPdfBlob && effectivePreservePdfLayout
+                      ? 'max-w-5xl mx-auto space-y-4'
+                      : 'max-w-4xl mx-auto space-y-4'
+                  }
+                >
+                  <div className={showOriginalPane ? 'min-w-0 block' : 'hidden'}>
+                    {originalPaneCard}
+                  </div>
+                  <div className={showTranslatedPane ? 'min-w-0 block' : 'hidden'}>
+                    {translatedPaneCard}
+                  </div>
                 </div>
               </div>
             </section>
