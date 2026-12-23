@@ -81,6 +81,8 @@ import {
   cleanBookSearchInput,
   expandStudentSearchQuery,
   extractNormalizedVolumeKey,
+  extractParentBookTitle,
+  extractVolumeSortOrder,
   filterBooksStrictlyByGenre,
   formatVolumeBadgeLabel,
   getCategoryMatchKeywords,
@@ -101,6 +103,7 @@ import {
 import { createSearchMultiLayerCache } from './multiLayerCache';
 import {
   WORLD_BOOK_CATEGORIES,
+  type AggregatedBookGroup,
   type BookRecord,
   type TranslationMode,
   type WorldBookFormats,
@@ -498,11 +501,17 @@ export function deduplicateAndRank(
         ? formatVolumeBadgeLabel(item.volumeInfo, item.title, item.iaIdentifier) || item.volumeInfo
         : item.volumeInfo;
 
+    const parentTitle = extractParentBookTitle(item.title);
+    const volOrder = extractVolumeSortOrder(item.title, formattedVol || item.volumeInfo, item.iaIdentifier);
+
     const existing = mergedMap.get(key);
     if (!existing) {
       const entry: WorldBookResult = {
         ...item,
         volumeInfo: formattedVol,
+        parentTitle,
+        seriesGroupKey: baseKey,
+        volumeSortOrder: volOrder,
         sources: [...item.sources],
         formats: { ...item.formats },
         subjects: [...item.subjects],
@@ -510,6 +519,11 @@ export function deduplicateAndRank(
       entry.normalized = toNormalizedWorldBook(entry, category);
       mergedMap.set(key, entry);
     } else {
+      existing.parentTitle = existing.parentTitle || parentTitle;
+      existing.seriesGroupKey = existing.seriesGroupKey || baseKey;
+      if (typeof existing.volumeSortOrder !== 'number' || (existing.volumeSortOrder === 0 && volOrder > 0)) {
+        existing.volumeSortOrder = volOrder;
+      }
       for (const src of item.sources) {
         if (!existing.sources.includes(src)) existing.sources.push(src);
       }
@@ -596,22 +610,137 @@ export function deduplicateAndRank(
     }
   }
 
-  return Array.from(mergedMap.values()).sort((a, b) => {
-    const diff =
-      scoreWorldBookRelevance(b, query, category, preferredLang) -
-      scoreWorldBookRelevance(a, query, category, preferredLang);
-    if (diff !== 0) return diff;
-    // Secondary tie-break: natural ascending volume order when two distinct volumes share relevance
-    const volA = extractNormalizedVolumeKey(a.title, a.volumeInfo, a.iaIdentifier);
-    const volB = extractNormalizedVolumeKey(b.title, b.volumeInfo, b.iaIdentifier);
-    if (volA && volB && volA !== volB) {
-      const numA = Number.parseInt(volA.split('-')[1] || '0', 10);
-      const numB = Number.parseInt(volB.split('-')[1] || '0', 10);
-      if (!Number.isNaN(numA) && !Number.isNaN(numB) && numA !== numB) {
-        return numA - numB;
+  const dedupedList = Array.from(mergedMap.values());
+  const itemScoreMap = new Map<string, number>();
+  const groupMaxScoreMap = new Map<string, number>();
+  const groupMaxDownloadsMap = new Map<string, number>();
+
+  for (const entry of dedupedList) {
+    const score = scoreWorldBookRelevance(entry, query, category, preferredLang);
+    itemScoreMap.set(entry.id, score);
+    const grpKey = entry.seriesGroupKey || buildDedupKey(entry.title, entry.author);
+    const prevMax = groupMaxScoreMap.get(grpKey);
+    if (prevMax === undefined || score > prevMax) {
+      groupMaxScoreMap.set(grpKey, score);
+    }
+    groupMaxDownloadsMap.set(
+      grpKey,
+      Math.max(groupMaxDownloadsMap.get(grpKey) || 0, entry.downloadCount || 0)
+    );
+  }
+
+  return dedupedList.sort((a, b) => {
+    const aGroup = a.seriesGroupKey || buildDedupKey(a.title, a.author);
+    const bGroup = b.seriesGroupKey || buildDedupKey(b.title, b.author);
+
+    if (aGroup !== bGroup) {
+      const grpDiff =
+        (groupMaxScoreMap.get(bGroup) || 0) - (groupMaxScoreMap.get(aGroup) || 0);
+      if (grpDiff !== 0) return grpDiff;
+      const grpDlDiff =
+        (groupMaxDownloadsMap.get(bGroup) || 0) - (groupMaxDownloadsMap.get(aGroup) || 0);
+      if (grpDlDiff !== 0) return grpDlDiff;
+      return aGroup.localeCompare(bGroup);
+    }
+
+    // Within the same parent series: unnumbered/complete edition first, then ascending volume order
+    const orderA =
+      typeof a.volumeSortOrder === 'number'
+        ? a.volumeSortOrder
+        : extractVolumeSortOrder(a.title, a.volumeInfo, a.iaIdentifier);
+    const orderB =
+      typeof b.volumeSortOrder === 'number'
+        ? b.volumeSortOrder
+        : extractVolumeSortOrder(b.title, b.volumeInfo, b.iaIdentifier);
+    if (orderA !== orderB) return orderA - orderB;
+
+    const scoreDiff = (itemScoreMap.get(b.id) || 0) - (itemScoreMap.get(a.id) || 0);
+    if (scoreDiff !== 0) return scoreDiff;
+    return b.downloadCount - a.downloadCount;
+  });
+}
+
+/**
+ * Aggregates individual volume/part results under a single canonical parent title
+ * so related installments (Vol. 1, Vol. 2, Part 3, Bhag 4...) display together in search results.
+ */
+export function aggregateBooksByParentTitle(books: WorldBookResult[]): AggregatedBookGroup[] {
+  if (!books || books.length === 0) return [];
+
+  const groupMap = new Map<
+    string,
+    {
+      groupKey: string;
+      parentTitle: string;
+      author: string;
+      installments: WorldBookResult[];
+    }
+  >();
+  const titleToGroupKey = new Map<string, string>();
+
+  for (const item of books) {
+    const titleKey = normalizeTitleForDedup(item.title);
+    const surname = extractAuthorSurname(item.author);
+    let grpKey = item.seriesGroupKey || `${titleKey}::${surname}`;
+    if (surname === 'generic' && titleToGroupKey.has(titleKey)) {
+      grpKey = titleToGroupKey.get(titleKey)!;
+    } else if (!titleToGroupKey.has(titleKey)) {
+      titleToGroupKey.set(titleKey, grpKey);
+    }
+
+    const cleanParent = item.parentTitle || extractParentBookTitle(item.title);
+    const existing = groupMap.get(grpKey);
+    if (!existing) {
+      groupMap.set(grpKey, {
+        groupKey: grpKey,
+        parentTitle: cleanParent,
+        author: item.author,
+        installments: [item],
+      });
+    } else {
+      existing.installments.push(item);
+      if (
+        GENERIC_AUTHOR_FOR_DEDUP_RE.test((existing.author || '').trim()) &&
+        item.author &&
+        !GENERIC_AUTHOR_FOR_DEDUP_RE.test(item.author.trim())
+      ) {
+        existing.author = item.author;
+      }
+      if (cleanParent.length >= 3 && cleanParent.length < existing.parentTitle.length) {
+        existing.parentTitle = cleanParent;
       }
     }
-    return b.downloadCount - a.downloadCount;
+  }
+
+  return Array.from(groupMap.values()).map((grp) => {
+    const sortedInstallments = [...grp.installments].sort((a, b) => {
+      const orderA =
+        typeof a.volumeSortOrder === 'number'
+          ? a.volumeSortOrder
+          : extractVolumeSortOrder(a.title, a.volumeInfo, a.iaIdentifier);
+      const orderB =
+        typeof b.volumeSortOrder === 'number'
+          ? b.volumeSortOrder
+          : extractVolumeSortOrder(b.title, b.volumeInfo, b.iaIdentifier);
+      if (orderA !== orderB) return orderA - orderB;
+      return (b.downloadCount || 0) - (a.downloadCount || 0);
+    });
+
+    const primaryBook = sortedInstallments[0];
+    const totalDownloads = sortedInstallments.reduce(
+      (sum, item) => sum + (item.downloadCount || 0),
+      0
+    );
+
+    return {
+      groupKey: grp.groupKey,
+      parentTitle: grp.parentTitle,
+      author: grp.author,
+      primaryBook,
+      installments: sortedInstallments,
+      isMultiVolume: sortedInstallments.length > 1,
+      totalDownloads,
+    };
   });
 }
 

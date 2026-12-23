@@ -6255,7 +6255,7 @@ async function createServer() {
     }
 
     const imgHash = crypto.createHash('sha256').update(cleanBase64).digest('hex').slice(0, 32);
-    const ocrCacheKey = `v3::${imgHash}::${sourceLang}::${targetLang}::${mode}::${simple ? '1' : '0'}`;
+    const ocrCacheKey = `v4::${imgHash}::${sourceLang}::${targetLang}::${mode}::${simple ? '1' : '0'}`;
     const cachedOcr = getCached<{ blocks: unknown[] }>(ocrLayoutCache, ocrCacheKey);
     if (cachedOcr) {
       res.setHeader('X-BhashaBook-OCR-Cache', 'HIT');
@@ -6278,9 +6278,10 @@ async function createServer() {
       const systemInstruction = isTransliterate
         ? [
             'You are a universal multilingual document OCR and phonetic script transliteration engine.',
-            'Inspect the scanned document page image carefully (supporting ALL world scripts: Arabic, Urdu Nastaliq/Naskh, Persian, Hindi/Devanagari, Bengali, Tamil, Telugu, Gujarati, Punjabi, Kannada, Malayalam, Odia, Latin/English/European, Cyrillic, Greek, Hebrew, CJK, Japanese, Korean, Southeast Asian) and group wrapped lines belonging to the same paragraph or heading into clean, coherent paragraph blocks in natural reading order.',
+            'Inspect the scanned document page image carefully (supporting ALL world scripts: Arabic, Urdu Nastaliq/Naskh, Persian, Hindi/Devanagari, Bengali, Tamil, Telugu, Gujarati, Punjabi, Kannada, Malayalam, Odia, Latin/English/European, Cyrillic, Greek, Hebrew, CJK, Japanese, Korean, Southeast Asian) and group wrapped lines belonging to the same paragraph or heading WITHIN THE SAME COLUMN into clean, coherent paragraph blocks.',
+            'DOCUMENT GEOMETRY & COLUMN PRESERVATION RULE: Strictly preserve multi-column layouts, side-by-side bilingual facing columns (e.g. Arabic/Sanskrit/English on one side and commentary/translation beside it), verse/stanza grids, and table cells. NEVER merge text across horizontal column gutters or pair side-by-side blocks into one wide box — emit separate tight bounding boxes [ymin, xmin, ymax, xmax] strictly confined to each column or cell footprint.',
             'Fix line-break hyphenations cleanly and skip blurry ink smudges, marginal stains, or decorative rules instead of inventing gibberish characters.',
-            'Return bounding boxes covering the entire merged paragraph normalized to a 0-1000 coordinate grid: ymin, xmin, ymax, xmax. If the image is blank or contains no readable text, return [] without inventing text.',
+            'Return bounding boxes covering each column-scoped paragraph normalized to a 0-1000 coordinate grid: ymin, xmin, ymax, xmax. If the image is blank or contains no readable text, return [] without inventing text.',
             'For each block, extract the exact clean paragraph text into "text" in whatever script appears on the page.',
             isHindi
               ? 'For "translatedText", phonetically transliterate EVERY extracted word verbatim into Devanagari script sound-for-sound — do NOT translate meaning or swap words for synonyms. For Arabic/Urdu/Persian words use proper nukta consonants (क़, ख़, ग़, ज़, ड़, ढ़, फ़), sun-letter assimilation, matras, nasalization, and izafat (-ए-). For Latin/European/Indian/Cyrillic/CJK words render crisp phonetic Devanagari.'
@@ -6293,7 +6294,8 @@ async function createServer() {
         : [
             'You are a precision multilingual document layout OCR & translation engine.',
             'Inspect the scanned document page image carefully (supporting ALL world scripts including Latin, Devanagari, Arabic, Urdu Nastaliq/Naskh, Persian, Bengali, Tamil, Telugu, Gujarati, Punjabi, Kannada, Malayalam, Odia, Cyrillic, Greek, Hebrew, CJK, Japanese, Korean, etc.).',
-            'PARAGRAPH MERGING RULE: Always group consecutive wrapped lines belonging to the same paragraph, heading, caption, or list item into a SINGLE coherent paragraph block with one unified bounding box enclosing the entire paragraph (never emit fragmented line-by-line scraps). Join broken end-of-line hyphens cleanly into complete words.',
+            'DOCUMENT GEOMETRY & COLUMN PRESERVATION RULE: Strictly preserve multi-column layouts, side-by-side bilingual columns, parallel verses, margins, and table cells. NEVER merge distinct columns or side-by-side blocks into a single continuous block across horizontal gaps/gutters. Keep each block bounding box [ymin, xmin, ymax, xmax] strictly bounded to that specific column or cell.',
+            'PARAGRAPH MERGING RULE: Only merge consecutive wrapped lines belonging to the same paragraph, heading, caption, or list item WITHIN THE SAME COLUMN into a coherent paragraph block enclosing that paragraph. Join broken end-of-line hyphens cleanly into complete words.',
             'NO-GIBBERISH RULE: Skip unreadable stains, specks, margin borders, or blurred marks completely. Never invent corrupted strings, random symbols, or phonetic nonsense.',
             'Return bounding boxes normalized to a 0-1000 coordinate grid: ymin, xmin, ymax, xmax. If the image is blank or contains no readable text, return [] without inventing text.',
             `Auto-detect the page language backstage, put clean complete paragraph prose into "text", and put only the final formatted fluent semantic translation in ${targetDesc} into "translatedText" without exposing intermediate steps or detection tags.`,
@@ -6345,10 +6347,10 @@ async function createServer() {
                   text: isTransliterate
                     ? `Source language hint: ${
                         !sourceLang || sourceLang === 'auto' ? 'auto-detect any language and script on the page' : sourceLang
-                      }. Target script language: ${targetDesc}. Group lines into clean coherent paragraphs in reading order with 0-1000 bounding boxes [ymin, xmin, ymax, xmax], put clean OCR paragraph text in "text", and put exact phonetic transliteration in "translatedText".`
+                      }. Target script language: ${targetDesc}. Preserve exact column geometry and side-by-side blocks (never merge across columns). Group wrapped lines inside each column into clean coherent paragraphs with tight 0-1000 bounding boxes [ymin, xmin, ymax, xmax], put clean OCR paragraph text in "text", and put exact phonetic transliteration in "translatedText".`
                     : `Source language hint: ${
                         !sourceLang || sourceLang === 'auto' ? 'auto-detect any language and script on the page' : sourceLang
-                      }. Target language: ${targetDesc}. Group wrapped lines into complete coherent paragraphs in reading order with tight 0-1000 bounding boxes [ymin, xmin, ymax, xmax], put clean de-hyphenated original paragraphs in "text", and put accurate semantic ${targetDesc} translation (never phonetic transliteration) in "translatedText"${simple ? ' (in clear simple everyday words for children and elderly readers)' : ''}.`,
+                      }. Target language: ${targetDesc}. Preserve exact column geometry and side-by-side blocks (never merge across columns or table cells). Group wrapped lines inside each column into complete coherent paragraphs with tight 0-1000 bounding boxes [ymin, xmin, ymax, xmax], put clean de-hyphenated original paragraphs in "text", and put accurate semantic ${targetDesc} translation (never phonetic transliteration) in "translatedText"${simple ? ' (in clear simple everyday words for children and elderly readers)' : ''}.`,
                 },
               ],
             },

@@ -11,6 +11,7 @@ import {
   Globe,
   Headphones,
   Languages,
+  Layers,
   Loader2,
   RotateCcw,
   Search,
@@ -33,6 +34,8 @@ import {
   classifyTitleMatch,
   detectDirectBookUrl,
   extractNormalizedVolumeKey,
+  extractParentBookTitle,
+  extractVolumeSortOrder,
   filterBooksStrictlyByGenre,
   formatVolumeBadgeLabel,
   identifyPrimaryGenre,
@@ -46,6 +49,7 @@ import {
 } from '../services/searchRelevance';
 import type { ExternalLibraryId } from '../services/libraryAdapters/types';
 import {
+  aggregateBooksByParentTitle,
   deduplicateAndRank,
   fetchBookTitleSuggestions,
   fetchGlobalWebBookScans,
@@ -61,7 +65,7 @@ import {
   type CoverSearchExtraction,
   type FederatedSearchResponse,
 } from '../services/worldBooks';
-import { WORLD_BOOK_CATEGORIES, type WorldBookResult } from '../types';
+import { WORLD_BOOK_CATEGORIES, type AggregatedBookGroup, type WorldBookResult } from '../types';
 import { AdSlot, FeaturedStudyPicksStrip } from './AdSlot';
 import { BookCoverImage } from './BookCoverImage';
 import { CatalogPagination } from './CatalogPagination';
@@ -256,6 +260,7 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
   const consecutiveEmptyBatchesRef = useRef(0);
   const loadMoreSentinelRef = useRef<HTMLDivElement | null>(null);
   const [enrichedPageCounts, setEnrichedPageCounts] = useState<Record<string, number>>({});
+  const [selectedVolumeByGroup, setSelectedVolumeByGroup] = useState<Record<string, string>>({});
   const probedIdsRef = useRef<Set<string>>(new Set());
 
   // LocalStorage-backed search history + real-time auto-suggestion state
@@ -1335,11 +1340,46 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
         ? filterBooksStrictlyByGenre(scopedFiltered, effectivePrimaryGenre)
         : scopedFiltered;
 
+    // Cluster same parent-series installments together under best group relevance score
+    const scoreById = new Map<string, number>();
+    const groupBestScore = new Map<string, number>();
+    if (sortBy === 'relevance') {
+      for (const b of filtered) {
+        const s = scoreWorldBookRelevance(b, activeFilterText, effectivePrimaryGenre, languageFilter);
+        scoreById.set(b.id, s);
+        const gk =
+          b.seriesGroupKey ||
+          `${normalizeSearchText(extractParentBookTitle(b.title))}::${normalizeSearchText(b.author || 'generic')}`;
+        const prev = groupBestScore.get(gk);
+        if (prev === undefined || s > prev) {
+          groupBestScore.set(gk, s);
+        }
+      }
+    }
+
     return [...filtered].sort((a, b) => {
       if (sortBy === 'relevance') {
-        const relDiff =
-          scoreWorldBookRelevance(b, activeFilterText, effectivePrimaryGenre, languageFilter) -
-          scoreWorldBookRelevance(a, activeFilterText, effectivePrimaryGenre, languageFilter);
+        const ga =
+          a.seriesGroupKey ||
+          `${normalizeSearchText(extractParentBookTitle(a.title))}::${normalizeSearchText(a.author || 'generic')}`;
+        const gb =
+          b.seriesGroupKey ||
+          `${normalizeSearchText(extractParentBookTitle(b.title))}::${normalizeSearchText(b.author || 'generic')}`;
+        if (ga !== gb) {
+          const grpDiff = (groupBestScore.get(gb) || 0) - (groupBestScore.get(ga) || 0);
+          if (grpDiff !== 0) return grpDiff;
+        } else {
+          const ordA =
+            typeof a.volumeSortOrder === 'number'
+              ? a.volumeSortOrder
+              : extractVolumeSortOrder(a.title, a.volumeInfo, a.iaIdentifier);
+          const ordB =
+            typeof b.volumeSortOrder === 'number'
+              ? b.volumeSortOrder
+              : extractVolumeSortOrder(b.title, b.volumeInfo, b.iaIdentifier);
+          if (ordA !== ordB) return ordA - ordB;
+        }
+        const relDiff = (scoreById.get(b.id) || 0) - (scoreById.get(a.id) || 0);
         if (relDiff !== 0) return relDiff;
         return b.downloadCount - a.downloadCount;
       }
@@ -1421,15 +1461,30 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
     searchScope,
   ]);
 
-  const unstreamedCount = Math.max(0, displayedResults.length - streamedExtraCount);
+  const aggregatedGroups = useMemo(
+    () => aggregateBooksByParentTitle(displayedResults),
+    [displayedResults]
+  );
+
+  const aggregatedRecommendedGroups = useMemo(
+    () => aggregateBooksByParentTitle(displayedRecommendedResults),
+    [displayedRecommendedResults]
+  );
+
+  const unstreamedCount = Math.max(0, aggregatedGroups.length - streamedExtraCount);
   const totalPages = Math.max(1, Math.ceil(unstreamedCount / Math.max(1, pageSize)));
   const safePage = Math.max(1, Math.min(currentPage, totalPages));
 
-  const paginatedResults = useMemo(() => {
+  const paginatedGroups = useMemo(() => {
     const start = (safePage - 1) * pageSize;
     const extraWindow = safePage >= totalPages ? streamedExtraCount : 0;
-    return displayedResults.slice(start, start + pageSize + extraWindow);
-  }, [displayedResults, safePage, totalPages, pageSize, streamedExtraCount]);
+    return aggregatedGroups.slice(start, start + pageSize + extraWindow);
+  }, [aggregatedGroups, safePage, totalPages, pageSize, streamedExtraCount]);
+
+  const paginatedResults = useMemo(
+    () => paginatedGroups.flatMap((g) => g.installments.slice(0, 4)),
+    [paginatedGroups]
+  );
 
   // Non-blocking metadata extraction for visible paginated search results missing or estimating pageCount
   useEffect(() => {
@@ -2228,7 +2283,10 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
 
         <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#78716C] dark:text-[#A8A095] font-mono tabular-nums">
           <p>
-            {displayedResults.length} results · Archive {sourceCounts.archive} · Open Library{' '}
+            {aggregatedGroups.length < displayedResults.length
+              ? `${aggregatedGroups.length} ${aggregatedGroups.length === 1 ? 'title' : 'titles'} (${displayedResults.length} volumes/parts)`
+              : `${displayedResults.length} results`}{' '}
+            · Archive {sourceCounts.archive} · Open Library{' '}
             {sourceCounts.openLibrary} · Gutenberg {sourceCounts.gutenberg} · OAPEN/DOAB{' '}
             {sourceCounts.oapen} · arXiv {sourceCounts.arxiv} · Standard Ebooks{' '}
             {sourceCounts.standardEbooks} · Wikisource {sourceCounts.wikisource}
@@ -2472,9 +2530,13 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
         </div>
       )}
 
-      {/* 2-Column Editorial Book Discovery Cards (Primary Strict Genre + Secondary Popular/Recommended Discovery) */}
+      {/* 2-Column Editorial Book Discovery Cards (Aggregated Parent Titles + Multi-Volume Installment Shelves) */}
       {(() => {
-        const renderBookCard = (book: WorldBookResult, cardCategory: string) => {
+        const renderBookCard = (
+          book: WorldBookResult,
+          cardCategory: string,
+          embedded = false
+        ) => {
           const handoffBook = prepareNormalizedBookHandoff(
             book,
             cardCategory,
@@ -2518,7 +2580,11 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
               key={handoffBook.id}
               onMouseEnter={() => prewarmWorldBookFormats(handoffBook)}
               onFocus={() => prewarmWorldBookFormats(handoffBook)}
-              className="p-4 rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] flex flex-col justify-between"
+              className={
+                embedded
+                  ? 'flex flex-col justify-between'
+                  : 'p-4 rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] flex flex-col justify-between'
+              }
             >
               {/* Top Info Section: Cover + Title/Author/Stats + Bookmark Icon */}
               <div className="flex gap-3.5 items-start">
@@ -2824,13 +2890,171 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
           );
         };
 
+        const renderAggregatedGroupCard = (
+          group: AggregatedBookGroup,
+          cardCategory: string
+        ) => {
+          if (!group.isMultiVolume) {
+            return renderBookCard(group.primaryBook, cardCategory);
+          }
+
+          const activeInstallment =
+            group.installments.find((b) => b.id === selectedVolumeByGroup[group.groupKey]) ||
+            group.primaryBook;
+
+          return (
+            <section
+              key={`group:${group.groupKey}`}
+              data-parent-series={group.parentTitle}
+              className="md:col-span-2 p-4 rounded-lg border border-[#B45309]/45 dark:border-[#78350F] bg-[#FBF9F5] dark:bg-[#201D1A] space-y-3.5"
+            >
+              {/* Parent Series Banner */}
+              <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-[#E5DEC9] dark:border-[#3A342E]">
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-2 mb-0.5">
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#9A3412]/12 border border-[#9A3412]/25 text-[#9A3412] dark:text-[#FDBA74] text-[10px] font-semibold uppercase tracking-wide">
+                      <Layers className="w-3 h-3 shrink-0" />
+                      {group.installments.length} Volumes &amp; Parts
+                    </span>
+                    <span className="text-[11px] text-[#57534E] dark:text-[#B8B0A4] truncate">
+                      {group.author} · {formatDownloads(group.totalDownloads)}
+                    </span>
+                  </div>
+                  <h2 className="font-serif text-base sm:text-[17px] font-bold text-[#1C1917] dark:text-[#F5F2EB] leading-snug">
+                    {!detectedDirectUrl && (searchScope === 'all' || searchScope === 'title')
+                      ? renderHighlightedMatch(group.parentTitle, query)
+                      : group.parentTitle}
+                  </h2>
+                </div>
+              </div>
+
+              {/* Active Selected Volume / Part Card */}
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+                <div className="lg:col-span-6">
+                  {renderBookCard(activeInstallment, cardCategory, true)}
+                </div>
+
+                {/* All Related Installments Together */}
+                <div className="lg:col-span-6 rounded-md border border-[#E5DEC9] dark:border-[#3A342E] bg-[#F3EFE6]/60 dark:bg-[#161412]/80 p-3 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-semibold uppercase tracking-wider text-[#57534E] dark:text-[#B8B0A4]">
+                      All Related Installments ({group.installments.length})
+                    </span>
+                    <span className="text-[10px] text-[#78716C] dark:text-[#A8A095]">
+                      Select any volume or part
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-[260px] overflow-y-auto pr-0.5">
+                    {group.installments.map((inst, idx) => {
+                      const isSelected = inst.id === activeInstallment.id;
+                      const instHandoff = prepareNormalizedBookHandoff(
+                        inst,
+                        cardCategory,
+                        enrichedPageCounts[inst.id]
+                      );
+                      const instBadge =
+                        formatVolumeBadgeLabel(
+                          inst.volumeInfo,
+                          inst.title,
+                          inst.iaIdentifier
+                        ) || (idx === 0 && !extractNormalizedVolumeKey(inst.title, inst.volumeInfo, inst.iaIdentifier) ? 'Complete' : `Part ${idx + 1}`);
+                      const instHasPdf = Boolean(
+                        instHandoff.normalized?.pdfUrl ||
+                          instHandoff.formats.pdf ||
+                          instHandoff.iaIdentifier
+                      );
+                      const instPages = enrichedPageCounts[inst.id] ?? inst.pageCount;
+
+                      return (
+                        <div
+                          key={inst.id}
+                          className={`rounded border px-2.5 py-2 transition-colors flex items-center justify-between gap-2 ${
+                            isSelected
+                              ? 'border-[#9A3412] bg-[#FEF3C7]/45 dark:bg-[#2D2016]'
+                              : 'border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] hover:border-[#B45309]/60'
+                          }`}
+                        >
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setSelectedVolumeByGroup((prev) => ({
+                                ...prev,
+                                [group.groupKey]: inst.id,
+                              }))
+                            }
+                            className="min-w-0 flex-1 text-left cursor-pointer"
+                          >
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <span
+                                className={`px-1.5 py-0.5 rounded text-[10px] font-semibold uppercase tracking-wide shrink-0 ${
+                                  isSelected
+                                    ? 'bg-[#9A3412] text-[#FBF9F5]'
+                                    : 'bg-[#1C1917]/8 dark:bg-[#F5F2EB]/12 text-[#1C1917] dark:text-[#F5F2EB]'
+                                }`}
+                              >
+                                {instBadge}
+                              </span>
+                              <span className="text-[11px] font-medium text-[#1C1917] dark:text-[#F5F2EB] truncate">
+                                {inst.title}
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-1.5 text-[10px] text-[#78716C] dark:text-[#A8A095] mt-0.5 tabular-nums">
+                              <span>{instHasPdf ? 'PDF' : instHandoff.formats.epub ? 'EPUB' : 'TXT'}</span>
+                              {instPages ? (
+                                <>
+                                  <span aria-hidden="true">·</span>
+                                  <span>{instPages}p</span>
+                                </>
+                              ) : null}
+                            </div>
+                          </button>
+
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              disabled={isAnyTransferActive}
+                              title={`Open ${instBadge}`}
+                              onClick={() =>
+                                void runLocked(`read:${instHandoff.id}`, () =>
+                                  onImportWorldBook(instHandoff, cardCategory, 'read')
+                                )
+                              }
+                              className="h-[26px] px-2 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] hover:bg-[#EBE6DF] dark:hover:bg-[#2A2622] disabled:opacity-50 text-[10px] font-medium text-[#1C1917] dark:text-[#F5F2EB] cursor-pointer"
+                            >
+                              Read
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isAnyTransferActive}
+                              title={`Download PDF (${instBadge})`}
+                              onClick={() =>
+                                void runLocked(`pdf:${instHandoff.id}`, () =>
+                                  onDownloadWorldBookFile(instHandoff)
+                                )
+                              }
+                              className="h-[26px] w-[26px] rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#2A2622] hover:bg-[#E5DEC9] disabled:opacity-50 flex items-center justify-center text-[#1C1917] dark:text-[#F5F2EB] cursor-pointer"
+                            >
+                              <Download className="w-3 h-3" />
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+            </section>
+          );
+        };
+
         return (
           <ErrorBoundary
             scope="World Books Catalog"
             compact
             resetKeys={[query, activeCategory, languageFilter, safePage, results.length]}
           >
-            {!loading && displayedResults.length > 0 && (
+            {!loading && aggregatedGroups.length > 0 && (
               <div ref={catalogTopRef} className="space-y-5 scroll-mt-4">
                 {effectivePrimaryGenre !== 'All Books' && (
                   <div className="flex flex-wrap items-center justify-between gap-2 pb-1 border-b border-[#D6CEBE]/70 dark:border-[#3A342E]">
@@ -2843,18 +3067,22 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
                       </h2>
                     </div>
                     <span className="text-xs text-[#57534E] dark:text-[#B8B0A4] tabular-nums">
-                      {displayedResults.length} verified {displayedResults.length === 1 ? 'book' : 'books'}
+                      {aggregatedGroups.length} verified{' '}
+                      {aggregatedGroups.length === 1 ? 'title' : 'titles'} (
+                      {displayedResults.length} editions)
                     </span>
                   </div>
                 )}
 
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                  {paginatedResults.map((book) => renderBookCard(book, effectivePrimaryGenre))}
+                  {paginatedGroups.map((group) =>
+                    renderAggregatedGroupCard(group, effectivePrimaryGenre)
+                  )}
                 </div>
 
                 <CatalogPagination
                   currentPage={safePage}
-                  totalItems={displayedResults.length}
+                  totalItems={aggregatedGroups.length}
                   pageSize={pageSize}
                   onPageChange={handlePageChange}
                   onPageSizeChange={(nextSize) => {
@@ -2862,7 +3090,7 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
                     setPageSize(nextSize);
                     setCurrentPage(1);
                   }}
-                  itemLabel="books"
+                  itemLabel="titles"
                 />
 
                 {(hasMoreUpstream || loadMoreError) && (
@@ -2943,8 +3171,11 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
                     </div>
                   ) : (
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                      {displayedRecommendedResults.map((book) =>
-                        renderBookCard(book, book.subjects[0] || 'All Books')
+                      {aggregatedRecommendedGroups.map((group) =>
+                        renderAggregatedGroupCard(
+                          group,
+                          group.primaryBook.subjects[0] || 'All Books'
+                        )
                       )}
                     </div>
                   )}

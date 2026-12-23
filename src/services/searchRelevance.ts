@@ -1755,6 +1755,50 @@ export function formatVolumeBadgeLabel(
   return `${labelMap[unit] || 'Vol.'} ${num}`;
 }
 
+/**
+ * Strips trailing/bracketed volume, part, bhag, khand, or jild descriptors from a title
+ * so all installments of a multi-volume work group cleanly under one canonical parent title.
+ */
+export function extractParentBookTitle(title?: string): string {
+  const raw = (title || '').replace(/\.(pdf|epub|txt|djvu)\b/gi, '').trim();
+  if (!raw) return 'Untitled Work';
+
+  if (EXPLICIT_MULTI_VOLUME_COMPLETE_RE.test(raw)) {
+    return raw.replace(/\s+/g, ' ').trim();
+  }
+
+  let stripped = raw
+    // Bracketed or parenthesized volume designations: "(Vol. 2)", "[Part III]"
+    .replace(
+      /\s*[\[(]\s*(?:(?:vol(?:ume)?s?|v|pt|part|tome|bk|book|bhag|khand|kanda|parva|jild|hissa|teil|band|fasc(?:icle)?)\s*\.?\s*(?:xx|xix|xviii|xvii|xvi|xv|xiv|xiii|xii|xi|x|ix|i{1,3}|iv|vi{0,3}|\d{1,3})|(?:भाग|खण्ड|खंड|पर्व|अध्याय|جلد|حصہ|باب)\s*[-–:.]?\s*(?:[०-९]{1,3}|[۰-۹]{1,3}|[٠-٩]{1,3}|\d{1,3}))\s*[\])]/giu,
+      ''
+    )
+    // Delimited or trailing volume segments: ": Vol. I", "- Part 3", "भाग ४"
+    .replace(
+      /\s*[,;:|–—-]?\s*(?:\b(?:vol(?:ume)?s?|v|pt|part|tome|bk|book|bhag|khand|kanda|parva|jild|hissa|teil|band|fasc(?:icle)?)\s*\.?\s*(?:xx|xix|xviii|xvii|xvi|xv|xiv|xiii|xii|xi|x|ix|i{1,3}|iv|vi{0,3}|\d{1,3})\b|(?:भाग|खण्ड|खंड|पर्व|अध्याय|جلد|حصہ|باب)\s*[-–:.]?\s*(?:[०-९]{1,3}|[۰-۹]{1,3}|[٠-٩]{1,3}|\d{1,3}))\s*(?:of\s+\d+\s*)?$/iu,
+      ''
+    )
+    .replace(/[\s,:;|–—-]+$/g, '')
+    .trim();
+
+  if (!stripped || stripped.length < 2) {
+    stripped = raw;
+  }
+  return stripped.replace(/\s+/g, ' ');
+}
+
+export function extractVolumeSortOrder(
+  title?: string,
+  volume?: string | string[] | number,
+  iaId?: string
+): number {
+  const key = extractNormalizedVolumeKey(title, volume, iaId);
+  if (!key) return 0;
+  const parts = key.split('-');
+  const n = Number.parseInt(parts[parts.length - 1] || '', 10);
+  return Number.isNaN(n) ? 0 : n;
+}
+
 export function detectPartialVolumeMarker(
   title?: string,
   volume?: string | string[] | number,

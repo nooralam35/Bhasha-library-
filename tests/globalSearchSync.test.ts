@@ -12,9 +12,11 @@ import { openLibraryAdapter, expandOpenLibraryDocVolumes } from '../src/services
 import {
   expandStudentSearchQuery,
   extractNormalizedVolumeKey,
+  extractParentBookTitle,
   formatVolumeBadgeLabel,
 } from '../src/services/searchRelevance';
 import {
+  aggregateBooksByParentTitle,
   deduplicateAndRank,
   searchBooksByCoverImage,
   searchWorldBooks,
@@ -535,4 +537,69 @@ test('WorldBooksView locks synced suggestions across partial/final updates witho
   assert.ok(serverSrc.includes('rankServerBookResults'));
   assert.ok(serverSrc.includes('verifiedRelevantWebHits'));
 });
+
+test('aggregateBooksByParentTitle clusters all volumes & parts under one parent title and keeps installments contiguous', () => {
+  assert.equal(extractParentBookTitle('The Mahabharata (Vol. 2)'), 'The Mahabharata');
+  assert.equal(extractParentBookTitle('The Mahabharata: Vol. I'), 'The Mahabharata');
+  assert.equal(extractParentBookTitle('The Mahabharata भाग ४'), 'The Mahabharata');
+
+  const makeEntry = (
+    id: string,
+    title: string,
+    author: string,
+    downloads: number,
+    volInfo?: string,
+    iaId?: string
+  ) => ({
+    id,
+    title,
+    author,
+    subjects: ['History', 'Classics'],
+    sources: ['Internet Archive' as const],
+    formats: {
+      pdf: `https://archive.org/download/${iaId || id}/${iaId || id}.pdf`,
+    },
+    iaIdentifier: iaId || id,
+    volumeInfo: volInfo,
+    language: 'en',
+    downloadCount: downloads,
+  });
+
+  // Deliberately interleave an unrelated high-download book between volumes
+  const ranked = deduplicateAndRank(
+    [
+      makeEntry('mhb-v3', 'The Mahabharata Part 3', 'K.M. Ganguli', 1500, 'Part 3', 'mhb_pt3'),
+      makeEntry('other-1', 'Mahabharata War Commentary', 'A. Scholar', 9000, undefined, 'other_war'),
+      makeEntry('mhb-v1', 'The Mahabharata: Vol. I', 'K.M. Ganguli', 22000, 'Vol. I', 'mhb_v1'),
+      makeEntry('mhb-v2', 'The Mahabharata (Vol. 2)', 'K.M. Ganguli', 4000, 'Vol. 2', 'mhb_v2'),
+    ],
+    'Mahabharata',
+    'All Books'
+  );
+
+  // All 3 Mahabharata installments must stay contiguous in ascending volume order
+  const mhbIndices = ranked
+    .map((r, i) => ({ r, i }))
+    .filter(({ r }) => r.parentTitle === 'The Mahabharata')
+    .map(({ i }) => i);
+  assert.deepEqual(mhbIndices, [0, 1, 2]);
+  assert.equal(ranked[0].volumeInfo, 'Vol. I');
+  assert.equal(ranked[1].volumeInfo, 'Vol. 2');
+  assert.equal(ranked[2].volumeInfo, 'Part 3');
+
+  const groups = aggregateBooksByParentTitle(ranked);
+  assert.equal(groups.length, 2);
+  assert.equal(groups[0].parentTitle, 'The Mahabharata');
+  assert.equal(groups[0].isMultiVolume, true);
+  assert.equal(groups[0].installments.length, 3);
+  assert.equal(groups[0].primaryBook.id, 'mhb-v1');
+  assert.equal(groups[1].parentTitle, 'Mahabharata War Commentary');
+  assert.equal(groups[1].isMultiVolume, false);
+
+  const viewSrc = readFileSync(join(process.cwd(), 'src/components/WorldBooksView.tsx'), 'utf-8');
+  assert.ok(viewSrc.includes('aggregateBooksByParentTitle(displayedResults)'));
+  assert.ok(viewSrc.includes('renderAggregatedGroupCard'));
+  assert.ok(viewSrc.includes('All Related Installments'));
+});
+
 

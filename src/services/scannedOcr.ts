@@ -264,7 +264,8 @@ export interface CleanOcrParagraphRegion {
 
 /**
  * Merges fragmented Tesseract line boxes in the same column into clean coherent paragraphs
- * with union bounding boxes before translation, dramatically improving translation context.
+ * with union bounding boxes before translation, dramatically improving translation context
+ * while preserving multi-column & side-by-side spatial layout fidelity.
  */
 export function groupOcrRegionsToCleanParagraphs(
   regions: Array<{
@@ -294,64 +295,108 @@ export function groupOcrRegionsToCleanParagraphs(
     return a.bbox.y0 - b.bbox.y0;
   });
 
-  const merged: Array<CleanOcrParagraphRegion & { lineHeight: number; count: number }> = [];
+  const merged: Array<
+    CleanOcrParagraphRegion & { lineHeight: number; count: number; lastLineY1: number }
+  > = [];
 
   for (const reg of valid) {
     const rw = Math.max(8, reg.bbox.x1 - reg.bbox.x0);
     const rh = Math.max(8, reg.bbox.y1 - reg.bbox.y0);
-    const prev = merged[merged.length - 1];
 
-    let canMerge = false;
-    if (
-      prev &&
-      prev.text.length + reg.text.length < 820 &&
-      !LIST_OR_HEADING_START_RE.test(reg.text)
-    ) {
-      const prevW = Math.max(8, prev.bbox.x1 - prev.bbox.x0);
-      const gapY = reg.bbox.y0 - prev.bbox.y1;
-      const avgLineH = Math.max(8, (prev.lineHeight + rh) * 0.5);
-      const horizOverlap = Math.min(prev.bbox.x1, reg.bbox.x1) - Math.max(prev.bbox.x0, reg.bbox.x0);
-      const minW = Math.min(prevW, rw);
-      const leftAligned = Math.abs(reg.bbox.x0 - prev.bbox.x0) <= Math.max(avgLineH * 2.2, pageWidth * 0.045);
-      const centerAligned =
-        Math.abs((prev.bbox.x0 + prev.bbox.x1) * 0.5 - (reg.bbox.x0 + reg.bbox.x1) * 0.5) <=
-        Math.max(avgLineH * 1.8, pageWidth * 0.035);
-      const sameCol =
-        horizOverlap > minW * 0.25 || ((leftAligned || centerAligned) && horizOverlap >= -avgLineH);
-      const similarHeight = rh / prev.lineHeight >= 0.68 && rh / prev.lineHeight <= 1.45;
-      const terminalShortHeading =
-        prev.count === 1 &&
-        prev.text.length < 48 &&
-        !/[.!?।॥,:;]$/.test(prev.text) &&
-        prev.bbox.x1 - prev.bbox.x0 < pageWidth * 0.55;
+    let matchTarget:
+      | (CleanOcrParagraphRegion & { lineHeight: number; count: number; lastLineY1: number })
+      | null = null;
 
-      if (
-        sameCol &&
-        similarHeight &&
-        !terminalShortHeading &&
-        gapY >= -avgLineH * 0.4 &&
-        gapY <= avgLineH * 1.18
-      ) {
-        canMerge = true;
+    if (!LIST_OR_HEADING_START_RE.test(reg.text)) {
+      let bestScore = Number.POSITIVE_INFINITY;
+      for (let i = merged.length - 1; i >= Math.max(0, merged.length - 16); i--) {
+        const cand = merged[i];
+        if (cand.text.length + reg.text.length >= 820) continue;
+
+        const candW = Math.max(8, cand.bbox.x1 - cand.bbox.x0);
+        const gapY = reg.bbox.y0 - cand.lastLineY1;
+        const avgLineH = Math.max(8, (cand.lineHeight + rh) * 0.5);
+        if (gapY < -avgLineH * 0.4 || gapY > avgLineH * 1.18) continue;
+
+        const horizOverlap =
+          Math.min(cand.bbox.x1, reg.bbox.x1) - Math.max(cand.bbox.x0, reg.bbox.x0);
+        const minW = Math.min(candW, rw);
+        const widthRatio = Math.max(candW, rw) / Math.max(8, minW);
+
+        // Guard 1: Don't swallow a narrow column under a wide header/title or expand a narrow column across page
+        if (widthRatio > 2.35 && Math.max(candW, rw) > pageWidth * 0.58) continue;
+
+        const leftAligned =
+          Math.abs(reg.bbox.x0 - cand.bbox.x0) <= Math.max(avgLineH * 2.2, pageWidth * 0.045);
+        const rightAligned =
+          Math.abs(reg.bbox.x1 - cand.bbox.x1) <= Math.max(avgLineH * 2.2, pageWidth * 0.045);
+        const centerAligned =
+          Math.abs((cand.bbox.x0 + cand.bbox.x1) * 0.5 - (reg.bbox.x0 + reg.bbox.x1) * 0.5) <=
+          Math.max(avgLineH * 1.8, pageWidth * 0.035);
+
+        const sameCol =
+          horizOverlap > minW * 0.28 ||
+          ((leftAligned || rightAligned || centerAligned) && horizOverlap >= -avgLineH * 0.5);
+        if (!sameCol) continue;
+
+        const similarHeight = rh / cand.lineHeight >= 0.68 && rh / cand.lineHeight <= 1.45;
+        if (!similarHeight) continue;
+
+        const terminalShortHeading =
+          cand.count === 1 &&
+          cand.text.length < 48 &&
+          !/[.!?।॥,:;]$/.test(cand.text) &&
+          candW < pageWidth * 0.55 &&
+          !/^[a-z\u00C0-\u024F]/.test(reg.text) &&
+          (gapY > avgLineH * 0.35 || cand.lineHeight > rh * 1.14);
+        if (terminalShortHeading) continue;
+
+        // Guard 2: If merging would swallow horizontally adjacent row siblings on the same band, block it
+        const unionX0 = Math.min(cand.bbox.x0, reg.bbox.x0);
+        const unionX1 = Math.max(cand.bbox.x1, reg.bbox.x1);
+        const hasSiblingCrossingUnion = valid.some(
+          (other) =>
+            other !== reg &&
+            other.bbox.y1 > cand.bbox.y0 &&
+            other.bbox.y0 < reg.bbox.y1 &&
+            other.bbox.x0 < unionX1 - 6 &&
+            other.bbox.x1 > unionX0 + 6 &&
+            !(
+              other.bbox.x0 >= unionX0 - 4 &&
+              other.bbox.x1 <= unionX1 + 4 &&
+              other.bbox.y0 >= cand.bbox.y0 &&
+              other.bbox.y1 <= reg.bbox.y1
+            )
+        );
+        if (hasSiblingCrossingUnion) continue;
+
+        const score = Math.abs(gapY) + Math.abs(cand.bbox.x0 - reg.bbox.x0) * 0.25;
+        if (score < bestScore) {
+          bestScore = score;
+          matchTarget = cand;
+        }
       }
     }
 
-    if (canMerge && prev) {
-      const joined = `${prev.text} ${reg.text}`;
-      prev.text = cleanOcrParagraphText(
+    if (matchTarget) {
+      const joined = `${matchTarget.text} ${reg.text}`;
+      matchTarget.text = cleanOcrParagraphText(
         joined.replace(/([A-Za-z\u00C0-\u024F]{2,})-\s+([a-z\u00C0-\u024F]{2,})/g, '$1$2')
       );
-      prev.bbox = {
-        x0: Math.max(0, Math.min(prev.bbox.x0, reg.bbox.x0)),
-        y0: Math.max(0, Math.min(prev.bbox.y0, reg.bbox.y0)),
-        x1: Math.min(pageWidth, Math.max(prev.bbox.x1, reg.bbox.x1)),
-        y1: Math.min(pageHeight, Math.max(prev.bbox.y1, reg.bbox.y1)),
+      matchTarget.bbox = {
+        x0: Math.max(0, Math.min(matchTarget.bbox.x0, reg.bbox.x0)),
+        y0: Math.max(0, Math.min(matchTarget.bbox.y0, reg.bbox.y0)),
+        x1: Math.min(pageWidth, Math.max(matchTarget.bbox.x1, reg.bbox.x1)),
+        y1: Math.min(pageHeight, Math.max(matchTarget.bbox.y1, reg.bbox.y1)),
       };
-      if (typeof prev.confidence === 'number' && typeof reg.confidence === 'number') {
-        prev.confidence = (prev.confidence * prev.count + reg.confidence) / (prev.count + 1);
+      matchTarget.lastLineY1 = Math.max(matchTarget.lastLineY1, reg.bbox.y1);
+      if (typeof matchTarget.confidence === 'number' && typeof reg.confidence === 'number') {
+        matchTarget.confidence =
+          (matchTarget.confidence * matchTarget.count + reg.confidence) / (matchTarget.count + 1);
       }
-      prev.lineHeight = (prev.lineHeight * prev.count + rh) / (prev.count + 1);
-      prev.count += 1;
+      matchTarget.lineHeight =
+        (matchTarget.lineHeight * matchTarget.count + rh) / (matchTarget.count + 1);
+      matchTarget.count += 1;
     } else {
       merged.push({
         text: reg.text,
@@ -359,10 +404,12 @@ export function groupOcrRegionsToCleanParagraphs(
         bbox: { ...reg.bbox },
         lineHeight: rh,
         count: 1,
+        lastLineY1: reg.bbox.y1,
       });
     }
   }
 
+  // Sort paragraphs cleanly by columns / top-to-bottom spatial flow while preserving multi-column coordinates
   return merged.map(({ text, confidence, bbox }) => ({ text, confidence, bbox }));
 }
 

@@ -348,11 +348,13 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const { runLocked, isPending } = useAsyncActionLock();
 
   const hasPdfBlob = Boolean(book?.rawPdfBlob && book.rawPdfBlob.size >= 64);
+  const isPdfGeometryLocked = hasPdfBlob;
+  const effectivePreservePdfLayout = isPdfGeometryLocked ? true : preservePdfLayout;
   const activeViewModeKey: ReaderViewModeKey = resolveReaderViewModeKey(
     subTab,
     isDualPane,
     hasPdfBlob,
-    preservePdfLayout
+    effectivePreservePdfLayout
   );
   const prevViewModeRef = useRef<{ bookId?: string; modeKey: ReaderViewModeKey }>({
     bookId: book?.id,
@@ -366,7 +368,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       textScale,
       fontScalePercent,
       scriptFilter,
-      preservePdfLayout,
+      preservePdfLayout: effectivePreservePdfLayout,
       showTranslationOverlay,
       showLeftOriginalText: false,
       showTranslatedText: false,
@@ -378,7 +380,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         sentenceIndex: activeSentenceIndex,
         subTab,
         isDualPane,
-        preservePdfLayout,
+        preservePdfLayout: effectivePreservePdfLayout,
         showTranslationOverlay,
         zoomPercent,
         pdfFitWidth,
@@ -397,7 +399,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     textScale,
     fontScalePercent,
     scriptFilter,
-    preservePdfLayout,
+    effectivePreservePdfLayout,
     showTranslationOverlay,
   ]);
   const toolsDrawerRef = useRef<HTMLDivElement | null>(null);
@@ -463,10 +465,10 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       setZoomPercent(savedBookView.zoomPercent);
       setPdfFitWidth(savedBookView.pdfFitWidth);
       setFontScalePercent(savedBookView.fontScalePercent);
-      setPreservePdfLayout(savedBookView.preservePdfLayout);
+      setPreservePdfLayout(hasPdfBlob ? true : savedBookView.preservePdfLayout);
       setShowTranslationOverlay(savedBookView.showTranslationOverlay);
     }
-  }, [book?.id]);
+  }, [book?.id, hasPdfBlob]);
 
   // Continuously save scroll position per view mode & restore seamlessly on mode switches
   useEffect(() => {
@@ -807,7 +809,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     }
 
     // When visual PDF layout mode is active, PdfPageCanvas drives extraction/OCR + translation and reports back via onPageTextExtracted
-    if (book.rawPdfBlob && preservePdfLayout) {
+    if (book.rawPdfBlob && effectivePreservePdfLayout) {
       return;
     }
 
@@ -911,7 +913,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     cacheKey,
     subTab,
     isDualPane,
-    preservePdfLayout,
+    effectivePreservePdfLayout,
     targetLang,
     translationMode,
     keepTechTerms,
@@ -1891,7 +1893,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         : 'prev';
 
       const isVisualOrigPdf = Boolean(book?.rawPdfBlob);
-      const isVisualTransPdf = Boolean(book?.rawPdfBlob && preservePdfLayout);
+      const isVisualTransPdf = Boolean(book?.rawPdfBlob && effectivePreservePdfLayout);
 
       restartDirectionalCssAnimation(
         origPaperRef.current,
@@ -1941,7 +1943,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       pdfPage,
       subTab,
     };
-  }, [book?.id, book?.rawPdfBlob, chapterIndex, pdfPage, preservePdfLayout, subTab]);
+  }, [book?.id, book?.rawPdfBlob, chapterIndex, pdfPage, effectivePreservePdfLayout, subTab]);
 
   const handleStageTouchStart = useCallback(
     (e: React.TouchEvent<HTMLElement>) => {
@@ -2232,11 +2234,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           setOcrRefreshNonce((n) => n + 1);
           const wordCount = extractedParas.join(' ').split(/\s+/).filter(Boolean).length;
           if (convertToTarget) {
-            if (overlayResult && overlayResult.overlays.length > 0) {
-              setShowTranslationOverlay(true);
-            } else {
-              setPreservePdfLayout(false);
-            }
+            setPreservePdfLayout(true);
+            setShowTranslationOverlay(true);
             onChangeSubTab('translated');
             const msg = `OCR extracted ${wordCount} words & converted page ${pdfPage} into ${targetMeta.shortLabel}.`;
             setOcrMessage(msg);
@@ -3110,16 +3109,26 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               {book.rawPdfBlob && (subTab === 'translated' || isDualPane) && (
                 <button
                   type="button"
-                  onClick={() => setPreservePdfLayout((v) => !v)}
-                  title="Switch cleanly between visual PDF layout and Text View"
+                  onClick={() => {
+                    if (isPdfGeometryLocked) {
+                      setPreservePdfLayout(true);
+                      onNotify?.(
+                        'Original PDF spatial layout & column geometry are locked in Hindi Reader.',
+                        'info'
+                      );
+                      return;
+                    }
+                    setPreservePdfLayout((v) => !v);
+                  }}
+                  title="Preserve original PDF column structure & spatial alignment (Text View disabled for PDFs)"
                   className={`h-[26px] px-2 rounded border text-[11px] font-medium flex items-center gap-1 whitespace-nowrap cursor-pointer transition-colors ${
-                    preservePdfLayout
+                    effectivePreservePdfLayout
                       ? 'border-[#9A3412] bg-[#9A3412]/10 text-[#9A3412] dark:text-[#EA580C]'
                       : 'border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] text-[#57534E] dark:text-[#B8B0A4]'
                   }`}
                 >
-                  {preservePdfLayout ? <Layers className="w-3 h-3" /> : <FileText className="w-3 h-3" />}
-                  {preservePdfLayout ? 'PDF Layout' : 'Text View'}
+                  {effectivePreservePdfLayout ? <Layers className="w-3 h-3" /> : <FileText className="w-3 h-3" />}
+                  {effectivePreservePdfLayout ? 'PDF Layout' : 'Text View'}
                 </button>
               )}
 
@@ -3720,13 +3729,13 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                       }}
                       title="Toggle dynamic OCR/translated text overlay cleanly over scan bounding boxes"
                       className={`h-[26px] px-2 rounded border text-[11px] font-medium inline-flex items-center gap-1 whitespace-nowrap cursor-pointer ${
-                        showTranslationOverlay && preservePdfLayout
+                        showTranslationOverlay && effectivePreservePdfLayout
                           ? 'border-[#9A3412] bg-[#9A3412]/10 text-[#9A3412] dark:text-[#FDBA74]'
                           : 'border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] text-[#44403C] dark:text-[#D6CEBE]'
                       }`}
                     >
                       <Eye className="w-3 h-3" />
-                      {showTranslationOverlay && preservePdfLayout ? 'Overlay On' : 'Raw Scan'}
+                      {showTranslationOverlay && effectivePreservePdfLayout ? 'Overlay On' : 'Raw Scan'}
                     </button>
                   )}
                   <button
@@ -3917,7 +3926,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 {book.rawPdfBlob && (
                   <div
                     ref={transPdfStageRef}
-                    className={preservePdfLayout ? 'w-full block' : 'hidden'}
+                    className={effectivePreservePdfLayout ? 'w-full block' : 'hidden'}
                   >
                     <ErrorBoundary
                       scope="Translated PDF Viewer"
@@ -3932,15 +3941,13 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                         canvasRetryNonce,
                       ]}
                       onReset={() => setCanvasRetryNonce((n) => n + 1)}
-                      secondaryActionLabel="Switch to Text View"
-                      onSecondaryAction={() => setPreservePdfLayout(false)}
                     >
                       <PdfPageCanvas
                         pdfBlob={book.rawPdfBlob}
                         pageNumber={pdfPage}
                         zoomPercent={zoomPercent}
                         fitWidth={pdfFitWidth}
-                        isActive={Boolean(isActive) && showTranslatedPane && preservePdfLayout}
+                        isActive={Boolean(isActive) && showTranslatedPane && effectivePreservePdfLayout}
                         fontScaleMultiplier={fontScaleMultiplier}
                         sourceLang={book.language}
                         ocrLang={resolveEffectiveOcrLang(
@@ -3962,12 +3969,10 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                               ? translatedCache[cacheKey]
                               : undefined
                         }
+                        isCustomTranslationEdited={editingTranslated}
                         activeSegmentIndex={isTranslatedAudio ? activeSentenceIndex : -1}
                         activeWordTokenIndex={activeWordTokenIndex}
                         isPlaying={isPlaying}
-                        onSwitchToTextView={() => {
-                          setPreservePdfLayout(false);
-                        }}
                         onSegmentClick={(flat, startIdx) => {
                           cancelContinuation();
                           unlockAudioPlayback();
@@ -4004,7 +4009,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                   </div>
                 )}
 
-                <div className={!book.rawPdfBlob || !preservePdfLayout ? 'block' : 'hidden'}>
+                <div className={!book.rawPdfBlob || !effectivePreservePdfLayout ? 'block' : 'hidden'}>
                   <ErrorBoundary
                     scope="Translated Text View"
                     compact
@@ -4165,8 +4170,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               <div
                 className={
                   isDualPane
-                    ? 'max-w-7xl mx-auto grid grid-cols-1 lg:grid-cols-2 gap-4 items-start'
-                    : subTab === 'translated' && !(book.rawPdfBlob && preservePdfLayout)
+                    ? 'max-w-7xl mx-auto grid grid-cols-1 sm:grid-cols-2 gap-3 sm:gap-4 items-start'
+                    : subTab === 'translated' && !(book.rawPdfBlob && effectivePreservePdfLayout)
                     ? 'max-w-3xl mx-auto space-y-4'
                     : 'max-w-4xl mx-auto space-y-4'
                 }

@@ -396,8 +396,21 @@ export interface WorldBookResult {
   publisher?: string;
   volumeInfo?: string;
   isPartialVolume?: boolean;
+  parentTitle?: string;
+  seriesGroupKey?: string;
+  volumeSortOrder?: number;
   category?: string;
   normalized?: NormalizedWorldBook;
+}
+
+export interface AggregatedBookGroup {
+  groupKey: string;
+  parentTitle: string;
+  author: string;
+  primaryBook: WorldBookResult;
+  installments: WorldBookResult[];
+  isMultiVolume: boolean;
+  totalDownloads: number;
 }
 
 export interface WordLookupState {

@@ -67,6 +67,7 @@ interface PdfPageCanvasProps {
   showOverlay?: boolean;
   ocrRefreshNonce?: number;
   customTranslatedParagraphs?: string[];
+  isCustomTranslationEdited?: boolean;
   activeSegmentIndex?: number;
   activeWordTokenIndex?: number;
   isPlaying?: boolean;
@@ -303,13 +304,14 @@ const FittedOverlayBlock: React.FC<FittedOverlayBlockProps> = ({
   const leftPct = Math.max(0, (block.x / pageWidth) * 100);
   const topPct = Math.max(0, (block.y / pageHeight) * 100);
   const widthPct = Math.max(
-    4,
-    Math.min(100 - leftPct, (Math.max(block.width, 32) / pageWidth) * 100)
+    1.5,
+    Math.min(100 - leftPct, (Math.max(block.width, 16) / pageWidth) * 100)
   );
   const minHeightPct = Math.min(100 - topPct, (block.height / pageHeight) * 100);
   const maxHeightPct = Math.min(100 - topPct, (block.maxHeight / pageHeight) * 100);
-  const baseFontCqw = Math.max(0.92, (block.fixedFontSize / pageWidth) * 100) * fontScaleMultiplier;
+  const baseFontCqw = Math.max(0.86, (block.fixedFontSize / pageWidth) * 100) * fontScaleMultiplier;
   const isCentered = block.textAlign === 'center';
+  const isRightAligned = block.textAlign === 'right';
 
   useLayoutEffect(() => {
     const el = ref.current;
@@ -322,10 +324,10 @@ const FittedOverlayBlock: React.FC<FittedOverlayBlockProps> = ({
 
     if (el.clientHeight <= 2 || el.clientWidth <= 2) return;
 
-    const minFont = Math.max(0.58, baseFontCqw * 0.42);
+    const minFont = Math.max(0.52, baseFontCqw * 0.36);
     let guard = 0;
     while (
-      guard < 22 &&
+      guard < 24 &&
       currentFont > minFont &&
       (el.scrollHeight > el.clientHeight + 1 || el.scrollWidth > el.clientWidth + 1)
     ) {
@@ -339,6 +341,7 @@ const FittedOverlayBlock: React.FC<FittedOverlayBlockProps> = ({
     block.translatedText,
     baseFontCqw,
     isCentered,
+    isRightAligned,
     pageWidth,
     pageHeight,
     maxHeightPct,
@@ -366,7 +369,7 @@ const FittedOverlayBlock: React.FC<FittedOverlayBlockProps> = ({
         maxHeight: `${maxHeightPct.toFixed(3)}%`,
         fontSize: `${baseFontCqw.toFixed(3)}cqw`,
         lineHeight: isCentered ? 1.18 : 1.24,
-        textAlign: isCentered ? 'center' : undefined,
+        textAlign: isCentered ? 'center' : isRightAligned ? 'right' : undefined,
         backgroundColor: block.bgColor,
         boxShadow: `0 0 0 2.5px ${block.bgColor}`,
         opacity: 1,
@@ -511,7 +514,7 @@ const DocumentOverlayLayer: React.FC<DocumentOverlayLayerProps> = React.memo(
       {effectiveOverlays.map((b, idx) =>
         b.translatedText && b.translatedText.trim().length > 0 ? (
           <FittedOverlayBlock
-            key={b.index}
+            key={`${b.index}-${Math.round(b.x)}-${Math.round(b.y)}-${Math.round(b.width)}`}
             block={b}
             lines={segmentedModel.paragraphSentences[idx]?.lines || []}
             pageWidth={pageWidth}
@@ -550,6 +553,7 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
   showOverlay = true,
   ocrRefreshNonce = 0,
   customTranslatedParagraphs,
+  isCustomTranslationEdited = false,
   activeSegmentIndex = -1,
   activeWordTokenIndex = -1,
   isPlaying = false,
@@ -671,10 +675,16 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
     setOverlayNotice('Translation overlay layer recovered safely above the scan page.');
   }, []);
 
-  const effectiveOverlays = useMemo(
-    () => mapParagraphsToOverlayBlocks(overlayBlocks, customTranslatedParagraphs),
-    [overlayBlocks, customTranslatedParagraphs]
-  );
+  const effectiveOverlays = useMemo(() => {
+    if (
+      customTranslatedParagraphs &&
+      customTranslatedParagraphs.length > 0 &&
+      (isCustomTranslationEdited || customTranslatedParagraphs.length === overlayBlocks.length)
+    ) {
+      return mapParagraphsToOverlayBlocks(overlayBlocks, customTranslatedParagraphs);
+    }
+    return overlayBlocks;
+  }, [overlayBlocks, customTranslatedParagraphs, isCustomTranslationEdited]);
 
   const segmentedModel = useMemo(
     () =>
@@ -1278,15 +1288,24 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
         const rawBlocks = scannedItems.map((item, idx) => {
           const x = Math.max(0, (item.xmin / 1000) * cw);
           const y = Math.max(0, (item.ymin / 1000) * ch);
-          const width = Math.max(24, ((item.xmax - item.xmin) / 1000) * cw);
+          const width = Math.max(16, ((item.xmax - item.xmin) / 1000) * cw);
           const height = Math.max(14, ((item.ymax - item.ymin) / 1000) * ch);
-          const approxLines = Math.max(1, Math.ceil((item.text.length * 11) / Math.max(40, width)));
+          const approxLines = Math.max(1, Math.ceil((item.text.length * 11) / Math.max(32, width)));
           const estFont = Math.max(11, Math.min(22, (height / approxLines) * 0.65));
           const isCentered =
             width < cw * 0.62 &&
             approxLines <= 3 &&
             y < ch * 0.8 &&
             Math.abs(x + width / 2 - cw / 2) <= cw * 0.065;
+          const rtlMatches = (item.text || '').match(/[\u0590-\u08FF\uFB50-\uFEFF]/g);
+          const ltrMatches = (item.text || '').match(
+            /[A-Za-z\u00C0-\u024F\u0900-\u097F\u0980-\u0DFF]/g
+          );
+          const itemIsRtl = Boolean(
+            rtlMatches &&
+              rtlMatches.length > 0 &&
+              rtlMatches.length >= (ltrMatches ? ltrMatches.length : 0)
+          );
           return {
             index: idx,
             x,
@@ -1298,7 +1317,11 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
             fixedFontSize: estFont,
             text: item.text,
             lineCount: approxLines,
-            textAlign: (isCentered ? 'center' : 'left') as 'center' | 'left',
+            isRtl: itemIsRtl,
+            textAlign: (isCentered ? 'center' : itemIsRtl ? 'right' : 'left') as
+              | 'center'
+              | 'left'
+              | 'right',
             translatedText: item.translatedText || item.text,
           };
         });

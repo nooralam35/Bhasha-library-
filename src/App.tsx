@@ -3171,16 +3171,17 @@ export default function App() {
             const fallbackKey = `${activeBook.id}::page-${pgNum}::${targetLang}`;
 
             if (!translatedCache[key]) {
-              let sourceParas = (activeBook.pageParagraphs?.[pgNum - 1] || []).filter(
-                (p) => p.trim().length > 0
-              );
+              let sourceParas = await extractPdfSinglePageParagraphs(
+                activeBook.rawPdfBlob!,
+                pgNum
+              ).catch(() => []);
+              if (sourceParas.length === 0) {
+                sourceParas = (activeBook.pageParagraphs?.[pgNum - 1] || []).filter(
+                  (p) => p.trim().length > 0
+                );
+              }
               if (sourceParas.length > 0 && !hasReadablePdfParagraphs(sourceParas)) {
                 sourceParas = [];
-              }
-              if (sourceParas.length === 0) {
-                sourceParas = await extractPdfSinglePageParagraphs(activeBook.rawPdfBlob!, pgNum).catch(
-                  () => []
-                );
               }
               let translated: string[] = [];
               if (sourceParas.length > 0) {

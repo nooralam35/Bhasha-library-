@@ -16,7 +16,7 @@ export interface PdfLayoutBlock {
   textAlign?: 'left' | 'center' | 'right';
 }
 
-interface RawSpan {
+export interface RawLayoutSpan {
   str: string;
   x: number;
   baselineY: number;
@@ -24,6 +24,12 @@ interface RawSpan {
   width: number;
   height: number;
   fontSize: number;
+}
+
+export interface ColumnGutter {
+  start: number;
+  end: number;
+  mid: number;
 }
 
 const LIST_START_RE = /^\s*(?:[-*•▪▸‣]|\(?\d{1,3}\s*[-–.)]|\(?[a-zA-Z][.)])\s+/;
@@ -39,57 +45,100 @@ function isMostlyRtlText(text: string): boolean {
 }
 
 /**
- * Extracts visually coherent text blocks (respecting RTL/LTR reading order, multi-column gaps,
- * font changes, list items, centered headings, and frame-safe bounding clearance) in viewport pixel coordinates.
+ * Detects persistent vertical column gutters across the page so multi-column articles,
+ * side-by-side bilingual texts, and parallel tables are never collapsed across gutters.
  */
-export async function extractPageLayoutBlocks(
-  page: pdfjsLib.PDFPageProxy,
-  viewport: pdfjsLib.PageViewport
-): Promise<PdfLayoutBlock[]> {
-  const content = await page.getTextContent();
-  const spans: RawSpan[] = [];
+export function detectPageColumnGutters(
+  spans: RawLayoutSpan[],
+  pageWidth: number
+): ColumnGutter[] {
+  if (!spans || spans.length < 4 || pageWidth <= 40) return [];
 
-  for (const rawItem of content.items as Array<{
-    str?: string;
-    transform?: number[];
-    width?: number;
-    height?: number;
-  }>) {
-    if (!rawItem.str || !Array.isArray(rawItem.transform)) continue;
-    const normalized = preserveAndRepairDevanagari(
-      rawItem.str
-        .normalize('NFC')
-        .replace(/[\u200E\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, '')
-    );
-    if (!normalized.trim()) continue;
+  const narrowSpans = spans.filter(
+    (s) => s.width > 1 && s.width < pageWidth * 0.48 && s.str.trim().length > 0
+  );
+  if (narrowSpans.length < 4) return [];
 
-    const tx = pdfjsLib.Util.transform(viewport.transform, rawItem.transform);
-    const fontSize = Math.max(
-      7,
-      Math.hypot(tx[0], tx[1]) || Math.hypot(tx[2], tx[3]) || (rawItem.height || 10) * viewport.scale
-    );
-    const w = Math.max(fontSize * 0.35, Math.abs((rawItem.width || 0) * viewport.scale));
-    const h = fontSize * 1.18;
-    const x = tx[4];
-    const baselineY = tx[5];
-    const topY = baselineY - fontSize * 0.92;
+  const bucketCount = Math.max(80, Math.min(360, Math.round(pageWidth / 2)));
+  const bucketWidth = pageWidth / bucketCount;
+  const occupancy = new Uint16Array(bucketCount);
 
-    spans.push({
-      str: normalized,
-      x,
-      baselineY,
-      topY,
-      width: w,
-      height: h,
-      fontSize,
-    });
+  let minLeft = pageWidth;
+  let maxRight = 0;
+  let fontSum = 0;
+  for (const s of narrowSpans) {
+    const sLeft = Math.max(0, s.x);
+    const sRight = Math.min(pageWidth, s.x + s.width);
+    if (sRight <= sLeft) continue;
+    minLeft = Math.min(minLeft, sLeft);
+    maxRight = Math.max(maxRight, sRight);
+    fontSum += s.fontSize;
+
+    const bStart = Math.max(0, Math.floor(sLeft / bucketWidth));
+    const bEnd = Math.min(bucketCount - 1, Math.floor((sRight - 0.01) / bucketWidth));
+    for (let b = bStart; b <= bEnd; b++) {
+      occupancy[b] += 1;
+    }
   }
 
-  if (spans.length === 0) return [];
+  const avgFont = fontSum / Math.max(1, narrowSpans.length);
+  const minGutterWidth = Math.max(avgFont * 0.9, pageWidth * 0.014);
+  const startBucket = Math.min(bucketCount - 1, Math.ceil((minLeft + avgFont * 1.5) / bucketWidth));
+  const endBucket = Math.max(0, Math.floor((maxRight - avgFont * 1.5) / bucketWidth));
+  if (endBucket <= startBucket) return [];
+
+  const gutters: ColumnGutter[] = [];
+  let runStart = -1;
+  for (let b = startBucket; b <= endBucket; b++) {
+    if (occupancy[b] === 0) {
+      if (runStart === -1) runStart = b;
+    } else if (runStart !== -1) {
+      const startX = runStart * bucketWidth;
+      const endX = b * bucketWidth;
+      if (endX - startX >= minGutterWidth) {
+        // Verify meaningful multi-line content exists on BOTH sides of this gutter
+        let leftLines = 0;
+        let rightLines = 0;
+        for (const s of narrowSpans) {
+          if (s.x + s.width <= startX + 2) leftLines++;
+          else if (s.x >= endX - 2) rightLines++;
+        }
+        if (leftLines >= 2 && rightLines >= 2) {
+          gutters.push({ start: startX, end: endX, mid: (startX + endX) * 0.5 });
+        }
+      }
+      runStart = -1;
+    }
+  }
+
+  return gutters;
+}
+
+/**
+ * Groups positioned spans into column-preserving layout blocks in viewport pixel coordinates.
+ * Strictly respects multi-column gutters, side-by-side bilingual blocks, and independent column stacking.
+ */
+export function buildLayoutBlocksFromSpans(
+  rawSpans: RawLayoutSpan[],
+  pageWidth: number,
+  pageHeight: number
+): PdfLayoutBlock[] {
+  if (!rawSpans || rawSpans.length === 0) return [];
+
+  const spans = [...rawSpans];
+  const columnGutters = detectPageColumnGutters(spans, pageWidth);
+  const crossesGutter = (left: number, right: number): ColumnGutter | null => {
+    for (const g of columnGutters) {
+      if (left < g.mid - 1 && right > g.mid + 1) {
+        return g;
+      }
+    }
+    return null;
+  };
 
   // Bucket spans into horizontal visual rows sorted top-to-bottom
   spans.sort((a, b) => a.baselineY - b.baselineY || a.x - b.x);
-  const rows: Array<{ baselineY: number; maxFont: number; items: RawSpan[] }> = [];
+  const rows: Array<{ baselineY: number; maxFont: number; items: RawLayoutSpan[] }> = [];
   for (const sp of spans) {
     const lastRow = rows[rows.length - 1];
     if (
@@ -105,7 +154,7 @@ export async function extractPageLayoutBlocks(
     }
   }
 
-  // Step 1: Within each horizontal row, split by column gaps and order spans in true LTR or RTL reading direction
+  // Step 1: Within each horizontal row, split by column gaps/gutters and order spans in true LTR or RTL reading direction
   interface LineSeg {
     x: number;
     right: number;
@@ -115,13 +164,15 @@ export async function extractPageLayoutBlocks(
     fontSize: number;
     text: string;
     isRtl: boolean;
+    rowIndex: number;
   }
 
   const lineSegments: LineSeg[] = [];
 
-  for (const row of rows) {
+  for (let rowIdx = 0; rowIdx < rows.length; rowIdx++) {
+    const row = rows[rowIdx];
     const ltrSorted = [...row.items].sort((a, b) => a.x - b.x);
-    const colChunks: RawSpan[][] = [];
+    const colChunks: RawLayoutSpan[][] = [];
     for (const sp of ltrSorted) {
       const activeChunk = colChunks[colChunks.length - 1];
       if (!activeChunk) {
@@ -130,8 +181,18 @@ export async function extractPageLayoutBlocks(
       }
       const prevRight = Math.max(...activeChunk.map((c) => c.x + c.width));
       const gap = sp.x - prevRight;
-      const avgFont = Math.max(sp.fontSize, activeChunk[activeChunk.length - 1].fontSize);
-      if (gap <= avgFont * 2.5) {
+      const prevItem = activeChunk[activeChunk.length - 1];
+      const avgFont = Math.max(sp.fontSize, prevItem.fontSize);
+      const prevRtl = isMostlyRtlText(activeChunk.map((c) => c.str).join(' '));
+      const nextRtl = isMostlyRtlText(sp.str);
+      const gapCrossesGutter = Boolean(crossesGutter(prevRight - 1, sp.x + 1));
+
+      const shouldSplitColumn =
+        gap > Math.max(avgFont * 1.48, 10) ||
+        (gapCrossesGutter && gap > avgFont * 0.65) ||
+        (prevRtl !== nextRtl && gap > avgFont * 0.9);
+
+      if (!shouldSplitColumn) {
         activeChunk.push(sp);
       } else {
         colChunks.push([sp]);
@@ -188,6 +249,7 @@ export async function extractPageLayoutBlocks(
         fontSize: fontSum / ordered.length,
         text: cleanedText,
         isRtl: chunkIsRtl,
+        rowIndex: rowIdx,
       });
     }
 
@@ -198,15 +260,24 @@ export async function extractPageLayoutBlocks(
     lineSegments.push(...rowSegments);
   }
 
+  // Track segments per horizontal row so vertical merging never jumps across side-by-side column boundaries
+  const rowHasMultiSegments = new Map<number, LineSeg[]>();
+  for (const seg of lineSegments) {
+    const arr = rowHasMultiSegments.get(seg.rowIndex) || [];
+    arr.push(seg);
+    rowHasMultiSegments.set(seg.rowIndex, arr);
+  }
+
   // Step 2: Merge contiguous lines within the same column & font-size band (supporting left, right, and center alignment)
   const blocks: PdfLayoutBlock[] = [];
   for (const seg of lineSegments) {
     if (!seg.text.trim()) continue;
     const segWidth = Math.max(12, seg.right - seg.x);
+    const sameRowSegs = rowHasMultiSegments.get(seg.rowIndex) || [seg];
     let matchedBlock: PdfLayoutBlock | null = null;
 
     if (!LIST_START_RE.test(seg.text)) {
-      for (let i = blocks.length - 1; i >= Math.max(0, blocks.length - 14); i--) {
+      for (let i = blocks.length - 1; i >= Math.max(0, blocks.length - 16); i--) {
         const cand = blocks[i];
         if (cand.text.length >= 780) continue;
         if (Boolean(cand.isRtl) !== seg.isRtl) continue;
@@ -217,15 +288,43 @@ export async function extractPageLayoutBlocks(
         const fontRatio = seg.fontSize / Math.max(1, cand.fontSize);
         if (fontRatio < 0.85 || fontRatio > 1.18) continue;
 
-        const overlap = Math.min(cand.x + cand.width, seg.right) - Math.max(cand.x, seg.x);
+        const candRight = cand.x + cand.width;
+        const overlap = Math.min(candRight, seg.right) - Math.max(cand.x, seg.x);
         const minW = Math.min(cand.width, segWidth);
-        const alignedLeft = Math.abs(seg.x - cand.x) <= seg.fontSize * 2.4;
-        const alignedRight = Math.abs(cand.x + cand.width - seg.right) <= seg.fontSize * 2.4;
+
+        // Guard 1: Never merge a narrow column line with a page-wide spanning title/header above columns
+        if (cand.width > segWidth * 1.75 && sameRowSegs.length > 1) continue;
+        if (cand.width > pageWidth * 0.65 && segWidth < pageWidth * 0.45 && sameRowSegs.length > 1) {
+          continue;
+        }
+
+        // Guard 2: Never merge if the resulting horizontal bounds cross a gutter that neither spans individually
+        const mergedLeft = Math.min(cand.x, seg.x);
+        const mergedRight = Math.max(candRight, seg.right);
+        const mergedCrossesGutter = crossesGutter(mergedLeft, mergedRight);
+        if (
+          mergedCrossesGutter &&
+          !crossesGutter(cand.x, candRight) &&
+          !crossesGutter(seg.x, seg.right)
+        ) {
+          continue;
+        }
+
+        // Guard 3: Never merge if another sibling segment on the exact same row sits inside candidate's X-range
+        const siblingConflicts = sameRowSegs.some(
+          (other) =>
+            other !== seg &&
+            Math.min(candRight, other.right) - Math.max(cand.x, other.x) > Math.min(cand.width, other.right - other.x) * 0.25
+        );
+        if (siblingConflicts) continue;
+
+        const alignedLeft = Math.abs(seg.x - cand.x) <= seg.fontSize * 2.1;
+        const alignedRight = Math.abs(candRight - seg.right) <= seg.fontSize * 2.1;
         const alignedCenter =
-          Math.abs(cand.x + cand.width / 2 - (seg.x + segWidth / 2)) <= seg.fontSize * 1.6;
+          Math.abs(cand.x + cand.width / 2 - (seg.x + segWidth / 2)) <= seg.fontSize * 1.4;
         const sameColumn =
-          overlap > minW * 0.35 ||
-          ((alignedLeft || alignedRight || alignedCenter) && overlap >= -seg.fontSize);
+          overlap > minW * 0.38 ||
+          ((alignedLeft || alignedRight || alignedCenter) && overlap >= -seg.fontSize * 0.5);
 
         if (sameColumn) {
           matchedBlock = cand;
@@ -254,12 +353,12 @@ export async function extractPageLayoutBlocks(
         text: seg.text.trim(),
         lineCount: 1,
         isRtl: seg.isRtl,
-        textAlign: 'left',
+        textAlign: seg.isRtl ? 'right' : 'left',
       });
     }
   }
 
-  // Step 3: Normalize body font size, detect centered headings, and enforce frame/footer-safe maxHeight clearance
+  // Step 3: Normalize body font size, detect centered headings, and enforce column-safe maxHeight clearance
   const bodyBlocks = blocks.filter((b) => b.lineCount >= 2 || b.text.length > 45);
   let medianBodyFont = 0;
   if (bodyBlocks.length > 0) {
@@ -275,19 +374,26 @@ export async function extractPageLayoutBlocks(
     }
 
     const blockCenter = cur.x + cur.width / 2;
-    const pageCenter = viewport.width / 2;
+    const pageCenter = pageWidth / 2;
     const isCenteredHeading =
-      cur.width < viewport.width * 0.62 &&
+      cur.width < pageWidth * 0.62 &&
       cur.lineCount <= 3 &&
-      cur.y < viewport.height * 0.8 &&
+      cur.y < pageHeight * 0.8 &&
       !LIST_START_RE.test(cur.text) &&
-      Math.abs(blockCenter - pageCenter) <= viewport.width * 0.065;
-    cur.textAlign = isCenteredHeading ? 'center' : 'left';
+      Math.abs(blockCenter - pageCenter) <= pageWidth * 0.065;
+
+    if (isCenteredHeading) {
+      cur.textAlign = 'center';
+    } else if (cur.isRtl) {
+      cur.textAlign = 'right';
+    } else {
+      cur.textAlign = 'left';
+    }
 
     const bottomMarginLimit =
-      cur.y + cur.height <= viewport.height * 0.915
-        ? viewport.height * 0.922
-        : viewport.height - 16;
+      cur.y + cur.height <= pageHeight * 0.915
+        ? pageHeight * 0.922
+        : pageHeight - 16;
 
     let nextY = bottomMarginLimit;
     for (let j = i + 1; j < blocks.length; j++) {
@@ -295,23 +401,84 @@ export async function extractPageLayoutBlocks(
       if (nxt.y <= cur.y + cur.height * 0.5) continue;
       const horizOverlap =
         Math.min(cur.x + cur.width, nxt.x + nxt.width) - Math.max(cur.x, nxt.x);
-      if (horizOverlap > 8) {
+      const minWidth = Math.min(cur.width, nxt.width);
+      // Only constrain maxHeight against blocks genuinely stacked in the same column
+      if (horizOverlap > Math.max(6, minWidth * 0.14)) {
         nextY = Math.min(nextY, nxt.y - 3);
         break;
       }
     }
 
     const clearance = Math.max(cur.height, nextY - cur.y);
-    // Keep headings and bottom footnotes bounded inside decorative frames/footers while allowing modest slack for body text
     const maxAllowedGrowth = isCenteredHeading
       ? cur.height * 1.24 + 4
-      : cur.y > viewport.height * 0.82
+      : cur.y > pageHeight * 0.82
         ? cur.height * 1.28 + 4
         : cur.height * 1.38 + 6;
     cur.maxHeight = Math.max(cur.height, Math.min(clearance, maxAllowedGrowth));
   }
 
   return blocks;
+}
+
+/**
+ * Extracts visually coherent text blocks (respecting RTL/LTR reading order, multi-column gaps,
+ * font changes, list items, centered headings, and frame-safe bounding clearance) in viewport pixel coordinates.
+ */
+export async function extractPageLayoutBlocks(
+  page: pdfjsLib.PDFPageProxy,
+  viewport: pdfjsLib.PageViewport
+): Promise<PdfLayoutBlock[]> {
+  const content = await page.getTextContent();
+  const spans: RawLayoutSpan[] = [];
+
+  for (const rawItem of content.items as Array<{
+    str?: string;
+    transform?: number[];
+    width?: number;
+    height?: number;
+  }>) {
+    if (!rawItem.str || !Array.isArray(rawItem.transform)) continue;
+    const normalized = preserveAndRepairDevanagari(
+      rawItem.str
+        .normalize('NFC')
+        .replace(/[\u200E\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, '')
+    );
+    if (!normalized.trim()) continue;
+
+    const tx = pdfjsLib.Util.transform(viewport.transform, rawItem.transform);
+    const fontSize = Math.max(
+      7,
+      Math.hypot(tx[0], tx[1]) || Math.hypot(tx[2], tx[3]) || (rawItem.height || 10) * viewport.scale
+    );
+
+    // Trim leading/trailing whitespace width from raw PDF spans so trailing spaces don't bridge column gutters
+    const rawLen = rawItem.str.length;
+    const leadSpaces = rawLen - rawItem.str.trimStart().length;
+    const trailSpaces = rawLen - rawItem.str.trimEnd().length;
+    const rawW = Math.max(fontSize * 0.35, Math.abs((rawItem.width || 0) * viewport.scale));
+    const charW = rawLen > 0 ? rawW / rawLen : 0;
+    const leftTrim = charW > 0 && leadSpaces > 0 ? Math.min(rawW * 0.45, leadSpaces * charW * 0.75) : 0;
+    const rightTrim = charW > 0 && trailSpaces > 0 ? Math.min(rawW * 0.45, trailSpaces * charW * 0.75) : 0;
+
+    const w = Math.max(fontSize * 0.35, rawW - leftTrim - rightTrim);
+    const h = fontSize * 1.18;
+    const x = tx[4] + leftTrim;
+    const baselineY = tx[5];
+    const topY = baselineY - fontSize * 0.92;
+
+    spans.push({
+      str: normalized,
+      x,
+      baselineY,
+      topY,
+      width: w,
+      height: h,
+      fontSize,
+    });
+  }
+
+  return buildLayoutBlocksFromSpans(spans, viewport.width, viewport.height);
 }
 
 /**
@@ -415,9 +582,9 @@ export function sampleBlockBackgroundRgb(
 }
 
 /**
- * Resolves overlapping overlay bounding boxes, adds full opaque scan-mask bleed within neighbor bounds
- * (eliminating exposed slits where underlying ink could peek through), normalizes extreme body font spikes,
- * and clamps maxHeight so rendered overlay boxes never collide.
+ * Resolves overlapping overlay bounding boxes, adds gutter-aware scan-mask bleed within neighbor bounds
+ * (without ever bleeding across side-by-side column gutters or clipping adjacent columns vertically),
+ * normalizes impossible OCR font spikes while preserving multi-tier typography, and clamps maxHeight cleanly.
  */
 export function normalizeOverlayBoundingBoxes<T extends PdfLayoutBlock>(
   blocks: T[],
@@ -426,13 +593,36 @@ export function normalizeOverlayBoundingBoxes<T extends PdfLayoutBlock>(
 ): T[] {
   if (!blocks || blocks.length === 0 || pageWidth <= 0 || pageHeight <= 0) return [];
 
-  const padX = Math.min(8, Math.max(4, pageWidth * 0.008));
-  const padY = Math.min(6, Math.max(3, pageHeight * 0.006));
+  const padX = Math.min(8, Math.max(3, pageWidth * 0.006));
+  const padY = Math.min(6, Math.max(3, pageHeight * 0.005));
 
-  const cloned: T[] = blocks.map((b) => {
-    const x = Math.max(0, Math.min(pageWidth - 18, b.x - padX));
+  const cloned: T[] = blocks.map((b, idx) => {
+    const origLeft = b.x;
+    const origRight = b.x + b.width;
+    let leftPad = padX;
+    let rightPad = padX;
+
+    // Never expand padX into an adjacent side-by-side column on an overlapping vertical band
+    for (let j = 0; j < blocks.length; j++) {
+      if (j === idx) continue;
+      const other = blocks[j];
+      const vertOverlap =
+        Math.min(b.y + b.height, other.y + other.height) - Math.max(b.y, other.y);
+      if (vertOverlap <= 2) continue;
+
+      const otherRight = other.x + other.width;
+      if (otherRight <= origLeft) {
+        const gapLeft = origLeft - otherRight;
+        leftPad = Math.min(leftPad, Math.max(0, (gapLeft - 2) * 0.5));
+      } else if (other.x >= origRight) {
+        const gapRight = other.x - origRight;
+        rightPad = Math.min(rightPad, Math.max(0, (gapRight - 2) * 0.5));
+      }
+    }
+
+    const x = Math.max(0, Math.min(pageWidth - 16, origLeft - leftPad));
     const y = Math.max(0, Math.min(pageHeight - 12, b.y - padY));
-    const width = Math.max(18, Math.min(pageWidth - x, b.width + padX * 2));
+    const width = Math.max(16, Math.min(pageWidth - x, b.width + leftPad + rightPad));
     const height = Math.max(12, Math.min(pageHeight - y, b.height + padY * 2));
     return {
       ...b,
@@ -444,7 +634,7 @@ export function normalizeOverlayBoundingBoxes<T extends PdfLayoutBlock>(
     };
   });
 
-  // Sort strictly into top-to-bottom, left-to-right reading order
+  // Sort top-to-bottom, left-to-right per horizontal row
   cloned.sort((a, b) => {
     const band = Math.min(a.height, b.height) * 0.45;
     if (Math.abs(a.y - b.y) <= band) {
@@ -453,49 +643,65 @@ export function normalizeOverlayBoundingBoxes<T extends PdfLayoutBlock>(
     return a.y - b.y || a.x - b.x;
   });
 
-  // Normalize outlier body font spikes so adjacent lines never jump from 12px to 26px arbitrarily
+  // Normalize extreme body font spikes while preserving intentional larger verse/heading tiers
   const bodyCandidates = cloned.filter((b) => b.lineCount >= 2 || b.text.length >= 24);
   if (bodyCandidates.length >= 2) {
     const sortedFonts = bodyCandidates.map((b) => b.fixedFontSize).sort((a, b) => a - b);
     const medFont = sortedFonts[Math.floor(sortedFonts.length / 2)];
     for (const blk of cloned) {
       const ratio = blk.fixedFontSize / Math.max(1, medFont);
-      if (ratio >= 0.82 && ratio <= 1.25) {
+      const unpaddedHeight = Math.max(10, blk.height - padY * 2);
+      const estLineHeight = unpaddedHeight / Math.max(1, blk.lineCount);
+      const physicallyImpossibleSpike = blk.fixedFontSize > estLineHeight * 1.08;
+      if (ratio >= 0.85 && ratio <= 1.2) {
         blk.fixedFontSize = medFont;
-      } else if (blk.text.length >= 16 && blk.fixedFontSize > medFont * 1.45) {
+      } else if (
+        blk.text.length >= 16 &&
+        blk.fixedFontSize > medFont * 1.45 &&
+        physicallyImpossibleSpike
+      ) {
         blk.fixedFontSize = Number((medFont * 1.18).toFixed(2));
       }
     }
   }
 
-  // De-overlap pairs flushly without leaving exposed ink slits between stacked paragraphs
+  // De-overlap pairs strictly within same horizontal band OR same vertical column
   for (let i = 0; i < cloned.length; i++) {
     const a = cloned[i];
     for (let j = i + 1; j < cloned.length; j++) {
       const b = cloned[j];
       const horizOverlap = Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x);
-      if (horizOverlap <= 2) continue;
+      if (horizOverlap <= 0) continue;
 
-      if (b.y < a.y + a.height) {
-        const sameRow =
-          Math.abs(a.y - b.y) <= Math.min(a.height, b.height) * 0.45 && b.x > a.x + 8;
-        if (sameRow) {
-          a.width = Math.max(16, b.x - a.x);
-        } else {
-          const midY = Math.max(
-            a.y + 10,
-            Math.min(b.y + b.height - 10, (a.y + a.height + b.y) * 0.5)
-          );
-          a.height = Math.max(10, midY - a.y);
-          const bBottom = b.y + b.height;
-          b.y = Math.max(b.y, midY);
-          b.height = Math.max(10, bBottom - b.y);
-        }
+      const minWidth = Math.min(a.width, b.width);
+      const minHeight = Math.min(a.height, b.height);
+      const vertOverlap = Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y);
+      if (vertOverlap <= 0) continue;
+
+      const sameRow =
+        Math.abs(a.y - b.y) <= minHeight * 0.48 ||
+        (vertOverlap > minHeight * 0.45 && horizOverlap < minWidth * 0.45);
+
+      if (sameRow && b.x > a.x + 4) {
+        const midX = Math.max(a.x + 12, Math.min(b.x + b.width - 12, (a.x + a.width + b.x) * 0.5));
+        a.width = Math.max(12, midX - 1 - a.x);
+        const bRight = b.x + b.width;
+        b.x = Math.min(bRight - 12, Math.max(b.x, midX + 1));
+        b.width = Math.max(12, bRight - b.x);
+      } else if (!sameRow && horizOverlap > Math.max(4, minWidth * 0.14)) {
+        const midY = Math.max(
+          a.y + 10,
+          Math.min(b.y + b.height - 10, (a.y + a.height + b.y) * 0.5)
+        );
+        a.height = Math.max(10, midY - a.y);
+        const bBottom = b.y + b.height;
+        b.y = Math.max(b.y, midY);
+        b.height = Math.max(10, bBottom - b.y);
       }
     }
   }
 
-  // Clamp maxHeight strictly up to the nearest overlapping block below
+  // Clamp maxHeight strictly up to the nearest stacked block in the SAME column
   for (let i = 0; i < cloned.length; i++) {
     const cur = cloned[i];
     let minNextY = pageHeight - 1;
@@ -503,7 +709,8 @@ export function normalizeOverlayBoundingBoxes<T extends PdfLayoutBlock>(
       const nxt = cloned[j];
       if (nxt.y < cur.y + Math.min(10, cur.height * 0.5)) continue;
       const horizOverlap = Math.min(cur.x + cur.width, nxt.x + nxt.width) - Math.max(cur.x, nxt.x);
-      if (horizOverlap > 2) {
+      const minWidth = Math.min(cur.width, nxt.width);
+      if (horizOverlap > Math.max(4, minWidth * 0.14)) {
         minNextY = Math.min(minNextY, nxt.y);
       }
     }
