@@ -1,26 +1,53 @@
 import { findWorldLanguage } from '../data/languages.ts';
 import type { StudioTone, StudioVoiceCategory } from '../types.ts';
 
+export const MIN_SPEECH_RATE = 0.6;
+export const MAX_SPEECH_RATE = 1.8;
+export const SPEECH_RATE_STEP = 0.05;
+export const MIN_EFFECTIVE_SPEECH_RATE = 0.55;
+export const MAX_EFFECTIVE_SPEECH_RATE = 1.85;
+
 export const STRICT_VERBATIM_TTS_RULE =
-  'STRICT VERBATIM READING: Read ONLY the exact input text word-for-word, strictly verbatim. Do NOT interpret, explain, paraphrase, translate, summarize, add commentary or greetings, or introduce hallucinations. Only articulate the visible words and follow the written punctuation marks.';
+  'STRICT VERBATIM READING: Read all visible words, numbers, and punctuation marks in the input strictly verbatim from start to finish. Do NOT interpret, summarize, comment on, translate, or omit any text, and prevent any hallucinations or extra invented words.';
 
 export const TEACHER_VOICE_STYLE_INSTRUCTION =
-  'Read the exact visible text strictly verbatim in a normal, clear, natural conversational human voice at a comfortable 1.0x pace—do not sound robotic, flat, or artificial, and do not introduce interpretations, explanations, or hallucinations. Articulate the visible words cleanly with gentle natural pauses at commas and periods.';
+  'Read the book text strictly verbatim (no hallucinations or invented commentary) aloud like a warm, professional, friendly human teacher at a clear, natural conversational 1.0x pace in an explanatory teaching cadence so even beginners can easily follow every idea. Articulate every word, syllable, and spelling cleanly with natural human voice modulation, thoughtful emphasis on key concepts, and unhurried pauses at commas, colons, dashes, and periods—never sound robotic, flat, or rushed.';
 
 export function buildVerbatimTtsStyleInstruction(
   baseDeliveryStyle: string,
   langCode: string,
-  customStyle?: string
+  customStyle?: string,
+  cue: AutoToneCue = 'statement'
 ): string {
   const langLower = (langCode || 'en').split(/[-_]/)[0].toLowerCase().trim();
-  const hindiDirective =
+  const languageDirective =
     langLower === 'hi' || langLower === 'sa' || langLower === 'mr' || langLower === 'ne'
-      ? 'Pronounce every Hindi Devanagari word and punctuation mark cleanly and naturally without adding or altering any word.'
-      : '';
+      ? 'Pronounce every Hindi Devanagari word with authentic native phonetics—respecting short and long matras, anusvara, chandrabindu, halant, and nukta consonants (क़, ख़, ग़, ज़, ड़, ढ़, फ़)—and articulate any embedded English or technical terms smoothly with natural Indian-teacher clarity.'
+      : langLower === 'ur'
+      ? 'Pronounce every Urdu word with authentic cultured diction, crisp nukta/khushkhat distinctions, and natural izafat cadence without clipping endings.'
+      : langLower === 'ar'
+      ? 'Pronounce every Arabic word with clear, accurate Fusha phonetics, balanced vowel lengths, and dignified measured pacing.'
+      : langLower === 'en'
+      ? 'Speak English with crisp, approachable teacher articulation, clear consonant endings, natural stress on key explanatory words, and smooth unhurried pacing for learners.'
+      : `Speak in ${langLower} with accurate native pronunciation, clear vowel and consonant articulation, and natural conversational intonation.`;
+
+  const cueDirective =
+    cue === 'heading'
+      ? 'Deliver this chapter or section heading with a warm, welcoming introductory tone and a calm pause afterwards.'
+      : cue === 'question'
+      ? 'Deliver this question with natural curious rising intonation so the learner feels invited to think along.'
+      : cue === 'list'
+      ? 'Articulate this numbered or listed point clearly with a distinct transition pause so each step stands out cleanly.'
+      : cue === 'explanation'
+      ? 'Deliver this explanation in a patient, reassuring teacher cadence, gently emphasizing clarifying terms and cause-and-effect links so beginners grasp the concept effortlessly.'
+      : 'Deliver this sentence in a smooth, engaging, beginner-friendly teaching flow with natural pitch modulation and clear pauses.';
+
   const delivery = customStyle?.trim()
     ? customStyle.trim().slice(0, 260)
     : (baseDeliveryStyle || '').trim();
-  return [delivery, STRICT_VERBATIM_TTS_RULE, hindiDirective].filter(Boolean).join(' ');
+  return [delivery, cueDirective, languageDirective, STRICT_VERBATIM_TTS_RULE]
+    .filter(Boolean)
+    .join(' ');
 }
 
 export interface WordToken {
@@ -94,24 +121,40 @@ export function inferSpeechLangCode(_text: string, hintLangCode?: string): strin
 }
 
 /**
- * Clean decorative artifacts, markdown wrappers, footnotes, and normalize
- * Hindi/Arabic punctuation so the voice reads fluidly like a calm teacher.
+ * Clean decorative artifacts, PDF line-wrap hyphens, abbreviations, symbols,
+ * and normalize punctuation across Hindi, English, and world scripts so the
+ * voice reads clearly and naturally like a patient human teacher.
  */
 export function prepareTextForTts(rawText: string, ttsLang: string): string {
+  const langBase = (ttsLang || 'en').split(/[-_]/)[0].toLowerCase().trim();
+  const isIndicHi =
+    langBase === 'hi' || langBase === 'sa' || langBase === 'mr' || langBase === 'ne';
+
   let out = (rawText || '')
+    .normalize('NFC')
     .replace(/\[\[TT\d+\]\]/g, ' ')
     .replace(/§L?§/g, ' ')
+    .replace(/[\u00AD\u200B\uFEFF]/g, '')
     .replace(/[\uFE00-\uFE0F]/g, '')
+    .replace(/ﬁ/g, 'fi')
+    .replace(/ﬂ/g, 'fl')
+    .replace(/ﬀ/g, 'ff')
+    .replace(/ﬃ/g, 'ffi')
+    .replace(/ﬄ/g, 'ffl')
     .replace(/\*\*|__|~~|`/g, '')
     .replace(/^#{1,6}\s+/gm, '')
     .replace(/\[(?:\d{1,4}|note|ref)\]/gi, '')
-    .replace(/[•▪▸‣●◆★☆✓✔✦]+/g, ' ');
+    .replace(/[•▪▸‣●◆★☆✓✔✦]+/g, ' ')
+    // Heal PDF line-wrap broken Latin words (e.g. "vio- lence" -> "violence")
+    .replace(/([A-Za-z]{2,})-\s+([a-z]{2,})/g, '$1$2')
+    // Heal broken Devanagari words across wrapped PDF lines (e.g. "अनि-\nवार्य" -> "अनिवार्य")
+    .replace(/([\u0900-\u097F]{2,})-\s+([\u0900-\u097F]{2,})/g, '$1$2');
 
-  if (ttsLang === 'hi' || ttsLang === 'ur' || ttsLang === 'sa') {
+  if (langBase === 'hi' || langBase === 'ur' || langBase === 'sa') {
     out = out
       .replace(/ﷺ/g, ' सल्लल्लाहु अलैहि वसल्लम ')
       .replace(/ﷻ/g, ' जल्ल जलालुहू ');
-  } else if (ttsLang === 'ar') {
+  } else if (langBase === 'ar') {
     out = out
       .replace(/ﷺ/g, ' صلى الله عليه وسلم ')
       .replace(/ﷻ/g, ' جل جلاله ');
@@ -120,6 +163,48 @@ export function prepareTextForTts(rawText: string, ttsLang: string): string {
       .replace(/ﷺ/g, ' Sallallahu Alaihi Wasallam ')
       .replace(/ﷻ/g, ' Jalla Jalaluhu ');
   }
+
+  // Natural pronunciation for common abbreviations & symbols without distorting real prose
+  if (isIndicHi) {
+    out = out
+      .replace(/डॉ\./g, 'डॉक्टर ')
+      .replace(/प्रो\./g, 'प्रोफेसर ')
+      .replace(/पं\./g, 'पंडित ')
+      .replace(/पृ\.\s*(?=\d|[०-९])/g, 'पृष्ठ ')
+      .replace(/उदा\./g, 'उदाहरण ')
+      .replace(/([\u0900-\u097F]+)॰/g, '$1')
+      .replace(/₹\s*(\d[\d,.\u0966-\u096F]*)/g, '$1 रुपये')
+      .replace(/(\d[\d.\u0966-\u096F]*)\s*%/g, '$1 प्रतिशत')
+      .replace(/(\d[\d.\u0966-\u096F]*)\s*°\s*C\b/gi, '$1 डिग्री सेल्सियस')
+      .replace(/(\d[\d.\u0966-\u096F]*)\s*°\s*F\b/gi, '$1 डिग्री फ़ारेनहाइट')
+      .replace(/(\d+)\s*[–—]\s*(\d+)/g, '$1 से $2');
+  } else {
+    out = out
+      .replace(/(\d[\d.]*)\s*%/g, '$1 percent')
+      .replace(/(\d[\d.]*)\s*°\s*C\b/gi, '$1 degrees Celsius')
+      .replace(/(\d[\d.]*)\s*°\s*F\b/gi, '$1 degrees Fahrenheit')
+      .replace(/(\d+)\s*[–—]\s*(\d+)/g, '$1 to $2');
+  }
+
+  // Universal & English academic / book abbreviations
+  out = out
+    .replace(/\be\.g\.,?/gi, isIndicHi ? 'उदाहरण के लिए,' : 'for example,')
+    .replace(/\bi\.e\.,?/gi, isIndicHi ? 'अर्थात,' : 'that is,')
+    .replace(/\betc\.(?=\s*[,;:])/gi, isIndicHi ? 'इत्यादि' : 'and so on')
+    .replace(/\betc\.(?!\w)/gi, isIndicHi ? 'इत्यादि।' : 'and so on.')
+    .replace(/\bvs\.?(?=\s+[A-Za-z0-9])/gi, isIndicHi ? 'बनाम' : 'versus')
+    .replace(/\bDr\.\s+/g, 'Doctor ')
+    .replace(/\bMr\.\s+/g, 'Mister ')
+    .replace(/\bMrs\.\s+/g, 'Missus ')
+    .replace(/\bProf\.\s+/g, 'Professor ')
+    .replace(/\bFig\.\s*(\d+)/gi, 'Figure $1')
+    .replace(/\bEq\.\s*(\d+)/gi, 'Equation $1')
+    .replace(/\bCh(?:ap)?\.\s*(\d+)/gi, 'Chapter $1')
+    .replace(/\bVol\.\s*(\d+|[IVXLCDM]+\b)/gi, 'Volume $1')
+    .replace(/\bpp\.\s*(\d+)/gi, 'pages $1')
+    .replace(/\bp\.\s*(\d+)/gi, 'page $1')
+    .replace(/\bNo\.\s*(\d+)/g, 'Number $1')
+    .replace(/(\S)\s+&\s+(\S)/g, isIndicHi ? '$1 और $2' : '$1 and $2');
 
   out = out
     .replace(/॥/g, '।')
@@ -131,9 +216,11 @@ export function prepareTextForTts(rawText: string, ttsLang: string): string {
       return `${punc} ${next}`;
     })
     .replace(/\s*[—–]+\s*/g, '; ')
-    .replace(/\(([^)]+)\)/g, '; $1; ')
-    .replace(/\.{2,}/g, '; ')
+    .replace(/\(\s*([^)]+?)\s*\)/g, ', $1, ')
+    .replace(/\.{2,}|…/g, '; ')
+    .replace(/,\s*([।.?!,;:])/g, '$1')
     .replace(/;\s*([।.?!,;:])/g, '$1')
+    .replace(/^[,;\s]+/, '')
     .replace(/[“”„‟]/g, '"')
     .replace(/[‘’‚]/g, "'")
     .replace(/\s+([,;:])/g, '$1')
@@ -145,7 +232,10 @@ export function prepareTextForTts(rawText: string, ttsLang: string): string {
 
 export function estimateSentenceSeconds(sentence: string, rate = 1.0): number {
   const chars = Math.max(12, sentence.trim().length);
-  const clampedRate = Math.max(0.65, Math.min(1.35, Number.isFinite(rate) ? rate : 0.9));
+  const clampedRate = Math.max(
+    MIN_EFFECTIVE_SPEECH_RATE,
+    Math.min(MAX_EFFECTIVE_SPEECH_RATE, Number.isFinite(rate) ? rate : 0.9)
+  );
   return Math.max(1.2, chars / (11.8 * clampedRate));
 }
 
@@ -155,14 +245,17 @@ export function computeEffectiveSpeechRate(
   _category: StudioVoiceCategory = 'teacher',
   _tone: StudioTone = 'teacher'
 ): number {
-  const safeBase = Math.max(0.7, Math.min(1.35, Number.isFinite(baseRate) ? baseRate : 1.0));
+  const safeBase = Math.max(
+    MIN_SPEECH_RATE,
+    Math.min(MAX_SPEECH_RATE, Number.isFinite(baseRate) ? baseRate : 1.0)
+  );
   const safePersonaMult = Math.max(
     0.85,
     Math.min(1.06, Number.isFinite(rateMultiplier) ? rateMultiplier : 1.0)
   );
   const effective = safeBase * safePersonaMult;
   if (Math.abs(effective - 1.0) < 0.005) return 1.0;
-  return Math.max(0.65, Math.min(1.35, effective));
+  return Math.max(MIN_EFFECTIVE_SPEECH_RATE, Math.min(MAX_EFFECTIVE_SPEECH_RATE, effective));
 }
 
 export function isSpeakableChunk(chunk: string): boolean {
@@ -360,10 +453,11 @@ function classifyClauseProsody(
     rateFactor = Math.min(rateFactor, expressive ? 0.95 : 0.98);
   }
 
+  const clampedSpeechDelta = Math.max(-0.04, Math.min(0.08, Number(speechPitchDelta.toFixed(3))));
   return {
     pauseAfterMs,
     pitchOffsetSemitones: 0,
-    speechPitchDelta: 0,
+    speechPitchDelta: clampedSpeechDelta,
     rateFactor,
     contour,
   };
@@ -521,5 +615,8 @@ export function getNaturalPauseMs(sentence: string, effectiveRate: number, expre
     : expressive
     ? 240
     : 150;
-  return Math.round(basePause / Math.max(0.75, Math.min(1.6, effectiveRate)));
+  return Math.round(
+    basePause /
+      Math.max(MIN_EFFECTIVE_SPEECH_RATE, Math.min(MAX_EFFECTIVE_SPEECH_RATE, effectiveRate))
+  );
 }

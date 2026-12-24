@@ -44,7 +44,7 @@ export const AFFILIATE_CONFIG: AffiliateConfig = {
   upiId: 'bhashalibrary@upi',
   upiPayeeName: 'Bhasha Library Store',
   razorpayKeyId: '', // Drop in live Razorpay Key ID (e.g. rzp_live_...) when activating gateway
-  adSenseClientId: 'ca-pub-0000000000000000', // Replace with verified Google AdSense publisher ID
+  adSenseClientId: 'ca-pub-1854091458611995',
   storeAdminPin: '1234',
 };
 

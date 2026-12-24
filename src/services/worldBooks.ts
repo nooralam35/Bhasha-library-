@@ -7,6 +7,7 @@ import {
   triggerProxyUrlDownload,
 } from '../utils/sandboxDownload';
 import { generateTypographicCoverSvg, imageBlobToCroppedWebp } from './coverCropper';
+import { getOptimizationPolicy } from './resourceOptimizer';
 import {
   detectTextLanguage,
   ensureBookHasOriginalPdf,
@@ -878,6 +879,8 @@ export async function searchWorldBooks(
 ): Promise<FederatedSearchResponse> {
   const { cacheKey, query, pageNum, normLang, effectiveCategory, isStrictGenre } =
     buildWorldSearchCacheKey(rawQuery, category, lang, page, options);
+  const policy = getOptimizationPolicy();
+
   const cached = await searchCache.get(cacheKey);
   if (cached && Array.isArray(cached.results) && cached.results.length > 0) {
     const verified = filterVerifiedWorkingResults(cached.results, effectiveCategory);
@@ -886,8 +889,20 @@ export async function searchWorldBooks(
     }
   }
 
+  if (policy.isOffline) {
+    const offlineCached = await searchCache.getOfflineStale(cacheKey);
+    if (offlineCached && Array.isArray(offlineCached.results) && offlineCached.results.length > 0) {
+      const verified = filterVerifiedWorkingResults(offlineCached.results, effectiveCategory);
+      if (verified.length > 0) {
+        return { ...offlineCached, results: verified };
+      }
+    }
+    throw new Error('Offline mode: open a downloaded book from your library or reconnect to search.');
+  }
+
   const timedController = new AbortController();
-  const searchTimer = setTimeout(() => timedController.abort(), SEARCH_ORCHESTRATOR_TIMEOUT_MS);
+  const effectiveTimeoutMs = Math.max(SEARCH_ORCHESTRATOR_TIMEOUT_MS, policy.searchNetworkTimeoutMs);
+  const searchTimer = setTimeout(() => timedController.abort(), effectiveTimeoutMs);
   const onExternalAbort = () => timedController.abort();
   if (signal?.aborted) timedController.abort();
   else signal?.addEventListener('abort', onExternalAbort, { once: true });
@@ -1089,6 +1104,13 @@ export async function searchWorldBooks(
   }
 
   if (succeededCount === 0) {
+    const staleBackup = await searchCache.getOfflineStale(cacheKey);
+    if (staleBackup && Array.isArray(staleBackup.results) && staleBackup.results.length > 0) {
+      const verified = filterVerifiedWorkingResults(staleBackup.results, effectiveCategory);
+      if (verified.length > 0) {
+        return { ...staleBackup, results: verified };
+      }
+    }
     throw new Error(
       'Unable to reach Internet Archive, Open Library, Gutendex, DOAB, OAPEN, arXiv, or Wikisource. Check your connection and retry.'
     );
@@ -1506,25 +1528,66 @@ async function readResponseWithProgress(
   return merged.buffer;
 }
 
-/**
- * Downloads the original PDF and validates its non-empty byte size and %PDF- signature
- * before passing the raw ArrayBuffer directly to parsePdfBookDirectNoOcr (single PDF.js parse pass).
- */
-export async function downloadOriginalPdfBuffer(
-  url: string,
-  label: string,
-  onProgress?: ParseProgressCallback,
-  signal?: AbortSignal
-): Promise<ArrayBuffer> {
-  let lastError: unknown = null;
-  const backoffMs = [0, 450, 950];
+function parseContentRangeTotal(headerValue: string | null): { start: number; total: number } | null {
+  if (!headerValue) return null;
+  const m = headerValue.match(/bytes\s+(\d+)-(\d+|\*)\/(\d+|\*)/i);
+  if (!m) return null;
+  const start = Number(m[1]);
+  const total = m[3] === '*' ? 0 : Number(m[3]);
+  if (!Number.isFinite(start)) return null;
+  return { start, total: Number.isFinite(total) ? total : 0 };
+}
 
-  for (let attempt = 0; attempt < backoffMs.length; attempt++) {
+export async function downloadBufferWithResume(params: {
+  url: string;
+  label: string;
+  expectPdf?: boolean;
+  onProgress?: ParseProgressCallback;
+  signal?: AbortSignal;
+  maxRetries?: number;
+  fetcher?: (rangeOffset: number) => Promise<Response>;
+}): Promise<{ buffer: ArrayBuffer; resumedCount: number }> {
+  const {
+    url,
+    label,
+    expectPdf = false,
+    onProgress,
+    signal,
+    maxRetries = 3,
+    fetcher,
+  } = params;
+
+  const chunks: Uint8Array[] = [];
+  let received = 0;
+  let expectedTotalBytes = 0;
+  let supportsRange = false;
+  let resumedCount = 0;
+  let lastError: unknown = null;
+  const backoffMs = [0, 450, 950, 1600];
+  const policy = getOptimizationPolicy();
+
+  const performFetch = (offset: number): Promise<Response> => {
+    if (fetcher) return fetcher(offset);
+    const extraHeaders = offset > 0 ? { Range: `bytes=${offset}-` } : undefined;
+    return fetchResponseWithCorsFallback(url, {
+      timeoutMs: Math.max(DOWNLOAD_HTTP_TIMEOUT_MS, policy.downloadTimeoutMs),
+      externalSignal: signal,
+      expectPdf,
+      preferLocalProxyFirst: shouldPreferProxy(url, expectPdf),
+      extraHeaders,
+    });
+  };
+
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
     if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
-    if (backoffMs[attempt] > 0) {
-      onProgress?.(`Retrying download (${attempt + 1}/${backoffMs.length})…`, 10);
+    if (attempt > 0) {
+      const waitMs = backoffMs[Math.min(attempt, backoffMs.length - 1)] || 950;
+      const resumeNote = received > 0 && supportsRange
+        ? `Resuming download at ${(received / (1024 * 1024)).toFixed(1)} MB (${attempt}/${maxRetries})…`
+        : `Retrying download (${attempt}/${maxRetries})…`;
+      onProgress?.(resumeNote, Math.max(10, Math.min(54, Math.round((received / (expectedTotalBytes || 1)) * 47))));
       await new Promise<void>((resolve, reject) => {
-        const timer = setTimeout(resolve, backoffMs[attempt]);
+        const timer = setTimeout(resolve, waitMs);
         signal?.addEventListener(
           'abort',
           () => {
@@ -1535,32 +1598,137 @@ export async function downloadOriginalPdfBuffer(
         );
       });
     }
-    try {
-      const response = await fetchWithCorsFallback(
-        url,
-        signal,
-        true,
-        DOWNLOAD_HTTP_TIMEOUT_MS
-      );
 
-      const buffer = await readResponseWithProgress(response, label, onProgress, signal);
-      if (buffer.byteLength < 64) {
-        throw new Error(`Downloaded PDF is incomplete (${buffer.byteLength} bytes).`);
+    try {
+      const requestOffset = received > 0 && supportsRange ? received : 0;
+      const response = await performFetch(requestOffset);
+
+      if (response.status === 416 && received > 0 && expectedTotalBytes > 0 && received >= expectedTotalBytes) {
+        break;
       }
-      const head = new TextDecoder('ascii').decode(buffer.slice(0, 1024));
-      if (!head.includes('%PDF-')) {
-        throw new Error('Downloaded file does not contain a valid PDF header (%PDF-).');
+
+      const acceptRanges = (response.headers.get('accept-ranges') || '').toLowerCase();
+      const contentRange = parseContentRangeTotal(response.headers.get('content-range'));
+      if (response.status === 206 || acceptRanges.includes('bytes') || contentRange) {
+        supportsRange = true;
       }
-      return buffer;
+
+      if (requestOffset > 0 && response.status === 206) {
+        if (contentRange && contentRange.start !== requestOffset) {
+          // Unexpected offset mismatch -> restart cleanly
+          chunks.length = 0;
+          received = 0;
+        } else {
+          resumedCount++;
+        }
+        if (contentRange && contentRange.total > 0) {
+          expectedTotalBytes = contentRange.total;
+        }
+      } else {
+        // Server sent a full 200 response -> reset partial buffer cleanly
+        chunks.length = 0;
+        received = 0;
+        const cl = Number(response.headers.get('content-length') || 0);
+        if (response.headers.get('content-length') === '0') {
+          throw new Error('Upstream returned an empty (0-byte) file.');
+        }
+        expectedTotalBytes = Number.isFinite(cl) && cl > 0 ? cl : 0;
+      }
+
+      if (!response.body) {
+        const buf = await response.arrayBuffer();
+        if (buf.byteLength === 0) {
+          throw new Error('Downloaded file was empty (0 bytes).');
+        }
+        const bytes = new Uint8Array(buf);
+        chunks.push(bytes);
+        received += bytes.byteLength;
+        break;
+      }
+
+      const reader = response.body.getReader();
+      while (true) {
+        if (signal?.aborted) {
+          await reader.cancel().catch(() => {});
+          throw new DOMException('Aborted', 'AbortError');
+        }
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength > 0) {
+          chunks.push(value);
+          received += value.byteLength;
+          const mbDone = (received / (1024 * 1024)).toFixed(1);
+          if (expectedTotalBytes > 0) {
+            const mbTotal = (expectedTotalBytes / (1024 * 1024)).toFixed(1);
+            const pct = Math.min(55, 8 + Math.round((received / expectedTotalBytes) * 47));
+            onProgress?.(`${label} (${mbDone} / ${mbTotal} MB)…`, pct);
+          } else {
+            onProgress?.(`${label} (${mbDone} MB)…`, 28);
+          }
+        }
+      }
+
+      if (received === 0) {
+        throw new Error('Downloaded file was empty (0 bytes).');
+      }
+      if (expectedTotalBytes > 0 && received < expectedTotalBytes) {
+        throw new Error(
+          `Incomplete download (${received.toLocaleString()} of ${expectedTotalBytes.toLocaleString()} bytes received).`
+        );
+      }
+      break;
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') throw err;
       lastError = err;
+      if (attempt >= maxRetries) {
+        throw err;
+      }
     }
   }
 
-  throw lastError instanceof Error
-    ? lastError
-    : new Error('Unable to download original PDF file.');
+  if (received === 0) {
+    throw lastError instanceof Error
+      ? lastError
+      : new Error('Unable to download file.');
+  }
+
+  const merged = new Uint8Array(received);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { buffer: merged.buffer, resumedCount };
+}
+
+/**
+ * Downloads the original PDF and validates its non-empty byte size and %PDF- signature
+ * before passing the raw ArrayBuffer directly to parsePdfBookDirectNoOcr (single PDF.js parse pass).
+ * Supports HTTP 206 Range resuming when mobile/2G/3G connections drop mid-download.
+ */
+export async function downloadOriginalPdfBuffer(
+  url: string,
+  label: string,
+  onProgress?: ParseProgressCallback,
+  signal?: AbortSignal
+): Promise<ArrayBuffer> {
+  const { buffer } = await downloadBufferWithResume({
+    url,
+    label,
+    expectPdf: true,
+    onProgress,
+    signal,
+    maxRetries: 3,
+  });
+
+  if (buffer.byteLength < 64) {
+    throw new Error(`Downloaded PDF is incomplete (${buffer.byteLength} bytes).`);
+  }
+  const head = new TextDecoder('ascii').decode(buffer.slice(0, 1024));
+  if (!head.includes('%PDF-')) {
+    throw new Error('Downloaded file does not contain a valid PDF header (%PDF-).');
+  }
+  return buffer;
 }
 
 /**

@@ -664,3 +664,27 @@ button[aria-busy="true"] {
   }
 }
 
+html.bb-power-saver *,
+html.bb-power-saver *::before,
+html.bb-power-saver *::after {
+  animation-duration: 0.01ms !important;
+  transition-duration: 0.01ms !important;
+  scroll-behavior: auto !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+html.bb-power-saver .bb-skeleton {
+  animation: none !important;
+}
+
+html.bb-power-saver .bb-curl-overlay,
+html.bb-power-saver .bb-pdf-curl-crease-next,
+html.bb-power-saver .bb-pdf-curl-crease-prev {
+  display: none !important;
+}
+
+html.bb-power-saver button:not(:disabled):active {
+  transform: none !important;
+}
+

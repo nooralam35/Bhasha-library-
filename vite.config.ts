@@ -45,7 +45,7 @@ export default defineConfig(() => {
           ],
         },
         workbox: {
-          globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
+          globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2,mjs}'],
           maximumFileSizeToCacheInBytes: 12 * 1024 * 1024,
           navigateFallback: null,
           skipWaiting: true,
@@ -79,6 +79,35 @@ export default defineConfig(() => {
               },
             },
             {
+              urlPattern: /^\/api\/(?:world-search|world-suggest)(?:\?.*)?$/i,
+              handler: 'NetworkFirst',
+              options: {
+                cacheName: 'bhashabook-search-api-v1',
+                networkTimeoutSeconds: 5,
+                expiration: {
+                  maxEntries: 80,
+                  maxAgeSeconds: 60 * 60 * 24 * 7,
+                },
+                cacheableResponse: {
+                  statuses: [0, 200],
+                },
+              },
+            },
+            {
+              urlPattern: /^\/api\/font-ttf(?:\?.*)?$/i,
+              handler: 'CacheFirst',
+              options: {
+                cacheName: 'bhashabook-fonts-v1',
+                expiration: {
+                  maxEntries: 40,
+                  maxAgeSeconds: 60 * 60 * 24 * 90,
+                },
+                cacheableResponse: {
+                  statuses: [0, 200],
+                },
+              },
+            },
+            {
               urlPattern: /^\/api\/tts(?:\?.*)?$/i,
               handler: 'CacheFirst',
               options: {
@@ -86,6 +115,23 @@ export default defineConfig(() => {
                 expiration: {
                   maxEntries: 400,
                   maxAgeSeconds: 60 * 60 * 24 * 60,
+                },
+                cacheableResponse: {
+                  statuses: [0, 200],
+                },
+              },
+            },
+            {
+              urlPattern: ({request, url}) =>
+                request.destination === 'image' &&
+                !url.pathname.startsWith('/assets/') &&
+                /^https?:/i.test(url.protocol),
+              handler: 'StaleWhileRevalidate',
+              options: {
+                cacheName: 'bhashabook-covers-v1',
+                expiration: {
+                  maxEntries: 120,
+                  maxAgeSeconds: 60 * 60 * 24 * 30,
                 },
                 cacheableResponse: {
                   statuses: [0, 200],

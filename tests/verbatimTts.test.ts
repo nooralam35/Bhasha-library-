@@ -51,7 +51,7 @@ test('prepareTextForTts and splitProsodySegments preserve Hindi visible words, n
   assert.ok(joined.includes('क्या यह स्पष्ट है?'));
 });
 
-test('Server TTS route uses Interactions API, strict verbatim Hindi directives, and verbatim-v2 cache busting', () => {
+test('Server TTS route uses Interactions API, strict verbatim Hindi directives, and verbatim-v3 cache busting', () => {
   const serverSource = fs.readFileSync(path.join(process.cwd(), 'server.ts'), 'utf8');
   const engineSource = fs.readFileSync(
     path.join(process.cwd(), 'src/services/audiobookEngine.ts'),
@@ -61,8 +61,8 @@ test('Server TTS route uses Interactions API, strict verbatim Hindi directives, 
   assert.match(serverSource, /ttsAi\.interactions\.create/);
   assert.match(serverSource, /model:\s*['"]gemini-3\.8-flash-lite-tts['"]/);
   assert.match(serverSource, /buildVerbatimTtsStyleInstruction/);
-  assert.match(serverSource, /`verbatim-v2::\$\{tl\}/);
+  assert.match(serverSource, /`verbatim-v3::\$\{tl\}/);
   assert.doesNotMatch(serverSource, /explains every concept/i);
   assert.doesNotMatch(serverSource, /Explain this point/i);
-  assert.match(engineSource, /`verbatim-v2::\$\{effectiveTl\}/);
+  assert.match(engineSource, /`verbatim-v3::\$\{effectiveTl\}/);
 });

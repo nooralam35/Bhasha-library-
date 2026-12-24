@@ -13,6 +13,11 @@ import {
 } from 'lucide-react';
 import { findWorldLanguage } from '../data/languages';
 import { speakPhraseOnce, stopPhraseAudio, unlockAudioPlayback } from '../services/audiobookEngine';
+import {
+  MAX_SPEECH_RATE,
+  MIN_SPEECH_RATE,
+  SPEECH_RATE_STEP,
+} from '../services/speechProsody';
 import { resolveVoiceProfileBinding } from '../services/customizationStore';
 import { translateParagraphsAligned } from '../services/translator';
 import { formatCleanApiError } from '../utils/errorFormatter';
@@ -185,8 +190,10 @@ export const NeuralVoiceStudioModal: React.FC<NeuralVoiceStudioModalProps> = ({
   const [draftPersonaId, setDraftPersonaId] = useState<string>(selectedPersonaId);
   const [draftCategory, setDraftCategory] = useState<StudioVoiceCategory>(studioCategory);
   const [draftTone, setDraftTone] = useState<StudioTone>(studioTone);
-  const draftAutoTone = false;
-  const [draftRate, setDraftRate] = useState<number>(() => Math.max(0.7, Math.min(1.35, rate || 1.0)));
+  const draftAutoTone = true;
+  const [draftRate, setDraftRate] = useState<number>(() =>
+    Math.max(MIN_SPEECH_RATE, Math.min(MAX_SPEECH_RATE, rate || 1.0))
+  );
   const [activeFilter, setActiveFilter] = useState<StudioFilterChip>('All');
   const [testingPersonaId, setTestingPersonaId] = useState<string | null>(null);
   const [loadingTestPersonaId, setLoadingTestPersonaId] = useState<string | null>(null);
@@ -211,7 +218,9 @@ export const NeuralVoiceStudioModal: React.FC<NeuralVoiceStudioModalProps> = ({
       setDraftPersonaId(selectedPersonaId);
       setDraftCategory(studioCategory);
       setDraftTone(studioTone);
-      setDraftRate(Math.max(0.7, Math.min(1.35, Number.isFinite(rate) ? rate : 1.0)));
+      setDraftRate(
+        Math.max(MIN_SPEECH_RATE, Math.min(MAX_SPEECH_RATE, Number.isFinite(rate) ? rate : 1.0))
+      );
       setConvTargetLang(targetLang || 'hi');
       setStudioError(null);
       setConvError(null);
@@ -258,7 +267,7 @@ export const NeuralVoiceStudioModal: React.FC<NeuralVoiceStudioModalProps> = ({
 
   const activeName = getPersonaDisplayName(activePersona);
   const activeBinding = resolveVoiceProfileBinding(activePersona, draftCategory, draftTone);
-  const effectivePreviewRate = Math.max(0.7, Math.min(1.35, draftRate));
+  const effectivePreviewRate = Math.max(MIN_SPEECH_RATE, Math.min(MAX_SPEECH_RATE, draftRate));
   const activeRoleTabId: StudioRoleTabId =
     draftTone === 'calm'
       ? 'narrator'
@@ -281,7 +290,7 @@ export const NeuralVoiceStudioModal: React.FC<NeuralVoiceStudioModalProps> = ({
       persona,
       category: binding.category,
       tone: binding.tone,
-      autoTone: false,
+      autoTone: draftAutoTone,
       paceOverride: effectivePreviewRate,
       pitch: 1.0,
     });
@@ -335,7 +344,7 @@ export const NeuralVoiceStudioModal: React.FC<NeuralVoiceStudioModalProps> = ({
       persona,
       category: binding.category,
       tone: binding.tone,
-      autoTone: false,
+      autoTone: draftAutoTone,
       paceOverride: effectivePreviewRate,
       pitch: 1.0,
     });
@@ -639,9 +648,9 @@ export const NeuralVoiceStudioModal: React.FC<NeuralVoiceStudioModalProps> = ({
                   </span>
                   <input
                     type="range"
-                    min={0.7}
-                    max={1.35}
-                    step={0.05}
+                    min={MIN_SPEECH_RATE}
+                    max={MAX_SPEECH_RATE}
+                    step={SPEECH_RATE_STEP}
                     value={effectivePreviewRate}
                     aria-label="Studio speech speed"
                     onChange={(e) => setDraftRate(Number(e.target.value))}

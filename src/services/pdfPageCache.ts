@@ -15,6 +15,7 @@ import {
   getPersistedPageBitmapRecord,
   savePersistedPageBitmapRecord,
 } from './multiLayerCache';
+import { getOptimizationPolicy } from './resourceOptimizer';
 import type { TranslationMode } from '../types';
 
 export interface CachedPdfPage {
@@ -57,7 +58,9 @@ export function getZoomCacheKey(zoomPercent: number): {
   zoomKey: string;
 } {
   const scale = Math.max(0.5, Math.min(2.2, zoomPercent / 100));
-  const dpr = typeof window !== 'undefined' ? Math.min(2, window.devicePixelRatio || 1) : 1;
+  const rawDpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
+  const maxDpr = getOptimizationPolicy().maxPdfDpr;
+  const dpr = Math.min(maxDpr, rawDpr);
   return {
     scale,
     dpr,
@@ -455,8 +458,8 @@ export async function renderAndCachePdfPage(
       };
       touchRenderedPage(key, entry);
 
-      // Persist compressed page bitmap asynchronously to L2 IndexedDB during idle time
-      if (!isBlankPage && typeof offscreen.toBlob === 'function') {
+      // Persist compressed page bitmap asynchronously to L2 IndexedDB during idle time (skip in power saver to save CPU/battery)
+      if (!isBlankPage && !getOptimizationPolicy().deferBitmapPersistence && typeof offscreen.toBlob === 'function') {
         void (async () => {
           try {
             await yieldToMainThread({ timeoutMs: 80 });
@@ -758,10 +761,15 @@ function buildPriorityPageList(
     add(anchorPage - offset);
   }
 
-  const forwardRadius = Math.max(8, step * 2 + 2);
+  const policy = getOptimizationPolicy();
+  const forwardRadius =
+    policy.pdfPrefetchForward <= 1
+      ? policy.pdfPrefetchForward
+      : Math.max(policy.pdfPrefetchForward, step * 2 + 2);
+  const backwardRadius = policy.pdfPrefetchBackward;
   for (let delta = 1; delta <= forwardRadius; delta++) {
     add(anchorPage + delta);
-    if (delta <= 3) add(anchorPage - delta);
+    if (delta <= backwardRadius) add(anchorPage - delta);
   }
 
   return ordered;
@@ -800,6 +808,12 @@ export function scheduleAdjacentPdfPrefetch(opts: PrefetchOptions): void {
   } = opts;
 
   if (!pdfBlob || pdfBlob.size < 64) return;
+  if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+
+  const policy = getOptimizationPolicy();
+  if (policy.pdfPrefetchForward === 0 && policy.pdfPrefetchBackward === 0 && !includeAnchor) {
+    return;
+  }
 
   const blobId = getPdfBlobId(pdfBlob);
   const prevWave = activePrefetchWaveByBlob.get(blobId);
@@ -816,7 +830,7 @@ export function scheduleAdjacentPdfPrefetch(opts: PrefetchOptions): void {
 
       const queue = buildPriorityPageList(anchorPage, pdfDoc.numPages, stepSize, includeAnchor);
       const immediateOverlayTargets =
-        translateOverlayOptions && translateOverlayOptions.translateToLang
+        policy.allowOverlayPrefetch && translateOverlayOptions && translateOverlayOptions.translateToLang
           ? [anchorPage + 1, anchorPage + 2, anchorPage - 1].filter(
               (p, idx, arr) => p >= 1 && p <= pdfDoc.numPages && arr.indexOf(p) === idx
             )

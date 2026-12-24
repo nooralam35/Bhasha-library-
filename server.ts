@@ -23,7 +23,12 @@ import {
   fetchJsonWithTimeout,
 } from './src/services/libraryAdapters/httpClient.ts';
 import { transliterateTextLocally, transliterateUrduToDevanagari } from './src/services/transliterator.ts';
-import { buildVerbatimTtsStyleInstruction } from './src/services/speechProsody.ts';
+import {
+  type AutoToneCue,
+  buildVerbatimTtsStyleInstruction,
+  detectAutoToneCue,
+  prepareTextForTts,
+} from './src/services/speechProsody.ts';
 import {
   detectQueryScriptLanguage,
   findWorldLanguage,
@@ -68,6 +73,7 @@ import {
   extractRemoteDocumentMetadata,
   type RemoteMetadataResult,
 } from './server/pdfMetadata.ts';
+import { createHttpCompressionMiddleware } from './server/httpCompression.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -354,6 +360,7 @@ async function createServer() {
     );
     next();
   });
+  app.use(createHttpCompressionMiddleware(1024));
   app.use(express.json({ limit: '16mb' }));
   const { PORT, HOST, isProd } = resolveListenConfig();
 
@@ -629,6 +636,7 @@ async function createServer() {
     }
 
     const cacheKey = `${query.toLowerCase()}::${rawCat.toLowerCase()}::${lang.toLowerCase()}`;
+    res.setHeader('Cache-Control', 'public, max-age=180, stale-while-revalidate=600');
     const cached = getCached<{ suggestions: unknown[] }>(worldSuggestCache, cacheKey);
     if (cached) {
       res.json(cached);
@@ -1111,6 +1119,7 @@ async function createServer() {
 
     const payload = await pending;
     res.setHeader('X-BhashaBook-Search-Cache', isSelectiveRetry ? 'RETRY' : 'MISS');
+    res.setHeader('Cache-Control', 'public, max-age=180, stale-while-revalidate=600');
     res.json(formatStrictPayload(payload));
   });
 
@@ -5274,19 +5283,8 @@ async function createServer() {
     return ttsAlias[normalized.toLowerCase()] || normalized || 'en';
   };
 
-  const splitServerTtsChunks = (text: string, maxLen = 185): string[] => {
-    const clean = text
-      .replace(/॥/g, '।')
-      .replace(/([।.?!,;:])([^\s"'”’)\]])/g, (m, punc, next, offset, str) => {
-        const prev = offset > 0 ? str[offset - 1] : '';
-        if ((punc === '.' || punc === ',' || punc === ':') && /\d/.test(prev) && /\d/.test(next)) {
-          return m;
-        }
-        return `${punc} ${next}`;
-      })
-      .replace(/\s*[—–]+\s*/g, ', ')
-      .replace(/\s+/g, ' ')
-      .trim();
+  const splitServerTtsChunks = (text: string, maxLen = 185, tlCode = 'en'): string[] => {
+    const clean = prepareTextForTts(text, tlCode);
     if (!clean || !/[\p{L}\p{N}]/u.test(clean)) return [];
     if (clean.length <= maxLen) return [clean];
     const parts: string[] = [];
@@ -5458,7 +5456,14 @@ async function createServer() {
       'zh-cn': 'cmn-CN',
       'zh-tw': 'cmn-TW',
     };
-    return map[clean] || map[clean.split(/[-_]/)[0]] || tlCode || 'en-US';
+    if (map[clean]) return map[clean];
+    const worldMeta = findWorldLanguage(clean);
+    if (worldMeta?.speechLang && worldMeta.code !== 'auto') {
+      if (worldMeta.code.toLowerCase() === 'zh-cn') return 'cmn-CN';
+      if (worldMeta.code.toLowerCase() === 'zh-tw') return 'cmn-TW';
+      return worldMeta.speechLang;
+    }
+    return map[clean.split(/[-_]/)[0]] || tlCode || 'en-US';
   };
 
   const PERSONA_VERBATIM_DELIVERY_STYLE: Record<string, string> = {
@@ -5531,11 +5536,12 @@ async function createServer() {
     tl: string,
     customStyle?: string,
     persona?: string,
-    _autoToneEnabled = true,
-    _cue?: string
+    autoToneEnabled = true,
+    cue: AutoToneCue = 'statement'
   ): string => {
+    const effectiveCue: AutoToneCue = autoToneEnabled ? cue : 'statement';
     if (customStyle && customStyle.trim()) {
-      return buildVerbatimTtsStyleInstruction('', tl, customStyle);
+      return buildVerbatimTtsStyleInstruction('', tl, customStyle, effectiveCue);
     }
     const pKey = (persona || '').toLowerCase().trim();
     const cat = (category || 'teacher').toLowerCase().trim();
@@ -5543,24 +5549,24 @@ async function createServer() {
 
     const toneDirection =
       t === 'calm'
-        ? 'Speak in a normal, calm, clear conversational human voice at comfortable 1.0x speed and natural pitch (never robotic, whispery, or artificially slowed).'
+        ? 'Speak in a soothing, clear, attentive human teacher voice at a comfortable 1.0x pace—gentle punctuation pauses, zero robotic stiffness.'
         : t === 'teacher'
-        ? 'Speak naturally like a real human teacher at comfortable 1.0x speed and normal pitch—warm, clear, conversational, never robotic or stiff.'
+        ? 'Speak like a friendly, encouraging human teacher reading and explaining a book aloud to a beginner at a clear 1.0x pace—articulate every word and punctuation mark warmly, modulate naturally, and never sound rushed or robotic.'
         : t === 'balanced' && cat === 'energetic'
-        ? 'Speak with natural, lively human warmth at comfortable 1.0x speed and normal pitch—clear everyday flow, never robotic.'
+        ? 'Speak with bright, engaging teacher enthusiasm and clear conversational warmth at 1.0x speed—crisp emphasis and natural human rhythm.'
         : t === 'balanced'
-        ? 'Speak with genuine everyday human warmth at normal 1.0x speed and normal pitch—relaxed natural punctuation pauses, never robotic.'
+        ? 'Speak with genuine, approachable human conversational warmth at a comfortable 1.0x pace—clear diction, natural voice modulation, and relaxed punctuation pauses.'
         : cat === 'teacher'
-        ? 'Speak naturally like a real human teacher at comfortable 1.0x speed and normal pitch—warm, clear, conversational, never robotic or stiff.'
+        ? 'Speak like a friendly, encouraging human teacher reading and explaining a book aloud to a beginner at a clear 1.0x pace—articulate every word warmly and never sound robotic.'
         : cat === 'energetic'
-        ? 'Speak with natural, lively human warmth at comfortable 1.0x speed and normal pitch—clear everyday flow, never robotic.'
-        : 'Speak with genuine everyday human warmth at normal 1.0x speed and normal pitch—relaxed natural punctuation pauses, never robotic.';
+        ? 'Speak with natural, engaging human warmth at comfortable 1.0x speed—clear beginner-friendly flow, never robotic.'
+        : 'Speak with genuine everyday human warmth at normal 1.0x speed—relaxed natural punctuation pauses and clear articulation.';
 
     const baseStyle = PERSONA_VERBATIM_DELIVERY_STYLE[pKey]
       ? `${PERSONA_VERBATIM_DELIVERY_STYLE[pKey]} ${toneDirection}`
       : toneDirection;
 
-    return buildVerbatimTtsStyleInstruction(baseStyle, tl);
+    return buildVerbatimTtsStyleInstruction(baseStyle, tl, undefined, effectiveCue);
   };
 
   let geminiLiteTtsCooldownUntil = 0;
@@ -5628,14 +5634,16 @@ async function createServer() {
       pitchSt?: string;
     }
   ): Promise<void> => {
-    const q = rawQ.replace(/\s+/g, ' ').trim().slice(0, 4000).trim();
+    const tl = resolveFixedServerTtsLang(rawTl);
+    const cleanedRaw = rawQ.replace(/\s+/g, ' ').trim().slice(0, 4000).trim();
+    const normalizedForTts = prepareTextForTts(cleanedRaw, tl);
+    const q = (normalizedForTts || cleanedRaw).slice(0, 4000).trim();
 
     if (!q) {
       res.status(400).json({ error: 'TTS query text is required.' });
       return;
     }
 
-    const tl = resolveFixedServerTtsLang(rawTl);
     const persona = (opts?.persona || 'meera').trim().toLowerCase();
     const gender = (opts?.gender || 'female').trim().toLowerCase();
     const category = (opts?.category || 'teacher').trim().toLowerCase();
@@ -5656,9 +5664,13 @@ async function createServer() {
         : rawModelLock === 'live'
         ? 'live'
         : 'auto';
-    // Enforce single-voice continuity: disable dynamic per-sentence tone switching
-    const autoToneEnabled = false;
-    const cue = 'statement';
+    // Keep exact single voice locked while allowing sentence-level teacher intonation cues
+    const autoToneEnabled = opts?.autoTone !== '0' && opts?.autoTone !== 'false';
+    const rawCue = (opts?.cue || '').trim().toLowerCase();
+    const validCues: readonly AutoToneCue[] = ['heading', 'question', 'list', 'explanation', 'statement'];
+    const cue: AutoToneCue = autoToneEnabled
+      ? (validCues.includes(rawCue as AutoToneCue) ? (rawCue as AutoToneCue) : detectAutoToneCue(cleanedRaw))
+      : 'statement';
     const voiceTarget = resolveGeminiTtsVoice(persona, gender, opts?.voice);
     const prosody = buildServerSsmlProsody(q, opts?.pitch, opts?.pitchSt);
     const baseStyle = buildGeminiTtsStyle(
@@ -5672,7 +5684,7 @@ async function createServer() {
     );
     const resolvedStyle = baseStyle;
 
-    const cacheKey = `verbatim-v2::${tl}::${persona}::${voiceTarget.primary}::${category}::${tone}::persona-voice-v8::${engineLock}::${modelLock}::${opts?.style || ''}::${q}`;
+    const cacheKey = `verbatim-v3::${tl}::${persona}::${voiceTarget.primary}::${category}::${tone}::${cue}::persona-voice-v9::${engineLock}::${modelLock}::${opts?.style || ''}::${q}`;
     const cached = ttsAudioCache.get(cacheKey);
     if (cached) {
       // Refresh LRU entry on cache hit for instant repeated previews & sentences
@@ -5812,9 +5824,9 @@ async function createServer() {
                         voiceConfig: { prebuiltVoiceConfig: { voiceName } },
                       },
                       systemInstruction:
-                        `You are a strict verbatim audiobook reader (TTS) in language ${bcpLang}. ` +
-                        `${resolvedStyle} Read ONLY the exact input text from the user word-for-word from start to finish in a natural 1.0x human voice. ` +
-                        `NEVER answer questions, NEVER greet, NEVER explain, NEVER translate, and NEVER add extra words.`,
+                        `You are a warm, friendly human teacher reading a book aloud in ${bcpLang}. ` +
+                        `${resolvedStyle} Read the user's exact book text clearly and naturally from start to finish with thoughtful inflection and crisp punctuation pauses so beginners understand effortlessly. ` +
+                        `NEVER answer questions, NEVER greet, NEVER invent extra text, and NEVER skip or translate words.`,
                     },
                     callbacks: {
                       onmessage: (msg) => {
@@ -5950,7 +5962,7 @@ async function createServer() {
 
           let lastStatus = 502;
           if (!finalBuf && engineLock !== 'gemini') {
-            const segments = splitServerTtsChunks(q, 185);
+            const segments = splitServerTtsChunks(cleanedRaw, 185, tl);
             if (segments.length === 0) {
               return { ok: false as const, status: 400, error: 'No speakable text found for TTS.' };
             }
@@ -6507,6 +6519,18 @@ async function createServer() {
         retryable: transient,
       });
     }
+  });
+
+  app.get('/ads.txt', (_req, res) => {
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.send('google.com, pub-1854091458611995, DIRECT, f08c47fec0942fa0\n');
+  });
+
+  app.get('/robots.txt', (_req, res) => {
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.send('User-agent: Mediapartners-Google\nAllow: /\n\nUser-agent: Googlebot\nAllow: /\n\nUser-agent: *\nAllow: /\n');
   });
 
   const distPath = path.resolve(__dirname, 'dist');

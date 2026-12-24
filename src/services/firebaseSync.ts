@@ -33,6 +33,11 @@ import {
   signInWithGoogle as signInWithGooglePopupRaw,
   signOutUser,
 } from '../firebase';
+import {
+  clearSyncedDigestsForUser,
+  hasMatchingSyncedDigest,
+  recordSyncedDigest,
+} from './offlineSyncQueue';
 import type {
   BookRecord,
   ProPlanTier,
@@ -42,6 +47,7 @@ import type {
 } from '../types';
 
 export const ADMIN_PRIMARY_EMAIL = 'nooralam35@gmail.com';
+const verifiedProfileUids = new Set<string>();
 
 /**
  * Deterministically maps any raw book ID or cache key into a Firestore-safe document ID
@@ -138,6 +144,8 @@ export async function resendVerificationForCurrentUser(): Promise<void> {
 }
 
 export async function signOutAccount(): Promise<void> {
+  verifiedProfileUids.clear();
+  clearSyncedDigestsForUser();
   await signOutUser();
 }
 
@@ -155,6 +163,12 @@ export interface CloudUserProfile {
   proProofToken?: string;
 }
 
+async function ensureUserProfileOnce(user: User): Promise<void> {
+  if (!isUserVerifiedForCloudSync(user)) return;
+  if (verifiedProfileUids.has(user.uid)) return;
+  await ensureAndLoadUserProfile(user);
+}
+
 export async function ensureAndLoadUserProfile(user: User): Promise<CloudUserProfile | null> {
   if (!isUserVerifiedForCloudSync(user)) return null;
   const userPath = `users/${user.uid}`;
@@ -162,6 +176,7 @@ export async function ensureAndLoadUserProfile(user: User): Promise<CloudUserPro
   try {
     const snap = await getDoc(ref);
     if (snap.exists()) {
+      verifiedProfileUids.add(user.uid);
       const data = snap.data();
       return {
         uid: user.uid,
@@ -188,6 +203,7 @@ export async function ensureAndLoadUserProfile(user: User): Promise<CloudUserPro
       payload.displayName = user.displayName.trim().slice(0, 120);
     }
     await setDoc(ref, payload);
+    verifiedProfileUids.add(user.uid);
     return {
       uid: user.uid,
       email,
@@ -211,7 +227,7 @@ export async function syncVerifiedProSubscriptionToCloud(
   const userPath = `users/${user.uid}`;
   const ref = doc(db, 'users', user.uid);
   try {
-    await ensureAndLoadUserProfile(user);
+    await ensureUserProfileOnce(user);
     if (params.proState.isProUser && params.proState.plan !== 'free') {
       const paymentRef = (params.proState.paymentRef || `BLPRO-${Date.now().toString(36)}`).slice(0, 120);
       const proofToken = (params.proofToken || '').slice(0, 256);
@@ -279,7 +295,6 @@ export async function syncReadingProgressToCloud(
     sentenceIndex: Math.max(0, Math.floor(payload.sentenceIndex || 0)),
     pageNumber: Math.max(1, Math.floor(payload.pageNumber || 1)),
     percentage: Math.max(0, Math.min(100, Math.round(payload.percentage || 0))),
-    updatedAt: serverTimestamp(),
   };
   if (payload.title) docData.title = payload.title.trim().slice(0, 240);
   if (payload.targetLang) docData.targetLang = payload.targetLang.trim().slice(0, 24);
@@ -295,9 +310,15 @@ export async function syncReadingProgressToCloud(
     docData.bookmarks = cleanBookmarks;
   }
 
+  const entityKey = `${user.uid}::progress::${safeBookId}`;
+  if (hasMatchingSyncedDigest(entityKey, docData)) {
+    return;
+  }
+
   try {
-    await ensureAndLoadUserProfile(user);
-    await setDoc(ref, docData, { merge: true });
+    await ensureUserProfileOnce(user);
+    await setDoc(ref, { ...docData, updatedAt: serverTimestamp() }, { merge: true });
+    recordSyncedDigest(entityKey, docData);
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, path);
   }
@@ -355,32 +376,36 @@ export async function syncLibraryBookToCloud(user: User, book: BookRecord): Prom
   const path = `users/${user.uid}/library/${safeId}`;
   const ref = doc(db, 'users', user.uid, 'library', safeId);
 
-  try {
-    await ensureAndLoadUserProfile(user);
-    const existing = await getDoc(ref);
-    const baseData: Record<string, unknown> = {
-      id: safeId,
-      ownerId: user.uid,
-      title: (book.title || 'Untitled Book').trim().slice(0, 240),
-      author: (book.author || 'Unknown Author').trim().slice(0, 180),
-      language: (book.language || 'en').trim().slice(0, 32),
-      category: (book.category || 'General').trim().slice(0, 80),
-      format: book.format || 'web',
-      updatedAt: serverTimestamp(),
-    };
-    if (book.sourceUrl) baseData.sourceUrl = book.sourceUrl.trim().slice(0, 1000);
-    if (typeof book.totalPages === 'number' && book.totalPages >= 0) {
-      baseData.totalPages = Math.min(50000, Math.round(book.totalPages));
-    }
-    if (typeof book.totalWords === 'number' && book.totalWords >= 0) {
-      baseData.totalWords = Math.round(book.totalWords);
-    }
+  const baseData: Record<string, unknown> = {
+    id: safeId,
+    ownerId: user.uid,
+    title: (book.title || 'Untitled Book').trim().slice(0, 240),
+    author: (book.author || 'Unknown Author').trim().slice(0, 180),
+    language: (book.language || 'en').trim().slice(0, 32),
+    category: (book.category || 'General').trim().slice(0, 80),
+    format: book.format || 'web',
+  };
+  if (book.sourceUrl) baseData.sourceUrl = book.sourceUrl.trim().slice(0, 1000);
+  if (typeof book.totalPages === 'number' && book.totalPages >= 0) {
+    baseData.totalPages = Math.min(50000, Math.round(book.totalPages));
+  }
+  if (typeof book.totalWords === 'number' && book.totalWords >= 0) {
+    baseData.totalWords = Math.round(book.totalWords);
+  }
 
-    if (existing.exists()) {
-      await updateDoc(ref, baseData);
-    } else {
-      await setDoc(ref, { ...baseData, createdAt: serverTimestamp() });
-    }
+  const entityKey = `${user.uid}::library::${safeId}`;
+  if (hasMatchingSyncedDigest(entityKey, baseData)) {
+    return;
+  }
+
+  try {
+    await ensureUserProfileOnce(user);
+    await setDoc(
+      ref,
+      { ...baseData, updatedAt: serverTimestamp() },
+      { merge: true }
+    );
+    recordSyncedDigest(entityKey, baseData);
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, path);
   }
@@ -436,21 +461,31 @@ export async function syncTranslationToCloud(
     .slice(0, 150)
     .map((p) => String(p || '').slice(0, 3500));
 
+  const transData = {
+    ownerId: user.uid,
+    cacheKey: params.cacheKey.slice(0, 180),
+    bookId: toSafeFirestoreDocId(params.bookId || 'book'),
+    targetLang: (params.targetLang || 'hi').slice(0, 24),
+    translationMode: (params.translationMode || 'free').slice(0, 32),
+    paragraphs: boundedParas,
+  };
+
+  const entityKey = `${user.uid}::translation::${safeDocId}`;
+  if (hasMatchingSyncedDigest(entityKey, transData)) {
+    return;
+  }
+
   try {
-    await ensureAndLoadUserProfile(user);
+    await ensureUserProfileOnce(user);
     await setDoc(
       ref,
       {
-        ownerId: user.uid,
-        cacheKey: params.cacheKey.slice(0, 180),
-        bookId: toSafeFirestoreDocId(params.bookId || 'book'),
-        targetLang: (params.targetLang || 'hi').slice(0, 24),
-        translationMode: (params.translationMode || 'free').slice(0, 32),
-        paragraphs: boundedParas,
+        ...transData,
         updatedAt: serverTimestamp(),
       },
       { merge: true }
     );
+    recordSyncedDigest(entityKey, transData);
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, path);
   }

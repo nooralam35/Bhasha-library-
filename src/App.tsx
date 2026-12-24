@@ -134,7 +134,15 @@ import {
   toSafeFirestoreDocId,
   validateHttpUrl,
   withTimeout,
+  type CloudProgressPayload,
 } from './services/firebaseService';
+import {
+  enqueueSyncTask,
+  flushSyncQueue,
+  getPendingSyncCount,
+  subscribeSyncQueue,
+} from './services/offlineSyncQueue';
+import { getOptimizationPolicy, useResourceOptimizer } from './services/resourceOptimizer';
 import { translateParagraphsAligned, translateTextCascaded } from './services/translator';
 import { KeyedActionLock } from './utils/actionLock';
 import { triggerBlobDownload } from './utils/sandboxDownload';
@@ -265,7 +273,7 @@ export default function App() {
     initialSessionPrefs.studioCategory
   );
   const [studioTone, setStudioTone] = useState<StudioTone>(initialSessionPrefs.studioTone);
-  const [autoTone, setAutoTone] = useState<boolean>(false);
+  const [autoTone, setAutoTone] = useState<boolean>(initialSessionPrefs.autoTone ?? true);
   const [voiceMode, setVoiceMode] = useState<VoiceMode>('neural');
   const [selectedVoiceURI, setSelectedVoiceURI] = useState<string>('');
   const [availableVoices, setAvailableVoices] = useState<BrowserVoiceInfo[]>([]);
@@ -275,6 +283,8 @@ export default function App() {
   const [offlineCachePct, setOfflineCachePct] = useState<number | null>(null);
   const [cachedAudioClipsCount, setCachedAudioClipsCount] = useState<number>(0);
   const isOnline = useOnlineStatus();
+  const { state: optimizerState, policy: optimizationPolicy } = useResourceOptimizer();
+  const [pendingSyncCount, setPendingSyncCount] = useState<number>(() => getPendingSyncCount());
   const [audioCheckpoint, setAudioCheckpoint] = useState<{
     bookId: string | null;
     chapterIndex: number;
@@ -309,6 +319,7 @@ export default function App() {
   const [cloudSyncError, setCloudSyncError] = useState<string | null>(null);
   const [lastCloudSyncAt, setLastCloudSyncAt] = useState<number | null>(null);
   const hasHydratedCloudForUidRef = useRef<string | null>(null);
+  const wasOnlineRef = useRef<boolean>(isOnline);
   const [adBannerDismissed, setAdBannerDismissedState] = useState<boolean>(() =>
     loadAdBannerDismissed()
   );
@@ -460,12 +471,13 @@ export default function App() {
       setStatsRevision((rev) => rev + 1);
     };
 
-    const timer = window.setInterval(flushActivity, 5000);
+    const intervalMs = optimizationPolicy.activityFlushMs;
+    const timer = window.setInterval(flushActivity, intervalMs);
     return () => {
       window.clearInterval(timer);
       flushActivity();
     };
-  }, [isPlaying, rate, isDocumentVisible, activeTab, activeBook]);
+  }, [isPlaying, rate, isDocumentVisible, activeTab, activeBook, optimizationPolicy.activityFlushMs]);
 
   useEffect(() => {
     if (readerSubTab === 'original' || readerSubTab === 'translated') {
@@ -1175,17 +1187,19 @@ export default function App() {
           })
           .catch(() => {});
 
-        backgroundReconcileTimer = window.setTimeout(() => {
-          void reconcileAndUpgradeStoredBooksInBackground()
-            .then(async (changed) => {
-              if (!mounted || !changed) return;
-              const refreshedBooks = await getAllBooks();
-              if (!mounted) return;
-              setBooks(refreshedBooks);
-              saveLibrarySnapshot(refreshedBooks);
-            })
-            .catch(() => {});
-        }, 180);
+        if (!optimizationPolicy.powerSaverActive) {
+          backgroundReconcileTimer = window.setTimeout(() => {
+            void reconcileAndUpgradeStoredBooksInBackground()
+              .then(async (changed) => {
+                if (!mounted || !changed) return;
+                const refreshedBooks = await getAllBooks();
+                if (!mounted) return;
+                setBooks(refreshedBooks);
+                saveLibrarySnapshot(refreshedBooks);
+              })
+              .catch(() => {});
+          }, 180);
+        }
       } catch (err) {
         hasHydratedDbRef.current = true;
         if (mounted) {
@@ -1458,7 +1472,7 @@ export default function App() {
       persona,
       studioCategory,
       studioTone,
-      autoTone: false,
+      autoTone,
       lockedVoiceId: binding.neuralVoiceName,
     });
   }, [
@@ -1508,7 +1522,7 @@ export default function App() {
       setPersonaId(payload.persona.id);
       setStudioCategory(binding.category);
       setStudioTone(binding.tone);
-      setAutoTone(false);
+      setAutoTone(payload.autoTone);
       setVoiceMode('neural');
       setSelectedVoiceURI('');
       setRate(nextRate);
@@ -1524,7 +1538,7 @@ export default function App() {
         persona: payload.persona,
         studioCategory: binding.category,
         studioTone: binding.tone,
-        autoTone: false,
+        autoTone: payload.autoTone,
         lockedVoiceId: binding.neuralVoiceName,
         suppressAutoRestart,
       });
@@ -1694,21 +1708,135 @@ export default function App() {
     return () => registerLogoutResetHandler(null);
   }, [registerLogoutResetHandler]);
 
+  const flushQueuedCloudChanges = useCallback(
+    async (user: User): Promise<{ synced: number; failed: number; remaining: number }> => {
+      if (!isUserVerifiedForCloudSync(user) || !isOnline) {
+        return { synced: 0, failed: 0, remaining: getPendingSyncCount(user?.uid) };
+      }
+      const res = await flushSyncQueue({
+        userId: user.uid,
+        isOnline,
+        handlers: {
+          progress: async (_uid, payload) => {
+            await syncReadingProgressWithTimeout(user, payload as CloudProgressPayload);
+          },
+          library: async (_uid, payload) => {
+            await withTimeout(
+              syncLibraryBookToCloud(user, payload as BookRecord),
+              DEFAULT_CLOUD_TIMEOUT_MS,
+              'Library upload timed out.'
+            );
+          },
+          translation: async (_uid, payload) => {
+            const p = payload as {
+              cacheKey: string;
+              bookId: string;
+              targetLang: string;
+              translationMode?: string;
+              paragraphs: string[];
+            };
+            await withTimeout(
+              syncTranslationToCloud(user, p),
+              DEFAULT_CLOUD_TIMEOUT_MS,
+              'Translation sync timed out.'
+            );
+          },
+          pro: async (_uid, payload) => {
+            await syncVerifiedProSubscriptionToCloud(
+              user,
+              payload as Parameters<typeof syncVerifiedProSubscriptionToCloud>[1]
+            );
+          },
+        },
+      });
+      if (res.synced > 0) {
+        setLastCloudSyncAt(Date.now());
+        setCloudSyncError(null);
+      }
+      return res;
+    },
+    [isOnline]
+  );
+
+  useEffect(() => {
+    const uid = authUser?.uid;
+    setPendingSyncCount(getPendingSyncCount(uid));
+    return subscribeSyncQueue(() => {
+      setPendingSyncCount(getPendingSyncCount(uid));
+    });
+  }, [authUser?.uid]);
+
+  useEffect(() => {
+    const cameOnline = !wasOnlineRef.current && isOnline;
+    wasOnlineRef.current = isOnline;
+    if (cameOnline && authReady && isUserVerifiedForCloudSync(authUser)) {
+      const pending = getPendingSyncCount(authUser.uid);
+      if (pending > 0) {
+        void flushQueuedCloudChanges(authUser);
+      }
+    }
+  }, [isOnline, authReady, authUser, flushQueuedCloudChanges]);
+
   const syncBookToCloudIfSignedIn = useCallback(
     (book: BookRecord) => {
-      if (isUserVerifiedForCloudSync(authUser)) {
-        void syncLibraryBookToCloud(authUser, book).catch(() => {});
+      if (!isUserVerifiedForCloudSync(authUser)) return;
+      const entityKey = `${authUser.uid}::library::${toSafeFirestoreDocId(book.id)}`;
+      if (!isOnline) {
+        enqueueSyncTask({
+          entityKey,
+          kind: 'library',
+          userId: authUser.uid,
+          payload: {
+            id: book.id,
+            title: book.title,
+            author: book.author,
+            language: book.language,
+            category: book.category,
+            format: book.format,
+            sourceUrl: book.sourceUrl,
+            totalPages: book.totalPages,
+            totalWords: book.totalWords,
+            createdAt: book.createdAt,
+            chapters: [],
+          } satisfies BookRecord,
+        });
+        return;
       }
+      void syncLibraryBookToCloud(authUser, book).catch(() => {
+        enqueueSyncTask({
+          entityKey,
+          kind: 'library',
+          userId: authUser.uid,
+          payload: {
+            id: book.id,
+            title: book.title,
+            author: book.author,
+            language: book.language,
+            category: book.category,
+            format: book.format,
+            sourceUrl: book.sourceUrl,
+            totalPages: book.totalPages,
+            totalWords: book.totalWords,
+            createdAt: book.createdAt,
+            chapters: [],
+          } satisfies BookRecord,
+        });
+      });
     },
-    [authUser]
+    [authUser, isOnline]
   );
 
   const runCloudHydrationAndSync = useCallback(
     async (user: User, opts?: { notifyOnTimeout?: boolean }) => {
       if (!isUserVerifiedForCloudSync(user)) return;
+      if (!isOnline) {
+        setCloudSyncError('Offline — changes queued locally and will sync automatically.');
+        return;
+      }
       setIsCloudSyncing(true);
       setCloudSyncError(null);
       try {
+        await flushQueuedCloudChanges(user);
         const [profile, cloudProgress, cloudTranslations, cloudLibrary] = await withTimeout(
           Promise.all([
             ensureAndLoadUserProfile(user),
@@ -1788,18 +1916,18 @@ export default function App() {
         setIsCloudSyncing(false);
       }
     },
-    [activeBook, books, showNotice]
+    [activeBook, books, showNotice, isOnline, flushQueuedCloudChanges]
   );
 
-  // Hydrate cloud state automatically upon verified sign-in
+  // Hydrate cloud state automatically upon verified sign-in (only when online)
   useEffect(() => {
-    if (!authReady || !isUserVerifiedForCloudSync(authUser)) return;
+    if (!authReady || !isUserVerifiedForCloudSync(authUser) || !isOnline) return;
     if (hasHydratedCloudForUidRef.current === authUser.uid) return;
     hasHydratedCloudForUidRef.current = authUser.uid;
     void runCloudHydrationAndSync(authUser);
-  }, [authReady, authUser, runCloudHydrationAndSync]);
+  }, [authReady, authUser, isOnline, runCloudHydrationAndSync]);
 
-  // Optimistic local IndexedDB save already ran immediately; sync reading position, bookmarks & voice pitch in background
+  // Optimistic local IndexedDB save already ran immediately; sync reading position, bookmarks & voice pitch in background or queue offline
   useEffect(() => {
     if (!authReady || !isUserVerifiedForCloudSync(authUser) || !activeBook || !hasHydratedDbRef.current) {
       return;
@@ -1815,7 +1943,7 @@ export default function App() {
         .filter((bm) => bm.bookId === activeBook.id)
         .map((bm) => `p.${bm.pageNumber || bm.chapterIndex + 1}: ${bm.excerpt.slice(0, 80)}`);
 
-      void syncReadingProgressWithTimeout(authUser, {
+      const payload: CloudProgressPayload = {
         bookId: activeBook.id,
         title: activeBook.title,
         chapterIndex,
@@ -1828,15 +1956,34 @@ export default function App() {
         voicePitch: pitch,
         voiceRate: rate,
         bookmarks: activeBookBookmarks,
-      })
+      };
+      const entityKey = `${authUser.uid}::progress::${toSafeFirestoreDocId(activeBook.id)}`;
+
+      if (!isOnline) {
+        enqueueSyncTask({
+          entityKey,
+          kind: 'progress',
+          userId: authUser.uid,
+          payload,
+        });
+        return;
+      }
+
+      void syncReadingProgressWithTimeout(authUser, payload)
         .then(() => {
           setCloudSyncError(null);
           setLastCloudSyncAt(Date.now());
         })
         .catch((err) => {
+          enqueueSyncTask({
+            entityKey,
+            kind: 'progress',
+            userId: authUser.uid,
+            payload,
+          });
           setCloudSyncError(err instanceof Error ? err.message : 'Background sync failed');
         });
-    }, 1800);
+    }, optimizationPolicy.cloudSyncDebounceMs);
 
     return () => window.clearTimeout(timer);
   }, [
@@ -1853,6 +2000,8 @@ export default function App() {
     pitch,
     rate,
     bookmarks,
+    isOnline,
+    optimizationPolicy.cloudSyncDebounceMs,
   ]);
 
   const handleResumeBook = useCallback(
@@ -3327,13 +3476,31 @@ export default function App() {
           void saveTranslatedCacheEntry(fallbackKey, activeBook.id, paragraphs);
         }
         if (isUserVerifiedForCloudSync(authUser) && paragraphs.length > 0) {
-          void syncTranslationToCloud(authUser, {
+          const transPayload = {
             cacheKey,
             bookId: ownerBookId,
             targetLang,
             translationMode,
             paragraphs,
-          }).catch(() => {});
+          };
+          const entityKey = `${authUser.uid}::translation::${toSafeFirestoreDocId(cacheKey)}`;
+          if (!isOnline) {
+            enqueueSyncTask({
+              entityKey,
+              kind: 'translation',
+              userId: authUser.uid,
+              payload: transPayload,
+            });
+          } else {
+            void syncTranslationToCloud(authUser, transPayload).catch(() => {
+              enqueueSyncTask({
+                entityKey,
+                kind: 'translation',
+                userId: authUser.uid,
+                payload: transPayload,
+              });
+            });
+          }
         }
         if (paragraphs.length > 0 && !translatedCache[cacheKey]) {
           const isPageKey = cacheKey.includes('::page-');
@@ -3352,7 +3519,7 @@ export default function App() {
         }
       }
     },
-    [activeBook, authUser, chapterIndex, targetLang, translationMode, translatedCache]
+    [activeBook, authUser, chapterIndex, isOnline, targetLang, translationMode, translatedCache]
   );
 
   const handleDeleteBook = useCallback(
@@ -4160,7 +4327,7 @@ export default function App() {
                 persona: chosen,
                 studioCategory: binding.category,
                 studioTone: binding.tone,
-                autoTone: false,
+                autoTone,
                 lockedVoiceId: binding.neuralVoiceName,
               });
               showNotice(`Voice switched to ${chosen.label}.`, 'info');
@@ -4419,6 +4586,23 @@ export default function App() {
           open={customizeOpen}
           state={customState}
           onClose={() => setCustomizeOpen(false)}
+          pendingSyncCount={pendingSyncCount}
+          isSyncing={isCloudSyncing}
+          canCloudSync={isUserVerifiedForCloudSync(authUser)}
+          onSyncNow={async () => {
+            if (authUser) {
+              await runCloudHydrationAndSync(authUser);
+              showNotice('Cloud Library, Progress, Voice & Translations synced.', 'success');
+            }
+          }}
+          onStorageBooksChanged={async () => {
+            const refreshedBooks = await getAllBooks();
+            setBooks(refreshedBooks);
+            saveLibrarySnapshot(refreshedBooks);
+            const cnt = await getOfflineAudioCacheCount();
+            setCachedAudioClipsCount(cnt);
+          }}
+          onNotify={showNotice}
         />
       </ErrorBoundary>
 
@@ -4430,17 +4614,30 @@ export default function App() {
           const next = activateProPlan(plan, paymentRef);
           setProState(next);
           if (isUserVerifiedForCloudSync(authUser) && proofToken) {
-            void syncVerifiedProSubscriptionToCloud(authUser, {
-              proState: next,
-              proofToken,
-            }).catch(() => {});
+            const payload = { proState: next, proofToken };
+            const entityKey = `${authUser.uid}::pro::status`;
+            if (!isOnline) {
+              enqueueSyncTask({ entityKey, kind: 'pro', userId: authUser.uid, payload });
+            } else {
+              void syncVerifiedProSubscriptionToCloud(authUser, payload).catch(() => {
+                enqueueSyncTask({ entityKey, kind: 'pro', userId: authUser.uid, payload });
+              });
+            }
           }
         }}
         onSwitchToFree={() => {
           const next = resetProPlanToFree();
           setProState(next);
           if (isUserVerifiedForCloudSync(authUser)) {
-            void syncVerifiedProSubscriptionToCloud(authUser, { proState: next }).catch(() => {});
+            const payload = { proState: next };
+            const entityKey = `${authUser.uid}::pro::status`;
+            if (!isOnline) {
+              enqueueSyncTask({ entityKey, kind: 'pro', userId: authUser.uid, payload });
+            } else {
+              void syncVerifiedProSubscriptionToCloud(authUser, payload).catch(() => {
+                enqueueSyncTask({ entityKey, kind: 'pro', userId: authUser.uid, payload });
+              });
+            }
           }
         }}
         onNotify={showNotice}

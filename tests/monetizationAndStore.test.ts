@@ -215,3 +215,25 @@ test('all Buy Books starter editions include verified original coverUrl and back
   assert.ok(storeSrc.includes('object-contain'));
 });
 
+test('StorefrontView uses streamlined Price Comparison summary, distinct Buy Direct focal button, minimum card spacing, and offline guard', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const storeSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/components/StorefrontView.tsx'),
+    'utf8'
+  );
+
+  // Generous grid spacing between book cards (minimum gap-6 / 24px)
+  assert.ok(storeSrc.includes('gap-6 sm:gap-7'));
+  // Streamlined Price Comparison summary showing direct savings vs MRP
+  assert.ok(storeSrc.includes('Price Comparison'));
+  assert.ok(storeSrc.includes('Save ₹{savingsAmount} ({discountPct}%)'));
+  assert.ok(!storeSrc.includes("handleAffiliateClick('amazon', book, 'store_card')"));
+  // Distinct royal blue primary color on Buy Direct focal CTA
+  assert.ok(storeSrc.includes('bg-[#1D4ED8] hover:bg-[#1E40AF]'));
+  assert.ok(storeSrc.includes('Buy Direct'));
+  // Offline-aware catalog handling
+  assert.ok(storeSrc.includes('resourcePolicy.isOffline'));
+});
+
+

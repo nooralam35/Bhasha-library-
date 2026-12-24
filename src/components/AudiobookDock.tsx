@@ -29,6 +29,11 @@ import {
   estimateSentenceSeconds,
   type BrowserVoiceInfo,
 } from '../services/audiobookEngine';
+import {
+  MAX_SPEECH_RATE,
+  MIN_SPEECH_RATE,
+  SPEECH_RATE_STEP,
+} from '../services/speechProsody';
 import { resolveVoiceProfileBinding } from '../services/customizationStore';
 import { useAsyncActionLock } from '../utils/actionLock';
 import type {
@@ -437,10 +442,10 @@ export const AudiobookDock: React.FC<AudiobookDockProps> = ({
                     Speed
                   </span>
                   <AmberSlider
-                    min={0.7}
-                    max={1.35}
-                    step={0.05}
-                    value={Math.max(0.7, Math.min(1.35, rate))}
+                    min={MIN_SPEECH_RATE}
+                    max={MAX_SPEECH_RATE}
+                    step={SPEECH_RATE_STEP}
+                    value={Math.max(MIN_SPEECH_RATE, Math.min(MAX_SPEECH_RATE, rate))}
                     ariaLabel="Narration speed"
                     widthClass="w-20 sm:w-24"
                     onChange={onChangeRate}
@@ -455,7 +460,7 @@ export const AudiobookDock: React.FC<AudiobookDockProps> = ({
                         : 'text-[#1C1917] dark:text-[#F5F2EB]'
                     }`}
                   >
-                    {Math.max(0.7, Math.min(1.35, rate)).toFixed(2).replace(/0$/, '')}x
+                    {Math.max(MIN_SPEECH_RATE, Math.min(MAX_SPEECH_RATE, rate)).toFixed(2).replace(/0$/, '')}x
                   </button>
                 </div>
               )}

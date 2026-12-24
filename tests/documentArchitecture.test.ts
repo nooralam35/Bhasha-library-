@@ -26,9 +26,17 @@ import { buildPdfDocumentParams, resolvePdfJsAssetUrl } from '../src/services/pd
 import {
   computeEffectiveSpeechRate,
   detectAutoToneCue,
+  prepareTextForTts,
   splitProsodySegments,
   TEACHER_VOICE_STYLE_INSTRUCTION,
 } from '../src/services/audiobookEngine';
+import {
+  buildVerbatimTtsStyleInstruction,
+  MAX_EFFECTIVE_SPEECH_RATE,
+  MAX_SPEECH_RATE,
+  MIN_EFFECTIVE_SPEECH_RATE,
+  MIN_SPEECH_RATE,
+} from '../src/services/speechProsody';
 import {
   computeMediaPositionMetrics,
   computeSeekTargetIndex,
@@ -1132,20 +1140,22 @@ test('AudiobookEngine maintains continuous playback offline until manually stopp
   }
 });
 
-test('computeEffectiveSpeechRate and sanitizeSessionPreferences enforce natural conversational speech speed bounds', () => {
+test('computeEffectiveSpeechRate and sanitizeSessionPreferences enforce comfortable 0.6x-1.8x reading speed bounds', () => {
   const normalEnergetic = computeEffectiveSpeechRate(1.0, 1.01, 'energetic', 'balanced');
-  assert.ok(normalEnergetic >= 1.0 && normalEnergetic <= 1.06, `Expected natural ~1.03, got ${normalEnergetic}`);
+  assert.ok(normalEnergetic >= 1.0 && normalEnergetic <= 1.06, `Expected natural ~1.01, got ${normalEnergetic}`);
 
   const calmTeacher = computeEffectiveSpeechRate(0.9, 0.96, 'teacher', 'teacher');
-  assert.ok(calmTeacher >= 0.8 && calmTeacher <= 0.88, `Expected gentle ~0.84, got ${calmTeacher}`);
+  assert.ok(calmTeacher >= 0.8 && calmTeacher <= 0.88, `Expected gentle ~0.86, got ${calmTeacher}`);
 
-  assert.equal(computeEffectiveSpeechRate(2.2, 1.2, 'energetic', 'balanced'), 1.35);
-  assert.equal(computeEffectiveSpeechRate(0.3, 0.8, 'narrator', 'calm'), 0.65);
+  assert.equal(computeEffectiveSpeechRate(2.4, 1.2, 'energetic', 'balanced'), MAX_EFFECTIVE_SPEECH_RATE);
+  assert.equal(computeEffectiveSpeechRate(0.3, 0.8, 'narrator', 'calm'), MIN_EFFECTIVE_SPEECH_RATE);
+  assert.equal(MIN_SPEECH_RATE, 0.6);
+  assert.equal(MAX_SPEECH_RATE, 1.8);
 
-  const clampedHigh = sanitizeSessionPreferences({ rate: 2.2 });
-  const clampedLow = sanitizeSessionPreferences({ rate: 0.4 });
-  assert.equal(clampedHigh.rate, 1.35);
-  assert.equal(clampedLow.rate, 0.7);
+  const clampedHigh = sanitizeSessionPreferences({ rate: 2.4 });
+  const clampedLow = sanitizeSessionPreferences({ rate: 0.25 });
+  assert.equal(clampedHigh.rate, MAX_SPEECH_RATE);
+  assert.equal(clampedLow.rate, MIN_SPEECH_RATE);
 });
 
 test('AudiobookEngine handles async Promise<boolean> auto-next page continuation without premature stop', async () => {
@@ -1684,6 +1694,243 @@ test('literary mode persists in sessionStateStore and analyzeAndRewriteLiteraryS
     }
   }
 });
+
+test('prepareTextForTts heals PDF line wraps and expands abbreviations/symbols clearly in English and Hindi', () => {
+  const english = prepareTextForTts(
+    'Dr. Rao noted that vio- lence dropped by 25%, e.g., see Fig. 2 & Vol. II (p. 14) at 37°C during 1990–2000.',
+    'en'
+  );
+  assert.match(english, /\bDoctor Rao\b/);
+  assert.match(english, /\bviolence\b/);
+  assert.match(english, /25 percent/);
+  assert.match(english, /for example,/);
+  assert.match(english, /Figure 2/);
+  assert.match(english, /Volume II/);
+  assert.match(english, /page 14/);
+  assert.match(english, /37 degrees Celsius/);
+  assert.match(english, /1990 to 2000/);
+
+  const hindi = prepareTextForTts(
+    'डॉ. शर्मा ने कहा कि अनि- वार्य शिक्षा पर ₹500 और 40% बजट बढ़ा; पृ. 12 व उदा. देखें (1947–1950)।',
+    'hi'
+  );
+  assert.match(hindi, /डॉक्टर शर्मा/);
+  assert.match(hindi, /अनिवार्य/);
+  assert.match(hindi, /500 रुपये/);
+  assert.match(hindi, /40 प्रतिशत/);
+  assert.match(hindi, /पृष्ठ 12/);
+  assert.match(hindi, /उदाहरण/);
+  assert.match(hindi, /1947 से 1950/);
+});
+
+test('buildVerbatimTtsStyleInstruction builds beginner-friendly teacher prosody cues across Hindi, English, Urdu, and Arabic', () => {
+  const hiExplain = buildVerbatimTtsStyleInstruction(
+    TEACHER_VOICE_STYLE_INSTRUCTION,
+    'hi',
+    undefined,
+    'explanation'
+  );
+  assert.match(hiExplain, /Hindi Devanagari/i);
+  assert.match(hiExplain, /matras/i);
+  assert.match(hiExplain, /patient, reassuring teacher cadence/i);
+  assert.match(hiExplain, /STRICT VERBATIM READING/);
+
+  const enQuestion = buildVerbatimTtsStyleInstruction(
+    TEACHER_VOICE_STYLE_INSTRUCTION,
+    'en-US',
+    undefined,
+    'question'
+  );
+  assert.match(enQuestion, /curious rising intonation/i);
+  assert.match(enQuestion, /English/i);
+
+  const urHeading = buildVerbatimTtsStyleInstruction(
+    TEACHER_VOICE_STYLE_INSTRUCTION,
+    'ur',
+    undefined,
+    'heading'
+  );
+  assert.match(urHeading, /Urdu/i);
+  assert.match(urHeading, /welcoming introductory tone/i);
+
+  const arStatement = buildVerbatimTtsStyleInstruction(
+    TEACHER_VOICE_STYLE_INSTRUCTION,
+    'ar',
+    undefined,
+    'statement'
+  );
+  assert.match(arStatement, /Arabic/i);
+
+  assert.equal(detectAutoToneCue('Why does gravity pull objects downward?'), 'question');
+  assert.equal(detectAutoToneCue('अध्याय 1: प्रकृति के नियम'), 'heading');
+  assert.equal(detectAutoToneCue('1. First observe the pattern carefully.'), 'list');
+  assert.equal(
+    detectAutoToneCue('Energy is conserved, that is, it only transforms from one form to another.'),
+    'explanation'
+  );
+});
+
+test('splitProsodySegments applies natural punctuation pauses and bounded pitch deltas for Hindi & English teacher delivery', () => {
+  const hiSegments = splitProsodySegments(
+    'ध्यान दीजिए, क्या आप जानते हैं? क्योंकि उदाहरण के लिए, अभ्यास से सब स्पष्ट होता है।',
+    165,
+    'hi',
+    { finePunctuation: true, expressive: true, autoTone: true }
+  );
+  assert.ok(hiSegments.length >= 2);
+  const qSeg = hiSegments.find((s) => s.contour === 'question');
+  assert.ok(qSeg, 'Expected question contour for Hindi question clause');
+  assert.equal(qSeg.pitchOffsetSemitones, 0);
+  assert.ok(qSeg.speechPitchDelta > 0 && qSeg.speechPitchDelta <= 0.08);
+  assert.ok(qSeg.pauseAfterMs >= 600);
+});
+
+test('AudiobookEngine applies smooth reading speed range 0.6x-1.8x live without restarting paused playback', async () => {
+  const { AudiobookEngine } = await import('../src/services/audiobookEngine');
+  const origWindow = (globalThis as { window?: unknown }).window;
+  const origUtterance = (globalThis as { SpeechSynthesisUtterance?: unknown }).SpeechSynthesisUtterance;
+  const origAudio = (globalThis as { Audio?: unknown }).Audio;
+  const origNavigatorDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+
+  class MockAudio {
+    src = '';
+    muted = false;
+    volume = 1;
+    playbackRate = 1;
+    duration = 1;
+    currentTime = 0;
+    onplay: (() => void) | null = null;
+    onended: (() => void) | null = null;
+    onerror: (() => void) | null = null;
+    setAttribute() {}
+    removeAttribute() {}
+    load() {}
+    pause() {}
+    play() {
+      return Promise.resolve();
+    }
+  }
+
+  class MockUtterance {
+    text: string;
+    lang = '';
+    rate = 1;
+    pitch = 1;
+    volume = 1;
+    voice: SpeechSynthesisVoice | null = null;
+    onstart: (() => void) | null = null;
+    onboundary: ((ev: { charIndex: number }) => void) | null = null;
+    onpause: (() => void) | null = null;
+    onresume: (() => void) | null = null;
+    onend: (() => void) | null = null;
+    onerror: ((ev: { error?: string }) => void) | null = null;
+    constructor(text = '') {
+      this.text = text;
+    }
+  }
+
+  const spoken: MockUtterance[] = [];
+  let cancelCount = 0;
+  const activeHolder: { current: MockUtterance | null } = { current: null };
+
+  const mockSynth = {
+    speaking: false,
+    paused: false,
+    pending: false,
+    getVoices: () => [
+      {
+        voiceURI: 'hi-local-1',
+        name: 'Hindi Local',
+        lang: 'hi-IN',
+        localService: true,
+        default: false,
+      } as unknown as SpeechSynthesisVoice,
+    ],
+    speak(utt: MockUtterance) {
+      activeHolder.current = utt;
+      spoken.push(utt);
+      mockSynth.speaking = true;
+      mockSynth.paused = false;
+      utt.onstart?.();
+    },
+    pause() {
+      mockSynth.paused = true;
+      activeHolder.current?.onpause?.();
+    },
+    resume() {
+      mockSynth.paused = false;
+      activeHolder.current?.onresume?.();
+    },
+    cancel() {
+      cancelCount++;
+      mockSynth.speaking = false;
+      mockSynth.paused = false;
+      activeHolder.current = null;
+    },
+  };
+
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: { onLine: true, userAgent: 'node-test' },
+  });
+  (globalThis as { Audio?: unknown }).Audio = MockAudio;
+  (globalThis as { SpeechSynthesisUtterance?: unknown }).SpeechSynthesisUtterance = MockUtterance;
+  (globalThis as { window?: unknown }).window = {
+    speechSynthesis: mockSynth,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    setTimeout: (fn: (...args: unknown[]) => void, ms?: number) =>
+      globalThis.setTimeout(fn, Math.min(ms ?? 0, 5)),
+    clearTimeout: (id: ReturnType<typeof setTimeout>) => globalThis.clearTimeout(id),
+    setInterval: (fn: (...args: unknown[]) => void, ms?: number) =>
+      globalThis.setInterval(fn, Math.max(20, ms ?? 50)),
+    clearInterval: (id: ReturnType<typeof setInterval>) => globalThis.clearInterval(id),
+  };
+
+  let engine: InstanceType<typeof AudiobookEngine> | null = null;
+  try {
+    engine = new AudiobookEngine({
+      onSentenceChange: () => {},
+      onWordChange: () => {},
+      onPlayStateChange: () => {},
+      onChapterComplete: () => {},
+    });
+
+    engine.setSettings({ voiceMode: 'system', speechLang: 'hi-IN', rate: 0.6 });
+    engine.setQueue(['यह पहला वाक्य है, जिसे हम धीरे-धीरे पढ़ रहे हैं।'], 'hi-IN', 0);
+    engine.play(0);
+
+    assert.equal(spoken.length, 1);
+    assert.ok(spoken[0].rate >= MIN_EFFECTIVE_SPEECH_RATE && spoken[0].rate <= 0.75);
+    assert.equal(spoken[0].lang, 'hi-IN');
+
+    // Simulate user pausing, then changing speed while paused -> must NOT auto-restart playback
+    engine.pause();
+    const spokenBeforeRateChange = spoken.length;
+    const cancelBeforeRateChange = cancelCount;
+    engine.setSettings({ rate: 1.65 });
+    assert.equal(spoken.length, spokenBeforeRateChange);
+    assert.equal(cancelCount, cancelBeforeRateChange);
+
+    // Resume and advance word boundary, then adjust rate live -> restarts smoothly from current offset, not char 0
+    engine.togglePlay();
+    activeHolder.current?.onboundary?.({ charIndex: 18 });
+    engine.setSettings({ rate: 1.8 });
+    assert.ok(spoken.length >= 2);
+    const restartedText = spoken[spoken.length - 1].text;
+    assert.ok(restartedText.length < 'यह पहला वाक्य है, जिसे हम धीरे-धीरे पढ़ रहे हैं।'.length);
+    assert.ok(spoken[spoken.length - 1].rate <= MAX_EFFECTIVE_SPEECH_RATE);
+  } finally {
+    engine?.destroy();
+    (globalThis as { window?: unknown }).window = origWindow;
+    (globalThis as { SpeechSynthesisUtterance?: unknown }).SpeechSynthesisUtterance = origUtterance;
+    (globalThis as { Audio?: unknown }).Audio = origAudio;
+    if (origNavigatorDesc) {
+      Object.defineProperty(globalThis, 'navigator', origNavigatorDesc);
+    }
+  }
+});
+
 
 
 

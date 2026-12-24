@@ -5,6 +5,8 @@ import {
 import {
   computeEffectiveSpeechRate,
   isSpeakableChunk,
+  MAX_EFFECTIVE_SPEECH_RATE,
+  MIN_EFFECTIVE_SPEECH_RATE,
   resolveFixedSpeechLangCode,
   resolveSpeechLang,
   splitProsodySegments,
@@ -32,6 +34,7 @@ export interface SpeechSynthesisSettings {
   lang?: string;
   rate?: number;
   pitch?: number;
+  prosodyPitchDelta?: number;
   volume?: number;
   voice?: SpeechSynthesisVoice | null;
   voiceURI?: string | null;
@@ -376,7 +379,11 @@ export function createSpeechUtterance(
     binding.category,
     binding.tone
   );
-  const effectivePitch = 1.0;
+  const prosodyDelta =
+    typeof settings.prosodyPitchDelta === 'number' && Number.isFinite(settings.prosodyPitchDelta)
+      ? settings.prosodyPitchDelta
+      : 0;
+  const effectivePitch = Math.max(0.94, Math.min(1.08, 1.0 + prosodyDelta));
   const effectiveVolume = Math.max(
     0,
     Math.min(1, settings.volume ?? binding.volume ?? 1.0)
@@ -453,8 +460,8 @@ export class SpeechSynthesisService {
       persona: DEFAULT_PERSONA,
       studioCategory: 'teacher',
       studioTone: 'teacher',
-      autoTone: false,
-      finePunctuation: false,
+      autoTone: true,
+      finePunctuation: true,
       maxChunkLength: 165,
       ...initialSettings,
     };
@@ -671,14 +678,14 @@ export class SpeechSynthesisService {
     }
 
     const persona = merged.persona || DEFAULT_PERSONA;
-    resolveVoiceProfileBinding(
+    const binding = resolveVoiceProfileBinding(
       persona,
       merged.studioCategory,
       merged.studioTone
     );
-    const expressive = false;
-    const autoTone = false;
-    const finePunctuation = false;
+    const expressive = binding.expressive ?? true;
+    const autoTone = merged.autoTone ?? true;
+    const finePunctuation = merged.finePunctuation ?? true;
     const maxLen = merged.maxChunkLength ?? 165;
     const effectiveLang = resolveFixedSpeechLangCode(merged.lang || 'en');
     const resolvedVoice = this.resolveLockedSessionVoice({ ...merged, lang: effectiveLang });
@@ -698,8 +705,8 @@ export class SpeechSynthesisService {
         finePunctuation,
         expressive,
         autoTone,
-        continuous: true,
-        minClauseLen: 8,
+        continuous: false,
+        minClauseLen: 36,
       });
       for (const seg of segs) {
         builtSegments.push({ prosody: seg, charOffset: runningOffset });
@@ -719,8 +726,8 @@ export class SpeechSynthesisService {
     this.activeSettings = {
       ...merged,
       lang: effectiveLang,
-      autoTone: false,
-      finePunctuation: false,
+      autoTone,
+      finePunctuation,
       voice: resolvedVoice,
       voiceURI: resolvedVoice.voiceURI,
     };
@@ -928,7 +935,19 @@ export class SpeechSynthesisService {
       prevUtterance.onerror = null;
     }
 
-    const utterance = createSpeechUtterance(segment.text, effective);
+    const modulatedRawRate = Math.max(
+      MIN_EFFECTIVE_SPEECH_RATE,
+      Math.min(
+        MAX_EFFECTIVE_SPEECH_RATE,
+        (effective.rate ?? binding.defaultPace) * (segment.rateFactor ?? 1.0)
+      )
+    );
+    const utterance = createSpeechUtterance(segment.text, {
+      ...effective,
+      pitch: 1.0,
+      prosodyPitchDelta: effective.autoTone ? segment.speechPitchDelta ?? 0 : 0,
+      rate: modulatedRawRate,
+    });
     utterance.voice = effectiveVoice;
     this.currentUtterance = utterance;
 
@@ -1049,7 +1068,8 @@ export class SpeechSynthesisService {
 
       if (chunkIdx < this.segments.length - 1) {
         const pauseMs = Math.round(
-          segment.pauseAfterMs / Math.max(0.75, Math.min(1.5, effectiveRate))
+          segment.pauseAfterMs /
+            Math.max(MIN_EFFECTIVE_SPEECH_RATE, Math.min(MAX_EFFECTIVE_SPEECH_RATE, effectiveRate))
         );
         if (pauseMs <= 0) {
           this.speakChunkAt(chunkIdx + 1, activeGen, 0);

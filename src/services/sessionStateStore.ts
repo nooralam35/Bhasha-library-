@@ -11,6 +11,7 @@ import type {
   WorldBookResult,
 } from '../types';
 import { safeStorage } from './safeStorage';
+import { MAX_SPEECH_RATE, MIN_SPEECH_RATE } from './speechProsody';
 import { sanitizeBookTitle } from '../utils/bookTitle';
 
 export const SESSION_PREFS_STORAGE_KEY = 'bhashabook_session_prefs_v1';
@@ -154,7 +155,7 @@ export const DEFAULT_SESSION_PREFERENCES: SessionPreferences = {
   personaName: 'Meera',
   studioCategory: 'teacher',
   studioTone: 'teacher',
-  autoTone: false,
+  autoTone: true,
   voiceMode: 'neural',
   selectedVoiceURI: '',
   sleepOption: 'off',
@@ -343,7 +344,7 @@ export function sanitizeSessionPreferences(
         ? raw.showTranslatedText
         : DEFAULT_SESSION_PREFERENCES.showTranslatedText,
 
-    rate: clampNumber(raw.rate, 0.7, 1.35, DEFAULT_SESSION_PREFERENCES.rate),
+    rate: clampNumber(raw.rate, MIN_SPEECH_RATE, MAX_SPEECH_RATE, DEFAULT_SESSION_PREFERENCES.rate),
     pitch: 1.0,
     volume: clampNumber(raw.volume, 0, 1, DEFAULT_SESSION_PREFERENCES.volume),
     personaId:
@@ -360,7 +361,7 @@ export function sanitizeSessionPreferences(
     studioTone: isOneOf(raw.studioTone, VALID_TONES)
       ? raw.studioTone
       : DEFAULT_SESSION_PREFERENCES.studioTone,
-    autoTone: false,
+    autoTone: typeof raw.autoTone === 'boolean' ? raw.autoTone : true,
     voiceMode: 'neural',
     selectedVoiceURI: '',
     sleepOption: sanitizeSleepOption(raw.sleepOption),

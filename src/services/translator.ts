@@ -1,6 +1,7 @@
 import type { LiteraryRewriteResult, LiteraryStyleAnalysis, TranslationMode } from '../types';
 import { detectQueryScriptLanguage, normalizeWorldLanguageCode } from '../data/languages';
 import { getPersistedTranslationChunk, savePersistedTranslationChunk } from './multiLayerCache';
+import { getOptimizationPolicy } from './resourceOptimizer';
 import { safeStorage } from './safeStorage';
 import {
   hasArabicOrUrduScript,
@@ -542,6 +543,9 @@ async function fetchGoogleGtxWithRetry(
     isLongHindiProse ||
     (isHindiTarget && (slBase === 'ar' || containsArabicScript));
 
+  const policy = getOptimizationPolicy();
+  const baseTimeoutMs = policy.isSlowNetwork ? Math.max(12500, policy.searchNetworkTimeoutMs) : 11000;
+
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
     if (isTranslatorOffline()) {
@@ -568,7 +572,7 @@ async function fetchGoogleGtxWithRetry(
               preferGemini: isLongHindiProse,
             }),
           },
-          11000,
+          baseTimeoutMs,
           signal
         );
         if (!res.ok) {
@@ -914,7 +918,8 @@ export async function translateTextCascaded(
   }
 
   let nextIdx = 0;
-  const concurrency = Math.min(3, chunks.length);
+  const maxConc = Math.max(1, Math.min(3, getOptimizationPolicy().translationConcurrency));
+  const concurrency = Math.min(maxConc, chunks.length);
   const workers = Array.from({ length: concurrency }, async () => {
     while (true) {
       if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
@@ -1076,7 +1081,7 @@ export async function translateParagraphsAligned(
 
   let nextBatchIdx = 0;
   let completedCount = 0;
-  const concurrency = Math.min(4, batches.length);
+  const concurrency = Math.min(Math.max(1, getOptimizationPolicy().translationConcurrency), batches.length);
 
   const worker = async () => {
     while (true) {

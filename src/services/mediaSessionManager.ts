@@ -1,6 +1,8 @@
+import { MAX_EFFECTIVE_SPEECH_RATE, MIN_EFFECTIVE_SPEECH_RATE } from './speechProsody';
+
 function estimateSentenceDurationSec(sentence: string, rate = 1.0): number {
   const chars = Math.max(12, sentence.trim().length);
-  return Math.max(1.2, chars / (11.8 * Math.max(0.65, rate)));
+  return Math.max(1.2, chars / (11.8 * Math.max(MIN_EFFECTIVE_SPEECH_RATE, rate)));
 }
 
 export interface MediaSessionTrackInfo {
@@ -154,7 +156,10 @@ export function computeMediaPositionMetrics(
   sentenceIndex: number,
   playbackRate: number
 ): MediaPositionMetrics {
-  const safeRate = Math.max(0.65, Math.min(1.35, Number.isFinite(playbackRate) ? playbackRate : 0.9));
+  const safeRate = Math.max(
+    MIN_EFFECTIVE_SPEECH_RATE,
+    Math.min(MAX_EFFECTIVE_SPEECH_RATE, Number.isFinite(playbackRate) ? playbackRate : 0.9)
+  );
   if (!sentences || sentences.length === 0) {
     return { duration: 0, position: 0, playbackRate: safeRate };
   }

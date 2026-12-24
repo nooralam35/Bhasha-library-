@@ -52,6 +52,7 @@ import {
   upsertCloudStoreBook,
 } from '../services/firebaseSync';
 import type { StoreBook, StoreCategory } from '../types';
+import { useResourceOptimizer } from '../services/resourceOptimizer';
 import { AdSlot } from './AdSlot';
 import { BookCoverImage } from './BookCoverImage';
 
@@ -123,6 +124,7 @@ export const StorefrontView: React.FC<StorefrontViewProps> = ({
   const [affiliateCfg, setAffiliateCfg] = useState<AffiliateConfig>(() => getAffiliateConfig());
   const [analyticsRevision, setAnalyticsRevision] = useState<number>(0);
   const jsonFileInputRef = useRef<HTMLInputElement | null>(null);
+  const { policy: resourcePolicy } = useResourceOptimizer();
 
   useEffect(() => {
     if (initialSearchQuery && initialSearchQuery.trim()) {
@@ -133,7 +135,7 @@ export const StorefrontView: React.FC<StorefrontViewProps> = ({
   }, [initialSearchQuery, onConsumeInitialQuery]);
 
   useEffect(() => {
-    if (typeof window === 'undefined') return;
+    if (typeof window === 'undefined' || resourcePolicy.isOffline) return;
     let active = true;
     void loadCloudStoreCatalog()
       .then((cloudBooks) => {
@@ -151,7 +153,7 @@ export const StorefrontView: React.FC<StorefrontViewProps> = ({
     return () => {
       active = false;
     };
-  }, [authUser?.uid]);
+  }, [authUser?.uid, resourcePolicy.isOffline]);
 
   const analyticsSummary = useMemo(
     () => getRevenueAnalyticsSummary(),
@@ -446,11 +448,12 @@ export const StorefrontView: React.FC<StorefrontViewProps> = ({
           })}
         </div>
 
-        <div className="flex items-center justify-between text-xs text-[#57534E] dark:text-[#B8B0A4]">
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#57534E] dark:text-[#B8B0A4]">
           <span className="tabular-nums">
             Showing <strong className="text-[#1C1917] dark:text-[#F5F2EB]">{filteredBooks.length}</strong>{' '}
             {filteredBooks.length === 1 ? 'edition' : 'editions'}
             {activeCategory !== 'All Books' ? ` in ${activeCategory}` : ''}
+            {resourcePolicy.isOffline ? ' · Offline cached catalog' : ''}
           </span>
           {(searchQuery || priceFilter !== 'all' || activeCategory !== 'All Books') && (
             <button
@@ -460,7 +463,7 @@ export const StorefrontView: React.FC<StorefrontViewProps> = ({
                 setPriceFilter('all');
                 setActiveCategory('All Books');
               }}
-              className="text-xs font-medium text-[#9A3412] dark:text-[#FDBA74] hover:underline cursor-pointer"
+              className="text-xs font-medium text-[#1D4ED8] dark:text-[#93C5FD] hover:underline cursor-pointer"
             >
               Reset Filters
             </button>
@@ -470,7 +473,7 @@ export const StorefrontView: React.FC<StorefrontViewProps> = ({
 
       {/* 3. Uniform Storefront Catalog Grid */}
       {filteredBooks.length === 0 ? (
-        <div className="py-12 px-4 text-center rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6]/45 dark:bg-[#201D1A] space-y-2">
+        <div className="py-12 px-4 text-center rounded-xl border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6]/45 dark:bg-[#201D1A] space-y-2">
           <p className="font-serif text-lg text-[#1C1917] dark:text-[#F5F2EB]">
             No store listings matched your filter
           </p>
@@ -479,32 +482,24 @@ export const StorefrontView: React.FC<StorefrontViewProps> = ({
           </p>
         </div>
       ) : (
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6 sm:gap-7">
           {filteredBooks.map((book) => {
-            const links = buildAffiliatePlatformLinks({
-              title: book.title,
-              author: book.author,
-              isbn: book.isbn,
-              customUrls: book.customBuyUrls,
-            });
-            const amazonLink = links.find((l) => l.id === 'amazon')!;
-            const flipkartLink = links.find((l) => l.id === 'flipkart')!;
-            const meeshoLink = links.find((l) => l.id === 'meesho')!;
+            const savingsAmount = book.mrp > book.price ? book.mrp - book.price : 0;
             const discountPct =
-              book.mrp > book.price ? Math.round(((book.mrp - book.price) / book.mrp) * 100) : 0;
+              savingsAmount > 0 ? Math.round((savingsAmount / book.mrp) * 100) : 0;
 
             return (
               <article
                 key={book.id}
-                className="p-4 rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] flex flex-col justify-between gap-3.5"
+                className="p-5 rounded-xl border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] flex flex-col justify-between gap-4 transition-transform duration-150 hover:-translate-y-0.5 hover:shadow-sm"
               >
-                {/* Top Cover + Meta */}
-                <div className="flex gap-3.5 items-start">
+                {/* Top Cover + Editorial Meta */}
+                <div className="flex gap-4 items-start">
                   <button
                     type="button"
                     onClick={() => setSelectedBook(book)}
-                    className="w-[92px] aspect-[2/3] shrink-0 rounded overflow-hidden border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#161412] p-0.5 cursor-pointer group"
-                    aria-label={`View original cover and order ${book.title}`}
+                    className="w-[96px] aspect-[2/3] shrink-0 rounded-md overflow-hidden border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#161412] p-0.5 cursor-pointer group"
+                    aria-label={`View cover and store comparison for ${book.title}`}
                   >
                     <BookCoverImage
                       title={book.title}
@@ -518,22 +513,23 @@ export const StorefrontView: React.FC<StorefrontViewProps> = ({
                     />
                   </button>
 
-                  <div className="min-w-0 flex-1 space-y-1">
-                    <div className="flex items-center justify-between gap-1.5 text-[11px] text-[#78716C] dark:text-[#A8A095]">
-                      <span className="truncate">{book.category}</span>
+                  <div className="min-w-0 flex-1 space-y-1.5">
+                    <p className="text-[11px] font-medium text-[#78716C] dark:text-[#A8A095] truncate">
+                      <span>{book.category}</span>
                       {book.badgeText && (
-                        <span className="text-[10.5px] font-semibold text-[#9A3412] dark:text-[#FDBA74] shrink-0">
-                          {book.badgeText}
-                        </span>
+                        <>
+                          <span aria-hidden="true"> · </span>
+                          <span className="text-[#57534E] dark:text-[#D6CEBE]">{book.badgeText}</span>
+                        </>
                       )}
-                    </div>
+                    </p>
 
                     <button
                       type="button"
                       onClick={() => setSelectedBook(book)}
-                      className="text-left cursor-pointer group"
+                      className="text-left cursor-pointer group block w-full"
                     >
-                      <h2 className="font-serif text-[15px] font-bold text-[#1C1917] dark:text-[#F5F2EB] group-hover:text-[#9A3412] dark:group-hover:text-[#FDBA74] leading-snug line-clamp-2 transition-colors">
+                      <h2 className="font-serif text-[16px] font-bold text-[#1C1917] dark:text-[#F5F2EB] group-hover:text-[#1D4ED8] dark:group-hover:text-[#60A5FA] leading-snug line-clamp-2 transition-colors">
                         {book.title}
                       </h2>
                     </button>
@@ -547,90 +543,77 @@ export const StorefrontView: React.FC<StorefrontViewProps> = ({
                       {book.rating && (
                         <>
                           <span aria-hidden="true">·</span>
-                          <span className="inline-flex items-center gap-0.5 text-[#9A3412] dark:text-[#FDBA74] font-medium">
+                          <span className="inline-flex items-center gap-0.5 text-[#57534E] dark:text-[#D6CEBE] font-medium">
                             <Star className="w-3 h-3 fill-current" />
                             {book.rating.toFixed(1)}
                           </span>
                         </>
                       )}
                       <span aria-hidden="true">·</span>
-                      <span className={book.inStock ? 'text-[#15803D] dark:text-[#86EFAC]' : 'text-[#9A3412]'}>
+                      <span className={book.inStock ? 'text-[#15803D] dark:text-[#86EFAC] font-medium' : 'text-[#9A3412] dark:text-[#FCA5A5]'}>
                         {book.inStock ? 'In Stock' : 'Out of Stock'}
                       </span>
-                    </div>
-
-                    {/* Price Strip */}
-                    <div className="flex items-baseline gap-2 pt-1 font-mono tabular-nums">
-                      <span className="text-base font-bold text-[#1C1917] dark:text-[#F5F2EB]">
-                        ₹{book.price}
-                      </span>
-                      {book.mrp > book.price && (
-                        <span className="text-xs line-through text-[#78716C] dark:text-[#A8A095]">
-                          ₹{book.mrp}
-                        </span>
-                      )}
-                      {discountPct > 0 && (
-                        <span className="text-[11px] font-semibold text-[#15803D] dark:text-[#86EFAC]">
-                          {discountPct}% off
-                        </span>
-                      )}
                     </div>
                   </div>
                 </div>
 
-                {/* Action Grid: Primary Platform Links + Direct UPI/WhatsApp */}
-                <div className="space-y-2 pt-1 border-t border-[#EBE6DF] dark:border-[#2E2924]">
-                  <div className="grid grid-cols-3 gap-1.5">
-                    <a
-                      href={amazonLink.url}
-                      target="_blank"
-                      rel="noopener noreferrer sponsored"
-                      onClick={() => handleAffiliateClick('amazon', book, 'store_card')}
-                      className="h-[32px] px-2 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2622] text-[11px] font-medium text-[#1C1917] dark:text-[#F5F2EB] inline-flex items-center justify-center gap-1 whitespace-nowrap"
-                    >
-                      Amazon
-                      <ExternalLink className="w-2.5 h-2.5 opacity-70" />
-                    </a>
-                    <a
-                      href={flipkartLink.url}
-                      target="_blank"
-                      rel="noopener noreferrer sponsored"
-                      onClick={() => handleAffiliateClick('flipkart', book, 'store_card')}
-                      className="h-[32px] px-2 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2622] text-[11px] font-medium text-[#1C1917] dark:text-[#F5F2EB] inline-flex items-center justify-center gap-1 whitespace-nowrap"
-                    >
-                      Flipkart
-                      <ExternalLink className="w-2.5 h-2.5 opacity-70" />
-                    </a>
-                    <a
-                      href={meeshoLink.url}
-                      target="_blank"
-                      rel="noopener noreferrer sponsored"
-                      onClick={() => handleAffiliateClick('meesho', book, 'store_card')}
-                      className="h-[32px] px-2 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2622] text-[11px] font-medium text-[#1C1917] dark:text-[#F5F2EB] inline-flex items-center justify-center gap-1 whitespace-nowrap"
-                    >
-                      Meesho
-                      <ExternalLink className="w-2.5 h-2.5 opacity-70" />
-                    </a>
+                {/* Streamlined Price Comparison Summary & Primary Focal Buy Direct Action */}
+                <div className="pt-3.5 border-t border-[#EBE6DF] dark:border-[#2E2924] space-y-3.5">
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2 text-[11px]">
+                      <span className="font-semibold uppercase tracking-[0.06em] text-[#78716C] dark:text-[#A8A095]">
+                        Price Comparison
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedBook(book)}
+                        className="text-[11px] font-medium text-[#57534E] dark:text-[#B8B0A4] hover:text-[#1C1917] dark:hover:text-[#F5F2EB] underline underline-offset-2 whitespace-nowrap cursor-pointer"
+                      >
+                        Compare 9 stores
+                      </button>
+                    </div>
+
+                    <div className="flex items-baseline justify-between gap-2">
+                      <span className="text-xs font-medium text-[#57534E] dark:text-[#B8B0A4]">
+                        Direct Store Price
+                      </span>
+                      <div className="flex items-baseline gap-2 font-mono tabular-nums">
+                        {book.mrp > book.price && (
+                          <span className="text-xs line-through text-[#78716C] dark:text-[#A8A095]">
+                            ₹{book.mrp}
+                          </span>
+                        )}
+                        <span className="text-lg font-bold text-[#1C1917] dark:text-[#F5F2EB]">
+                          ₹{book.price}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center justify-between gap-2 text-xs pt-1 border-t border-dashed border-[#EBE6DF] dark:border-[#2E2924]">
+                      <span className="text-[#78716C] dark:text-[#A8A095]">
+                        {savingsAmount > 0 ? 'Savings vs. Retail MRP' : 'Standard Edition Pricing'}
+                      </span>
+                      {savingsAmount > 0 ? (
+                        <span className="font-mono font-semibold tabular-nums text-[#15803D] dark:text-[#86EFAC] whitespace-nowrap">
+                          Save ₹{savingsAmount} ({discountPct}%)
+                        </span>
+                      ) : (
+                        <span className="font-mono font-medium tabular-nums text-[#57534E] dark:text-[#B8B0A4] whitespace-nowrap">
+                          Best Direct Rate
+                        </span>
+                      )}
+                    </div>
                   </div>
 
-                  <div className="grid grid-cols-2 gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => setSelectedBook(book)}
-                      className="h-[34px] px-2.5 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6]/70 dark:bg-[#2A2622] hover:bg-[#EBE6DF] dark:hover:bg-[#35302A] text-xs font-medium text-[#1C1917] dark:text-[#F5F2EB] whitespace-nowrap cursor-pointer"
-                    >
-                      All 9 Stores
-                    </button>
-                    <button
-                      type="button"
-                      disabled={!book.inStock}
-                      onClick={() => openDirectOrder(book)}
-                      className="h-[34px] px-2.5 rounded-md bg-[#9A3412] hover:bg-[#7C2D12] disabled:opacity-50 text-[#FBF9F5] text-xs font-semibold inline-flex items-center justify-center gap-1 whitespace-nowrap cursor-pointer transition-colors"
-                    >
-                      <ShoppingBag className="w-3.5 h-3.5 shrink-0" />
-                      Buy Direct
-                    </button>
-                  </div>
+                  <button
+                    type="button"
+                    disabled={!book.inStock}
+                    onClick={() => openDirectOrder(book)}
+                    className="w-full h-[42px] px-4 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] active:bg-[#1E3A8A] dark:bg-[#2563EB] dark:hover:bg-[#1D4ED8] disabled:opacity-50 text-white text-[13px] font-semibold shadow-sm inline-flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8] focus-visible:ring-offset-2"
+                  >
+                    <ShoppingBag className="w-4 h-4 shrink-0" />
+                    {book.inStock ? 'Buy Direct' : 'Out of Stock'}
+                  </button>
                 </div>
               </article>
             );
@@ -760,10 +743,10 @@ export const StorefrontView: React.FC<StorefrontViewProps> = ({
                     setSelectedBook(null);
                     openDirectOrder(target);
                   }}
-                  className="h-[38px] px-4 rounded-md bg-[#9A3412] hover:bg-[#7C2D12] disabled:opacity-50 text-[#FBF9F5] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                  className="h-[40px] px-4 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] dark:bg-[#2563EB] dark:hover:bg-[#1D4ED8] disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
                 >
                   <ShoppingBag className="w-3.5 h-3.5" />
-                  Order Direct via UPI / WhatsApp (₹{selectedBook.price})
+                  Buy Direct via UPI / WhatsApp (₹{selectedBook.price})
                 </button>
                 <button
                   type="button"

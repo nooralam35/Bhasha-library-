@@ -8,6 +8,7 @@ import {
 import { ensureBookHasOriginalPdf } from './parsers';
 import { isLegacySyntheticBookPdf } from './pdfExporter';
 import { sanitizeBookTitle } from '../utils/bookTitle';
+import { MAX_SPEECH_RATE, MIN_SPEECH_RATE } from './speechProsody';
 import type {
   BookmarkRecord,
   BookRecord,
@@ -817,7 +818,7 @@ export async function savePersistedVoiceProfilePrefs(
   prefs: Omit<PersistedVoicePreferences, 'key' | 'updatedAt'>
 ): Promise<void> {
   const clampedRate = Number.isFinite(prefs.rate)
-    ? Math.max(0.7, Math.min(1.35, prefs.rate))
+    ? Math.max(MIN_SPEECH_RATE, Math.min(MAX_SPEECH_RATE, prefs.rate))
     : 1.0;
   const clampedVol = Number.isFinite(prefs.volume)
     ? Math.max(0, Math.min(1, prefs.volume))
@@ -852,7 +853,9 @@ export async function loadPersistedVoiceProfilePrefs(): Promise<PersistedVoicePr
     personaId: (found.personaId || 'meera').trim() || 'meera',
     personaName: (found.personaName || 'Meera').trim() || 'Meera',
     pitch: 1.0,
-    rate: Number.isFinite(found.rate) ? Math.max(0.7, Math.min(1.35, found.rate)) : 1.0,
+    rate: Number.isFinite(found.rate)
+      ? Math.max(MIN_SPEECH_RATE, Math.min(MAX_SPEECH_RATE, found.rate))
+      : 1.0,
     volume: Number.isFinite(found.volume) ? Math.max(0, Math.min(1, found.volume)) : 1.0,
     voiceMode: 'neural',
     selectedVoiceURI: '',
@@ -1135,4 +1138,241 @@ export async function seedInitialBooksIfEmpty(): Promise<void> {
   await saveBook(gitanjali);
   await saveBook(meditations);
   safeStorageSet(SEED_FLAG_KEY, '1');
+}
+
+export interface DbStorageCategoryStats {
+  bookCount: number;
+  booksTextBytes: number;
+  booksPdfBytes: number;
+  bookPdfDetails: Array<{ id: string; title: string; pdfBytes: number; hasTextChapters: boolean }>;
+  translationEntries: number;
+  translationBytes: number;
+  audioClipCount: number;
+  audioBytes: number;
+  tempCacheEntries: number;
+  tempCacheBytes: number;
+}
+
+function estimateRecordByteSize(value: unknown): number {
+  if (!value || typeof value !== 'object') {
+    return typeof value === 'string' ? value.length * 2 : 16;
+  }
+  const rec = value as Record<string, unknown>;
+  let total = 0;
+  if (rec.blob instanceof Blob) {
+    total += rec.blob.size;
+  }
+  if (rec.bytes instanceof ArrayBuffer) {
+    total += rec.bytes.byteLength;
+  }
+  if (rec.rawPdfBlob instanceof Blob) {
+    total += rec.rawPdfBlob.size;
+  }
+  if (typeof rec.data === 'string') {
+    total += rec.data.length * 2;
+  } else if (rec.data && typeof rec.data === 'object') {
+    try {
+      total += JSON.stringify(rec.data).length * 2;
+    } catch {
+      total += 512;
+    }
+  }
+  if (Array.isArray(rec.paragraphs)) {
+    for (const p of rec.paragraphs) {
+      total += typeof p === 'string' ? p.length * 2 : 32;
+    }
+  }
+  if (typeof rec.text === 'string') {
+    total += rec.text.length * 2;
+  }
+  return Math.max(64, total);
+}
+
+async function readAllStoreRecords<T = Record<string, unknown>>(storeName: string): Promise<T[]> {
+  if (!isIndexedDbUsable()) return [];
+  try {
+    const db = await openMasterDb();
+    if (!db.objectStoreNames.contains(storeName)) return [];
+    const list = await runTx<T[]>(storeName, 'readonly', (s) => s.getAll());
+    return Array.isArray(list) ? list : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function getStorageCategoryStats(): Promise<DbStorageCategoryStats> {
+  const [books, translations] = await Promise.all([getAllBooks(), getAllTranslatedCache()]);
+
+  let booksTextBytes = 0;
+  let booksPdfBytes = 0;
+  const bookPdfDetails: DbStorageCategoryStats['bookPdfDetails'] = [];
+
+  for (const b of books) {
+    const pdfBytes = b.rawPdfBlob instanceof Blob ? b.rawPdfBlob.size : 0;
+    const textBytes = Math.max(
+      256,
+      (b.chapters || []).reduce((acc, c) => acc + c.paragraphs.join('\n').length * 2, 0)
+    );
+    booksTextBytes += textBytes;
+    booksPdfBytes += pdfBytes;
+    if (pdfBytes > 0) {
+      bookPdfDetails.push({
+        id: b.id,
+        title: b.title || 'Untitled Book',
+        pdfBytes,
+        hasTextChapters: Array.isArray(b.chapters) && b.chapters.some((ch) => (ch.paragraphs?.length || 0) > 0),
+      });
+    }
+  }
+  bookPdfDetails.sort((a, b) => b.pdfBytes - a.pdfBytes);
+
+  const translationKeys = Object.keys(translations);
+  let translationBytes = 0;
+  for (const key of translationKeys) {
+    for (const p of translations[key] || []) {
+      translationBytes += (p?.length || 0) * 2;
+    }
+  }
+
+  let audioClipCount = 0;
+  let audioBytes = 0;
+  if (isIndexedDbUsable()) {
+    const audioRecords = await readAllStoreRecords<PersistedAudioCacheEntry>(STORES.AUDIO_CACHE);
+    audioClipCount = audioRecords.length;
+    for (const entry of audioRecords) {
+      audioBytes += entry?.bytes instanceof ArrayBuffer ? entry.bytes.byteLength : 0;
+    }
+  } else {
+    audioClipCount = memAudioCache.size;
+    for (const entry of memAudioCache.values()) {
+      audioBytes += entry.bytes?.byteLength || 0;
+    }
+  }
+
+  let tempCacheEntries = 0;
+  let tempCacheBytes = 0;
+  const tempStores = [STORES.SEARCH_CACHE, STORES.PAGE_BITMAPS, STORES.OCR_CACHE] as const;
+
+  for (const storeName of tempStores) {
+    if (isIndexedDbUsable()) {
+      const records = await readAllStoreRecords<Record<string, unknown>>(storeName);
+      for (const rec of records) {
+        if (storeName === STORES.SEARCH_CACHE && rec?.key === VOICE_PROFILE_PREFS_IDB_KEY) continue;
+        tempCacheEntries++;
+        tempCacheBytes += estimateRecordByteSize(rec);
+      }
+    } else {
+      const bucket = memGenericCaches.get(storeName);
+      if (bucket) {
+        for (const [k, rec] of bucket.entries()) {
+          if (storeName === STORES.SEARCH_CACHE && k === VOICE_PROFILE_PREFS_IDB_KEY) continue;
+          tempCacheEntries++;
+          tempCacheBytes += estimateRecordByteSize(rec);
+        }
+      }
+    }
+  }
+
+  return {
+    bookCount: books.length,
+    booksTextBytes,
+    booksPdfBytes,
+    bookPdfDetails,
+    translationEntries: translationKeys.length,
+    translationBytes,
+    audioClipCount,
+    audioBytes,
+    tempCacheEntries,
+    tempCacheBytes,
+  };
+}
+
+/**
+ * Safely clears ONLY expendable temporary caches (search results, rendered page bitmap cache, OCR cache),
+ * while strictly preserving original books, chapters, reading progress, bookmarks, vocabulary, translations,
+ * cached audiobooks, and persisted voice preferences.
+ */
+export async function clearTemporaryCacheStores(): Promise<{ clearedEntries: number }> {
+  let clearedEntries = 0;
+  const savedVoicePrefs = await loadPersistedVoiceProfilePrefs();
+
+  const tempStores = [STORES.SEARCH_CACHE, STORES.PAGE_BITMAPS, STORES.OCR_CACHE] as const;
+  for (const storeName of tempStores) {
+    const bucket = memGenericCaches.get(storeName);
+    if (bucket) {
+      for (const key of Array.from(bucket.keys())) {
+        if (storeName === STORES.SEARCH_CACHE && key === VOICE_PROFILE_PREFS_IDB_KEY) continue;
+        bucket.delete(key);
+        clearedEntries++;
+      }
+    }
+
+    if (isIndexedDbUsable()) {
+      try {
+        const db = await openMasterDb();
+        if (db.objectStoreNames.contains(storeName)) {
+          const existingCount = await runTx<number>(storeName, 'readonly', (s) => s.count());
+          if (storeName === STORES.SEARCH_CACHE && savedVoicePrefs) {
+            clearedEntries += Math.max(0, existingCount - 1);
+          } else {
+            clearedEntries += existingCount;
+          }
+          await runTx(storeName, 'readwrite', (s) => s.clear());
+        }
+      } catch {
+        // ignore store clear errors
+      }
+    }
+  }
+
+  if (savedVoicePrefs) {
+    await savePersistedVoiceProfilePrefs({
+      personaId: savedVoicePrefs.personaId,
+      personaName: savedVoicePrefs.personaName,
+      pitch: savedVoicePrefs.pitch,
+      rate: savedVoicePrefs.rate,
+      volume: savedVoicePrefs.volume,
+      studioCategory: savedVoicePrefs.studioCategory,
+      studioTone: savedVoicePrefs.studioTone,
+      voiceMode: savedVoicePrefs.voiceMode,
+      selectedVoiceURI: savedVoicePrefs.selectedVoiceURI,
+    });
+  }
+
+  return { clearedEntries };
+}
+
+export async function clearCachedAudioStore(): Promise<{ clearedClips: number }> {
+  const previousCount = await getOfflineAudioCacheCount();
+  memAudioCache.clear();
+  if (isIndexedDbUsable()) {
+    try {
+      const db = await openMasterDb();
+      if (db.objectStoreNames.contains(STORES.AUDIO_CACHE)) {
+        await runTx(STORES.AUDIO_CACHE, 'readwrite', (s) => s.clear());
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return { clearedClips: previousCount };
+}
+
+/**
+ * Releases the large cached PDF binary blob for a specific book ONLY if extracted readable text
+ * is already stored, freeing device space while keeping the book, chapters, bookmarks, and progress intact.
+ */
+export async function removeBookPdfBlobPreserveText(bookId: string): Promise<boolean> {
+  if (!bookId) return false;
+  const allBooks = await getAllBooks();
+  const target = allBooks.find((b) => b.id === bookId);
+  if (!target || !target.rawPdfBlob) return false;
+  const hasChapters = Array.isArray(target.chapters) && target.chapters.some((c) => c.paragraphs.length > 0);
+  if (!hasChapters) return false;
+  const updated: BookRecord = {
+    ...target,
+    rawPdfBlob: undefined,
+  };
+  await saveBook(updated);
+  return true;
 }

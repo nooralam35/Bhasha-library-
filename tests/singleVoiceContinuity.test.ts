@@ -28,10 +28,10 @@ test('single-voice continuity: resolveVoiceProfileBinding locks fallbackVoiceNam
   }
 });
 
-test('single-voice continuity: sanitizeSessionPreferences disables dynamic autoTone regardless of persisted state', () => {
-  assert.equal(DEFAULT_SESSION_PREFERENCES.autoTone, false);
-  const sanitized = sanitizeSessionPreferences({ autoTone: true });
-  assert.equal(sanitized.autoTone, false);
+test('single-voice continuity: sanitizeSessionPreferences defaults autoTone enabled and preserves boolean toggles', () => {
+  assert.equal(DEFAULT_SESSION_PREFERENCES.autoTone, true);
+  assert.equal(sanitizeSessionPreferences({ autoTone: true }).autoTone, true);
+  assert.equal(sanitizeSessionPreferences({ autoTone: false }).autoTone, false);
 });
 
 test('single-voice continuity: resolveFixedSpeechLangCode strictly preserves configured language without script auto-detection', () => {
@@ -159,7 +159,7 @@ test('single-voice continuity: AudiobookEngine locks one voice ID & fixed langua
       voiceMode: 'neural',
       persona: targetPersona,
       lockedVoiceId: 'Orus',
-      autoTone: true, // Should be clamped off
+      autoTone: true,
     });
 
     assert.equal(engine.getLockedVoiceId(), 'Orus');
@@ -188,8 +188,12 @@ test('single-voice continuity: AudiobookEngine locks one voice ID & fixed langua
       const parsed = new URL(requestedUrls[i], 'http://localhost');
       assert.equal(parsed.searchParams.get('voice'), 'Orus');
       assert.equal(parsed.searchParams.get('tl'), 'hi');
-      assert.equal(parsed.searchParams.get('autoTone'), '0');
-      assert.equal(parsed.searchParams.get('cue'), 'statement');
+      assert.equal(parsed.searchParams.get('autoTone'), '1');
+      const cueParam = parsed.searchParams.get('cue');
+      assert.ok(
+        cueParam && ['heading', 'question', 'list', 'explanation', 'statement'].includes(cueParam),
+        `Expected valid teacher cue param, got ${cueParam}`
+      );
       const expectedEngine = i === 0 ? 'auto' : 'gemini';
       assert.equal(
         parsed.searchParams.get('engineLock'),
@@ -323,7 +327,7 @@ test('single-voice continuity: SpeechSynthesisService locks voiceURI, disables s
     for (const utt of spoken) {
       assert.equal(utt.voice?.voiceURI, 'locked-en-voice');
       assert.equal(utt.lang, 'en-US');
-      assert.equal(utt.pitch, 1.0);
+      assert.ok(utt.pitch >= 0.94 && utt.pitch <= 1.08);
     }
   } finally {
     service.destroy();
@@ -346,7 +350,8 @@ test('single-voice continuity: server.ts enables name-matched Gemini persona voi
     source,
     /if \(canonicalExplicit\)\s*\{\s*return \{ primary: canonicalExplicit, fallback: canonicalExplicit \};\s*\}/
   );
-  assert.match(source, /const autoToneEnabled = false;\s*const cue = 'statement';/);
+  assert.match(source, /const autoToneEnabled = opts\?\.autoTone !== '0' && opts\?\.autoTone !== 'false';/);
+  assert.match(source, /detectAutoToneCue\(cleanedRaw\)/);
   assert.match(source, /const rawEngineLock = \(opts\?\.engineLock \|\| 'auto'\)/);
   assert.match(source, /\(engineLock === 'auto' \|\| engineLock === 'gemini'\) &&/);
   assert.match(source, /if \(!finalBuf && engineLock !== 'gemini'\)/);
@@ -626,10 +631,10 @@ test('fixed voice lock across page turns & role pitch modulation in AudiobookEng
     assert.equal(spokenUtterances[0].voice?.voiceURI, 'ms-neerja-en');
     assert.equal(spokenUtterances[1].voice?.voiceURI, 'ms-neerja-en');
     assert.equal(spokenUtterances[2].voice?.voiceURI, 'ms-neerja-en');
-    // Every sentence speaks at natural 1.0 pitch without artificial pitch shifts
-    assert.equal(spokenUtterances[0].pitch, 1.0);
-    assert.equal(spokenUtterances[1].pitch, 1.0);
-    assert.equal(spokenUtterances[2].pitch, 1.0);
+    // Bounded expressive prosody keeps pitch natural within [0.94, 1.08] while keeping locked voice
+    assert.ok(spokenUtterances[0].pitch >= 0.94 && spokenUtterances[0].pitch <= 1.08);
+    assert.ok(spokenUtterances[1].pitch >= 0.94 && spokenUtterances[1].pitch <= 1.08);
+    assert.ok(spokenUtterances[2].pitch >= 0.94 && spokenUtterances[2].pitch <= 1.08);
     assert.equal(engine.getLockedVoiceProfileState().lockedSpeechVoiceURI, 'ms-neerja-en');
 
     // UI verification: NeuralVoiceStudioModal includes Balanced tab & proper per-card Test resolution without pitch shifting
@@ -786,7 +791,7 @@ test('AudiobookEngine keeps pitch locked at natural 1.0 and preserves sentence i
 
     await new Promise((r) => globalThis.setTimeout(r, 40));
     assert.equal(spoken.length, 1);
-    assert.equal(spoken[0].pitch, 1.0);
+    assert.ok(spoken[0].pitch >= 0.94 && spoken[0].pitch <= 1.08);
     assert.equal(spoken[0].voice?.voiceURI, 'ms-neerja-en');
     assert.equal(engine.getLockedVoiceProfileState().pitch, 1.0);
     assert.ok(!sentenceChanges.includes(0), 'Must never reset reading sentenceIndex back to 0');
@@ -1153,13 +1158,13 @@ test('server integrates Gemini Live 23-voice engine and client never serves stal
   assert.ok(serverSource.includes('synthesizeGeminiLiveSpeech'), 'server must define synthesizeGeminiLiveSpeech');
   assert.ok(serverSource.includes("'gemini-4-live'"), 'server must support gemini-4-live audio synthesis');
   assert.ok(serverSource.includes('createWavBufferFromPcm24k'), 'server must wrap 24kHz PCM into valid WAV audio');
-  assert.ok(serverSource.includes("persona-voice-v8"), 'server cache key must bump to persona-voice-v8');
+  assert.ok(serverSource.includes("persona-voice-v9"), 'server cache key must bump to persona-voice-v9');
 
   const engineSource = fs.readFileSync(
     path.resolve(process.cwd(), 'src/services/audiobookEngine.ts'),
     'utf8'
   );
-  assert.ok(engineSource.includes("persona-voice-v8"), 'client IDB cache key must bump to persona-voice-v8');
+  assert.ok(engineSource.includes("persona-voice-v9"), 'client IDB cache key must bump to persona-voice-v9');
   assert.ok(
     engineSource.includes("dbCached.engine === 'gemini' && (engineLockKey === 'auto' || engineLockKey === 'gemini')"),
     'client must not serve cached robotic fallback clips unless explicitly locked to fallback'

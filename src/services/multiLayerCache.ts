@@ -134,6 +134,23 @@ export class MultiLayerCache<T> {
     }
   }
 
+  /**
+   * Returns cached L1/L2 value even if its online freshness TTL expired — used when offline
+   * or when slow-network upstream calls fail so previously viewed results remain usable.
+   */
+  async getOfflineStale(key: string): Promise<T | null> {
+    const l1 = this.memory.get(key);
+    if (l1 !== null) return l1;
+    try {
+      const l2Record = await this.l2.get(key);
+      if (!l2Record) return null;
+      this.memory.set(key, l2Record.data, this.defaultTtlMs);
+      return l2Record.data;
+    } catch {
+      return null;
+    }
+  }
+
   async set(key: string, value: T, ttlMs = this.defaultTtlMs): Promise<void> {
     this.memory.set(key, value, ttlMs);
     const expiresAt = ttlMs && ttlMs > 0 ? Date.now() + ttlMs : undefined;

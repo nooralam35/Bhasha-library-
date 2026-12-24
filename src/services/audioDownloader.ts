@@ -1,4 +1,5 @@
 import {
+  detectAutoToneCue,
   prepareTextForTts,
   resolveFixedSpeechLangCode,
   splitSpeechChunks,
@@ -130,8 +131,8 @@ async function fetchTtsChunkWithRetry(
   const gender = voiceOpts?.gender || known?.gender || 'female';
   const category = binding.category;
   const tone = binding.tone;
-  const autoTone = '0';
-  const cue = 'statement';
+  const autoTone = voiceOpts?.autoTone === false ? '0' : '1';
+  const cue = autoTone === '1' ? detectAutoToneCue(text) : 'statement';
 
   let lastError: Error | null = null;
   for (let attempt = 0; attempt < 3; attempt++) {

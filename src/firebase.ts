@@ -7,16 +7,50 @@ import {
   signInWithPopup,
   signOut,
 } from 'firebase/auth';
-import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
+import {
+  doc,
+  getDocFromServer,
+  getFirestore,
+  initializeFirestore,
+  persistentLocalCache,
+  persistentMultipleTabManager,
+} from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
 
 const app = getApps().length ? getApp() : initializeApp(firebaseConfig);
 
+let firestorePersistenceEnabled = false;
+
+function createFirestoreClient() {
+  try {
+    if (typeof window !== 'undefined' && typeof indexedDB !== 'undefined') {
+      const instance = initializeFirestore(
+        app,
+        {
+          localCache: persistentLocalCache({
+            tabManager: persistentMultipleTabManager(),
+          }),
+        },
+        firebaseConfig.firestoreDatabaseId
+      );
+      firestorePersistenceEnabled = true;
+      return instance;
+    }
+  } catch {
+    // Already initialized or restricted environment; fall back cleanly to getFirestore
+  }
+  return getFirestore(app, firebaseConfig.firestoreDatabaseId);
+}
+
 // CRITICAL: Explicitly pass firebaseConfig.firestoreDatabaseId — never fall back to (default)
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+export const db = createFirestoreClient();
 export const auth = getAuth(app);
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
+
+export function isFirestorePersistentCacheEnabled(): boolean {
+  return firestorePersistenceEnabled;
+}
 
 export const signInUser = (email: string, password: string) =>
   signInWithEmailAndPassword(auth, email.trim(), password);
@@ -84,6 +118,7 @@ let connectionTested = false;
 
 export async function testFirestoreConnection(): Promise<void> {
   if (connectionTested) return;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
   connectionTested = true;
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
@@ -94,6 +129,6 @@ export async function testFirestoreConnection(): Promise<void> {
   }
 }
 
-if (typeof window !== 'undefined') {
+if (typeof window !== 'undefined' && navigator.onLine !== false) {
   void testFirestoreConnection();
 }
