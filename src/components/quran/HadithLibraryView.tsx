@@ -179,7 +179,7 @@ export const HadithLibraryView: React.FC<HadithLibraryViewProps> = ({
   return (
     <div className="space-y-4">
       {/* Collection Switcher + Chapter / Search Toolbar */}
-      <div className="rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#201D1A] p-4 space-y-3">
+      <div className="rounded-xl border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6]/80 dark:bg-[#201D1A] p-4 sm:p-5 space-y-3.5">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h2 className="font-serif text-lg font-semibold text-[#1C1917] dark:text-[#F5F2EB]">
@@ -400,7 +400,7 @@ export const HadithLibraryView: React.FC<HadithLibraryViewProps> = ({
                 {h.arabicText && (
                   <p
                     dir="rtl"
-                    className="font-serif text-lg sm:text-xl leading-[2.0] text-[#1C1917] dark:text-[#F5F2EB] text-right"
+                    className="font-['Noto_Naskh_Arabic','Source_Serif_4',Georgia,serif] text-xl sm:text-2xl leading-[2.1] text-[#1C1917] dark:text-[#F5F2EB] text-right"
                   >
                     {h.arabicText}
                   </p>

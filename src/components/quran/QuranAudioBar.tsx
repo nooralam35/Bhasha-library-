@@ -493,14 +493,11 @@ export const QuranAudioBar: React.FC<QuranAudioBarProps> = ({
   };
 
   return (
-    <div className="rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#201D1A] p-3 sm:p-4 space-y-3">
-      {/* Row 1: Strict Separation between Authentic Qari Recitation and Arabic Reader Voice */}
-      <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-[#D6CEBE] dark:border-[#3A342E]">
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="text-[11px] uppercase tracking-wider font-medium text-[#57534E] dark:text-[#B8B0A4]">
-            Audio Engine:
-          </span>
-          <div className="inline-flex rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] p-0.5 shrink-0">
+    <div className="rounded-xl border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6]/90 dark:bg-[#201D1A] px-4 py-3.5 space-y-3">
+      {/* Row 1: Strict Separation between Authentic Qari Recitation and Arabic Reader Voice + Offline Save */}
+      <div className="flex flex-wrap items-center justify-between gap-2.5 pb-2.5 border-b border-[#E5DEC9] dark:border-[#2E2924]">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <div className="inline-flex rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] p-0.5 shrink-0">
             <button
               type="button"
               onClick={() => {
@@ -509,7 +506,7 @@ export const QuranAudioBar: React.FC<QuranAudioBarProps> = ({
                   onChangeAudioMode('qari');
                 }
               }}
-              className={`h-[30px] px-2.5 rounded text-xs font-medium flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors ${
+              className={`h-[34px] px-3 rounded-md text-xs font-medium flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors ${
                 audioMode === 'qari'
                   ? 'bg-[#9A3412] text-[#FBF9F5]'
                   : 'text-[#57534E] dark:text-[#B8B0A4] hover:text-[#1C1917] dark:hover:text-[#F5F2EB]'
@@ -526,7 +523,7 @@ export const QuranAudioBar: React.FC<QuranAudioBarProps> = ({
                   onChangeAudioMode('reader');
                 }
               }}
-              className={`h-[30px] px-2.5 rounded text-xs font-medium flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors ${
+              className={`h-[34px] px-3 rounded-md text-xs font-medium flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors ${
                 audioMode === 'reader'
                   ? 'bg-[#1C1917] dark:bg-[#F5F2EB] text-[#FBF9F5] dark:text-[#161412]'
                   : 'text-[#57534E] dark:text-[#B8B0A4] hover:text-[#1C1917] dark:hover:text-[#F5F2EB]'
@@ -536,87 +533,8 @@ export const QuranAudioBar: React.FC<QuranAudioBarProps> = ({
               Reader Voice (Arabic TTS)
             </button>
           </div>
-        </div>
 
-        {/* Download Surah & Audio Offline Button */}
-        <div className="flex items-center gap-2 shrink-0">
-          {downloadStatusMsg && (
-            <span className="text-[11px] text-[#57534E] dark:text-[#B8B0A4] flex items-center gap-1">
-              <Check className="w-3 h-3 text-[#15803D] dark:text-[#4ADE80]" />
-              {downloadStatusMsg}
-            </span>
-          )}
-          <button
-            type="button"
-            disabled={downloadingOffline || ayahs.length === 0}
-            onClick={() => void handleDownloadOffline()}
-            className="h-[34px] px-3 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] hover:bg-[#EBE6DF] dark:hover:bg-[#2A2622] disabled:opacity-50 text-xs font-medium text-[#1C1917] dark:text-[#F5F2EB] flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
-          >
-            {downloadingOffline ? (
-              <Loader2 className="w-3.5 h-3.5 animate-spin text-[#9A3412]" />
-            ) : (
-              <Download className="w-3.5 h-3.5 text-[#9A3412] dark:text-[#EA580C]" />
-            )}
-            {downloadingOffline ? `Saving ${downloadProgressPct}%` : 'Save Surah Offline'}
-          </button>
-        </div>
-      </div>
-
-      {/* Row 2: Main Transport Controls + Mode-Specific Selectors */}
-      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            aria-label="Previous Ayah"
-            onClick={handlePrevAyah}
-            disabled={activeAyahIndex <= 0}
-            className="h-[38px] w-[38px] rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] disabled:opacity-40 flex items-center justify-center text-[#1C1917] dark:text-[#F5F2EB] cursor-pointer shrink-0"
-          >
-            <SkipBack className="w-4 h-4" />
-          </button>
-
-          {isPlaying && !isPaused ? (
-            <button
-              type="button"
-              onClick={handlePause}
-              className="h-[38px] px-4 rounded-md bg-[#9A3412] hover:bg-[#7C2D12] text-[#FBF9F5] text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <Pause className="w-4 h-4" />
-              Pause
-            </button>
-          ) : (
-            <button
-              type="button"
-              disabled={ayahs.length === 0 || loadingAudio}
-              onClick={handlePlayOrResume}
-              className="h-[38px] px-4 rounded-md bg-[#9A3412] hover:bg-[#7C2D12] disabled:opacity-50 text-[#FBF9F5] text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              {loadingAudio ? <Loader2 className="w-4 h-4 animate-spin" /> : <Play className="w-4 h-4" />}
-              {isPaused ? 'Resume' : audioMode === 'qari' ? 'Play Tilawat' : 'Read Arabic'}
-            </button>
-          )}
-
-          <button
-            type="button"
-            aria-label="Stop Audio"
-            onClick={stopEverything}
-            disabled={!isPlaying && !isPaused}
-            className="h-[38px] w-[38px] rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] disabled:opacity-40 flex items-center justify-center text-[#1C1917] dark:text-[#F5F2EB] cursor-pointer shrink-0"
-          >
-            <Square className="w-3.5 h-3.5" />
-          </button>
-
-          <button
-            type="button"
-            aria-label="Next Ayah"
-            onClick={handleNextAyah}
-            disabled={activeAyahIndex >= ayahs.length - 1}
-            className="h-[38px] w-[38px] rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] disabled:opacity-40 flex items-center justify-center text-[#1C1917] dark:text-[#F5F2EB] cursor-pointer shrink-0"
-          >
-            <SkipForward className="w-4 h-4" />
-          </button>
-
-          <div className="text-xs text-[#1C1917] dark:text-[#F5F2EB] ml-1">
+          <div className="text-xs text-[#1C1917] dark:text-[#F5F2EB] pl-0.5">
             <span className="font-medium">{surahTitle}</span>
             {currentAyah && !fullSurahMode && (
               <span className="text-[#57534E] dark:text-[#B8B0A4] font-mono tabular-nums ml-1.5">
@@ -631,6 +549,85 @@ export const QuranAudioBar: React.FC<QuranAudioBarProps> = ({
           </div>
         </div>
 
+        {/* Download Surah & Audio Offline Button */}
+        <div className="flex items-center gap-2.5 shrink-0">
+          {downloadStatusMsg && (
+            <span className="text-[11px] text-[#57534E] dark:text-[#B8B0A4] flex items-center gap-1">
+              <Check className="w-3 h-3 text-[#15803D] dark:text-[#4ADE80]" />
+              {downloadStatusMsg}
+            </span>
+          )}
+          <button
+            type="button"
+            disabled={downloadingOffline || ayahs.length === 0}
+            onClick={() => void handleDownloadOffline()}
+            className="h-[34px] px-3 rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] hover:bg-[#EBE6DF] dark:hover:bg-[#2A2622] disabled:opacity-50 text-xs font-medium text-[#1C1917] dark:text-[#F5F2EB] flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+          >
+            {downloadingOffline ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin text-[#9A3412]" />
+            ) : (
+              <Download className="w-3.5 h-3.5 text-[#9A3412] dark:text-[#EA580C]" />
+            )}
+            {downloadingOffline ? `Saving ${downloadProgressPct}%` : 'Save Surah Offline'}
+          </button>
+        </div>
+      </div>
+
+      {/* Row 2: Transport Controls + Mode-Specific Voice/Qari & Playback Settings */}
+      <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            aria-label="Previous Ayah"
+            onClick={handlePrevAyah}
+            disabled={activeAyahIndex <= 0}
+            className="h-[40px] w-[40px] rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] hover:bg-[#EBE6DF] dark:hover:bg-[#2A2622] disabled:opacity-40 flex items-center justify-center text-[#1C1917] dark:text-[#F5F2EB] cursor-pointer shrink-0"
+          >
+            <SkipBack className="w-4 h-4" />
+          </button>
+
+          {isPlaying && !isPaused ? (
+            <button
+              type="button"
+              onClick={handlePause}
+              className="h-[40px] px-5 rounded-lg bg-[#9A3412] hover:bg-[#7C2D12] text-[#FBF9F5] text-xs font-semibold flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Pause className="w-4 h-4" />
+              Pause
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={ayahs.length === 0 || loadingAudio}
+              onClick={handlePlayOrResume}
+              className="h-[40px] px-5 rounded-lg bg-[#9A3412] hover:bg-[#7C2D12] disabled:opacity-50 text-[#FBF9F5] text-xs font-semibold flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              {loadingAudio ? <Loader2 className="w-4 h-4 animate-spin" /> : <Play className="w-4 h-4" />}
+              {isPaused ? 'Resume' : audioMode === 'qari' ? 'Play Tilawat' : 'Read Arabic'}
+            </button>
+          )}
+
+          <button
+            type="button"
+            aria-label="Stop Audio"
+            onClick={stopEverything}
+            disabled={!isPlaying && !isPaused}
+            className="h-[40px] w-[40px] rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] hover:bg-[#EBE6DF] dark:hover:bg-[#2A2622] disabled:opacity-40 flex items-center justify-center text-[#1C1917] dark:text-[#F5F2EB] cursor-pointer shrink-0"
+          >
+            <Square className="w-3.5 h-3.5" />
+          </button>
+
+          <button
+            type="button"
+            aria-label="Next Ayah"
+            onClick={handleNextAyah}
+            disabled={activeAyahIndex >= ayahs.length - 1}
+            className="h-[40px] w-[40px] rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] hover:bg-[#EBE6DF] dark:hover:bg-[#2A2622] disabled:opacity-40 flex items-center justify-center text-[#1C1917] dark:text-[#F5F2EB] cursor-pointer shrink-0"
+          >
+            <SkipForward className="w-4 h-4" />
+          </button>
+        </div>
+
         {/* Mode-specific Reciter OR TTS Voice + Speed + Repeat + Sleep Timer */}
         <div className="flex flex-wrap items-center gap-2">
           {audioMode === 'qari' ? (
@@ -642,7 +639,7 @@ export const QuranAudioBar: React.FC<QuranAudioBarProps> = ({
                   onUpdatePrefs({ reciterId: e.target.value });
                   if (isPlaying) stopEverything();
                 }}
-                className="h-[36px] max-w-[200px] px-2.5 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] text-xs font-medium text-[#1C1917] dark:text-[#F5F2EB] cursor-pointer"
+                className="h-[36px] max-w-[210px] px-3 rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] text-xs font-medium text-[#1C1917] dark:text-[#F5F2EB] cursor-pointer"
               >
                 {QARI_RECITERS.map((q) => (
                   <option key={q.id} value={q.id}>
@@ -658,7 +655,7 @@ export const QuranAudioBar: React.FC<QuranAudioBarProps> = ({
                   setFullSurahMode(next);
                   if (isPlaying) void startQariPlaybackAt(activeAyahIndex, next);
                 }}
-                className={`h-[36px] px-2.5 rounded-md border text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                className={`h-[36px] px-3 rounded-lg border text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
                   fullSurahMode
                     ? 'border-[#9A3412] bg-[#9A3412]/10 text-[#9A3412] dark:text-[#FDBA74]'
                     : 'border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] text-[#57534E] dark:text-[#B8B0A4]'
@@ -675,7 +672,7 @@ export const QuranAudioBar: React.FC<QuranAudioBarProps> = ({
                     qariRepeatMode: e.target.value as QuranStudentPreferences['qariRepeatMode'],
                   })
                 }
-                className="h-[36px] px-2 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] text-xs text-[#1C1917] dark:text-[#F5F2EB] cursor-pointer"
+                className="h-[36px] px-2.5 rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] text-xs text-[#1C1917] dark:text-[#F5F2EB] cursor-pointer"
               >
                 <option value="off">Repeat: Off</option>
                 <option value="ayah">Repeat Ayat</option>
@@ -686,7 +683,7 @@ export const QuranAudioBar: React.FC<QuranAudioBarProps> = ({
                 aria-label="Recitation Playback Speed"
                 value={prefs.qariPlaybackRate}
                 onChange={(e) => onUpdatePrefs({ qariPlaybackRate: Number(e.target.value) })}
-                className="h-[36px] px-2 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] text-xs font-mono tabular-nums text-[#1C1917] dark:text-[#F5F2EB] cursor-pointer"
+                className="h-[36px] px-2.5 rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] text-xs font-mono tabular-nums text-[#1C1917] dark:text-[#F5F2EB] cursor-pointer"
               >
                 {[0.75, 0.85, 1.0, 1.15, 1.25, 1.5].map((r) => (
                   <option key={r} value={r}>
@@ -701,7 +698,7 @@ export const QuranAudioBar: React.FC<QuranAudioBarProps> = ({
                 aria-label="Arabic Reader TTS Voice"
                 value={prefs.readerVoiceURI || ''}
                 onChange={(e) => onUpdatePrefs({ readerVoiceURI: e.target.value || null })}
-                className="h-[36px] max-w-[200px] px-2.5 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] text-xs font-medium text-[#1C1917] dark:text-[#F5F2EB] cursor-pointer"
+                className="h-[36px] max-w-[205px] px-3 rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] text-xs font-medium text-[#1C1917] dark:text-[#F5F2EB] cursor-pointer"
               >
                 <option value="">Auto Best Arabic Voice</option>
                 {browserVoices.map((v) => (
@@ -715,7 +712,7 @@ export const QuranAudioBar: React.FC<QuranAudioBarProps> = ({
                 aria-label="Repeat Ayah Count"
                 value={prefs.readerRepeatAyahCount}
                 onChange={(e) => onUpdatePrefs({ readerRepeatAyahCount: Number(e.target.value) })}
-                className="h-[36px] px-2 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] text-xs text-[#1C1917] dark:text-[#F5F2EB] cursor-pointer"
+                className="h-[36px] px-2.5 rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] text-xs text-[#1C1917] dark:text-[#F5F2EB] cursor-pointer"
               >
                 <option value={1}>Repeat: 1x</option>
                 <option value={2}>Repeat: 2x</option>
@@ -723,7 +720,7 @@ export const QuranAudioBar: React.FC<QuranAudioBarProps> = ({
                 <option value={5}>Repeat: 5x</option>
               </select>
 
-              <label className="flex items-center gap-1.5 text-xs text-[#57534E] dark:text-[#B8B0A4] px-1">
+              <label className="flex items-center gap-2 text-xs text-[#57534E] dark:text-[#B8B0A4] px-2 h-[36px] rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412]">
                 <Volume2 className="w-3.5 h-3.5" />
                 <input
                   aria-label="Reader Voice Speed"
@@ -743,13 +740,13 @@ export const QuranAudioBar: React.FC<QuranAudioBarProps> = ({
           )}
 
           {/* Sleep Timer */}
-          <div className="flex items-center gap-1">
+          <div className="flex items-center gap-1.5 h-[36px] px-2.5 rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412]">
             <Clock className="w-3.5 h-3.5 text-[#57534E] dark:text-[#B8B0A4]" />
             <select
               aria-label="Sleep Timer"
               value={sleepTimer}
               onChange={(e) => selectSleepTimer(Number(e.target.value) as SleepTimerChoice)}
-              className="h-[36px] px-2 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] text-xs text-[#1C1917] dark:text-[#F5F2EB] cursor-pointer"
+              className="bg-transparent text-xs text-[#1C1917] dark:text-[#F5F2EB] cursor-pointer focus:outline-none"
             >
               <option value={0}>Timer: Off</option>
               <option value={5}>Sleep 5m</option>
