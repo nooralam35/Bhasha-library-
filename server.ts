@@ -56,6 +56,7 @@ import {
   sanitizeExternalHttpUrl,
 } from './src/services/libraryAdapters/httpClient.ts';
 import {
+  autocorrectBookSearchQuery,
   classifyTitleMatch,
   cleanBookSearchInput,
   detectPartialVolumeMarker,
@@ -68,7 +69,11 @@ import {
   isWeakExternalPdfUrl,
   scoreWorldBookRelevance,
 } from './src/services/searchRelevance.ts';
-import { WORLD_BOOK_CATEGORIES, type WorldBookResult } from './src/types.ts';
+import {
+  WORLD_BOOK_CATEGORIES,
+  type QueryCorrectionInfo,
+  type WorldBookResult,
+} from './src/types.ts';
 import {
   extractRemoteDocumentMetadata,
   type RemoteMetadataResult,
@@ -220,6 +225,10 @@ interface IaInspectResult {
   isPartialVolume?: boolean;
   volumeInfo?: string;
   pageCount?: number;
+  isScanned?: boolean;
+  hasSearchableText?: boolean;
+  ocrAvailable?: boolean;
+  ocrTextUrl?: string;
 }
 
 const iaItemCache = new Map<string, CacheEntry<IaInspectResult>>();
@@ -229,6 +238,7 @@ const metadataExtractCache = new Map<string, CacheEntry<RemoteMetadataResult>>()
 const ocrLayoutCache = new Map<string, CacheEntry<{ blocks: unknown[] }>>();
 const globalWebSearchCache = new Map<string, CacheEntry<WorldBookResult[]>>();
 const suggestionResolveCache = new Map<string, CacheEntry<WorldBookResult | null>>();
+const spellCorrectionCache = new Map<string, CacheEntry<string | null>>();
 const coverMissCache = new Map<string, number>();
 
 const inFlightWorldSearch = new Map<string, Promise<unknown>>();
@@ -622,6 +632,64 @@ async function createServer() {
     });
   });
 
+  async function smartQuerySpellCorrectServer(
+    rawQuery: string,
+    signal?: AbortSignal
+  ): Promise<string | null> {
+    const cleanQ = cleanBookSearchInput(rawQuery);
+    if (!cleanQ || cleanQ.length < 3 || /^https?:\/\//i.test(cleanQ)) return null;
+
+    const local = autocorrectBookSearchQuery(cleanQ);
+    if (local.changed) return local.corrected;
+
+    const key = cleanQ.toLowerCase();
+    const cached = getCached<string | null>(spellCorrectionCache, key);
+    if (cached !== undefined && cached !== null) {
+      return cached;
+    }
+
+    const ai = getServerGeminiClient();
+    if (!ai || signal?.aborted) return null;
+
+    try {
+      const interaction = await Promise.race([
+        ai.interactions.create({
+          model: 'gemini-helium',
+          store: false,
+          system_instruction:
+            'You correct spelling typos, spacing, or slightly misspelled author/book names in a global library search query. Return strictly JSON {"corrected":"<corrected query>"} — or {"corrected":""} if the query is already correctly spelled or unambiguous. Keep language natural and concise.',
+          input: `Book search query: "${cleanQ}"`,
+        }),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 2200)),
+      ]);
+      if (!interaction || signal?.aborted) return null;
+
+      const outputs = interaction as unknown as {
+        outputs?: Array<{ text?: string }>;
+        text?: string;
+      };
+      const rawText =
+        outputs.outputs?.map((o) => o.text || '').join('\n').trim() ||
+        outputs.text ||
+        '';
+      const parsed = parseStrictJsonObject(rawText) as { corrected?: string } | null;
+      const candidate = cleanWhitespace(parsed?.corrected || '');
+      if (
+        candidate &&
+        candidate.length >= 3 &&
+        candidate.length <= 120 &&
+        candidate.toLowerCase() !== cleanQ.toLowerCase()
+      ) {
+        setCached(spellCorrectionCache, key, candidate);
+        return candidate;
+      }
+      setCached(spellCorrectionCache, key, null);
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
   /**
    * Real-time title auto-suggestion endpoint delegating to the modular library adapter aggregator.
    */
@@ -630,27 +698,55 @@ async function createServer() {
     const rawCat = typeof req.query.category === 'string' ? req.query.category.trim() : 'All Books';
     const lang =
       typeof req.query.lang === 'string' && req.query.lang.trim() ? req.query.lang.trim() : 'all';
+    const exactQuery = req.query.exactQuery === '1' || req.query.exactQuery === 'true';
     if (query.length < 2) {
       res.json({ suggestions: [] });
       return;
     }
 
-    const cacheKey = `${query.toLowerCase()}::${rawCat.toLowerCase()}::${lang.toLowerCase()}`;
+    const localSpell = !exactQuery
+      ? autocorrectBookSearchQuery(query)
+      : { corrected: query, changed: false, replacements: [] };
+    const effectiveSuggestQ = localSpell.changed ? localSpell.corrected : query;
+
+    const cacheKey = `${effectiveSuggestQ.toLowerCase()}::${rawCat.toLowerCase()}::${lang.toLowerCase()}`;
     res.setHeader('Cache-Control', 'public, max-age=180, stale-while-revalidate=600');
-    const cached = getCached<{ suggestions: unknown[] }>(worldSuggestCache, cacheKey);
+    const cached = getCached<{ suggestions: unknown[]; correctedQuery?: string }>(worldSuggestCache, cacheKey);
     if (cached) {
       res.json(cached);
       return;
     }
 
-    const suggestions = await aggregateBookTitleSuggestions(
-      query,
+    let suggestions = await aggregateBookTitleSuggestions(
+      effectiveSuggestQ,
       rawCat,
       undefined,
       undefined,
       lang
     );
-    const payload = { suggestions };
+    let correctedUsed = localSpell.changed ? localSpell.corrected : undefined;
+
+    if (suggestions.length === 0 && !exactQuery && !localSpell.changed) {
+      const aiFixed = await smartQuerySpellCorrectServer(effectiveSuggestQ);
+      if (aiFixed) {
+        const retried = await aggregateBookTitleSuggestions(
+          aiFixed,
+          rawCat,
+          undefined,
+          undefined,
+          lang
+        );
+        if (retried.length > 0) {
+          suggestions = retried;
+          correctedUsed = aiFixed;
+        }
+      }
+    }
+
+    const payload = {
+      suggestions,
+      ...(correctedUsed ? { correctedQuery: correctedUsed } : {}),
+    };
     if (suggestions.length > 0) {
       setCached(worldSuggestCache, cacheKey, payload);
     }
@@ -738,8 +834,22 @@ async function createServer() {
    * Uses bounded cache + single-flight request coalescing for zero redundant upstream calls.
    */
   app.get(['/api/world-search', '/api/searchBooksProxy'], async (req, res) => {
-    const query = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    const rawUserQuery = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    const exactQueryMode = req.query.exactQuery === '1' || req.query.exactQuery === 'true';
+    const localCorrection = !exactQueryMode
+      ? autocorrectBookSearchQuery(rawUserQuery)
+      : { corrected: rawUserQuery, changed: false, replacements: [] };
+    const query = localCorrection.changed ? localCorrection.corrected : rawUserQuery;
     const cleanQGlobal = cleanBookSearchInput(query);
+    let activeCorrection: QueryCorrectionInfo | undefined = localCorrection.changed
+      ? {
+          originalQuery: rawUserQuery,
+          correctedQuery: localCorrection.corrected,
+          wasAutoCorrected: true,
+          reason: 'spelling',
+        }
+      : undefined;
+
     const rawCat = typeof req.query.category === 'string' ? req.query.category.trim() : 'All Books';
     const disableAutoGenre = req.query.autoGenre === '0' || req.query.autoGenre === 'false';
     const strictCategory = req.query.strictCategory === '1' || req.query.strictCategory === 'true';
@@ -768,7 +878,9 @@ async function createServer() {
     const isSelectiveRetry = Boolean(
       requestedAdapterIds && (selectedAdapters.length > 0 || requestedAdapterIds.has('globalWeb'))
     );
-    const cacheKey = `${query.toLowerCase()}::${resolvedCat.toLowerCase()}::${lang.toLowerCase()}::p${page}`;
+    const cacheKey = `${rawUserQuery.toLowerCase()}::${resolvedCat.toLowerCase()}::${lang.toLowerCase()}::p${page}${
+      exactQueryMode ? '::exact' : ''
+    }`;
 
     type SuggestPayload = {
       suggestions: Array<{
@@ -788,25 +900,29 @@ async function createServer() {
       }>;
     };
 
+    type WorldSearchPayload = Awaited<ReturnType<typeof aggregateWorldBookSearch>>;
+
     const formatStrictPayload = <
       T extends {
         results: WorldBookResult[];
+        queryCorrection?: QueryCorrectionInfo;
       },
     >(
       payload: T
     ) => {
+      const rankQ = payload.queryCorrection?.wasAutoCorrected
+        ? cleanBookSearchInput(payload.queryCorrection.correctedQuery)
+        : cleanQGlobal;
       const filteredResults =
         strictCategory && resolvedCat !== 'All Books'
           ? filterBooksStrictlyByGenre(payload.results, resolvedCat)
           : payload.results;
       return {
         ...payload,
-        results: rankServerBookResults(filteredResults, cleanQGlobal, resolvedCat, lang),
+        results: rankServerBookResults(filteredResults, rankQ, resolvedCat, lang),
         resolvedCategory: resolvedCat,
       };
     };
-
-    type WorldSearchPayload = Awaited<ReturnType<typeof aggregateWorldBookSearch>>;
 
     const startEagerEnrichment = (signal?: AbortSignal) => {
       if (cleanQGlobal.length < 2 || page > 1 || isSelectiveRetry) {
@@ -843,7 +959,10 @@ async function createServer() {
     ): Promise<WorldSearchPayload> => {
       const cleanQ = cleanQGlobal;
       if (cleanQ.length < 2 || page > 1 || signal?.aborted) {
-        return payload;
+        return {
+          ...payload,
+          ...(activeCorrection ? { queryCorrection: activeCorrection } : {}),
+        };
       }
 
       const strongMatchCount = payload.results.filter(
@@ -930,13 +1049,6 @@ async function createServer() {
         ]);
       }
 
-      if (extraBooks.length === 0 && !globalWebRan) {
-        return {
-          ...payload,
-          results: rankServerBookResults(payload.results, cleanQ, resolvedCat, lang),
-        };
-      }
-
       const validExtras = filterVerifiedWorkingResults(extraBooks, resolvedCat);
       const mergedIds = new Set(payload.results.map((r) => r.id));
       const newOnes = validExtras.filter((b) => {
@@ -944,17 +1056,66 @@ async function createServer() {
         mergedIds.add(b.id);
         return true;
       });
+      let combinedResults = [...newOnes, ...payload.results];
+      let rankingQ = cleanQ;
 
-      const rankedAll = rankServerBookResults(
-        [...newOnes, ...payload.results],
-        cleanQ,
-        resolvedCat,
-        lang
-      );
+      // 3) Smart AI spell/title fallback when primary search returned sparse or 0 title matches
+      const postStrongCount = combinedResults.filter(
+        (b) => classifyTitleMatch(b.title, b.author, cleanQ).score >= 25_000
+      ).length;
+      if (
+        !exactQueryMode &&
+        !isSelectiveRetry &&
+        !activeCorrection &&
+        cleanQ.length >= 3 &&
+        (combinedResults.length < 2 || postStrongCount === 0)
+      ) {
+        const aiCorrected = await smartQuerySpellCorrectServer(cleanQ, signal);
+        if (aiCorrected && !signal?.aborted) {
+          try {
+            const correctedPayload = await aggregateWorldBookSearch(
+              aiCorrected,
+              resolvedCat,
+              signal,
+              selectedAdapters,
+              page,
+              lang,
+              4500
+            );
+            if (correctedPayload.results.length > 0) {
+              activeCorrection = {
+                originalQuery: rawUserQuery,
+                correctedQuery: aiCorrected,
+                wasAutoCorrected: true,
+                reason: 'ai-spelling',
+              };
+              rankingQ = cleanBookSearchInput(aiCorrected);
+              for (const b of correctedPayload.results) {
+                if (!mergedIds.has(b.id)) {
+                  mergedIds.add(b.id);
+                  combinedResults.push(b);
+                }
+              }
+            }
+          } catch {
+            // Keep existing results if spell-retry fails
+          }
+        }
+      }
+
+      if (newOnes.length === 0 && !globalWebRan && !activeCorrection) {
+        return {
+          ...payload,
+          results: rankServerBookResults(payload.results, rankingQ, resolvedCat, lang),
+        };
+      }
+
+      const rankedAll = rankServerBookResults(combinedResults, rankingQ, resolvedCat, lang);
 
       return {
         ...payload,
         results: rankedAll,
+        ...(activeCorrection ? { queryCorrection: activeCorrection } : {}),
         sourceCounts: {
           ...payload.sourceCounts,
           globalWeb: (payload.sourceCounts.globalWeb || 0) + globalWebAddedCount,
@@ -1005,7 +1166,10 @@ async function createServer() {
         (partial) => {
           if (streamAbort.signal.aborted || res.writableEnded) return;
           try {
-            res.write(`${JSON.stringify({ type: 'partial', ...formatStrictPayload(partial) })}\n`);
+            const enrichedPartial = activeCorrection
+              ? { ...partial, queryCorrection: activeCorrection }
+              : partial;
+            res.write(`${JSON.stringify({ type: 'partial', ...formatStrictPayload(enrichedPartial) })}\n`);
           } catch {
             streamAbort.abort();
           }
@@ -1014,7 +1178,10 @@ async function createServer() {
 
       if (!streamAbort.signal.aborted && !res.writableEnded && basePayload.results.length > 0) {
         try {
-          res.write(`${JSON.stringify({ type: 'partial', ...formatStrictPayload(basePayload) })}\n`);
+          const enrichedBase = activeCorrection
+            ? { ...basePayload, queryCorrection: activeCorrection }
+            : basePayload;
+          res.write(`${JSON.stringify({ type: 'partial', ...formatStrictPayload(enrichedBase) })}\n`);
         } catch {
           streamAbort.abort();
         }
@@ -1048,6 +1215,7 @@ async function createServer() {
                     gutendex: 'ok',
                     openLibrary: 'ok',
                     internetArchive: 'ok',
+                    loc: 'ok',
                     oapen: 'ok',
                     openStax: 'ok',
                     libreTexts: 'ok',
@@ -1066,6 +1234,7 @@ async function createServer() {
                     gutendex: 0,
                     openLibrary: 0,
                     internetArchive: 0,
+                    loc: 0,
                     oapen: 0,
                     openStax: 0,
                     libreTexts: 0,
@@ -1303,6 +1472,31 @@ async function createServer() {
           ? Array.from({ length: totalScanPages }, (_, idx) => `${base}/page/n${idx}_w900.jpg`)
           : undefined;
 
+        const hasScanFiles = files.some((f) => {
+          const fmt = (f.format || '').toLowerCase();
+          return (
+            fmt.includes('scandata') ||
+            fmt.includes('jp2') ||
+            fmt.includes('djvu') ||
+            fmt.includes('image container pdf') ||
+            fmt.includes('abbyy')
+          );
+        });
+        const hasSearchableOcr = Boolean(
+          !restricted &&
+            (txt ||
+              files.some((f) => {
+                const fmt = (f.format || '').toLowerCase();
+                return (
+                  fmt.includes('text pdf') ||
+                  fmt.includes('searchable pdf') ||
+                  fmt.includes('abbyy') ||
+                  fmt.includes('hocr') ||
+                  fmt.includes('djvutxt')
+                );
+              }))
+        );
+
         const result: IaInspectResult = {
           title: rawItemTitle ? String(rawItemTitle) : undefined,
           epub,
@@ -1313,6 +1507,10 @@ async function createServer() {
           isPartialVolume: volMeta.isPartial || undefined,
           volumeInfo: volMeta.volumeLabel,
           pageCount: exactPageCount,
+          isScanned: hasScanFiles || Boolean(exactPageCount && exactPageCount > 0),
+          hasSearchableText: hasSearchableOcr,
+          ocrAvailable: hasSearchableOcr,
+          ocrTextUrl: txt,
         };
         setCached(iaItemCache, id, result);
         return result;

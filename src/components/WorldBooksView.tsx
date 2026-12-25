@@ -14,7 +14,10 @@ import {
   Layers,
   Loader2,
   RotateCcw,
+  ScanText,
   Search,
+  ShieldCheck,
+  SlidersHorizontal,
   Sparkles,
   Star,
   Trash2,
@@ -31,21 +34,32 @@ import {
   saveSearchHistoryQuery,
 } from '../services/searchHistory';
 import {
+  classifyBookFormats,
   classifyTitleMatch,
   detectDirectBookUrl,
+  extractEditionLabel,
   extractNormalizedVolumeKey,
   extractParentBookTitle,
   extractVolumeSortOrder,
   filterBooksStrictlyByGenre,
+  filterWorldBooksAdvanced,
   formatVolumeBadgeLabel,
   identifyPrimaryGenre,
   matchesBookFilterQuery,
   normalizeSearchText,
+  resolveBookAccessInfo,
   resolveGenreTabCategory,
   resolveLanguageCodeFromQuery,
   resolveMatchingCategories,
   scoreWorldBookRelevance,
+  type AccessFilterMode,
+  type AvailabilityFilterMode,
   type BookSearchScope,
+  type GranularFormatFilter,
+  type PageCountRangeFilter,
+  type VolumeModeFilter,
+  type WorldBooksAdvancedFilters,
+  type YearPresetFilter,
 } from '../services/searchRelevance';
 import type { ExternalLibraryId } from '../services/libraryAdapters/types';
 import {
@@ -65,7 +79,12 @@ import {
   type CoverSearchExtraction,
   type FederatedSearchResponse,
 } from '../services/worldBooks';
-import { WORLD_BOOK_CATEGORIES, type AggregatedBookGroup, type WorldBookResult } from '../types';
+import {
+  WORLD_BOOK_CATEGORIES,
+  type AggregatedBookGroup,
+  type QueryCorrectionInfo,
+  type WorldBookResult,
+} from '../types';
 import { AdSlot, FeaturedStudyPicksStrip } from './AdSlot';
 import { BookCoverImage } from './BookCoverImage';
 import { CatalogPagination } from './CatalogPagination';
@@ -205,6 +224,10 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
   const [downloadableOnly, setDownloadableOnly] = useState(false);
   const [sortBy, setSortBy] = useState<SortOption>('relevance');
   const [searchScope, setSearchScope] = useState<BookSearchScope>('all');
+  const [advancedFilters, setAdvancedFilters] = useState<WorldBooksAdvancedFilters>({});
+  const [showAdvancedFilters, setShowAdvancedFilters] = useState(false);
+  const [queryCorrection, setQueryCorrection] = useState<QueryCorrectionInfo | null>(null);
+  const exactQueryRef = useRef(false);
 
   const detectedDirectUrl = useMemo(() => detectDirectBookUrl(query), [query]);
   const matchedGenresFromQuery = useMemo(
@@ -228,6 +251,7 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
     archive: initialCachedFeed?.sourceCounts?.archive || 0,
     openLibrary: initialCachedFeed?.sourceCounts?.openLibrary || 0,
     gutenberg: initialCachedFeed?.sourceCounts?.gutenberg || 0,
+    loc: initialCachedFeed?.sourceCounts?.loc || 0,
     arxiv: initialCachedFeed?.sourceCounts?.arxiv || 0,
     oapen: initialCachedFeed?.sourceCounts?.oapen || 0,
     standardEbooks: initialCachedFeed?.sourceCounts?.standardEbooks || 0,
@@ -351,7 +375,8 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
     searchText: string,
     category: string,
     lang = languageFilter,
-    scope: BookSearchScope = searchScope
+    scope: BookSearchScope = searchScope,
+    exactQueryOverride?: boolean
   ) => {
     if (searchDebounceTimerRef.current !== null) {
       window.clearTimeout(searchDebounceTimerRef.current);
@@ -367,6 +392,7 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
     ) {
       pinnedSuggestionBookRef.current = null;
     }
+    const useExactQuery = exactQueryOverride ?? exactQueryRef.current;
 
     abortRef.current?.abort();
     loadMoreAbortRef.current?.abort();
@@ -384,6 +410,7 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
     setIsBackgroundRefreshing(canRefreshInBackground);
     setLoadingMore(false);
     setGlobalWebNotice(null);
+    setQueryCorrection(null);
     setError(null);
     setLoadMoreError(null);
     setUpstreamPage(1);
@@ -451,6 +478,7 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
         {
           disableAutoGenre: isAllBooksMode,
           strictGenre: primaryGenre !== 'All Books',
+          exactQuery: useExactQuery,
         }
       );
       if (syncCached) {
@@ -467,6 +495,7 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
           );
           setResults(withPinned);
           setSettledQuery(rawTrimmed);
+          setQueryCorrection(syncCached.queryCorrection || null);
           setSourceCounts(syncCached.sourceCounts);
           setFailedSources(syncCached.failedSources || []);
           setFailedSourceIds(syncCached.failedSourceIds || []);
@@ -531,6 +560,7 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
         {
           disableAutoGenre: isAllBooksMode,
           strictGenre: primaryGenre !== 'All Books',
+          exactQuery: useExactQuery,
           onPartialResults: (partial) => {
             if (controller.signal.aborted) return;
             const strictPartial =
@@ -547,6 +577,9 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
             latestPrimaryForRecs = withPinnedPartial;
             setResults(withPinnedPartial);
             setSettledQuery(rawTrimmed);
+            if (partial.queryCorrection) {
+              setQueryCorrection(partial.queryCorrection);
+            }
             setSourceCounts(partial.sourceCounts);
             setHasMoreUpstream(Boolean(partial.hasMore));
             setLoading(false);
@@ -572,6 +605,7 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
 
       setResults(mergedFinalResults);
       setSettledQuery(rawTrimmed);
+      setQueryCorrection(response.queryCorrection || null);
       setSourceCounts(response.sourceCounts);
       setFailedSources(response.failedSources || []);
       setFailedSourceIds(response.failedSourceIds || []);
@@ -675,6 +709,7 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
           {
             disableAutoGenre: activeCategory === 'All Books',
             strictGenre: activeCategory !== 'All Books',
+            exactQuery: exactQueryRef.current,
           }
         );
         if (controller.signal.aborted) return;
@@ -711,6 +746,7 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
           archive: prev.archive + (response.sourceCounts.archive || 0),
           openLibrary: prev.openLibrary + (response.sourceCounts.openLibrary || 0),
           gutenberg: prev.gutenberg + (response.sourceCounts.gutenberg || 0),
+          loc: (prev.loc || 0) + (response.sourceCounts.loc || 0),
           arxiv: prev.arxiv + (response.sourceCounts.arxiv || 0),
           oapen: prev.oapen + (response.sourceCounts.oapen || 0),
           standardEbooks: prev.standardEbooks + (response.sourceCounts.standardEbooks || 0),
@@ -1127,6 +1163,7 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
           archive: response.sourceCounts.archive || 0,
           openLibrary: response.sourceCounts.openLibrary || 0,
           gutenberg: response.sourceCounts.gutenberg || 0,
+          loc: response.sourceCounts.loc || 0,
           arxiv: response.sourceCounts.arxiv || 0,
           oapen: response.sourceCounts.oapen || 0,
           standardEbooks: response.sourceCounts.standardEbooks || 0,
@@ -1158,6 +1195,7 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
     skipNextSuggestRef.current = true;
     skipNextDebouncedSearchRef.current = true;
     suggestAbortRef.current?.abort();
+    exactQueryRef.current = false;
     pinnedSuggestionBookRef.current = item.book || null;
     if (item.book) {
       addLockedBooksToBucket(item.title, languageFilter, [item.book]);
@@ -1170,7 +1208,7 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
     setSuggestionsOpen(false);
     setActiveSuggestionIdx(-1);
     setSortBy('relevance');
-    void runSearch(item.title, activeCategory, languageFilter, searchScope);
+    void runSearch(item.title, activeCategory, languageFilter, searchScope, false);
 
     // Ensure clicked suggestion resolves from any digital library or worldwide web scan if not already bundled
     if (!item.book) {
@@ -1189,12 +1227,13 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
     skipNextSuggestRef.current = true;
     skipNextDebouncedSearchRef.current = true;
     suggestAbortRef.current?.abort();
+    exactQueryRef.current = false;
     setQuery(entry);
     setSearchHistory(saveSearchHistoryQuery(entry));
     setSuggestionsOpen(false);
     setActiveSuggestionIdx(-1);
     setSortBy('relevance');
-    runSearch(entry, activeCategory, languageFilter, searchScope);
+    runSearch(entry, activeCategory, languageFilter, searchScope, false);
   };
 
   const handleRemoveHistoryEntry = (entry: string) => {
@@ -1271,12 +1310,13 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
   const handlePopularClick = (term: string) => {
     skipNextSuggestRef.current = true;
     skipNextDebouncedSearchRef.current = true;
+    exactQueryRef.current = false;
     setQuery(term);
     setSearchHistory(saveSearchHistoryQuery(term));
     setSuggestionsOpen(false);
     setActiveSuggestionIdx(-1);
     setSortBy('relevance');
-    runSearch(term, activeCategory, languageFilter, searchScope);
+    runSearch(term, activeCategory, languageFilter, searchScope, false);
   };
 
   const effectivePrimaryGenre =
@@ -1286,15 +1326,66 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
       ? resolvedPrimaryGenre
       : activeCategory;
 
+  const activeAdvancedFilterCount = useMemo(() => {
+    let count = 0;
+    if (advancedFilters.authorQuery?.trim()) count++;
+    if (advancedFilters.subjectQuery?.trim()) count++;
+    if (advancedFilters.publisherQuery?.trim()) count++;
+    if (advancedFilters.yearPreset && advancedFilters.yearPreset !== 'all') count++;
+    if (advancedFilters.yearFrom !== undefined || advancedFilters.yearTo !== undefined) count++;
+    if (advancedFilters.granularFormat && advancedFilters.granularFormat !== 'all') count++;
+    if (advancedFilters.pageCountRange && advancedFilters.pageCountRange !== 'all') count++;
+    if (advancedFilters.volumeMode && advancedFilters.volumeMode !== 'all') count++;
+    if (advancedFilters.volumeQuery?.trim()) count++;
+    if (advancedFilters.accessType && advancedFilters.accessType !== 'all') count++;
+    if (advancedFilters.availability && advancedFilters.availability !== 'all') count++;
+    return count;
+  }, [advancedFilters]);
+
+  const availablePublishers = useMemo(() => {
+    const pubs = new Set<string>();
+    for (const b of results) {
+      const p = (b.publisher || '').trim();
+      if (p) pubs.add(p);
+    }
+    return Array.from(pubs).slice(0, 30);
+  }, [results]);
+
+  const availableSubjects = useMemo(() => {
+    const subjs = new Set<string>();
+    for (const b of results) {
+      for (const s of b.subjects || []) {
+        const clean = (s || '').trim();
+        if (clean && !/^(original scan|scanned book)$/i.test(clean)) {
+          subjs.add(clean);
+        }
+      }
+    }
+    return Array.from(subjs).slice(0, 35);
+  }, [results]);
+
+  const resetAllFilters = () => {
+    setSearchScope('all');
+    setLanguageFilter('all');
+    setFormatFilter('all');
+    setDownloadableOnly(false);
+    setAdvancedFilters({});
+  };
+
   const displayedResults = useMemo(() => {
     const normFilterLang =
       languageFilter !== 'all' ? normalizeWorldLanguageCode(languageFilter) : 'all';
     const activeFilterText = detectedDirectUrl ? '' : query.trim();
     const isQuerySettled = activeFilterText === settledQuery.trim();
+    const effectiveGranularFormat: GranularFormatFilter =
+      advancedFilters.granularFormat && advancedFilters.granularFormat !== 'all'
+        ? advancedFilters.granularFormat
+        : formatFilter;
 
     const baseFiltered = results.filter((book) => {
       if (downloadableOnly) {
-        if (!book.formats.pdf && !book.formats.epub && !book.formats.txt && !book.iaIdentifier) {
+        const access = resolveBookAccessInfo(book);
+        if (!access.isDownloadable) {
           return false;
         }
       }
@@ -1313,11 +1404,16 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
       return true;
     });
 
+    const advancedFiltered = filterWorldBooksAdvanced(baseFiltered, {
+      ...advancedFilters,
+      granularFormat: effectiveGranularFormat,
+    });
+
     // Apply scoped instant filtering from the top search bar (Author / Title / Language) without flashing empty mid-debounce
     const scopedFiltered =
       activeFilterText && searchScope !== 'all'
         ? (() => {
-            const matches = baseFiltered.filter((book) =>
+            const matches = advancedFiltered.filter((book) =>
               matchesBookFilterQuery(
                 {
                   title: book.title,
@@ -1330,9 +1426,9 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
               )
             );
             if (matches.length > 0 || isQuerySettled) return matches;
-            return baseFiltered;
+            return advancedFiltered;
           })()
-        : baseFiltered;
+        : advancedFiltered;
 
     // Strictly filter UI results by the identified primary genre before rendering
     const filtered =
@@ -1344,8 +1440,12 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
     const scoreById = new Map<string, number>();
     const groupBestScore = new Map<string, number>();
     if (sortBy === 'relevance') {
+      const scoringQuery =
+        queryCorrection?.wasAutoCorrected && !exactQueryRef.current
+          ? queryCorrection.correctedQuery
+          : activeFilterText;
       for (const b of filtered) {
-        const s = scoreWorldBookRelevance(b, activeFilterText, effectivePrimaryGenre, languageFilter);
+        const s = scoreWorldBookRelevance(b, scoringQuery, effectivePrimaryGenre, languageFilter);
         scoreById.set(b.id, s);
         const gk =
           b.seriesGroupKey ||
@@ -1394,9 +1494,11 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
     downloadableOnly,
     languageFilter,
     formatFilter,
+    advancedFilters,
     sortBy,
     query,
     settledQuery,
+    queryCorrection,
     detectedDirectUrl,
     effectivePrimaryGenre,
     searchScope,
@@ -1414,31 +1516,37 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
         (b) => `${normalizeSearchText(b.title)}::${normalizeSearchText(b.author)}`
       )
     );
+    const effectiveGranularFormat: GranularFormatFilter =
+      advancedFilters.granularFormat && advancedFilters.granularFormat !== 'all'
+        ? advancedFilters.granularFormat
+        : formatFilter;
 
-    return recommendedResults
-      .filter((book) => {
-        const taKey = `${normalizeSearchText(book.title)}::${normalizeSearchText(book.author)}`;
-        if (primaryIds.has(book.id) || primaryTa.has(taKey)) return false;
-        if (downloadableOnly) {
-          if (!book.formats.pdf && !book.formats.epub && !book.formats.txt && !book.iaIdentifier) {
-            return false;
-          }
-        }
-        if (normFilterLang !== 'all') {
-          const bLang = normalizeWorldLanguageCode(book.language || 'en');
-          const matchesExact = bLang === normFilterLang;
-          const matchesChinese =
-            normFilterLang.startsWith('zh') && bLang.startsWith('zh');
-          if (!matchesExact && !matchesChinese) return false;
-        }
-        if (formatFilter === 'pdf') {
-          if (!book.formats.pdf && !book.iaIdentifier) return false;
-        } else if (formatFilter === 'epub_txt') {
-          if (!book.formats.epub && !book.formats.txt) return false;
-        }
-        return true;
-      })
-      .slice(0, 12);
+    const langAndPrimaryFiltered = recommendedResults.filter((book) => {
+      const taKey = `${normalizeSearchText(book.title)}::${normalizeSearchText(book.author)}`;
+      if (primaryIds.has(book.id) || primaryTa.has(taKey)) return false;
+      if (downloadableOnly) {
+        const access = resolveBookAccessInfo(book);
+        if (!access.isDownloadable) return false;
+      }
+      if (normFilterLang !== 'all') {
+        const bLang = normalizeWorldLanguageCode(book.language || 'en');
+        const matchesExact = bLang === normFilterLang;
+        const matchesChinese =
+          normFilterLang.startsWith('zh') && bLang.startsWith('zh');
+        if (!matchesExact && !matchesChinese) return false;
+      }
+      if (formatFilter === 'pdf') {
+        if (!book.formats.pdf && !book.iaIdentifier) return false;
+      } else if (formatFilter === 'epub_txt') {
+        if (!book.formats.epub && !book.formats.txt) return false;
+      }
+      return true;
+    });
+
+    return filterWorldBooksAdvanced(langAndPrimaryFiltered, {
+      ...advancedFilters,
+      granularFormat: effectiveGranularFormat,
+    }).slice(0, 12);
   }, [
     effectivePrimaryGenre,
     recommendedResults,
@@ -1446,6 +1554,7 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
     downloadableOnly,
     languageFilter,
     formatFilter,
+    advancedFilters,
   ]);
 
   useEffect(() => {
@@ -1457,6 +1566,7 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
     languageFilter,
     formatFilter,
     downloadableOnly,
+    advancedFilters,
     sortBy,
     searchScope,
   ]);
@@ -1592,9 +1702,9 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
 
         <p className="text-sm text-[#57534E] dark:text-[#B8B0A4] max-w-3xl leading-relaxed">
           Search full books with covers across Gutendex (Project Gutenberg), Open Library, Internet
-          Archive, OAPEN/DOAB, arXiv Open, Standard Ebooks, and Google Books. Every result opens
-          directly for online reading, {targetLangLabel} translation, audiobook narration,
-          bookmarking, and instant 1-click unlimited PDF/file download.
+          Archive, Library of Congress, OAPEN/DOAB, arXiv Open, Standard Ebooks, and Google Books.
+          Every legally open result supports online reading, {targetLangLabel} translation,
+          audiobook narration, bookmarking, and instant 1-click PDF/EPUB/TXT download.
         </p>
 
         <div className="flex flex-wrap items-center gap-2 pt-0.5">
@@ -1687,6 +1797,8 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
               onChange={(e) => {
                 const cleanValue = e.target.value.replace(/[\r\n\t]+/g, ' ');
                 pinnedSuggestionBookRef.current = null;
+                exactQueryRef.current = false;
+                setQueryCorrection(null);
                 setQuery(cleanValue);
                 setActiveSuggestionIdx(-1);
                 if (
@@ -1756,12 +1868,14 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
                   aria-label="Clear search query"
                   onClick={() => {
                     skipNextDebouncedSearchRef.current = true;
+                    exactQueryRef.current = false;
+                    setQueryCorrection(null);
                     setQuery('');
                     setSuggestions([]);
                     setSuggestionsOpen(searchHistory.length > 0);
                     setActiveSuggestionIdx(-1);
                     setSortBy('relevance');
-                    runSearch('', activeCategory, languageFilter, searchScope);
+                    runSearch('', activeCategory, languageFilter, searchScope, false);
                     searchInputRef.current?.focus();
                   }}
                   className="w-6 h-6 rounded hover:bg-[#EBE6DF] dark:hover:bg-[#2A2622] flex items-center justify-center text-[#78716C] hover:text-[#1C1917] dark:hover:text-[#F5F2EB] cursor-pointer"
@@ -2059,6 +2173,32 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
           ) : null}
         </div>
 
+        {/* Smart AI Spell Correction Banner with 1-Click Exact Query Fallback */}
+        {queryCorrection?.wasAutoCorrected && !detectedDirectUrl && (
+          <div className="px-3 py-2 rounded-md border border-[#B45309]/35 bg-[#FEF3C7]/45 dark:bg-[#2D2016] text-xs text-[#1C1917] dark:text-[#F5F2EB] flex flex-wrap items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1.5 min-w-0">
+              <Sparkles className="w-3.5 h-3.5 text-[#B45309] dark:text-[#FDBA74] shrink-0" />
+              <span>
+                Showing results for{' '}
+                <strong className="font-semibold">“{queryCorrection.correctedQuery}”</strong>{' '}
+                <span className="text-[#57534E] dark:text-[#B8B0A4]">
+                  (auto-corrected from “{queryCorrection.originalQuery}”)
+                </span>
+              </span>
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                exactQueryRef.current = true;
+                void runSearch(query, activeCategory, languageFilter, searchScope, true);
+              }}
+              className="text-xs font-medium text-[#9A3412] dark:text-[#FDBA74] hover:underline cursor-pointer shrink-0"
+            >
+              Search exact spelling “{queryCorrection.originalQuery}” instead
+            </button>
+          </div>
+        )}
+
         {/* Uploaded Book Front Cover Match Panel */}
         {(coverPreviewUrl || coverError) && (
           <div className="p-3.5 rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] flex flex-col sm:flex-row items-start gap-3.5">
@@ -2279,7 +2419,265 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
           >
             Full Download Ready
           </button>
+
+          <button
+            type="button"
+            aria-expanded={showAdvancedFilters}
+            onClick={() => setShowAdvancedFilters((v) => !v)}
+            className={`h-[36px] px-3 rounded-md border text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors ${
+              showAdvancedFilters || activeAdvancedFilterCount > 0
+                ? 'bg-[#FEF3C7]/60 border-[#B45309]/50 text-[#9A3412] dark:bg-[#2D2016] dark:border-[#B45309]/60 dark:text-[#FDBA74]'
+                : 'bg-[#FBF9F5] border-[#D6CEBE] text-[#57534E] hover:text-[#1C1917] dark:bg-[#201D1A] dark:border-[#3A342E] dark:text-[#B8B0A4]'
+            }`}
+          >
+            <SlidersHorizontal className="w-3.5 h-3.5" />
+            <span>
+              Advanced Filters
+              {activeAdvancedFilterCount > 0 ? ` (${activeAdvancedFilterCount})` : ''}
+            </span>
+          </button>
         </div>
+
+        {/* Collapsible Advanced Multi-Facet Filter Panel */}
+        {showAdvancedFilters && (
+          <div className="p-3.5 rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[#EBE6DF] dark:border-[#2E2924]">
+              <span className="text-[11px] uppercase tracking-wider font-semibold text-[#57534E] dark:text-[#B8B0A4]">
+                Refine by Metadata, Scan Quality, Volumes &amp; Copyright Access
+              </span>
+              {activeAdvancedFilterCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setAdvancedFilters({})}
+                  className="text-xs font-medium text-[#9A3412] dark:text-[#FDBA74] hover:underline cursor-pointer"
+                >
+                  Clear advanced filters
+                </button>
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+              <label className="space-y-1 text-[11px] text-[#57534E] dark:text-[#B8B0A4]">
+                <span className="font-medium block">Author</span>
+                <input
+                  type="text"
+                  value={advancedFilters.authorQuery || ''}
+                  onChange={(e) =>
+                    setAdvancedFilters((prev) => ({ ...prev, authorQuery: e.target.value }))
+                  }
+                  placeholder="e.g. Premchand, Tagore"
+                  className="w-full h-[34px] px-2.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6]/50 dark:bg-[#161412] text-xs text-[#1C1917] dark:text-[#F5F2EB] focus:outline-none focus:ring-2 focus:ring-[#B45309]/30"
+                />
+              </label>
+
+              <label className="space-y-1 text-[11px] text-[#57534E] dark:text-[#B8B0A4]">
+                <span className="font-medium block">Subject / Topic</span>
+                <input
+                  type="text"
+                  list="world-subjects-datalist"
+                  value={advancedFilters.subjectQuery || ''}
+                  onChange={(e) =>
+                    setAdvancedFilters((prev) => ({ ...prev, subjectQuery: e.target.value }))
+                  }
+                  placeholder="e.g. Physics, History, Sanskrit"
+                  className="w-full h-[34px] px-2.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6]/50 dark:bg-[#161412] text-xs text-[#1C1917] dark:text-[#F5F2EB] focus:outline-none focus:ring-2 focus:ring-[#B45309]/30"
+                />
+                <datalist id="world-subjects-datalist">
+                  {availableSubjects.map((s) => (
+                    <option key={s} value={s} />
+                  ))}
+                </datalist>
+              </label>
+
+              <label className="space-y-1 text-[11px] text-[#57534E] dark:text-[#B8B0A4]">
+                <span className="font-medium block">Publisher / Repository</span>
+                <input
+                  type="text"
+                  list="world-publishers-datalist"
+                  value={advancedFilters.publisherQuery || ''}
+                  onChange={(e) =>
+                    setAdvancedFilters((prev) => ({ ...prev, publisherQuery: e.target.value }))
+                  }
+                  placeholder="e.g. Oxford, Gita Press, NCERT"
+                  className="w-full h-[34px] px-2.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6]/50 dark:bg-[#161412] text-xs text-[#1C1917] dark:text-[#F5F2EB] focus:outline-none focus:ring-2 focus:ring-[#B45309]/30"
+                />
+                <datalist id="world-publishers-datalist">
+                  {availablePublishers.map((p) => (
+                    <option key={p} value={p} />
+                  ))}
+                </datalist>
+              </label>
+
+              <label className="space-y-1 text-[11px] text-[#57534E] dark:text-[#B8B0A4]">
+                <span className="font-medium block">Granular Format &amp; Scan</span>
+                <select
+                  value={advancedFilters.granularFormat || 'all'}
+                  onChange={(e) =>
+                    setAdvancedFilters((prev) => ({
+                      ...prev,
+                      granularFormat: e.target.value as GranularFormatFilter,
+                    }))
+                  }
+                  className="w-full h-[34px] px-2.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6]/50 dark:bg-[#161412] text-xs text-[#1C1917] dark:text-[#F5F2EB] cursor-pointer"
+                >
+                  <option value="all">All Book Formats</option>
+                  <option value="searchable_pdf">Searchable PDF (OCR / Digital)</option>
+                  <option value="scanned_pdf">Scanned PDF Editions</option>
+                  <option value="pdf">All PDF Books</option>
+                  <option value="epub">EPUB Only</option>
+                  <option value="txt">Plain Text (TXT)</option>
+                </select>
+              </label>
+
+              <label className="space-y-1 text-[11px] text-[#57534E] dark:text-[#B8B0A4]">
+                <span className="font-medium block">Publication Era</span>
+                <select
+                  value={advancedFilters.yearPreset || 'all'}
+                  onChange={(e) =>
+                    setAdvancedFilters((prev) => ({
+                      ...prev,
+                      yearPreset: e.target.value as YearPresetFilter,
+                    }))
+                  }
+                  className="w-full h-[34px] px-2.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6]/50 dark:bg-[#161412] text-xs text-[#1C1917] dark:text-[#F5F2EB] cursor-pointer"
+                >
+                  <option value="all">All Publication Years</option>
+                  <option value="recent_5">Recent (Last 5 Years)</option>
+                  <option value="2000_plus">Modern (2000–Present)</option>
+                  <option value="1950_1999">Mid-Century (1950–1999)</option>
+                  <option value="pre_1950">Classic / Heritage (Pre-1950)</option>
+                </select>
+              </label>
+
+              <label className="space-y-1 text-[11px] text-[#57534E] dark:text-[#B8B0A4]">
+                <span className="font-medium block">Page Count</span>
+                <select
+                  value={advancedFilters.pageCountRange || 'all'}
+                  onChange={(e) =>
+                    setAdvancedFilters((prev) => ({
+                      ...prev,
+                      pageCountRange: e.target.value as PageCountRangeFilter,
+                    }))
+                  }
+                  className="w-full h-[34px] px-2.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6]/50 dark:bg-[#161412] text-xs text-[#1C1917] dark:text-[#F5F2EB] cursor-pointer"
+                >
+                  <option value="all">Any Page Count</option>
+                  <option value="short">Short (&lt;100 pages)</option>
+                  <option value="medium">Standard (100–300 pages)</option>
+                  <option value="long">Comprehensive (&gt;300 pages)</option>
+                </select>
+              </label>
+
+              <label className="space-y-1 text-[11px] text-[#57534E] dark:text-[#B8B0A4]">
+                <span className="font-medium block">Volumes &amp; Parts</span>
+                <select
+                  value={advancedFilters.volumeMode || 'all'}
+                  onChange={(e) =>
+                    setAdvancedFilters((prev) => ({
+                      ...prev,
+                      volumeMode: e.target.value as VolumeModeFilter,
+                    }))
+                  }
+                  className="w-full h-[34px] px-2.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6]/50 dark:bg-[#161412] text-xs text-[#1C1917] dark:text-[#F5F2EB] cursor-pointer"
+                >
+                  <option value="all">All Editions &amp; Volumes</option>
+                  <option value="multi_volume">Multi-Volume / Parts Only</option>
+                  <option value="single_volume">Single-Volume Books</option>
+                </select>
+              </label>
+
+              <label className="space-y-1 text-[11px] text-[#57534E] dark:text-[#B8B0A4]">
+                <span className="font-medium block">Copyright &amp; Legal Access</span>
+                <select
+                  value={advancedFilters.accessType || 'all'}
+                  onChange={(e) =>
+                    setAdvancedFilters((prev) => ({
+                      ...prev,
+                      accessType: e.target.value as AccessFilterMode,
+                    }))
+                  }
+                  className="w-full h-[34px] px-2.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6]/50 dark:bg-[#161412] text-xs text-[#1C1917] dark:text-[#F5F2EB] cursor-pointer"
+                >
+                  <option value="all">All Legal Access Types</option>
+                  <option value="free_open">Free / Public Domain</option>
+                  <option value="open_license">Open Educational / CC License</option>
+                  <option value="preview_only">Preview Only (Rights-Protected)</option>
+                </select>
+              </label>
+
+              <label className="space-y-1 text-[11px] text-[#57534E] dark:text-[#B8B0A4]">
+                <span className="font-medium block">OCR &amp; Reading Availability</span>
+                <select
+                  value={advancedFilters.availability || 'all'}
+                  onChange={(e) =>
+                    setAdvancedFilters((prev) => ({
+                      ...prev,
+                      availability: e.target.value as AvailabilityFilterMode,
+                    }))
+                  }
+                  className="w-full h-[34px] px-2.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6]/50 dark:bg-[#161412] text-xs text-[#1C1917] dark:text-[#F5F2EB] cursor-pointer"
+                >
+                  <option value="all">Any Availability</option>
+                  <option value="downloadable">Downloadable Full File</option>
+                  <option value="online_readable">Online Readable / Previewable</option>
+                  <option value="ocr_searchable">OCR Searchable Text Ready</option>
+                </select>
+              </label>
+
+              <label className="space-y-1 text-[11px] text-[#57534E] dark:text-[#B8B0A4]">
+                <span className="font-medium block">Specific Volume / Part</span>
+                <input
+                  type="text"
+                  value={advancedFilters.volumeQuery || ''}
+                  onChange={(e) =>
+                    setAdvancedFilters((prev) => ({ ...prev, volumeQuery: e.target.value }))
+                  }
+                  placeholder="e.g. Vol 2, Part 3, Bhag 1"
+                  className="w-full h-[34px] px-2.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6]/50 dark:bg-[#161412] text-xs text-[#1C1917] dark:text-[#F5F2EB] focus:outline-none focus:ring-2 focus:ring-[#B45309]/30"
+                />
+              </label>
+
+              <div className="space-y-1 text-[11px] text-[#57534E] dark:text-[#B8B0A4] sm:col-span-2">
+                <span className="font-medium block">Custom Year Range (From – To)</span>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="number"
+                    min={1000}
+                    max={2100}
+                    value={advancedFilters.yearFrom ?? ''}
+                    onChange={(e) => {
+                      const val = e.target.value.trim();
+                      const num = val ? Number.parseInt(val, 10) : undefined;
+                      setAdvancedFilters((prev) => ({
+                        ...prev,
+                        yearFrom: Number.isFinite(num) ? num : undefined,
+                      }));
+                    }}
+                    placeholder="From (e.g. 1900)"
+                    className="w-full h-[34px] px-2.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6]/50 dark:bg-[#161412] text-xs text-[#1C1917] dark:text-[#F5F2EB]"
+                  />
+                  <span className="text-[#78716C]">–</span>
+                  <input
+                    type="number"
+                    min={1000}
+                    max={2100}
+                    value={advancedFilters.yearTo ?? ''}
+                    onChange={(e) => {
+                      const val = e.target.value.trim();
+                      const num = val ? Number.parseInt(val, 10) : undefined;
+                      setAdvancedFilters((prev) => ({
+                        ...prev,
+                        yearTo: Number.isFinite(num) ? num : undefined,
+                      }));
+                    }}
+                    placeholder="To (e.g. 2025)"
+                    className="w-full h-[34px] px-2.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6]/50 dark:bg-[#161412] text-xs text-[#1C1917] dark:text-[#F5F2EB]"
+                  />
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
 
         <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#78716C] dark:text-[#A8A095] font-mono tabular-nums">
           <p>
@@ -2287,8 +2685,9 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
               ? `${aggregatedGroups.length} ${aggregatedGroups.length === 1 ? 'title' : 'titles'} (${displayedResults.length} volumes/parts)`
               : `${displayedResults.length} results`}{' '}
             · Archive {sourceCounts.archive} · Open Library{' '}
-            {sourceCounts.openLibrary} · Gutenberg {sourceCounts.gutenberg} · OAPEN/DOAB{' '}
-            {sourceCounts.oapen} · arXiv {sourceCounts.arxiv} · Standard Ebooks{' '}
+            {sourceCounts.openLibrary} · Gutenberg {sourceCounts.gutenberg}
+            {(sourceCounts.loc || 0) > 0 ? ` · Library of Congress ${sourceCounts.loc}` : ''} ·
+            OAPEN/DOAB {sourceCounts.oapen} · arXiv {sourceCounts.arxiv} · Standard Ebooks{' '}
             {sourceCounts.standardEbooks} · Wikisource {sourceCounts.wikisource}
             {(sourceCounts.wikimediaCommons || 0) > 0
               ? ` · Wikimedia ${sourceCounts.wikimediaCommons}`
@@ -2321,15 +2720,11 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
             {(searchScope !== 'all' ||
               languageFilter !== 'all' ||
               formatFilter !== 'all' ||
-              downloadableOnly) && (
+              downloadableOnly ||
+              activeAdvancedFilterCount > 0) && (
               <button
                 type="button"
-                onClick={() => {
-                  setSearchScope('all');
-                  setLanguageFilter('all');
-                  setFormatFilter('all');
-                  setDownloadableOnly(false);
-                }}
+                onClick={resetAllFilters}
                 className="text-xs font-medium text-[#9A3412] dark:text-[#FDBA74] hover:underline cursor-pointer"
               >
                 Reset filters
@@ -2480,15 +2875,11 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
             {(searchScope !== 'all' ||
               languageFilter !== 'all' ||
               formatFilter !== 'all' ||
-              downloadableOnly) && (
+              downloadableOnly ||
+              activeAdvancedFilterCount > 0) && (
               <button
                 type="button"
-                onClick={() => {
-                  setSearchScope('all');
-                  setLanguageFilter('all');
-                  setFormatFilter('all');
-                  setDownloadableOnly(false);
-                }}
+                onClick={resetAllFilters}
                 className="h-[34px] px-3.5 rounded-md bg-[#1C1917] dark:bg-[#F5F2EB] text-[#FBF9F5] dark:text-[#161412] text-xs font-medium cursor-pointer transition-colors"
               >
                 Reset Search Filters
@@ -2567,6 +2958,11 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
               (handoffBook.previewUrl && savedBookUrls.has(handoffBook.previewUrl)) ||
               (bookPrimaryUrl && savedBookUrls.has(bookPrimaryUrl))
           );
+          const formatSummary = classifyBookFormats(handoffBook);
+          const accessSummary = resolveBookAccessInfo(handoffBook);
+          const isCopyrightRestricted = !accessSummary.isDownloadable;
+          const displayEdition = extractEditionLabel(handoffBook.title, handoffBook.edition);
+          const displayPublisher = (handoffBook.publisher || '').trim();
           const originalExtLabel = effPdf
             ? 'PDF'
             : effEpub
@@ -2619,6 +3015,24 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
                             </span>
                           ) : null;
                         })()}
+                        {handoffBook.partInfo && (
+                          <span className="px-1.5 py-0.5 rounded bg-[#EBE6DF]/70 dark:bg-[#2A2622] text-[#57534E] dark:text-[#B8B0A4] text-[10px] font-medium shrink-0">
+                            {handoffBook.partInfo}
+                          </span>
+                        )}
+                        {formatSummary.isScanned && (
+                          <span
+                            title={
+                              formatSummary.hasSearchableText
+                                ? 'Original scanned book pages with OCR searchable text layer'
+                                : 'Original scanned book edition'
+                            }
+                            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6]/70 dark:bg-[#2A2622] text-[#57534E] dark:text-[#D6CFC4] text-[10px] font-medium shrink-0"
+                          >
+                            <ScanText className="w-2.5 h-2.5 shrink-0" />
+                            {formatSummary.hasSearchableText ? 'Scanned · OCR' : 'Scanned Book'}
+                          </span>
+                        )}
                         {query.trim().length >= 2 &&
                           classifyTitleMatch(handoffBook.title, handoffBook.author, query).matchType ===
                             'exact' && (
@@ -2660,44 +3074,66 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
                       {!detectedDirectUrl && (searchScope === 'all' || searchScope === 'author')
                         ? renderHighlightedMatch(book.author, query)
                         : book.author}
+                      {displayPublisher ? ` · ${displayPublisher}` : ''}
+                      {displayEdition ? ` · ${displayEdition}` : ''}
                     </p>
                   </div>
 
-                  {/* Metadata Line: Language · Pages · Year · DL · Star Rating */}
-                  <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] text-[#57534E] dark:text-[#B8B0A4] tabular-nums pt-2">
-                    <span>
-                      {!detectedDirectUrl && (searchScope === 'all' || searchScope === 'language')
-                        ? renderHighlightedMatch(resolveLanguageDisplay(book.language), query)
-                        : resolveLanguageDisplay(book.language)}
-                    </span>
-                    {(enrichedPageCounts[book.id] ?? book.pageCount) ? (
-                      <>
-                        <span aria-hidden="true">·</span>
-                        <span>{enrichedPageCounts[book.id] ?? book.pageCount} pages</span>
-                      </>
-                    ) : null}
-                    {book.publishedYear ? (
-                      <>
-                        <span aria-hidden="true">·</span>
-                        <span>{book.publishedYear}</span>
-                      </>
-                    ) : null}
-                    <span aria-hidden="true">·</span>
-                    <span>{formatDownloads(book.downloadCount)}</span>
-                    {book.rating ? (
-                      <>
-                        <span aria-hidden="true">·</span>
-                        <span className="inline-flex items-center gap-0.5 text-[#B45309] dark:text-[#FDBA74] font-medium">
-                          <Star className="w-3 h-3 fill-current" />
-                          {book.rating.toFixed(1)}
+                  {/* Metadata Line: Language · Pages · Year · DL · Star Rating · Legal Access */}
+                  <div className="space-y-1 pt-2">
+                    <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] text-[#57534E] dark:text-[#B8B0A4] tabular-nums">
+                      <span>
+                        {!detectedDirectUrl && (searchScope === 'all' || searchScope === 'language')
+                          ? renderHighlightedMatch(resolveLanguageDisplay(book.language), query)
+                          : resolveLanguageDisplay(book.language)}
+                      </span>
+                      {(enrichedPageCounts[book.id] ?? book.pageCount) ? (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span>{enrichedPageCounts[book.id] ?? book.pageCount} pages</span>
+                        </>
+                      ) : null}
+                      {book.publishedYear ? (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span>{book.publishedYear}</span>
+                        </>
+                      ) : null}
+                      <span aria-hidden="true">·</span>
+                      <span>{formatDownloads(book.downloadCount)}</span>
+                      {book.rating ? (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="inline-flex items-center gap-0.5 text-[#B45309] dark:text-[#FDBA74] font-medium">
+                            <Star className="w-3 h-3 fill-current" />
+                            {book.rating.toFixed(1)}
+                          </span>
+                        </>
+                      ) : null}
+                    </div>
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] text-[#78716C] dark:text-[#A8A095]">
+                      <span className="inline-flex items-center gap-1 truncate">
+                        <ShieldCheck className="w-3 h-3 shrink-0 text-[#B45309] dark:text-[#FDBA74]" />
+                        {accessSummary.licenseLabel}
+                      </span>
+                      {formatSummary.availableFormats.length > 0 && (
+                        <span className="font-mono uppercase tracking-wide shrink-0">
+                          {[
+                            effPdf ? 'PDF' : '',
+                            effEpub ? 'EPUB' : '',
+                            effTxt ? 'TXT' : '',
+                            handoffBook.scanInfo?.ocrAvailable ? 'OCR' : '',
+                          ]
+                            .filter(Boolean)
+                            .join(' / ')}
                         </span>
-                      </>
-                    ) : null}
+                      )}
+                    </div>
                   </div>
                 </div>
               </div>
 
-              {/* Bottom Action Grid: Quick View + Save File + Read/Translate/Listen/1-Click PDF */}
+              {/* Bottom Action Grid: Quick View + Save File + Read/Translate/Listen/1-Click PDF (Copyright Compliant) */}
               <div className="space-y-2 mt-3.5">
                 {(() => {
                   const activePct =
@@ -2706,6 +3142,50 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
                     importProgress.percent < 100
                       ? ` ${importProgress.percent}%`
                       : '';
+                  if (isCopyrightRestricted) {
+                    const legalUrl = accessSummary.legalAccessUrl || handoffBook.previewUrl;
+                    return (
+                      <div className="grid grid-cols-2 gap-2">
+                        <button
+                          type="button"
+                          disabled={isAnyTransferActive}
+                          aria-busy={scanLoadingBookId === handoffBook.id}
+                          onClick={() =>
+                            void runLocked(
+                              `quickview:${handoffBook.id}`,
+                              () => onOpenScanCopy(handoffBook, cardCategory),
+                              { cooldownMs: 350 }
+                            )
+                          }
+                          title="Quick View: inspect legal summary & edition metadata"
+                          className="h-[36px] px-2.5 rounded-md bg-[#1C1917] hover:bg-[#292524] dark:bg-[#F5F2EB] dark:hover:bg-[#E7E1D6] disabled:opacity-50 text-[#FBF9F5] dark:text-[#161412] text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
+                        >
+                          {scanLoadingBookId === handoffBook.id ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                          ) : (
+                            <Eye className="w-3.5 h-3.5 shrink-0" />
+                          )}
+                          {scanLoadingBookId === handoffBook.id ? 'Loading…' : 'Quick View'}
+                        </button>
+                        {legalUrl ? (
+                          <a
+                            href={legalUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            title="Copyright-protected edition — open authorized preview at publisher/library"
+                            className="h-[36px] px-2.5 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#2A2622] hover:bg-[#EBE6DF] dark:hover:bg-[#35302A] text-[#1C1917] dark:text-[#F5F2EB] text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors"
+                          >
+                            <Globe className="w-3.5 h-3.5 shrink-0" />
+                            Legal Preview Only
+                          </a>
+                        ) : (
+                          <span className="h-[36px] px-2.5 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6]/50 dark:bg-[#161412] text-[#78716C] text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap">
+                            Rights Protected
+                          </span>
+                        )}
+                      </div>
+                    );
+                  }
                   return (
                     <div className="grid grid-cols-2 gap-2">
                       <button
@@ -2959,6 +3439,8 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
                           inst.title,
                           inst.iaIdentifier
                         ) || (idx === 0 && !extractNormalizedVolumeKey(inst.title, inst.volumeInfo, inst.iaIdentifier) ? 'Complete' : `Part ${idx + 1}`);
+                      const instFmt = classifyBookFormats(instHandoff);
+                      const instAccess = resolveBookAccessInfo(instHandoff);
                       const instHasPdf = Boolean(
                         instHandoff.normalized?.pdfUrl ||
                           instHandoff.formats.pdf ||
@@ -3000,7 +3482,17 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
                               </span>
                             </div>
                             <div className="flex items-center gap-1.5 text-[10px] text-[#78716C] dark:text-[#A8A095] mt-0.5 tabular-nums">
-                              <span>{instHasPdf ? 'PDF' : instHandoff.formats.epub ? 'EPUB' : 'TXT'}</span>
+                              <span>
+                                {!instAccess.isDownloadable
+                                  ? 'Preview'
+                                  : instHasPdf
+                                  ? instFmt.isScanned && instFmt.hasSearchableText
+                                    ? 'PDF · OCR'
+                                    : 'PDF'
+                                  : instHandoff.formats.epub
+                                  ? 'EPUB'
+                                  : 'TXT'}
+                              </span>
                               {instPages ? (
                                 <>
                                   <span aria-hidden="true">·</span>
@@ -3011,32 +3503,45 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
                           </button>
 
                           <div className="flex items-center gap-1 shrink-0">
-                            <button
-                              type="button"
-                              disabled={isAnyTransferActive}
-                              title={`Open ${instBadge}`}
-                              onClick={() =>
-                                void runLocked(`read:${instHandoff.id}`, () =>
-                                  onImportWorldBook(instHandoff, cardCategory, 'read')
-                                )
-                              }
-                              className="h-[26px] px-2 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] hover:bg-[#EBE6DF] dark:hover:bg-[#2A2622] disabled:opacity-50 text-[10px] font-medium text-[#1C1917] dark:text-[#F5F2EB] cursor-pointer"
-                            >
-                              Read
-                            </button>
-                            <button
-                              type="button"
-                              disabled={isAnyTransferActive}
-                              title={`Download PDF (${instBadge})`}
-                              onClick={() =>
-                                void runLocked(`pdf:${instHandoff.id}`, () =>
-                                  onDownloadWorldBookFile(instHandoff)
-                                )
-                              }
-                              className="h-[26px] w-[26px] rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#2A2622] hover:bg-[#E5DEC9] disabled:opacity-50 flex items-center justify-center text-[#1C1917] dark:text-[#F5F2EB] cursor-pointer"
-                            >
-                              <Download className="w-3 h-3" />
-                            </button>
+                            {instAccess.isDownloadable ? (
+                              <>
+                                <button
+                                  type="button"
+                                  disabled={isAnyTransferActive}
+                                  title={`Open ${instBadge}`}
+                                  onClick={() =>
+                                    void runLocked(`read:${instHandoff.id}`, () =>
+                                      onImportWorldBook(instHandoff, cardCategory, 'read')
+                                    )
+                                  }
+                                  className="h-[26px] px-2 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] hover:bg-[#EBE6DF] dark:hover:bg-[#2A2622] disabled:opacity-50 text-[10px] font-medium text-[#1C1917] dark:text-[#F5F2EB] cursor-pointer"
+                                >
+                                  Read
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={isAnyTransferActive}
+                                  title={`Download PDF (${instBadge})`}
+                                  onClick={() =>
+                                    void runLocked(`pdf:${instHandoff.id}`, () =>
+                                      onDownloadWorldBookFile(instHandoff)
+                                    )
+                                  }
+                                  className="h-[26px] w-[26px] rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#2A2622] hover:bg-[#E5DEC9] disabled:opacity-50 flex items-center justify-center text-[#1C1917] dark:text-[#F5F2EB] cursor-pointer"
+                                >
+                                  <Download className="w-3 h-3" />
+                                </button>
+                              </>
+                            ) : instAccess.legalAccessUrl || instHandoff.previewUrl ? (
+                              <a
+                                href={instAccess.legalAccessUrl || instHandoff.previewUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="h-[26px] px-2 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#2A2622] hover:bg-[#EBE6DF] text-[10px] font-medium text-[#1C1917] dark:text-[#F5F2EB] inline-flex items-center"
+                              >
+                                Preview
+                              </a>
+                            ) : null}
                           </div>
                         </div>
                       );

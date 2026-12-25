@@ -5,11 +5,13 @@ import {
 } from '../../data/languages.ts';
 import type { WorldBookResult } from '../../types.ts';
 import {
+  extractEditionLabel,
   extractNormalizedVolumeKey,
   formatVolumeBadgeLabel,
   parseBookSearchQuery,
 } from '../searchRelevance.ts';
 import {
+  cleanWhitespace,
   DEFAULT_HTTP_TIMEOUT_MS,
   fetchJsonWithTimeout,
   hasWorkingBookLink,
@@ -139,6 +141,7 @@ interface OpenLibraryRawDoc {
   key: string;
   title: string;
   author_name?: string[];
+  publisher?: string[];
   cover_i?: number;
   cover_edition_key?: string;
   edition_key?: string[];
@@ -158,10 +161,10 @@ interface OpenLibrarySearchResponse {
 }
 
 const SEARCH_FIELDS =
-  'key,title,author_name,cover_i,cover_edition_key,edition_key,subject,language,ia,has_fulltext,ebook_access,edition_count,number_of_pages_median,first_publish_year,ratings_average';
+  'key,title,author_name,publisher,cover_i,cover_edition_key,edition_key,subject,language,ia,has_fulltext,ebook_access,edition_count,number_of_pages_median,first_publish_year,ratings_average';
 
 const SUGGEST_FIELDS =
-  'key,title,author_name,cover_i,cover_edition_key,edition_key,first_publish_year,ia,has_fulltext,ebook_access,language,number_of_pages_median,subject,edition_count';
+  'key,title,author_name,publisher,cover_i,cover_edition_key,edition_key,first_publish_year,ia,has_fulltext,ebook_access,language,number_of_pages_median,subject,edition_count';
 
 function resolveOpenLibraryCover(
   doc: OpenLibraryRawDoc,
@@ -218,6 +221,11 @@ export function mapOpenLibraryDoc(
     iaId && !accessRestricted && (doc.ebook_access === 'public' || doc.has_fulltext)
   );
   const volLabel = formatVolumeBadgeLabel(undefined, doc.title, iaId);
+  const previewUrl = sanitizeExternalHttpUrl(`https://openlibrary.org${doc.key}`);
+  const publisherName = doc.publisher?.[0] ? cleanWhitespace(doc.publisher[0]).slice(0, 120) : undefined;
+  const editionLabel =
+    extractEditionLabel(doc.title) ||
+    (doc.edition_count && doc.edition_count > 1 ? `${doc.edition_count} Editions` : undefined);
 
   return {
     id: `ol-${doc.key}`,
@@ -233,10 +241,51 @@ export function mapOpenLibraryDoc(
             txt: `https://archive.org/download/${encodeURIComponent(iaId)}/${encodeURIComponent(iaId)}_djvu.txt`,
           }
         : {},
+    availableFormats:
+      publicStream && iaId
+        ? doc.has_fulltext
+          ? ['pdf', 'scanned_pdf', 'searchable_pdf', 'epub', 'txt']
+          : ['pdf', 'scanned_pdf', 'epub', 'txt']
+        : [],
+    scanInfo: iaId
+      ? {
+          isScanned: true,
+          hasSearchableText: Boolean(publicStream && doc.has_fulltext),
+          ocrAvailable: Boolean(publicStream && doc.has_fulltext),
+          ocrSource: publicStream && doc.has_fulltext ? 'Open Library / IA OCR' : undefined,
+          ocrTextUrl:
+            publicStream && doc.has_fulltext
+              ? `https://archive.org/download/${encodeURIComponent(iaId)}/${encodeURIComponent(iaId)}_djvu.txt`
+              : undefined,
+        }
+      : undefined,
+    accessInfo: accessRestricted
+      ? {
+          accessType: 'borrow_or_paid',
+          licenseLabel: 'Controlled Lending · Open Library',
+          isDownloadable: false,
+          copyrightNote: 'Borrow-only or print-disabled item — respect Open Library access restrictions.',
+          legalAccessUrl: previewUrl,
+        }
+      : publicStream && iaId
+      ? {
+          accessType: 'free_open',
+          licenseLabel: 'Public Domain / Open Access · Open Library',
+          isDownloadable: true,
+          legalAccessUrl: previewUrl,
+        }
+      : {
+          accessType: 'preview_only',
+          licenseLabel: 'Catalog Preview Only · Open Library',
+          isDownloadable: false,
+          legalAccessUrl: previewUrl,
+        },
     coverUrl: sanitizeExternalHttpUrl(resolveOpenLibraryCover(doc, 'M')),
     language: resolvePreferredBookLanguageCode(doc.language, preferredLang, doc.title),
     downloadCount: (doc.edition_count || 0) * 1200,
     iaIdentifier: iaId,
+    publisher: publisherName,
+    edition: editionLabel,
     volumeInfo: volLabel,
     pageCount: doc.number_of_pages_median,
     pageCountSource: doc.number_of_pages_median ? 'catalog-estimate' : undefined,
@@ -245,7 +294,7 @@ export function mapOpenLibraryDoc(
       typeof doc.ratings_average === 'number'
         ? Math.round(doc.ratings_average * 10) / 10
         : undefined,
-    previewUrl: sanitizeExternalHttpUrl(`https://openlibrary.org${doc.key}`),
+    previewUrl,
   };
 }
 

@@ -1,10 +1,11 @@
-import type { WorldBookResult, WorldBookSource } from '../../types.ts';
+import type { QueryCorrectionInfo, WorldBookResult, WorldBookSource } from '../../types.ts';
 import type { ExpandedSearchPlan } from '../searchRelevance.ts';
 
 export type ExternalLibraryId =
   | 'gutendex'
   | 'openLibrary'
   | 'internetArchive'
+  | 'loc'
   | 'oapen'
   | 'openStax'
   | 'libreTexts'
@@ -77,4 +78,5 @@ export interface AggregatedSearchPayload {
   results: WorldBookResult[];
   sourceStatus: Record<ExternalLibraryId, 'ok' | 'error'>;
   sourceCounts: Record<ExternalLibraryId, number>;
+  queryCorrection?: QueryCorrectionInfo;
 }

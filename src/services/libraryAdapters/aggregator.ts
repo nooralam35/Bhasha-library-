@@ -18,6 +18,7 @@ import { arxivAdapter } from './arxivAdapter.ts';
 import { gutendexAdapter } from './gutendexAdapter.ts';
 import { DEFAULT_HTTP_TIMEOUT_MS, filterVerifiedWorkingResults } from './httpClient.ts';
 import { internetArchiveAdapter } from './internetArchiveAdapter.ts';
+import { locAdapter } from './locAdapter.ts';
 import {
   libreTextsAdapter,
   ncertAdapter,
@@ -44,6 +45,7 @@ export const DEFAULT_LIBRARY_ADAPTERS: readonly DigitalLibraryAdapter[] = [
   standardEbooksAdapter,
   internetArchiveAdapter,
   openLibraryAdapter,
+  locAdapter,
   oapenAdapter,
   openStaxAdapter,
   libreTextsAdapter,
@@ -159,6 +161,7 @@ export async function aggregateWorldBookSearch(
     gutendex: 'ok',
     openLibrary: 'ok',
     internetArchive: 'ok',
+    loc: 'ok',
     oapen: 'ok',
     openStax: 'ok',
     libreTexts: 'ok',
@@ -177,6 +180,7 @@ export async function aggregateWorldBookSearch(
     gutendex: 0,
     openLibrary: 0,
     internetArchive: 0,
+    loc: 0,
     oapen: 0,
     openStax: 0,
     libreTexts: 0,

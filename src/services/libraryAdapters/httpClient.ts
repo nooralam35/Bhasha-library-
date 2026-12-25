@@ -1,6 +1,11 @@
 import { normalizeWorldLanguageCode } from '../../data/languages.ts';
 import type { NormalizedWorldBook, WorldBookResult } from '../../types.ts';
 import { sanitizeBookTitle } from '../../utils/bookTitle.ts';
+import {
+  classifyBookFormats,
+  extractEditionLabel,
+  resolveBookAccessInfo,
+} from '../searchRelevance.ts';
 
 const USER_AGENT = 'BhashaBook/2.0 (+global-open-library)';
 
@@ -775,7 +780,13 @@ export function normalizeAndValidateWorldBook(
     )
   ).slice(0, 8);
 
-  return {
+  const formatsOut = {
+    ...(normalized.pdfUrl ? { pdf: normalized.pdfUrl } : {}),
+    ...(normalized.epubUrl ? { epub: normalized.epubUrl } : {}),
+    ...(normalized.textUrl ? { txt: normalized.textUrl } : {}),
+  };
+
+  const enrichedBase: WorldBookResult = {
     ...book,
     id: normalized.id,
     title: normalized.title,
@@ -787,17 +798,37 @@ export function normalizeAndValidateWorldBook(
     category: normalized.category,
     subjects: cleanSubjects.length > 0 ? cleanSubjects : [normalized.category],
     sources: book.sources?.length ? [...book.sources] : ['Direct Web'],
-    formats: {
-      ...(normalized.pdfUrl ? { pdf: normalized.pdfUrl } : {}),
-      ...(normalized.epubUrl ? { epub: normalized.epubUrl } : {}),
-      ...(normalized.textUrl ? { txt: normalized.textUrl } : {}),
-    },
+    formats: formatsOut,
     previewUrl: sanitizeExternalHttpUrl(book.previewUrl),
     downloadCount:
       typeof book.downloadCount === 'number' && Number.isFinite(book.downloadCount) && book.downloadCount >= 0
         ? book.downloadCount
         : 0,
+    edition: extractEditionLabel(normalized.title, book.edition),
     normalized,
+  };
+
+  const fmtSummary = classifyBookFormats(enrichedBase);
+  const accessInfo = resolveBookAccessInfo(enrichedBase);
+
+  return {
+    ...enrichedBase,
+    availableFormats: fmtSummary.availableFormats,
+    scanInfo: enrichedBase.scanInfo
+      ? {
+          ...enrichedBase.scanInfo,
+          isScanned: enrichedBase.scanInfo.isScanned || fmtSummary.isScanned,
+          hasSearchableText:
+            enrichedBase.scanInfo.hasSearchableText || fmtSummary.hasSearchableText,
+        }
+      : fmtSummary.isScanned || fmtSummary.hasSearchableText
+      ? {
+          isScanned: fmtSummary.isScanned,
+          hasSearchableText: fmtSummary.hasSearchableText,
+          ocrAvailable: fmtSummary.hasSearchableText,
+        }
+      : undefined,
+    accessInfo,
   };
 }
 

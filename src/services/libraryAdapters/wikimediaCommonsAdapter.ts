@@ -110,6 +110,19 @@ function mapWikimediaPageToBook(page: WikimediaPage, lang?: string): WorldBookRe
     formats: {
       pdf: safePdfUrl,
     },
+    availableFormats: ['pdf', 'scanned_pdf', 'searchable_pdf'],
+    scanInfo: {
+      isScanned: true,
+      hasSearchableText: true,
+      ocrAvailable: true,
+      ocrSource: 'Wikimedia Commons Scan',
+    },
+    accessInfo: {
+      accessType: 'free_open',
+      licenseLabel: 'Public Domain / Free Media · Wikimedia Commons',
+      isDownloadable: true,
+      legalAccessUrl: safeDescUrl || safePdfUrl,
+    },
     coverUrl: safeThumb,
     language: inferLanguageHint(lang, title, descRaw),
     downloadCount: 380,
@@ -118,6 +131,7 @@ function mapWikimediaPageToBook(page: WikimediaPage, lang?: string): WorldBookRe
     publishedYear: parsePublishedYear(dateRaw),
     previewUrl: safeDescUrl,
     description: descRaw ? descRaw.slice(0, 600) : undefined,
+    publisher: 'Wikimedia Commons',
   };
 }
 

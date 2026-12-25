@@ -1,5 +1,10 @@
 import { findWorldLanguage, normalizeWorldLanguageCode, WORLD_LANGUAGES } from '../data/languages.ts';
-import type { WorldBookResult } from '../types.ts';
+import type {
+  BookAccessInfo,
+  BookAccessType,
+  BookFormatKind,
+  WorldBookResult,
+} from '../types.ts';
 
 export interface CategorySearchSpec {
   upstreamQuery: string;
@@ -1402,6 +1407,225 @@ function getSignificantTokens(tokens: string[]): string[] {
   return min2.length > 0 ? min2 : tokens;
 }
 
+const PHONETIC_BOOK_SPELLINGS: Record<string, string> = {
+  sherlok: 'sherlock',
+  shrlock: 'sherlock',
+  sherloc: 'sherlock',
+  homles: 'holmes',
+  holme: 'holmes',
+  homs: 'holmes',
+  godan: 'godaan',
+  godaan: 'godaan',
+  premchnad: 'premchand',
+  premchnd: 'premchand',
+  premcahnd: 'premchand',
+  munshi: 'munshi',
+  bhagwat: 'bhagavad',
+  bhagwad: 'bhagavad',
+  bhagvad: 'bhagavad',
+  geeta: 'gita',
+  ramayan: 'ramayana',
+  mahabharat: 'mahabharata',
+  physcis: 'physics',
+  physisc: 'physics',
+  physic: 'physics',
+  quantam: 'quantum',
+  bhautik: 'bhautik',
+  chemstry: 'chemistry',
+  chemisty: 'chemistry',
+  chemestry: 'chemistry',
+  chemisry: 'chemistry',
+  calculas: 'calculus',
+  mathmatics: 'mathematics',
+  mathemetics: 'mathematics',
+  mathamatics: 'mathematics',
+  histroy: 'history',
+  histry: 'history',
+  biografy: 'biography',
+  biograpy: 'biography',
+  alchmist: 'alchemist',
+  alchemsit: 'alchemist',
+  grammer: 'grammar',
+  dictonary: 'dictionary',
+  dictnary: 'dictionary',
+  encycopedia: 'encyclopedia',
+  encyclopdia: 'encyclopedia',
+  pyhton: 'python',
+  pythn: 'python',
+  javscript: 'javascript',
+  javasript: 'javascript',
+  typesript: 'typescript',
+  clas: 'class',
+  kabeer: 'kabir',
+  tagor: 'tagore',
+  galib: 'ghalib',
+  shakespear: 'shakespeare',
+  shakespere: 'shakespeare',
+  dostoyevsky: 'dostoevsky',
+  dostoevski: 'dostoevsky',
+  frankestien: 'frankenstein',
+  frankenstien: 'frankenstein',
+  odysey: 'odyssey',
+  oddessey: 'odyssey',
+  atomik: 'atomic',
+  habbits: 'habits',
+  constituton: 'constitution',
+  constituiton: 'constitution',
+  philosofy: 'philosophy',
+  philosphy: 'philosophy',
+  pschology: 'psychology',
+  psychlogy: 'psychology',
+  econmics: 'economics',
+  economcs: 'economics',
+  astronmy: 'astronomy',
+  biologi: 'biology',
+  biogy: 'biology',
+  medicin: 'medicine',
+  litrature: 'literature',
+  literatur: 'literature',
+  noval: 'novel',
+  poetery: 'poetry',
+  scienc: 'science',
+  scince: 'science',
+  geografy: 'geography',
+  geogaphy: 'geography',
+  algorithims: 'algorithms',
+  algoritms: 'algorithms',
+  algoritm: 'algorithm',
+  machne: 'machine',
+  progrmming: 'programming',
+  programing: 'programming',
+  engneering: 'engineering',
+  enginearing: 'engineering',
+  sansrit: 'sanskrit',
+  arabik: 'arabic',
+  urdhu: 'urdu',
+  hinde: 'hindi',
+  englishh: 'english',
+  englsh: 'english',
+  textbok: 'textbook',
+  txtbook: 'textbook',
+};
+
+function canonicalPhoneticToken(token: string): string {
+  const lower = (token || '').toLowerCase();
+  if (!lower) return '';
+  if (PHONETIC_BOOK_SPELLINGS[lower]) {
+    return PHONETIC_BOOK_SPELLINGS[lower];
+  }
+  return lower
+    .replace(/ph/g, 'f')
+    .replace(/ee/g, 'i')
+    .replace(/oo/g, 'u')
+    .replace(/aa/g, 'a')
+    .replace(/([bcdfghjklmnpqrstvwxyz])\1+/g, '$1');
+}
+
+export function damerauLevenshteinDistance(a: string, b: string): number {
+  const la = a.length;
+  const lb = b.length;
+  if (la === 0) return lb;
+  if (lb === 0) return la;
+  if (a === b) return 0;
+  if (Math.abs(la - lb) > 3) return Math.abs(la - lb);
+
+  const dp: number[][] = Array.from({ length: la + 1 }, () => new Array<number>(lb + 1).fill(0));
+  for (let i = 0; i <= la; i++) dp[i][0] = i;
+  for (let j = 0; j <= lb; j++) dp[0][j] = j;
+
+  for (let i = 1; i <= la; i++) {
+    for (let j = 1; j <= lb; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      let val = Math.min(dp[i - 1][j] + 1, dp[i][j - 1] + 1, dp[i - 1][j - 1] + cost);
+      if (
+        i > 1 &&
+        j > 1 &&
+        a[i - 1] === b[j - 2] &&
+        a[i - 2] === b[j - 1]
+      ) {
+        val = Math.min(val, dp[i - 2][j - 2] + 1);
+      }
+      dp[i][j] = val;
+    }
+  }
+  return dp[la][lb];
+}
+
+function applyMatchingCase(original: string, target: string): string {
+  if (!original) return target;
+  if (original === original.toUpperCase() && /[A-Z]/.test(original)) {
+    return target.toUpperCase();
+  }
+  if (/^[A-Z]/.test(original)) {
+    return target.charAt(0).toUpperCase() + target.slice(1);
+  }
+  return target;
+}
+
+export function autocorrectBookSearchQuery(rawQuery: string): {
+  corrected: string;
+  changed: boolean;
+  replacements: Array<{ from: string; to: string }>;
+} {
+  const cleaned = (rawQuery || '').replace(/\s+/g, ' ').trim();
+  if (!cleaned || /^https?:\/\//i.test(cleaned) || /^www\./i.test(cleaned)) {
+    return { corrected: cleaned, changed: false, replacements: [] };
+  }
+
+  const tokens = cleaned.split(' ');
+  const replacements: Array<{ from: string; to: string }> = [];
+  const correctedTokens = tokens.map((tok) => {
+    const match = tok.match(/^([^A-Za-z]*)([A-Za-z]{3,})([^A-Za-z]*)$/);
+    if (!match) return tok;
+    const [, prefix, core, suffix] = match;
+    const lower = core.toLowerCase();
+    const mapped = PHONETIC_BOOK_SPELLINGS[lower];
+    if (mapped && mapped !== lower) {
+      const cased = applyMatchingCase(core, mapped);
+      replacements.push({ from: core, to: cased });
+      return `${prefix}${cased}${suffix}`;
+    }
+    return tok;
+  });
+
+  const corrected = correctedTokens.join(' ');
+  return {
+    corrected,
+    changed: replacements.length > 0 && corrected.toLowerCase() !== cleaned.toLowerCase(),
+    replacements,
+  };
+}
+
+function fuzzyTokenMatchAgainstWords(
+  qt: string,
+  targetWords: string[]
+): { matched: boolean; penalty: number } {
+  if (!qt || targetWords.length === 0) return { matched: false, penalty: 0 };
+  const qtCanon = canonicalPhoneticToken(qt);
+
+  for (const tw of targetWords) {
+    if (!tw) continue;
+    if (tw === qt || tw.startsWith(qt)) return { matched: true, penalty: 0 };
+    const twCanon = canonicalPhoneticToken(tw);
+    if (qtCanon && twCanon && qtCanon === twCanon) {
+      return { matched: true, penalty: 1 };
+    }
+    if (qt.length < 4 || tw.length < 4) continue;
+    if (Math.abs(qt.length - tw.length) > 2) continue;
+
+    const dist = damerauLevenshteinDistance(qt, tw);
+    const maxDist = qt.length <= 5 ? 1 : 2;
+    if (dist <= maxDist) {
+      // Guard short 4-char tokens against unrelated swaps (e.g. "book" vs "look")
+      if (qt.length === 4 && qt[0] !== tw[0] && !(qt[0] === tw[1] && qt[1] === tw[0])) {
+        continue;
+      }
+      return { matched: true, penalty: dist };
+    }
+  }
+  return { matched: false, penalty: 0 };
+}
+
 export function classifyTitleMatch(
   title: string,
   author: string,
@@ -1528,12 +1752,48 @@ export function classifyTitleMatch(
   const authorPhrase = hasRealAuthor && na.includes(nq);
   const authorTokenHits = hasRealAuthor ? qTokens.filter((qt) => na.includes(qt)).length : 0;
 
+  // Fuzzy rescue when 1+ tokens matched literally and remaining tokens match with minor typos
+  const allCombinedWords = hasRealAuthor ? [...titleWords, ...authorWords] : titleWords;
+  let fuzzyCombinedMatched = 0;
+  let fuzzyPenaltySum = 0;
+  for (const qt of qTokens) {
+    if (
+      titleWords.includes(qt) ||
+      titleWords.some((tw) => tw.startsWith(qt)) ||
+      (qt.length >= 4 && nt.includes(qt)) ||
+      (hasRealAuthor && (authorWords.includes(qt) || authorWords.some((aw) => aw.startsWith(qt))))
+    ) {
+      fuzzyCombinedMatched++;
+    } else {
+      const fz = fuzzyTokenMatchAgainstWords(qt, allCombinedWords);
+      if (fz.matched) {
+        fuzzyCombinedMatched++;
+        fuzzyPenaltySum += fz.penalty;
+      }
+    }
+  }
+
   if (matchedPrefixTokens > 0 || authorPhrase || authorTokenHits > 0) {
+    if (fuzzyCombinedMatched === qTokens.length && fuzzyPenaltySum > 0) {
+      return {
+        matchType: 'phrase',
+        score: Math.max(18_000, 34_000 - fuzzyPenaltySum * 2_200 - Math.min(800, nt.length * 4)),
+      };
+    }
     const titleRatio = matchedPrefixTokens / qTokens.length;
     const authorBonus = authorPhrase ? 12_000 : (authorTokenHits / qTokens.length) * 4_500;
     return {
       matchType: 'partial',
       score: Math.round(titleRatio * 12_000 + matchedWordTokens * 600 + authorBonus),
+    };
+  }
+
+  const requiredFuzzy = qTokens.length <= 2 ? qTokens.length : Math.ceil(qTokens.length * 0.75);
+  if (fuzzyCombinedMatched >= requiredFuzzy && fuzzyCombinedMatched > 0) {
+    const ratio = fuzzyCombinedMatched / qTokens.length;
+    return {
+      matchType: 'partial',
+      score: Math.max(3_500, Math.round(14_500 * ratio - fuzzyPenaltySum * 1_600)),
     };
   }
 
@@ -2359,4 +2619,237 @@ export function resolveLanguageCodeFromQuery(query: string): string | null {
   }
   return null;
 }
+
+const EDITION_LABEL_RE =
+  /\b(\d+(?:st|nd|rd|th)\s+ed(?:ition)?|revised\s+ed(?:ition)?|annotated\s+ed(?:ition)?|illustrated\s+ed(?:ition)?|critical\s+ed(?:ition)?|complete\s+ed(?:ition)?|abridged\s+ed(?:ition)?|unabridged\s+ed(?:ition)?|first\s+ed(?:ition)?|second\s+ed(?:ition)?|third\s+ed(?:ition)?)\b/i;
+
+export function extractEditionLabel(title?: string, rawEdition?: string): string | undefined {
+  const cleanRaw = (rawEdition || '').trim();
+  if (cleanRaw) return cleanRaw;
+  const m = (title || '').match(EDITION_LABEL_RE);
+  return m ? m[1] : undefined;
+}
+
+export function classifyBookFormats(
+  book: Pick<
+    WorldBookResult,
+    'formats' | 'iaIdentifier' | 'availableFormats' | 'scanInfo' | 'subjects' | 'sources' | 'pageCountSource'
+  >
+): {
+  availableFormats: BookFormatKind[];
+  isScanned: boolean;
+  hasSearchableText: boolean;
+} {
+  const fmts = new Set<BookFormatKind>(book.availableFormats || []);
+  const hasPdf = Boolean(book.formats?.pdf || book.iaIdentifier);
+  const hasEpub = Boolean(book.formats?.epub);
+  const hasTxt = Boolean(book.formats?.txt);
+
+  const subjText = (book.subjects || []).join(' ').toLowerCase();
+  const inferredScanned =
+    Boolean(book.scanInfo?.isScanned) ||
+    book.pageCountSource === 'ia-imagecount' ||
+    book.sources?.includes('Wikimedia Commons') ||
+    book.sources?.includes('Library of Congress') ||
+    subjText.includes('scanned book') ||
+    subjText.includes('original scan');
+
+  const hasSearchableText =
+    book.scanInfo?.hasSearchableText ??
+    Boolean(
+      hasTxt ||
+        hasEpub ||
+        (hasPdf && !inferredScanned) ||
+        book.scanInfo?.ocrAvailable
+    );
+
+  if (hasPdf) {
+    fmts.add('pdf');
+    if (inferredScanned) {
+      fmts.add('scanned_pdf');
+    }
+    if (hasSearchableText) {
+      fmts.add('searchable_pdf');
+    }
+  }
+  if (hasEpub) fmts.add('epub');
+  if (hasTxt) fmts.add('txt');
+
+  return {
+    availableFormats: Array.from(fmts),
+    isScanned: inferredScanned,
+    hasSearchableText,
+  };
+}
+
+export function resolveBookAccessInfo(
+  book: Pick<WorldBookResult, 'sources' | 'formats' | 'previewUrl' | 'accessInfo' | 'subjects'>
+): BookAccessInfo {
+  if (book.accessInfo) return book.accessInfo;
+  const hasDirectFile = Boolean(book.formats?.pdf || book.formats?.epub || book.formats?.txt);
+  const primarySource = book.sources?.[0] || '';
+  const isOpenLicenseRepo =
+    primarySource === 'OpenStax' ||
+    primarySource === 'LibreTexts' ||
+    primarySource === 'OAPEN / DOAB' ||
+    primarySource === 'arXiv Open' ||
+    primarySource === 'NCBI / Europe PMC' ||
+    primarySource === 'CORE Open' ||
+    primarySource === 'StoryWeaver';
+
+  const isPublicDomainRepo =
+    primarySource === 'Gutendex' ||
+    primarySource === 'Standard Ebooks' ||
+    primarySource === 'Wikisource' ||
+    primarySource === 'Wikimedia Commons' ||
+    primarySource === 'Library of Congress';
+
+  const accessType: BookAccessType = hasDirectFile
+    ? isOpenLicenseRepo
+      ? 'open_license'
+      : 'free_open'
+    : book.previewUrl
+    ? 'preview_only'
+    : 'borrow_or_paid';
+
+  const licenseLabel = isPublicDomainRepo
+    ? `Public Domain · ${primarySource}`
+    : isOpenLicenseRepo
+    ? `Open Access License · ${primarySource}`
+    : hasDirectFile
+    ? `Free Legal Access · ${primarySource || 'Open Archive'}`
+    : 'Preview Only · Publisher Rights';
+
+  return {
+    accessType,
+    licenseLabel,
+    isDownloadable: hasDirectFile,
+    legalAccessUrl:
+      book.formats?.pdf || book.formats?.epub || book.formats?.txt || book.previewUrl,
+  };
+}
+
+export type GranularFormatFilter =
+  | 'all'
+  | 'pdf'
+  | 'searchable_pdf'
+  | 'scanned_pdf'
+  | 'epub'
+  | 'txt'
+  | 'epub_txt';
+
+export type YearPresetFilter = 'all' | 'recent_5' | '2000_plus' | '1950_1999' | 'pre_1950';
+export type PageCountRangeFilter = 'all' | 'short' | 'medium' | 'long';
+export type VolumeModeFilter = 'all' | 'multi_volume' | 'single_volume';
+export type AccessFilterMode = 'all' | 'free_open' | 'open_license' | 'preview_only';
+export type AvailabilityFilterMode = 'all' | 'downloadable' | 'online_readable' | 'ocr_searchable';
+
+export interface WorldBooksAdvancedFilters {
+  authorQuery?: string;
+  subjectQuery?: string;
+  publisherQuery?: string;
+  yearPreset?: YearPresetFilter;
+  yearFrom?: number;
+  yearTo?: number;
+  granularFormat?: GranularFormatFilter;
+  pageCountRange?: PageCountRangeFilter;
+  volumeMode?: VolumeModeFilter;
+  volumeQuery?: string;
+  accessType?: AccessFilterMode;
+  availability?: AvailabilityFilterMode;
+}
+
+export function filterWorldBooksAdvanced(
+  books: WorldBookResult[],
+  filters: WorldBooksAdvancedFilters
+): WorldBookResult[] {
+  const cleanAuthor = normalizeSearchText(filters.authorQuery || '');
+  const cleanSubject = normalizeSearchText(filters.subjectQuery || '');
+  const cleanPublisher = normalizeSearchText(filters.publisherQuery || '');
+  const cleanVol = normalizeSearchText(filters.volumeQuery || '');
+  const yearPreset = filters.yearPreset || 'all';
+  const granularFormat = filters.granularFormat || 'all';
+  const pageCountRange = filters.pageCountRange || 'all';
+  const volumeMode = filters.volumeMode || 'all';
+  const accessType = filters.accessType || 'all';
+  const availability = filters.availability || 'all';
+
+  const currentYear = new Date().getUTCFullYear();
+
+  return books.filter((book) => {
+    if (cleanAuthor) {
+      const authHay = normalizeSearchText(`${book.author || ''} ${book.authorDetails || ''}`);
+      if (!authHay.includes(cleanAuthor)) return false;
+    }
+
+    if (cleanSubject) {
+      const subjHay = normalizeSearchText(
+        `${(book.subjects || []).join(' ')} ${book.category || ''} ${book.title || ''}`
+      );
+      if (!subjHay.includes(cleanSubject)) return false;
+    }
+
+    if (cleanPublisher) {
+      const pubHay = normalizeSearchText(`${book.publisher || ''} ${(book.sources || []).join(' ')}`);
+      if (!pubHay.includes(cleanPublisher)) return false;
+    }
+
+    if (yearPreset !== 'all' || filters.yearFrom !== undefined || filters.yearTo !== undefined) {
+      const yr = book.publishedYear;
+      if (!yr) return false;
+      if (filters.yearFrom !== undefined && yr < filters.yearFrom) return false;
+      if (filters.yearTo !== undefined && yr > filters.yearTo) return false;
+      if (yearPreset === 'recent_5' && yr < currentYear - 5) return false;
+      if (yearPreset === '2000_plus' && yr < 2000) return false;
+      if (yearPreset === '1950_1999' && (yr < 1950 || yr > 1999)) return false;
+      if (yearPreset === 'pre_1950' && yr >= 1950) return false;
+    }
+
+    const fmtSummary = classifyBookFormats(book);
+    if (granularFormat !== 'all') {
+      if (granularFormat === 'pdf') {
+        if (!book.formats?.pdf && !book.iaIdentifier) return false;
+      } else if (granularFormat === 'epub_txt') {
+        if (!book.formats?.epub && !book.formats?.txt) return false;
+      } else if (!fmtSummary.availableFormats.includes(granularFormat)) {
+        return false;
+      }
+    }
+
+    if (pageCountRange !== 'all') {
+      const pages = book.pageCount;
+      if (!pages || pages <= 0) return false;
+      if (pageCountRange === 'short' && pages >= 100) return false;
+      if (pageCountRange === 'medium' && (pages < 100 || pages > 300)) return false;
+      if (pageCountRange === 'long' && pages <= 300) return false;
+    }
+
+    const volKey = extractNormalizedVolumeKey(book.title, book.volumeInfo, book.iaIdentifier);
+    const hasVol = Boolean(volKey || book.volumeInfo || book.partInfo || book.isPartialVolume);
+    if (volumeMode === 'multi_volume' && !hasVol) return false;
+    if (volumeMode === 'single_volume' && hasVol) return false;
+    if (cleanVol) {
+      const volHay = normalizeSearchText(
+        `${book.volumeInfo || ''} ${book.partInfo || ''} ${volKey} ${book.title || ''}`
+      );
+      if (!volHay.includes(cleanVol)) return false;
+    }
+
+    const access = resolveBookAccessInfo(book);
+    if (accessType !== 'all' && access.accessType !== accessType) {
+      return false;
+    }
+
+    if (availability === 'downloadable') {
+      if (!access.isDownloadable) return false;
+    } else if (availability === 'online_readable') {
+      if (!access.isDownloadable && !book.previewUrl && !book.iaIdentifier) return false;
+    } else if (availability === 'ocr_searchable') {
+      if (!fmtSummary.hasSearchableText && !book.scanInfo?.ocrAvailable) return false;
+    }
+
+    return true;
+  });
+}
+
 

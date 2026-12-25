@@ -68,6 +68,13 @@ export function mapGutendexBook(
     subjects: Array.from(new Set(mergedSubjects)).slice(0, 8),
     sources: ['Gutendex'],
     formats: { epub, txt, pdf },
+    publisher: 'Project Gutenberg',
+    accessInfo: {
+      accessType: 'free_open',
+      licenseLabel: 'Public Domain · Project Gutenberg',
+      isDownloadable: Boolean(epub || txt || pdf),
+      legalAccessUrl: `https://www.gutenberg.org/ebooks/${item.id}`,
+    },
     coverUrl,
     language: resolvePreferredBookLanguageCode(item.languages, preferredLang, item.title),
     downloadCount: item.download_count || 0,

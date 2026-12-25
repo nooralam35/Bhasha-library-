@@ -340,10 +340,51 @@ export interface WorldBookFormats {
   pdf?: string;
 }
 
+export type BookFormatKind =
+  | 'pdf'
+  | 'scanned_pdf'
+  | 'searchable_pdf'
+  | 'epub'
+  | 'txt'
+  | 'djvu'
+  | 'html';
+
+export interface BookScanInfo {
+  isScanned: boolean;
+  hasSearchableText: boolean;
+  ocrAvailable: boolean;
+  ocrSource?: string;
+  ocrTextUrl?: string;
+  textSnippet?: string;
+}
+
+export type BookAccessType =
+  | 'free_open'
+  | 'open_license'
+  | 'preview_only'
+  | 'borrow_or_paid';
+
+export interface BookAccessInfo {
+  accessType: BookAccessType;
+  licenseLabel?: string;
+  isDownloadable: boolean;
+  copyrightNote?: string;
+  legalAccessUrl?: string;
+}
+
+export interface QueryCorrectionInfo {
+  originalQuery: string;
+  correctedQuery: string;
+  wasAutoCorrected: boolean;
+  didYouMean?: string[];
+  reason?: string;
+}
+
 export type WorldBookSource =
   | 'Gutendex'
   | 'Open Library'
   | 'Internet Archive'
+  | 'Library of Congress'
   | 'OAPEN / DOAB'
   | 'OpenStax'
   | 'LibreTexts'
@@ -394,12 +435,17 @@ export interface WorldBookResult {
   description?: string;
   authorDetails?: string;
   publisher?: string;
+  edition?: string;
   volumeInfo?: string;
+  partInfo?: string;
   isPartialVolume?: boolean;
   parentTitle?: string;
   seriesGroupKey?: string;
   volumeSortOrder?: number;
   category?: string;
+  availableFormats?: BookFormatKind[];
+  scanInfo?: BookScanInfo;
+  accessInfo?: BookAccessInfo;
   normalized?: NormalizedWorldBook;
 }
 

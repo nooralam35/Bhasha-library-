@@ -3,9 +3,15 @@ import {
   normalizeWorldLanguageCode,
   resolvePreferredBookLanguageCode,
 } from '../../data/languages.ts';
-import type { WorldBookResult } from '../../types.ts';
-import { detectPartialVolumeMarker, formatVolumeBadgeLabel, parseBookSearchQuery } from '../searchRelevance.ts';
+import type { BookFormatKind, WorldBookResult } from '../../types.ts';
 import {
+  detectPartialVolumeMarker,
+  extractEditionLabel,
+  formatVolumeBadgeLabel,
+  parseBookSearchQuery,
+} from '../searchRelevance.ts';
+import {
+  cleanWhitespace,
   fetchJsonWithTimeout,
   parsePublishedYear,
   sanitizeExternalHttpUrl,
@@ -22,6 +28,10 @@ interface InternetArchiveRawDoc {
   creator?: string | string[];
   subject?: string | string[];
   language?: string | string[];
+  publisher?: string | string[];
+  description?: string | string[];
+  licenseurl?: string;
+  rights?: string | string[];
   downloads?: number;
   format?: string[];
   year?: string | number;
@@ -49,11 +59,34 @@ export function mapInternetArchiveDoc(
   const hasScanFormat = fmtList.some(
     (f) => f.includes('djvu') || f.includes('jp2') || f.includes('scandata') || f.includes('abbyy')
   );
+  const hasOcrTextFormat = fmtList.some(
+    (f) =>
+      f.includes('text pdf') ||
+      f.includes('searchable pdf') ||
+      f.includes('djvutxt') ||
+      f.includes('abbyy') ||
+      f.includes('hocr') ||
+      f === 'text'
+  );
   const hasEpub = !restricted && fmtList.some((f) => f.includes('epub'));
   const hasPdf = !restricted && (fmtList.some((f) => f.includes('pdf')) || hasImageCount || hasScanFormat);
   const hasTxt = !restricted && fmtList.some((f) => f.includes('txt') || f.includes('text'));
 
+  const isScannedBook = hasImageCount || hasScanFormat || fmtList.some((f) => f.includes('image container pdf'));
+  const hasSearchableText = Boolean(!restricted && (hasOcrTextFormat || hasTxt || hasEpub));
+  const availableFormats: BookFormatKind[] = [];
+  if (hasPdf) {
+    availableFormats.push('pdf');
+    if (isScannedBook) availableFormats.push('scanned_pdf');
+    if (hasSearchableText) availableFormats.push('searchable_pdf');
+  }
+  if (hasEpub) availableFormats.push('epub');
+  if (hasTxt) availableFormats.push('txt');
+
   const authorRaw = Array.isArray(doc.creator) ? doc.creator[0] : doc.creator;
+  const publisherRaw = Array.isArray(doc.publisher) ? doc.publisher[0] : doc.publisher;
+  const descRaw = Array.isArray(doc.description) ? doc.description.join(' ') : doc.description;
+  const rightsRaw = Array.isArray(doc.rights) ? doc.rights[0] : doc.rights;
   const subjRaw = Array.isArray(doc.subject)
     ? doc.subject
     : doc.subject
@@ -61,8 +94,13 @@ export function mapInternetArchiveDoc(
     : [];
   const parsedRating = doc.avg_rating ? Number(doc.avg_rating) : undefined;
   const volMeta = detectPartialVolumeMarker(doc.title, doc.volume, id);
-
   const formattedVol = formatVolumeBadgeLabel(volMeta.volumeLabel, doc.title, id);
+  const ocrTextUrl =
+    !restricted && (hasTxt || hasOcrTextFormat)
+      ? `https://archive.org/download/${encodeURIComponent(id)}/${encodeURIComponent(id)}_djvu.txt`
+      : undefined;
+  const licenseStr = (doc.licenseurl || rightsRaw || '').trim();
+  const isOpenLicense = Boolean(licenseStr && /creativecommons|cc-by|open/i.test(licenseStr));
 
   return {
     id: `ia-${id}`,
@@ -81,6 +119,29 @@ export function mapInternetArchiveDoc(
         ? `https://archive.org/download/${encodeURIComponent(id)}/${encodeURIComponent(id)}_djvu.txt`
         : undefined,
     },
+    availableFormats,
+    scanInfo: {
+      isScanned: isScannedBook,
+      hasSearchableText,
+      ocrAvailable: hasOcrTextFormat || hasTxt,
+      ocrSource: hasOcrTextFormat || hasTxt ? 'Internet Archive OCR' : undefined,
+      ocrTextUrl,
+    },
+    accessInfo: restricted
+      ? {
+          accessType: 'borrow_or_paid',
+          licenseLabel: 'Controlled Lending · Internet Archive',
+          isDownloadable: false,
+          copyrightNote: 'Restricted lending item — preview only on Internet Archive.',
+          legalAccessUrl: `https://archive.org/details/${encodeURIComponent(id)}`,
+        }
+      : {
+          accessType: isOpenLicense ? 'open_license' : 'free_open',
+          licenseLabel: isOpenLicense ? 'Open License · Internet Archive' : 'Public Domain / Open Access',
+          isDownloadable: Boolean(hasPdf || hasEpub || hasTxt),
+          copyrightNote: rightsRaw ? cleanWhitespace(rightsRaw).slice(0, 220) : undefined,
+          legalAccessUrl: `https://archive.org/details/${encodeURIComponent(id)}`,
+        },
     coverUrl: sanitizeExternalHttpUrl(
       `https://archive.org/services/img/${encodeURIComponent(id)}`
     ),
@@ -95,6 +156,9 @@ export function mapInternetArchiveDoc(
         ? Math.round(parsedRating * 10) / 10
         : undefined,
     previewUrl: `https://archive.org/details/${encodeURIComponent(id)}`,
+    description: descRaw ? cleanWhitespace(descRaw.replace(/<[^>]+>/g, ' ')).slice(0, 700) : undefined,
+    publisher: publisherRaw ? cleanWhitespace(publisherRaw).slice(0, 120) : undefined,
+    edition: extractEditionLabel(doc.title),
     volumeInfo: formattedVol,
     isPartialVolume: volMeta.isPartial || undefined,
   };
@@ -276,7 +340,7 @@ export const internetArchiveAdapter: DigitalLibraryAdapter = {
       parts.push(fmtClause);
       return `https://archive.org/advancedsearch.php?q=${encodeURIComponent(
         parts.join(' AND ')
-      )}&fl[]=identifier&fl[]=title&fl[]=creator&fl[]=subject&fl[]=language&fl[]=downloads&fl[]=format&fl[]=year&fl[]=avg_rating&fl[]=imagecount&fl[]=volume&fl[]=access-restricted-item&sort[]=downloads+desc&rows=${rows}&page=${pageNum}&output=json`;
+      )}&fl[]=identifier&fl[]=title&fl[]=creator&fl[]=subject&fl[]=language&fl[]=publisher&fl[]=description&fl[]=licenseurl&fl[]=rights&fl[]=downloads&fl[]=format&fl[]=year&fl[]=avg_rating&fl[]=imagecount&fl[]=volume&fl[]=access-restricted-item&sort[]=downloads+desc&rows=${rows}&page=${pageNum}&output=json`;
     };
 
     const primaryData = await fetchJsonWithTimeout<InternetArchiveApiResponse>(
@@ -292,9 +356,12 @@ export const internetArchiveAdapter: DigitalLibraryAdapter = {
     );
 
     if (strictClause && broadClause && primaryDocs.length < 6 && pageNum === 1) {
+      const cleanRawQ = sanitizeLuceneTerm(ctx.query);
+      const ocrTextClause =
+        cleanRawQ && cleanRawQ.length >= 3 ? `(${broadClause} OR text:("${cleanRawQ}")^3)` : broadClause;
       try {
         const fallbackData = await fetchJsonWithTimeout<InternetArchiveApiResponse>(
-          buildUrl(broadClause, 20),
+          buildUrl(ocrTextClause, 20),
           3500,
           ctx.signal
         );

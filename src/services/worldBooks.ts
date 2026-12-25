@@ -53,6 +53,7 @@ import {
   toNormalizedWorldBook,
 } from './libraryAdapters/httpClient';
 import { internetArchiveAdapter } from './libraryAdapters/internetArchiveAdapter';
+import { locAdapter } from './libraryAdapters/locAdapter';
 import {
   libreTextsAdapter,
   ncertAdapter,
@@ -79,6 +80,7 @@ export {
   toNormalizedWorldBook,
 };
 import {
+  autocorrectBookSearchQuery,
   cleanBookSearchInput,
   expandStudentSearchQuery,
   extractNormalizedVolumeKey,
@@ -106,6 +108,7 @@ import {
   WORLD_BOOK_CATEGORIES,
   type AggregatedBookGroup,
   type BookRecord,
+  type QueryCorrectionInfo,
   type TranslationMode,
   type WorldBookFormats,
   type WorldBookResult,
@@ -177,12 +180,14 @@ export interface FederatedSearchResponse {
   failedSources: string[];
   failedSourceIds?: ExternalLibraryId[];
   resolvedPrimaryGenre?: string;
+  queryCorrection?: QueryCorrectionInfo;
   page: number;
   hasMore: boolean;
   sourceCounts: {
     archive: number;
     openLibrary: number;
     gutenberg: number;
+    loc?: number;
     arxiv: number;
     oapen: number;
     standardEbooks: number;
@@ -203,6 +208,7 @@ export const WORLD_SOURCE_LABELS: Record<ExternalLibraryId, string> = {
   gutendex: 'Gutendex',
   openLibrary: 'Open Library',
   internetArchive: 'Internet Archive',
+  loc: 'Library of Congress',
   oapen: 'OAPEN / DOAB',
   openStax: 'OpenStax',
   libreTexts: 'LibreTexts',
@@ -279,22 +285,34 @@ export async function fetchBookTitleSuggestions(
   }
 
   // Fallback client-side suggestion lookup using modular CORS-friendly adapters
+  const correctedCheck = autocorrectBookSearchQuery(trimmed);
+  const suggestAdapters = [
+    openLibraryAdapter,
+    gutendexAdapter,
+    locAdapter,
+    openStaxAdapter,
+    arxivAdapter,
+    googleBooksAdapter,
+    wikisourceAdapter,
+    wikimediaCommonsAdapter,
+  ];
   const ctx = buildClientAdapterContext(trimmed, category, signal, 1, normLang);
-  const suggestions = await aggregateBookTitleSuggestions(
+  let suggestions = await aggregateBookTitleSuggestions(
     trimmed,
     category,
     signal,
-    [
-      openLibraryAdapter,
-      gutendexAdapter,
-      openStaxAdapter,
-      arxivAdapter,
-      googleBooksAdapter,
-      wikisourceAdapter,
-      wikimediaCommonsAdapter,
-    ],
+    suggestAdapters,
     normLang
   );
+  if (suggestions.length === 0 && correctedCheck.changed) {
+    suggestions = await aggregateBookTitleSuggestions(
+      correctedCheck.corrected,
+      category,
+      signal,
+      suggestAdapters,
+      normLang
+    );
+  }
   const rankedFallback =
     suggestions.length > 0
       ? suggestions
@@ -601,6 +619,32 @@ export function deduplicateAndRank(
       if (!existing.description && item.description) existing.description = item.description;
       if (!existing.authorDetails && item.authorDetails) existing.authorDetails = item.authorDetails;
       if (!existing.publisher && item.publisher) existing.publisher = item.publisher;
+      if (!existing.edition && item.edition) existing.edition = item.edition;
+      if (!existing.partInfo && item.partInfo) existing.partInfo = item.partInfo;
+      if (item.availableFormats?.length) {
+        existing.availableFormats = Array.from(
+          new Set([...(existing.availableFormats || []), ...item.availableFormats])
+        );
+      }
+      if (item.scanInfo) {
+        existing.scanInfo = {
+          isScanned: Boolean(existing.scanInfo?.isScanned || item.scanInfo.isScanned),
+          hasSearchableText: Boolean(
+            existing.scanInfo?.hasSearchableText || item.scanInfo.hasSearchableText
+          ),
+          ocrAvailable: Boolean(existing.scanInfo?.ocrAvailable || item.scanInfo.ocrAvailable),
+          ocrSource: existing.scanInfo?.ocrSource || item.scanInfo.ocrSource,
+          ocrTextUrl: existing.scanInfo?.ocrTextUrl || item.scanInfo.ocrTextUrl,
+          textSnippet: existing.scanInfo?.textSnippet || item.scanInfo.textSnippet,
+        };
+      }
+      if (item.accessInfo) {
+        if (!existing.accessInfo) {
+          existing.accessInfo = item.accessInfo;
+        } else if (!existing.accessInfo.isDownloadable && item.accessInfo.isDownloadable) {
+          existing.accessInfo = item.accessInfo;
+        }
+      }
       existing.downloadCount = Math.max(existing.downloadCount, item.downloadCount);
       for (const s of item.subjects) {
         if (existing.subjects.length < 6 && !existing.subjects.includes(s)) {
@@ -748,6 +792,7 @@ export function aggregateBooksByParentTitle(books: WorldBookResult[]): Aggregate
 export interface SearchWorldBooksOptions {
   disableAutoGenre?: boolean;
   strictGenre?: boolean;
+  exactQuery?: boolean;
   onPartialResults?: (partial: FederatedSearchResponse) => void;
 }
 
@@ -760,6 +805,7 @@ function mapSourceCountsRecord(
     archive: counts.internetArchive || 0,
     openLibrary: counts.openLibrary || 0,
     gutenberg: counts.gutendex || 0,
+    loc: counts.loc || 0,
     arxiv: counts.arxiv || 0,
     oapen: counts.oapen || 0,
     standardEbooks: counts.standardEbooks || 0,
@@ -781,7 +827,7 @@ export function buildWorldSearchCacheKey(
   category: string,
   lang = 'all',
   page = 1,
-  options?: Pick<SearchWorldBooksOptions, 'disableAutoGenre' | 'strictGenre'>
+  options?: Pick<SearchWorldBooksOptions, 'disableAutoGenre' | 'strictGenre' | 'exactQuery'>
 ): {
   cacheKey: string;
   query: string;
@@ -797,9 +843,10 @@ export function buildWorldSearchCacheKey(
     ? (category || 'All Books').trim() || 'All Books'
     : identifyPrimaryGenre(query, category, WORLD_BOOK_CATEGORIES);
   const isStrictGenre = options?.strictGenre ?? effectiveCategory !== 'All Books';
+  const exactSuffix = options?.exactQuery ? '::exact' : '';
   const cacheKey = `${query.trim().toLowerCase()}::${effectiveCategory}::${
     isStrictGenre ? 'strict' : 'open'
-  }::${normLang}::p${pageNum}`;
+  }::${normLang}::p${pageNum}${exactSuffix}`;
   return { cacheKey, query, pageNum, normLang, effectiveCategory, isStrictGenre };
 }
 
@@ -808,7 +855,7 @@ export function getSyncCachedWorldBookSearch(
   category: string,
   page = 1,
   lang = 'all',
-  options?: Pick<SearchWorldBooksOptions, 'disableAutoGenre' | 'strictGenre'>
+  options?: Pick<SearchWorldBooksOptions, 'disableAutoGenre' | 'strictGenre' | 'exactQuery'>
 ): FederatedSearchResponse | null {
   const { cacheKey, effectiveCategory } = buildWorldSearchCacheKey(
     rawQuery,
@@ -833,6 +880,7 @@ function buildFederatedPayloadFromApiData(
   data: {
     results: WorldBookResult[];
     resolvedCategory?: string;
+    queryCorrection?: QueryCorrectionInfo;
     sourceStatus?: Record<string, 'ok' | 'error'>;
     sourceCounts?: Record<string, number>;
   },
@@ -851,7 +899,10 @@ function buildFederatedPayloadFromApiData(
   const failedSources = failedSourceIds.map((k) => WORLD_SOURCE_LABELS[k] || k);
 
   if (!data.results || data.results.length === 0) return null;
-  const deduped = deduplicateAndRank(data.results, query, effectiveCategory, normLang);
+  const rankingQuery = data.queryCorrection?.wasAutoCorrected
+    ? data.queryCorrection.correctedQuery
+    : query;
+  const deduped = deduplicateAndRank(data.results, rankingQuery, effectiveCategory, normLang);
   const strictlyFiltered = isStrictGenre
     ? filterBooksStrictlyByGenre(deduped, effectiveCategory)
     : deduped;
@@ -863,6 +914,7 @@ function buildFederatedPayloadFromApiData(
     failedSources,
     failedSourceIds,
     resolvedPrimaryGenre: data.resolvedCategory || effectiveCategory,
+    queryCorrection: data.queryCorrection,
     page: pageNum,
     hasMore: (data.results.length >= 6 || strictlyFiltered.length >= 4) && pageNum < 25,
     sourceCounts: mapSourceCountsRecord(data.sourceCounts || {}),
@@ -920,6 +972,9 @@ export async function searchWorldBooks(
     if (options?.disableAutoGenre) {
       params.set('autoGenre', '0');
     }
+    if (options?.exactQuery) {
+      params.set('exactQuery', '1');
+    }
     if (options?.onPartialResults) {
       params.set('stream', '1');
     }
@@ -949,6 +1004,7 @@ export async function searchWorldBooks(
             type?: 'partial' | 'done';
             results: WorldBookResult[];
             resolvedCategory?: string;
+            queryCorrection?: QueryCorrectionInfo;
             sourceStatus?: Record<string, 'ok' | 'error'>;
             sourceCounts?: Record<string, number>;
           };
@@ -1002,6 +1058,7 @@ export async function searchWorldBooks(
       const data = (await res.json()) as {
         results: WorldBookResult[];
         resolvedCategory?: string;
+        queryCorrection?: QueryCorrectionInfo;
         sourceStatus: Record<string, 'ok' | 'error'>;
         sourceCounts?: Record<string, number>;
       };
@@ -1028,12 +1085,32 @@ export async function searchWorldBooks(
   }
 
   // Fallback: modular client-side concurrent search across ALL open-access repositories
-  // Runs independent 6s AbortController timeouts per source and streams fast sources immediately.
-  const ctx = buildClientAdapterContext(query, effectiveCategory, signal, pageNum, normLang);
+  // Runs independent 6s AbortController timeouts per source and applies local typo correction.
+  const localSpell = !options?.exactQuery
+    ? autocorrectBookSearchQuery(query)
+    : { corrected: query, changed: false, replacements: [] };
+  const effectiveClientQuery = localSpell.changed ? localSpell.corrected : query;
+  const queryCorrection: QueryCorrectionInfo | undefined = localSpell.changed
+    ? {
+        originalQuery: query,
+        correctedQuery: localSpell.corrected,
+        wasAutoCorrected: true,
+        reason: 'spelling',
+      }
+    : undefined;
+
+  const ctx = buildClientAdapterContext(
+    effectiveClientQuery,
+    effectiveCategory,
+    signal,
+    pageNum,
+    normLang
+  );
   const clientAdapters = [
     internetArchiveAdapter,
     openLibraryAdapter,
     gutendexAdapter,
+    locAdapter,
     oapenAdapter,
     openStaxAdapter,
     libreTextsAdapter,
@@ -1056,7 +1133,12 @@ export async function searchWorldBooks(
   let succeededCount = 0;
 
   const buildPartialSnapshot = (): FederatedSearchResponse => {
-    const ranked = deduplicateAndRank(combined, query, effectiveCategory, normLang);
+    const ranked = deduplicateAndRank(
+      combined,
+      effectiveClientQuery,
+      effectiveCategory,
+      normLang
+    );
     const filtered = isStrictGenre
       ? filterBooksStrictlyByGenre(ranked, effectiveCategory)
       : ranked;
@@ -1066,6 +1148,7 @@ export async function searchWorldBooks(
       failedSources: [...failedSources],
       failedSourceIds: [...failedSourceIds],
       resolvedPrimaryGenre: effectiveCategory,
+      queryCorrection,
       page: pageNum,
       hasMore: (combined.length >= 6 || filtered.length >= 4) && pageNum < 25,
       sourceCounts: mapSourceCountsRecord(clientCounts),
@@ -1230,6 +1313,7 @@ export async function retryFailedWorldBookSources(options: {
       internetArchiveAdapter,
       openLibraryAdapter,
       gutendexAdapter,
+      locAdapter,
       oapenAdapter,
       openStaxAdapter,
       libreTextsAdapter,
@@ -1290,6 +1374,7 @@ export async function retryFailedWorldBookSources(options: {
     archive: existingCounts.archive + (counts.internetArchive || 0),
     openLibrary: existingCounts.openLibrary + (counts.openLibrary || 0),
     gutenberg: existingCounts.gutenberg + (counts.gutendex || 0),
+    loc: (existingCounts.loc || 0) + (counts.loc || 0),
     arxiv: existingCounts.arxiv + (counts.arxiv || 0),
     oapen: existingCounts.oapen + (counts.oapen || 0),
     standardEbooks: existingCounts.standardEbooks + (counts.standardEbooks || 0),
