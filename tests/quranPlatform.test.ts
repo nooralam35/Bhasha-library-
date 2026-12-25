@@ -11,20 +11,28 @@ import {
   OFFLINE_STARTER_HADITHS,
   OFFLINE_STARTER_SURAHS,
   QARI_RECITERS,
+  stripLeadingBismillahForMushaf,
+  toArabicIndicDigits,
+  TOTAL_MUSHAF_PAGES,
   TOTAL_QURAN_AYAHS,
 } from '../src/data/quranMetadata';
 import {
+  deleteOfflineJuzBundle,
   deleteOfflineSurahBundle,
   getDefaultQuranStudentState,
+  getOfflineJuzBundle,
   getOfflineStorageSummary,
   getOfflineSurahBundle,
   recordAyahReadProgress,
+  saveOfflineJuzBundle,
   saveOfflineSurahBundle,
 } from '../src/services/quranOfflineStore';
 import {
   buildQariAyahAudioUrl,
   buildQariSurahAudioUrl,
+  fetchJuzVerses,
   getEffectiveQariBitrate,
+  groupAyahsByMushafPage,
   normalizeArabicText,
   parseQuranSearchQuery,
   searchQuranOnline,
@@ -36,11 +44,23 @@ test('Quran metadata covers all 114 Surahs (6236 Ayahs), 30 Paras, 7 Manzils, 6 
   assert.equal(ALL_114_SURAHS[0].number, 1);
   assert.equal(ALL_114_SURAHS[113].number, 114);
   assert.equal(TOTAL_QURAN_AYAHS, 6236);
+  assert.equal(TOTAL_MUSHAF_PAGES, 604);
 
   assert.equal(ALL_30_JUZ.length, 30);
   assert.equal(ALL_30_JUZ[0].startSurah, 1);
+  assert.equal(ALL_30_JUZ[0].startPage, 1);
   assert.equal(ALL_30_JUZ[29].endSurah, 114);
   assert.equal(ALL_30_JUZ[29].endAyah, 6);
+  assert.equal(ALL_30_JUZ[29].endPage, 604);
+
+  // Verify continuous Mushaf page coverage across all 30 Paras with zero gaps
+  for (let i = 0; i < ALL_30_JUZ.length; i++) {
+    const juz = ALL_30_JUZ[i];
+    assert.ok(juz.startPage >= 1 && juz.endPage <= 604 && juz.startPage <= juz.endPage);
+    if (i > 0) {
+      assert.equal(juz.startPage, ALL_30_JUZ[i - 1].endPage + 1);
+    }
+  }
 
   assert.equal(ALL_7_MANZILS.length, 7);
   assert.equal(ALL_7_MANZILS[0].startSurah, 1);
@@ -62,6 +82,37 @@ test('Quran metadata covers all 114 Surahs (6236 Ayahs), 30 Paras, 7 Manzils, 6 
   assert.ok(OFFLINE_STARTER_SURAHS[1]?.length === 7);
   assert.ok(OFFLINE_STARTER_SURAHS[112]?.length === 4);
   assert.ok(OFFLINE_STARTER_HADITHS.bukhari.length >= 2);
+});
+
+test('Mushaf helpers format Arabic-Indic numerals, strip Bismillah cleanly, and group verses by Mushaf page', () => {
+  assert.equal(toArabicIndicDigits(1), '١');
+  assert.equal(toArabicIndicDigits(255), '٢٥٥');
+  assert.equal(toArabicIndicDigits(604), '٦٠٤');
+
+  // Surah 1 preserves Ayah 1 Bismillah
+  const surah1Ayah1 = OFFLINE_STARTER_SURAHS[1][0].arabic;
+  const res1 = stripLeadingBismillahForMushaf(surah1Ayah1, 1, 1);
+  assert.equal(res1.showSeparateBismillah, false);
+  assert.equal(res1.bodyText, surah1Ayah1);
+
+  // Surah 2+ strips leading Bismillah on Ayah 1 without corrupting Surah 9 or subsequent Ayahs
+  const sampleSurah2 = 'بِسْمِ ٱللَّهِ ٱلرَّحْمَٰنِ ٱلرَّحِيمِ الٓمٓ';
+  const res2 = stripLeadingBismillahForMushaf(sampleSurah2, 2, 1);
+  assert.equal(res2.showSeparateBismillah, true);
+  assert.equal(res2.bodyText, 'الٓمٓ');
+
+  const res9 = stripLeadingBismillahForMushaf(sampleSurah2, 9, 1);
+  assert.equal(res9.showSeparateBismillah, false);
+  assert.equal(res9.bodyText, sampleSurah2);
+
+  // Grouping ayahs across Mushaf pages
+  const combined = [...OFFLINE_STARTER_SURAHS[1], ...OFFLINE_STARTER_SURAHS[112]];
+  const pages = groupAyahsByMushafPage(combined);
+  assert.equal(pages.length, 2);
+  assert.equal(pages[0].pageNumber, 1);
+  assert.equal(pages[1].pageNumber, 604);
+  assert.equal(pages[0].ayahs.length, 7);
+  assert.equal(pages[1].ayahs.length, 4);
 });
 
 test('normalizeArabicText & parseQuranSearchQuery handle Ayat references, Juz queries, landmarks, and Arabic diacritics', () => {
@@ -116,7 +167,7 @@ test('searchQuranOnline finds offline/cached Arabic and English verses even whil
   updateOptimizerMetricsForTest({ isOnline: true, saveData: false, effectiveType: '4g' });
 });
 
-test('Student progress goal tracking and offline Surah storage lifecycle work cleanly', async () => {
+test('Student progress goal tracking, offline Surah & 30-Para Juz storage lifecycle, and pure-offline Juz 1 fallback work cleanly', async () => {
   let st = getDefaultQuranStudentState();
   st.goal.dailyAyahTarget = 2;
   st = recordAyahReadProgress(st, 1, 1);
@@ -131,20 +182,45 @@ test('Student progress goal tracking and offline Surah storage lifecycle work cl
   const loaded = await getOfflineSurahBundle(1);
   assert.equal(loaded?.ayahs.length, 7);
 
+  await saveOfflineJuzBundle(30, 'Amma Yatasaaloon', 'عم يتساءلون', OFFLINE_STARTER_SURAHS[112]);
+  const loadedJuz = await getOfflineJuzBundle(30);
+  assert.equal(loadedJuz?.ayahs.length, 4);
+
   const summary = await getOfflineStorageSummary();
   assert.ok(summary.surahs.some((s) => s.surahNumber === 1));
+  assert.ok(summary.juzList.some((j) => j.juzNumber === 30));
   assert.ok(summary.totalBytes > 0);
 
   await deleteOfflineSurahBundle(1);
-  const afterDelete = await getOfflineSurahBundle(1);
-  assert.equal(afterDelete, null);
+  await deleteOfflineJuzBundle(30);
+  assert.equal(await getOfflineSurahBundle(1), null);
+  assert.equal(await getOfflineJuzBundle(30), null);
+
+  // Verify pure-offline Para 1 & Para 30 fallback when offline without saved cache
+  updateOptimizerMetricsForTest({ isOnline: false, saveData: false, effectiveType: 'unknown' });
+  const offlinePara1 = await fetchJuzVerses(1);
+  assert.ok(offlinePara1.length >= 7);
+  const offlinePara30 = await fetchJuzVerses(30);
+  assert.ok(offlinePara30.some((v) => v.surahNumber === 112));
+  updateOptimizerMetricsForTest({ isOnline: true, saveData: false, effectiveType: '4g' });
 });
 
-test('Quran components enforce separated Qari Tilawat vs Reader Voice, instant Translation toggle, and strict module boundaries', () => {
+test('Quran components enforce 30-Para Full Mushaf Book mode, separated Qari vs Reader Voice, and strict module boundaries', () => {
   const quranViewSrc = readFileSync(join(process.cwd(), 'src/components/QuranView.tsx'), 'utf8');
+  const mushafViewSrc = readFileSync(join(process.cwd(), 'src/components/quran/QuranMushafBookView.tsx'), 'utf8');
   const audioBarSrc = readFileSync(join(process.cwd(), 'src/components/quran/QuranAudioBar.tsx'), 'utf8');
   const hadithViewSrc = readFileSync(join(process.cwd(), 'src/components/quran/HadithLibraryView.tsx'), 'utf8');
   const booksViewSrc = readFileSync(join(process.cwd(), 'src/components/quran/ArabicBooksView.tsx'), 'utf8');
+
+  // Verify 30-Para step-by-step Mushaf Book experience
+  assert.match(quranViewSrc, /useState<BrowseByMode>\('juz'\)/);
+  assert.match(quranViewSrc, /30 Paras \(Full Book\)/);
+  assert.match(quranViewSrc, /Mushaf Book/);
+  assert.match(mushafViewSrc, /Save All 30 Paras Offline/);
+  assert.match(mushafViewSrc, /Complete 30-Para Quran Book/);
+  assert.match(mushafViewSrc, /Next Para/);
+  assert.match(mushafViewSrc, /Prev Page/);
+  assert.match(mushafViewSrc, /Next Page/);
 
   // Verify separated audio systems
   assert.match(audioBarSrc, /Qari Recitation \(Tilawat\)/);

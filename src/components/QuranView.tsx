@@ -36,6 +36,7 @@ import {
 import { findWorldLanguage } from '../data/languages';
 import { speakPhraseOnce, unlockAudioPlayback } from '../services/audiobookEngine';
 import {
+  getOfflineStorageSummary,
   loadQuranStudentState,
   recordAyahReadProgress,
   saveQuranStudentState,
@@ -47,6 +48,7 @@ import {
   type QuranTranslationEditionChoice,
 } from '../services/quranOfflineStore';
 import {
+  downloadAll30ParasSequential,
   fetchJuzVerses,
   fetchSurahFull,
   fetchVerseTafsirAndWords,
@@ -62,6 +64,7 @@ import type { TranslationMode } from '../types';
 import { ArabicBooksView } from './quran/ArabicBooksView';
 import { HadithLibraryView } from './quran/HadithLibraryView';
 import { QuranAudioBar } from './quran/QuranAudioBar';
+import { QuranMushafBookView } from './quran/QuranMushafBookView';
 import { QuranStudyHubView } from './quran/QuranStudyHubView';
 
 interface QuranViewProps {
@@ -93,7 +96,7 @@ export const QuranView: React.FC<QuranViewProps> = ({
   isActive = true,
 }) => {
   const [workspaceTab, setWorkspaceTab] = useState<QuranWorkspaceTab>('reader');
-  const [browseBy, setBrowseBy] = useState<BrowseByMode>('surah');
+  const [browseBy, setBrowseBy] = useState<BrowseByMode>('juz');
   const [selectedSurah, setSelectedSurah] = useState<number>(() => loadSessionPrefs().quranSelectedSurah);
   const [selectedJuz, setSelectedJuz] = useState<number>(1);
   const [selectedManzil, setSelectedManzil] = useState<number>(1);
@@ -113,6 +116,13 @@ export const QuranView: React.FC<QuranViewProps> = ({
   // Student personal state & preferences
   const [studentState, setStudentState] = useState<QuranStudentState>(() => loadQuranStudentState());
   const [offlineRefreshNonce, setOfflineRefreshNonce] = useState(0);
+  const [savedJuzSet, setSavedJuzSet] = useState<Set<number>>(new Set());
+  const [downloadingAllParas, setDownloadingAllParas] = useState(false);
+  const [downloadAllProgress, setDownloadAllProgress] = useState<{
+    completed: number;
+    total: number;
+    currentJuz: number;
+  } | null>(null);
 
   // Audio control state (kept coherent across verses & tabs)
   const [activeAyahIndex, setActiveAyahIndex] = useState(0);
@@ -162,6 +172,34 @@ export const QuranView: React.FC<QuranViewProps> = ({
     saveQuranStudentState(studentState);
   }, [studentState]);
 
+  // Refresh saved 30-Para set from IndexedDB offline store
+  useEffect(() => {
+    let active = true;
+    void getOfflineStorageSummary().then((summary) => {
+      if (!active) return;
+      setSavedJuzSet(new Set(summary.juzList.map((j) => j.juzNumber)));
+    });
+    return () => {
+      active = false;
+    };
+  }, [offlineRefreshNonce, selectedJuz]);
+
+  const handleDownloadAll30Paras = useCallback(async () => {
+    if (downloadingAllParas) return;
+    setDownloadingAllParas(true);
+    setDownloadAllProgress({ completed: 0, total: 30, currentJuz: 1 });
+    try {
+      await downloadAll30ParasSequential({
+        onProgress: (completed, total, currentJuz) => {
+          setDownloadAllProgress({ completed, total, currentJuz });
+        },
+      });
+      setOfflineRefreshNonce((n) => n + 1);
+    } finally {
+      setDownloadingAllParas(false);
+    }
+  }, [downloadingAllParas]);
+
   const updatePrefs = useCallback((patch: Partial<QuranStudentPreferences>) => {
     setStudentState((prev) => ({
       ...prev,
@@ -201,10 +239,11 @@ export const QuranView: React.FC<QuranViewProps> = ({
           setFromOfflineCache(false);
           setSelectedRukuFilter(0);
           setActiveAyahIndex(0);
+          setOfflineRefreshNonce((n) => n + 1);
         })
         .catch((err) => {
           if (controller.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) return;
-          setError('Unable to load this Para (Juz). Check internet connection or browse a cached Surah.');
+          setError('Unable to load this Para (Juz). Check internet connection or browse a cached Para.');
         })
         .finally(() => {
           if (!controller.signal.aborted) setLoadingSurah(false);
@@ -843,8 +882,8 @@ export const QuranView: React.FC<QuranViewProps> = ({
                 <div className="inline-flex rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#161412] p-0.5 shrink-0">
                   {(
                     [
+                      { id: 'juz', label: '30 Paras (Full Book)' },
                       { id: 'surah', label: '114 Surahs' },
-                      { id: 'juz', label: '30 Paras (Juz)' },
                       { id: 'manzil', label: '7 Manzils' },
                     ] as const
                   ).map((m) => (
@@ -861,6 +900,32 @@ export const QuranView: React.FC<QuranViewProps> = ({
                       {m.label}
                     </button>
                   ))}
+                </div>
+
+                {/* Book Layout Switcher: Real Printed Mushaf Book vs Verse Study Cards */}
+                <div className="inline-flex rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#161412] p-0.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => updatePrefs({ bookViewMode: 'mushaf' })}
+                    className={`h-[30px] px-2.5 rounded text-xs font-medium whitespace-nowrap cursor-pointer transition-colors ${
+                      (prefs.bookViewMode || 'mushaf') === 'mushaf'
+                        ? 'bg-[#9A3412] text-[#FBF9F5]'
+                        : 'text-[#57534E] dark:text-[#B8B0A4]'
+                    }`}
+                  >
+                    Mushaf Book
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => updatePrefs({ bookViewMode: 'cards' })}
+                    className={`h-[30px] px-2.5 rounded text-xs font-medium whitespace-nowrap cursor-pointer transition-colors ${
+                      prefs.bookViewMode === 'cards'
+                        ? 'bg-[#9A3412] text-[#FBF9F5]'
+                        : 'text-[#57534E] dark:text-[#B8B0A4]'
+                    }`}
+                  >
+                    Verse Study
+                  </button>
                 </div>
 
                 {browseBy === 'surah' && (
@@ -1160,6 +1225,70 @@ export const QuranView: React.FC<QuranViewProps> = ({
                 Retry
               </button>
             </div>
+          ) : (prefs.bookViewMode || 'mushaf') === 'mushaf' ? (
+            <QuranMushafBookView
+              browseBy={browseBy}
+              selectedSurah={selectedSurah}
+              selectedJuz={selectedJuz}
+              ayahs={visibleAyahs}
+              translatedAyahs={customTranslatedAyahs}
+              showTranslation={prefs.showTranslation}
+              translating={translating}
+              effectiveLangCode={effectiveLangCode}
+              effectiveLangShortLabel={effectiveLangMeta.shortLabel}
+              isRtlTranslation={Boolean(effectiveLangMeta.rtl)}
+              arabicFontSize={prefs.arabicFontSize}
+              lineSpacing={prefs.lineSpacing}
+              showTransliteration={prefs.showTransliteration}
+              activeAyahIndex={activeAyahIndex}
+              highlights={studentState.highlights}
+              notes={studentState.notes}
+              bookmarkedIds={new Set(studentState.bookmarks.map((b) => b.id))}
+              savedJuzSet={savedJuzSet}
+              onSelectAyah={(idx) => setActiveAyahIndex(idx)}
+              onPlayQariAyah={(idx) => {
+                setActiveAyahIndex(idx);
+                setAudioMode('qari');
+                setPlayCommandNonce((n) => n + 1);
+              }}
+              onPlayReaderVoiceAyah={(idx) => {
+                setActiveAyahIndex(idx);
+                setAudioMode('reader');
+                setPlayCommandNonce((n) => n + 1);
+              }}
+              onInspectTafsir={(ayah) => void handleInspectTafsir(ayah, true)}
+              onToggleBookmark={(ayah, resolvedTrans) => {
+                const verseKey = `${ayah.surahNumber}:${ayah.numberInSurah}`;
+                toggleBookmark({
+                  id: `ayah:${verseKey}`,
+                  kind: 'ayah',
+                  title: `${ayah.surahEnglishName || `Surah ${ayah.surahNumber}`} ${verseKey}`,
+                  subtitle: (resolvedTrans || ayah.arabic).slice(0, 110),
+                  surahNumber: ayah.surahNumber,
+                  ayahNumber: ayah.numberInSurah,
+                  createdAt: Date.now(),
+                });
+              }}
+              onCycleHighlight={cycleHighlight}
+              onOpenNote={(ayah) => {
+                const vk = `${ayah.surahNumber}:${ayah.numberInSurah}`;
+                setEditingNoteKey(vk);
+                setNoteDraft(studentState.notes[vk]?.note || '');
+                updatePrefs({ bookViewMode: 'cards' });
+              }}
+              onSelectJuzStep={(jNum) => {
+                setBrowseBy('juz');
+                setSelectedJuz(jNum);
+              }}
+              onSelectSurahStep={(sNum) => {
+                setBrowseBy('surah');
+                setSelectedSurah(sNum);
+              }}
+              onWordLookup={onWordLookup}
+              onDownloadAll30Paras={() => void handleDownloadAll30Paras()}
+              downloadingAllParas={downloadingAllParas}
+              downloadAllProgress={downloadAllProgress}
+            />
           ) : (
             <div className="space-y-3.5">
               {visibleAyahs.map((ayah, idx) => {
@@ -1498,8 +1627,29 @@ export const QuranView: React.FC<QuranViewProps> = ({
                 );
               })}
 
-              {/* Bottom Prev / Next Surah Navigation */}
-              {browseBy === 'surah' && (
+              {/* Bottom Prev / Next Para or Surah Navigation */}
+              {browseBy === 'juz' ? (
+                <div className="flex items-center justify-between gap-2 pt-2">
+                  <button
+                    type="button"
+                    disabled={selectedJuz <= 1}
+                    onClick={() => setSelectedJuz((j) => Math.max(1, j - 1))}
+                    className="h-[38px] px-3.5 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] disabled:opacity-40 text-xs font-medium text-[#1C1917] dark:text-[#F5F2EB] flex items-center gap-1 cursor-pointer"
+                  >
+                    <ChevronLeft className="w-4 h-4" />
+                    Previous Para
+                  </button>
+                  <button
+                    type="button"
+                    disabled={selectedJuz >= 30}
+                    onClick={() => setSelectedJuz((j) => Math.min(30, j + 1))}
+                    className="h-[38px] px-3.5 rounded-md bg-[#9A3412] hover:bg-[#7C2D12] disabled:opacity-40 text-xs font-medium text-[#FBF9F5] flex items-center gap-1 cursor-pointer"
+                  >
+                    Next Para ({Math.min(30, selectedJuz + 1)}/30)
+                    <ChevronRight className="w-4 h-4" />
+                  </button>
+                </div>
+              ) : (
                 <div className="flex items-center justify-between gap-2 pt-2">
                   <button
                     type="button"

@@ -13,6 +13,7 @@ import { TOTAL_QURAN_AYAHS } from '../../data/quranMetadata';
 import {
   clearAllQuranOfflineCache,
   deleteOfflineHadithSection,
+  deleteOfflineJuzBundle,
   deleteOfflineSurahAudio,
   deleteOfflineSurahBundle,
   formatBytesCompact,
@@ -371,6 +372,32 @@ export const QuranStudyHubView: React.FC<QuranStudyHubViewProps> = ({
           </p>
         ) : (
           <div className="space-y-2">
+            {storageSummary.juzList.map((j) => (
+              <div
+                key={`juz-${j.juzNumber}`}
+                className="p-2.5 rounded border border-[#EBE6DF] dark:border-[#2E2924] bg-[#F3EFE6]/70 dark:bg-[#161412] flex items-center justify-between gap-2"
+              >
+                <div className="text-xs">
+                  <span className="font-medium text-[#1C1917] dark:text-[#F5F2EB]">
+                    Para {j.juzNumber} · {j.nameEnglish}
+                  </span>
+                  <span className="text-[#57534E] dark:text-[#B8B0A4] ml-2 font-mono tabular-nums">
+                    {j.ayahCount} Ayahs · {formatBytesCompact(j.byteSize)}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await deleteOfflineJuzBundle(j.juzNumber);
+                    onOfflineChanged();
+                  }}
+                  className="h-[28px] px-2 rounded border border-[#D6CEBE] dark:border-[#3A342E] text-[11px] text-[#57534E] hover:text-[#9A3412] cursor-pointer"
+                >
+                  Delete
+                </button>
+              </div>
+            ))}
+
             {storageSummary.surahs.map((s) => (
               <div
                 key={s.surahNumber}

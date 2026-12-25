@@ -62,7 +62,10 @@ export interface QuranReadingGoal {
   lastGoalMetDate: string | null;
 }
 
+export type QuranBookViewMode = 'mushaf' | 'cards';
+
 export interface QuranStudentPreferences {
+  bookViewMode: QuranBookViewMode;
   arabicFontSize: number; // 20..42
   lineSpacing: number; // 1.7..2.6
   showTranslation: boolean;
@@ -103,8 +106,9 @@ export interface QuranStudentState {
 
 const STUDENT_STATE_KEY = 'bhasha_quran_student_state_v1';
 const IDB_NAME = 'bhasha_quran_offline_v1';
-const IDB_VERSION = 1;
+const IDB_VERSION = 2;
 const STORE_SURAHS = 'surahs';
+const STORE_JUZ = 'juzBundles';
 const STORE_AUDIO = 'audioBlobs';
 const STORE_HADITH = 'hadithSections';
 
@@ -133,6 +137,7 @@ export function getDefaultQuranStudentState(): QuranStudentState {
       lastGoalMetDate: null,
     },
     prefs: {
+      bookViewMode: 'mushaf',
       arabicFontSize: 26,
       lineSpacing: 2.15,
       showTranslation: true,
@@ -260,8 +265,18 @@ export interface OfflineHadithBundle {
   downloadedAt: number;
 }
 
+export interface OfflineJuzBundle {
+  juzNumber: number;
+  nameEnglish: string;
+  nameArabic: string;
+  ayahs: QuranAyahRecord[];
+  downloadedAt: number;
+  byteSize: number;
+}
+
 export interface OfflineStorageSummary {
   surahs: Array<{ surahNumber: number; englishName: string; ayahCount: number; byteSize: number; downloadedAt: number }>;
+  juzList: Array<{ juzNumber: number; nameEnglish: string; ayahCount: number; byteSize: number; downloadedAt: number }>;
   audioSurahCount: number;
   audioItemCount: number;
   audioBytes: number;
@@ -270,6 +285,7 @@ export interface OfflineStorageSummary {
 }
 
 const memorySurahFallback = new Map<number, OfflineSurahBundle>();
+const memoryJuzFallback = new Map<number, OfflineJuzBundle>();
 const memoryAudioFallback = new Map<string, OfflineAudioRecord>();
 const memoryHadithFallback = new Map<string, OfflineHadithBundle>();
 
@@ -282,6 +298,9 @@ function openQuranOfflineDb(): Promise<IDBDatabase | null> {
         const db = req.result;
         if (!db.objectStoreNames.contains(STORE_SURAHS)) {
           db.createObjectStore(STORE_SURAHS, { keyPath: 'surahNumber' });
+        }
+        if (!db.objectStoreNames.contains(STORE_JUZ)) {
+          db.createObjectStore(STORE_JUZ, { keyPath: 'juzNumber' });
         }
         if (!db.objectStoreNames.contains(STORE_AUDIO)) {
           const store = db.createObjectStore(STORE_AUDIO, { keyPath: 'key' });
@@ -428,6 +447,42 @@ export async function deleteOfflineSurahAudio(surahNumber: number): Promise<void
   }
 }
 
+export async function saveOfflineJuzBundle(
+  juzNumber: number,
+  nameEnglish: string,
+  nameArabic: string,
+  ayahs: QuranAyahRecord[]
+): Promise<void> {
+  const byteSize = JSON.stringify(ayahs).length;
+  const bundle: OfflineJuzBundle = {
+    juzNumber,
+    nameEnglish,
+    nameArabic,
+    ayahs,
+    downloadedAt: Date.now(),
+    byteSize,
+  };
+  memoryJuzFallback.set(juzNumber, bundle);
+  await withStore(STORE_JUZ, 'readwrite', (store) => store.put(bundle));
+}
+
+export async function getOfflineJuzBundle(juzNumber: number): Promise<OfflineJuzBundle | null> {
+  const mem = memoryJuzFallback.get(juzNumber);
+  if (mem) return mem;
+  const dbRes = await withStore<OfflineJuzBundle>(STORE_JUZ, 'readonly', (store) =>
+    store.get(juzNumber)
+  );
+  if (dbRes) {
+    memoryJuzFallback.set(juzNumber, dbRes);
+  }
+  return dbRes;
+}
+
+export async function deleteOfflineJuzBundle(juzNumber: number): Promise<void> {
+  memoryJuzFallback.delete(juzNumber);
+  await withStore(STORE_JUZ, 'readwrite', (store) => store.delete(juzNumber));
+}
+
 export async function saveOfflineHadithSection(
   collectionId: string,
   sectionNumber: number,
@@ -471,12 +526,18 @@ export async function deleteOfflineHadithSection(key: string): Promise<void> {
 
 export async function getOfflineStorageSummary(): Promise<OfflineStorageSummary> {
   const dbSurahs = await getAllFromStore<OfflineSurahBundle>(STORE_SURAHS);
+  const dbJuz = await getAllFromStore<OfflineJuzBundle>(STORE_JUZ);
   const dbAudio = await getAllFromStore<OfflineAudioRecord>(STORE_AUDIO);
   const dbHadith = await getAllFromStore<OfflineHadithBundle>(STORE_HADITH);
 
   const surahMap = new Map<number, OfflineSurahBundle>();
   for (const s of [...memorySurahFallback.values(), ...dbSurahs]) {
     surahMap.set(s.surahNumber, s);
+  }
+
+  const juzMap = new Map<number, OfflineJuzBundle>();
+  for (const j of [...memoryJuzFallback.values(), ...dbJuz]) {
+    juzMap.set(j.juzNumber, j);
   }
 
   const audioMap = new Map<string, OfflineAudioRecord>();
@@ -499,6 +560,16 @@ export async function getOfflineStorageSummary(): Promise<OfflineStorageSummary>
     }))
     .sort((a, b) => a.surahNumber - b.surahNumber);
 
+  const juzList = Array.from(juzMap.values())
+    .map((j) => ({
+      juzNumber: j.juzNumber,
+      nameEnglish: j.nameEnglish,
+      ayahCount: j.ayahs.length,
+      byteSize: j.byteSize,
+      downloadedAt: j.downloadedAt,
+    }))
+    .sort((a, b) => a.juzNumber - b.juzNumber);
+
   const audioItems = Array.from(audioMap.values());
   const audioBytes = audioItems.reduce((sum, a) => sum + (a.byteSize || 0), 0);
   const uniqueAudioSurahs = new Set(audioItems.map((a) => a.surahNumber)).size;
@@ -512,26 +583,29 @@ export async function getOfflineStorageSummary(): Promise<OfflineStorageSummary>
   }));
 
   const surahBytes = surahs.reduce((sum, s) => sum + s.byteSize, 0);
+  const juzBytes = juzList.reduce((sum, j) => sum + j.byteSize, 0);
   const hadithBytes = hadithSections.reduce((sum, h) => sum + h.byteSize, 0);
 
   return {
     surahs,
+    juzList,
     audioSurahCount: uniqueAudioSurahs,
     audioItemCount: audioItems.length,
     audioBytes,
     hadithSections,
-    totalBytes: surahBytes + audioBytes + hadithBytes,
+    totalBytes: surahBytes + juzBytes + audioBytes + hadithBytes,
   };
 }
 
 export async function clearAllQuranOfflineCache(): Promise<void> {
   memorySurahFallback.clear();
+  memoryJuzFallback.clear();
   memoryAudioFallback.clear();
   memoryHadithFallback.clear();
   const db = await openQuranOfflineDb();
   if (!db) return;
   await Promise.all(
-    [STORE_SURAHS, STORE_AUDIO, STORE_HADITH].map(
+    [STORE_SURAHS, STORE_JUZ, STORE_AUDIO, STORE_HADITH].map(
       (name) =>
         new Promise<void>((resolve) => {
           try {
