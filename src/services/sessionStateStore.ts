@@ -113,7 +113,7 @@ export interface SessionPreferences {
 }
 
 export const DEFAULT_SESSION_PREFERENCES: SessionPreferences = {
-  activeTab: 'reader',
+  activeTab: 'welcome',
   readerSubTab: 'original',
   lastReadingSubTab: 'original',
   isDualPane: false,
@@ -174,7 +174,7 @@ export const DEFAULT_SESSION_PREFERENCES: SessionPreferences = {
   quranSelectedSurah: 1,
 };
 
-const VALID_APP_TABS: readonly AppTab[] = ['world', 'reader', 'library', 'export', 'quran'];
+const VALID_APP_TABS: readonly AppTab[] = ['welcome', 'world', 'reader', 'library', 'store', 'export', 'quran'];
 const VALID_SUB_TABS: readonly ReaderSubTab[] = ['original', 'translated', 'chapters', 'converter'];
 const VALID_TRANS_MODES: readonly TranslationMode[] = [
   'free',

@@ -25,6 +25,7 @@ import { StorefrontView } from './components/StorefrontView';
 import { TopNav } from './components/TopNav';
 import { ToastViewport, type ToastItem, type ToastTone } from './components/ToastViewport';
 import { VoiceTranslatorModal } from './components/VoiceTranslatorModal';
+import { WelcomeView } from './components/WelcomeView';
 import { WordPopover } from './components/WordPopover';
 import { WorldBooksView, type WorldBookActionMode } from './components/WorldBooksView';
 import { findWorldLanguage } from './data/languages';
@@ -197,6 +198,7 @@ export default function App() {
   );
   const userModifiedVoicePrefsRef = useRef<boolean>(false);
   const hasHydratedDbRef = useRef(false);
+  const welcomeUploadInputRef = useRef<HTMLInputElement>(null);
 
   const [activeTab, setActiveTab] = useState<AppTab>(initialSessionPrefs.activeTab);
   const [readerSubTab, setReaderSubTab] = useState<ReaderSubTab>(
@@ -324,6 +326,9 @@ export default function App() {
     loadAdBannerDismissed()
   );
   const [storeInitialQuery, setStoreInitialQuery] = useState<string>('');
+  const [quranInitialWorkspaceTab, setQuranInitialWorkspaceTab] = useState<
+    'reader' | 'tafsir' | 'hadith' | 'books' | 'study_hub' | null
+  >(null);
   const [ambientSettings, setAmbientSettings] = useState<AmbientSoundSettings>(() => {
     if (typeof window === 'undefined') return { ...DEFAULT_AMBIENT_SETTINGS };
     try {
@@ -3947,8 +3952,49 @@ export default function App() {
 
       <OfflineIndicator cachedSegmentsCount={cachedAudioClipsCount} />
 
+      <input
+        ref={welcomeUploadInputRef}
+        type="file"
+        accept=".pdf,.epub,.txt,application/pdf,application/epub+zip,text/plain"
+        multiple
+        className="hidden"
+        onChange={(e) => {
+          const files = e.target.files;
+          if (files && files.length > 0) {
+            void handleImportFiles(files);
+            e.target.value = '';
+          }
+        }}
+      />
+
       <main className="flex-1 min-h-0 overflow-y-auto bb-main-scroll w-full">
-        <div className="max-w-[1040px] mx-auto w-full min-h-full pb-24 sm:pb-20">
+        <div
+          className={
+            activeTab === 'welcome'
+              ? 'max-w-[1160px] mx-auto w-full min-h-full pb-12'
+              : 'max-w-[1040px] mx-auto w-full min-h-full pb-24 sm:pb-20'
+          }
+        >
+          {activeTab === 'welcome' && (
+            <ErrorBoundary key="welcome" scope="Welcome">
+              <WelcomeView
+                booksCount={books.length}
+                isProUser={proState.isProUser}
+                onNavigateTab={setActiveTab}
+                onOpenQuranSection={(subTab) => {
+                  setQuranInitialWorkspaceTab(subTab);
+                  setActiveTab('quran');
+                }}
+                onTriggerUpload={() => welcomeUploadInputRef.current?.click()}
+                onOpenProModal={() => {
+                  trackRevenueEvent({ type: 'upgrade_click', source: 'welcome_page' });
+                  setProModalOpen(true);
+                }}
+                onNotify={showNotice}
+              />
+            </ErrorBoundary>
+          )}
+
           {activeTab === 'world' && (
             <ErrorBoundary key="world" scope="World Books">
               <WorldBooksView
@@ -4193,6 +4239,8 @@ export default function App() {
                 }
                 onWordLookup={handleWordLookup}
                 isActive={activeTab === 'quran'}
+                initialWorkspaceTab={quranInitialWorkspaceTab}
+                onConsumeInitialWorkspaceTab={() => setQuranInitialWorkspaceTab(null)}
               />
             </ErrorBoundary>
           )}
@@ -4212,17 +4260,20 @@ export default function App() {
         </div>
       </main>
 
-      <ProAdBanner
-        isProUser={proState.isProUser}
-        dismissed={adBannerDismissed}
-        onDismiss={() => {
-          setAdBannerDismissed(true);
-          setAdBannerDismissedState(true);
-        }}
-        onUpgradeClick={() => setProModalOpen(true)}
-        onOpenStore={() => setActiveTab('store')}
-      />
+      {activeTab !== 'welcome' && (
+        <ProAdBanner
+          isProUser={proState.isProUser}
+          dismissed={adBannerDismissed}
+          onDismiss={() => {
+            setAdBannerDismissed(true);
+            setAdBannerDismissedState(true);
+          }}
+          onUpgradeClick={() => setProModalOpen(true)}
+          onOpenStore={() => setActiveTab('store')}
+        />
+      )}
 
+      {(activeTab !== 'welcome' || isPlaying) && (
       <ErrorBoundary
         scope="Natural Voice Player"
         compact
@@ -4360,6 +4411,7 @@ export default function App() {
           onOpenCustomize={() => setCustomizeOpen(true)}
         />
       </ErrorBoundary>
+      )}
 
       <ErrorBoundary
         scope="Reader Navigation Drawer"

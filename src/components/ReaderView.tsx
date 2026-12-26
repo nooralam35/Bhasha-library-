@@ -2271,6 +2271,24 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     }
   };
 
+  const safeBookId = book?.id || '';
+  const totalPagesDisplay = book?.rawPdfBlob
+    ? Math.max(1, effectivePdfTotalPages)
+    : Math.max(totalChapters, book?.totalPages || totalChapters || 1);
+  const currentPageDisplay = book?.rawPdfBlob ? pdfPage : chapterIndex + 1;
+  const isCurrentPageBookmarked = useMemo(
+    () =>
+      Boolean(safeBookId) &&
+      bookmarks.some(
+        (bm) =>
+          bm.bookId === safeBookId &&
+          (bm.pageNumber
+            ? bm.pageNumber === currentPageDisplay
+            : bm.chapterIndex === chapterIndex)
+      ),
+    [bookmarks, safeBookId, currentPageDisplay, chapterIndex]
+  );
+
   if ((!book || !chapter) && subTab !== 'converter') {
     if (isLoadingLibrary) {
       return (
@@ -2378,21 +2396,6 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     );
   }
 
-  const totalPagesDisplay = book.rawPdfBlob
-    ? Math.max(1, effectivePdfTotalPages)
-    : Math.max(totalChapters, book.totalPages || totalChapters || 1);
-  const currentPageDisplay = book.rawPdfBlob ? pdfPage : chapterIndex + 1;
-  const isCurrentPageBookmarked = useMemo(
-    () =>
-      bookmarks.some(
-        (bm) =>
-          bm.bookId === book.id &&
-          (bm.pageNumber
-            ? bm.pageNumber === currentPageDisplay
-            : bm.chapterIndex === chapterIndex)
-      ),
-    [bookmarks, book.id, currentPageDisplay, chapterIndex]
-  );
   const visibleOriginalPdfPages = book.rawPdfBlob
     ? getSinglePageViewportPages(pdfPage, effectivePdfTotalPages)
     : [1];
@@ -3501,7 +3504,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 {book.rawPdfBlob ? (
                   <div ref={origPdfStageRef} className="flex flex-col items-center gap-5">
                     {visibleOriginalPdfPages.map((pgNum) => (
-                      <div key={book.id} className="w-full flex flex-col items-center gap-1.5">
+                      <div key={`${book.id}-${pgNum}`} className="w-full flex flex-col items-center gap-1.5">
                         <ErrorBoundary
                           scope="Original PDF Viewer"
                           compact

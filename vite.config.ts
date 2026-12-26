@@ -182,14 +182,14 @@ export default defineConfig(() => {
           if (error) {
             return;
           }
-          const distDir = path.resolve(__dirname, 'dist');
-          const srcAssets = path.resolve(__dirname, 'src/assets');
+          const distDir = path.resolve(import.meta.dirname, 'dist');
+          const srcAssets = path.resolve(import.meta.dirname, 'src/assets');
           const distAssets = path.resolve(distDir, 'src/assets');
           if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
             fs.cpSync(srcAssets, distAssets, {recursive: true, force: true});
           }
 
-          const pdfjsDistRoot = path.resolve(__dirname, 'node_modules/pdfjs-dist');
+          const pdfjsDistRoot = path.resolve(import.meta.dirname, 'node_modules/pdfjs-dist');
           const distPdfjsDir = path.resolve(distDir, 'pdfjs');
           if (fs.existsSync(distDir) && fs.existsSync(pdfjsDistRoot)) {
             fs.mkdirSync(distPdfjsDir, {recursive: true});
@@ -211,10 +211,10 @@ export default defineConfig(() => {
     ],
     resolve: {
       alias: [
-        {find: '@', replacement: path.resolve(__dirname, '.')},
+        {find: '@', replacement: path.resolve(import.meta.dirname, '.')},
         {
           find: /^pdfjs-dist$/,
-          replacement: path.resolve(__dirname, 'node_modules/pdfjs-dist/legacy/build/pdf.mjs'),
+          replacement: path.resolve(import.meta.dirname, 'node_modules/pdfjs-dist/legacy/build/pdf.mjs'),
         },
       ],
     },

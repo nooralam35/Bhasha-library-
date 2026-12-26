@@ -1,4 +1,4 @@
-export type AppTab = 'world' | 'reader' | 'library' | 'export' | 'quran' | 'store';
+export type AppTab = 'welcome' | 'world' | 'reader' | 'library' | 'export' | 'quran' | 'store';
 
 export type ReaderSubTab = 'original' | 'translated' | 'chapters' | 'converter';
 

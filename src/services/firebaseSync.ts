@@ -1,5 +1,7 @@
 import {
+  applyActionCode,
   browserLocalPersistence,
+  confirmPasswordReset,
   createUserWithEmailAndPassword,
   GoogleAuthProvider,
   inMemoryPersistence,
@@ -8,6 +10,7 @@ import {
   setPersistence,
   signInWithCredential,
   updateProfile,
+  verifyPasswordResetCode,
   type User,
 } from 'firebase/auth';
 import {
@@ -141,6 +144,58 @@ export async function sendPasswordResetEmailForUser(email: string): Promise<void
 export async function resendVerificationForCurrentUser(): Promise<void> {
   if (!auth.currentUser) throw new Error('Not signed in.');
   await sendEmailVerification(auth.currentUser);
+}
+
+export async function refreshCurrentUser(): Promise<User | null> {
+  if (!auth.currentUser) return null;
+  await auth.currentUser.reload();
+  if (auth.currentUser.emailVerified) {
+    await auth.currentUser.getIdToken(true).catch(() => {});
+  }
+  return auth.currentUser;
+}
+
+export async function updateUserDisplayName(user: User, displayName: string): Promise<string> {
+  const clean = displayName.trim().slice(0, 120);
+  if (!clean) {
+    throw new Error('Display name cannot be empty.');
+  }
+  await updateProfile(user, { displayName: clean });
+  if (isUserVerifiedForCloudSync(user)) {
+    const userPath = `users/${user.uid}`;
+    const ref = doc(db, 'users', user.uid);
+    try {
+      await ensureUserProfileOnce(user);
+      await updateDoc(ref, {
+        displayName: clean,
+        updatedAt: serverTimestamp(),
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, userPath);
+    }
+  }
+  return clean;
+}
+
+export async function inspectPasswordResetCode(oobCode: string): Promise<string> {
+  return verifyPasswordResetCode(auth, oobCode);
+}
+
+export async function completePasswordResetWithCode(
+  oobCode: string,
+  newPassword: string
+): Promise<void> {
+  await confirmPasswordReset(auth, oobCode, newPassword);
+}
+
+export async function applyEmailVerificationCode(oobCode: string): Promise<void> {
+  await applyActionCode(auth, oobCode);
+  if (auth.currentUser) {
+    await auth.currentUser.reload().catch(() => {});
+    if (auth.currentUser.emailVerified) {
+      await auth.currentUser.getIdToken(true).catch(() => {});
+    }
+  }
 }
 
 export async function signOutAccount(): Promise<void> {
@@ -306,7 +361,7 @@ export async function syncReadingProgressToCloud(
   if (typeof payload.voiceRate === 'number' && Number.isFinite(payload.voiceRate)) {
     docData.voiceRate = Math.max(0.4, Math.min(3.0, Number(payload.voiceRate.toFixed(2))));
   }
-  if (cleanBookmarks.length > 0) {
+  if (payload.bookmarks !== undefined) {
     docData.bookmarks = cleanBookmarks;
   }
 
@@ -317,7 +372,13 @@ export async function syncReadingProgressToCloud(
 
   try {
     await ensureUserProfileOnce(user);
-    await setDoc(ref, { ...docData, updatedAt: serverTimestamp() }, { merge: true });
+    const existing = await getDoc(ref);
+    if (existing.exists()) {
+      const { bookId: _bookId, ownerId: _ownerId, ...updatable } = docData;
+      await updateDoc(ref, { ...updatable, updatedAt: serverTimestamp() });
+    } else {
+      await setDoc(ref, { ...docData, updatedAt: serverTimestamp() });
+    }
     recordSyncedDigest(entityKey, docData);
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, path);
@@ -400,11 +461,17 @@ export async function syncLibraryBookToCloud(user: User, book: BookRecord): Prom
 
   try {
     await ensureUserProfileOnce(user);
-    await setDoc(
-      ref,
-      { ...baseData, updatedAt: serverTimestamp() },
-      { merge: true }
-    );
+    const existing = await getDoc(ref);
+    if (existing.exists()) {
+      const { id: _id, ownerId: _ownerId, ...updatable } = baseData;
+      await updateDoc(ref, { ...updatable, updatedAt: serverTimestamp() });
+    } else {
+      await setDoc(ref, {
+        ...baseData,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
     recordSyncedDigest(entityKey, baseData);
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, path);
@@ -477,14 +544,21 @@ export async function syncTranslationToCloud(
 
   try {
     await ensureUserProfileOnce(user);
-    await setDoc(
-      ref,
-      {
+    const existing = await getDoc(ref);
+    if (existing.exists()) {
+      await updateDoc(ref, {
+        bookId: transData.bookId,
+        targetLang: transData.targetLang,
+        translationMode: transData.translationMode,
+        paragraphs: transData.paragraphs,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(ref, {
         ...transData,
         updatedAt: serverTimestamp(),
-      },
-      { merge: true }
-    );
+      });
+    }
     recordSyncedDigest(entityKey, transData);
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, path);

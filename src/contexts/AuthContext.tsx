@@ -4,8 +4,12 @@ import firebaseConfig from '../../firebase-applet-config.json';
 import { auth } from '../firebase';
 import { clearAllProgress } from '../services/db';
 import {
+  applyEmailVerificationCode,
+  completePasswordResetWithCode,
   initAuthPersistence,
+  inspectPasswordResetCode,
   isUserVerifiedForCloudSync,
+  refreshCurrentUser,
   registerWithEmailPassword,
   resendVerificationForCurrentUser,
   sendPasswordResetEmailForUser,
@@ -13,6 +17,7 @@ import {
   signInWithGoogle,
   signInWithGoogleCredential,
   signOutAccount,
+  updateUserDisplayName,
 } from '../services/firebaseSync';
 import { resetProPlanToFree } from '../services/monetization';
 import { safeStorage } from '../services/safeStorage';
@@ -27,7 +32,7 @@ import {
   validatePasswordStrength,
 } from '../utils/authValidation';
 
-export type AuthModalTab = 'signin' | 'signup' | 'reset';
+export type AuthModalTab = 'signin' | 'signup' | 'reset' | 'confirm-reset';
 
 interface GoogleAccountsIdApi {
   initialize: (config: {
@@ -121,6 +126,10 @@ export interface AuthContextValue {
   authModalInitialTab: AuthModalTab;
   guestPromptDismissed: boolean;
   oneTapReady: boolean;
+  pendingResetAction: { oobCode: string; email: string } | null;
+  pendingActionNotice: string | null;
+  clearPendingActionNotice: () => void;
+  clearPendingResetAction: () => void;
   openAuthModal: (initialTab?: AuthModalTab) => void;
   closeAuthModal: () => void;
   dismissGuestPrompt: () => void;
@@ -131,7 +140,10 @@ export interface AuthContextValue {
   signInWithGooglePopup: () => Promise<User>;
   signInWithOneTapToken: (credential: string) => Promise<User>;
   sendPasswordReset: (email: string) => Promise<void>;
+  confirmPasswordResetCode: (newPassword: string) => Promise<void>;
   resendVerification: () => Promise<void>;
+  refreshUserSession: () => Promise<User | null>;
+  updateProfileName: (displayName: string) => Promise<string>;
   logoutUser: (options?: { openLoginModal?: boolean; onAfterReset?: () => void }) => Promise<void>;
 }
 
@@ -222,6 +234,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [authModalOpen, setAuthModalOpen] = useState<boolean>(false);
   const [authModalInitialTab, setAuthModalInitialTab] = useState<AuthModalTab>('signin');
   const [oneTapReady, setOneTapReady] = useState<boolean>(false);
+  const [pendingResetAction, setPendingResetAction] = useState<{
+    oobCode: string;
+    email: string;
+  } | null>(null);
+  const [pendingActionNotice, setPendingActionNotice] = useState<string | null>(null);
   const [guestPromptDismissed, setGuestPromptDismissed] = useState<boolean>(
     () => safeStorage.getItem(GUEST_PROMPT_DISMISSED_KEY) === '1'
   );
@@ -233,6 +250,14 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const registerLogoutResetHandler = useCallback((handler: (() => void) | null) => {
     logoutResetHandlerRef.current = handler;
+  }, []);
+
+  const clearPendingActionNotice = useCallback(() => {
+    setPendingActionNotice(null);
+  }, []);
+
+  const clearPendingResetAction = useCallback(() => {
+    setPendingResetAction(null);
   }, []);
 
   useEffect(() => {
@@ -260,6 +285,52 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         });
       }
     });
+
+    if (typeof window !== 'undefined' && window.location.search) {
+      try {
+        const sp = new URLSearchParams(window.location.search);
+        const mode = sp.get('mode');
+        const oobCode = sp.get('oobCode');
+        if (oobCode && (mode === 'resetPassword' || mode === 'verifyEmail')) {
+          const cleanUrl = new URL(window.location.href);
+          cleanUrl.searchParams.delete('mode');
+          cleanUrl.searchParams.delete('oobCode');
+          cleanUrl.searchParams.delete('apiKey');
+          cleanUrl.searchParams.delete('continueUrl');
+          cleanUrl.searchParams.delete('lang');
+          window.history.replaceState({}, document.title, cleanUrl.pathname + cleanUrl.search + cleanUrl.hash);
+
+          if (mode === 'verifyEmail') {
+            void applyEmailVerificationCode(oobCode)
+              .then(() => {
+                if (auth.currentUser) {
+                  setUser({ ...auth.currentUser } as User);
+                }
+                setPendingActionNotice('Email verified! Cloud Sync is now unlocked.');
+                setAuthModalOpen(true);
+              })
+              .catch((err) => {
+                setPendingActionNotice(mapFirebaseAuthError(err));
+                setAuthModalOpen(true);
+              });
+          } else if (mode === 'resetPassword') {
+            void inspectPasswordResetCode(oobCode)
+              .then((accountEmail) => {
+                setPendingResetAction({ oobCode, email: accountEmail });
+                setAuthModalInitialTab('confirm-reset');
+                setAuthModalOpen(true);
+              })
+              .catch((err) => {
+                setPendingActionNotice(mapFirebaseAuthError(err));
+                setAuthModalInitialTab('reset');
+                setAuthModalOpen(true);
+              });
+          }
+        }
+      } catch {
+        // ignore invalid query params
+      }
+    }
 
     return () => unsub();
   }, []);
@@ -420,9 +491,65 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   }, []);
 
+  const confirmPasswordResetCode = useCallback(
+    async (newPassword: string): Promise<void> => {
+      if (!pendingResetAction?.oobCode) {
+        throw new Error('Password reset link is missing or expired.');
+      }
+      const pwCheck = validatePasswordStrength(newPassword);
+      if (!pwCheck.valid) {
+        throw new Error(pwCheck.error || 'Choose a stronger password.');
+      }
+      if (isActionBusyRef.current) {
+        throw new Error('Reset request is already in progress.');
+      }
+      isActionBusyRef.current = true;
+      try {
+        await completePasswordResetWithCode(pendingResetAction.oobCode, newPassword);
+        setPendingResetAction(null);
+      } catch (err) {
+        throw new Error(mapFirebaseAuthError(err));
+      } finally {
+        isActionBusyRef.current = false;
+      }
+    },
+    [pendingResetAction]
+  );
+
   const resendVerification = useCallback(async (): Promise<void> => {
     try {
       await resendVerificationForCurrentUser();
+    } catch (err) {
+      throw new Error(mapFirebaseAuthError(err));
+    }
+  }, []);
+
+  const refreshUserSession = useCallback(async (): Promise<User | null> => {
+    try {
+      const updated = await refreshCurrentUser();
+      if (updated) {
+        saveAuthSessionMeta({
+          uid: updated.uid,
+          emailVerified: Boolean(updated.emailVerified),
+          isGuest: false,
+          lastAuthenticatedAt: Date.now(),
+        });
+        setUser(updated);
+      }
+      return updated;
+    } catch (err) {
+      throw new Error(mapFirebaseAuthError(err));
+    }
+  }, []);
+
+  const updateProfileName = useCallback(async (displayName: string): Promise<string> => {
+    if (!auth.currentUser) {
+      throw new Error('Please sign in before updating your profile.');
+    }
+    try {
+      const clean = await updateUserDisplayName(auth.currentUser, displayName);
+      setUser(auth.currentUser);
+      return clean;
     } catch (err) {
       throw new Error(mapFirebaseAuthError(err));
     }
@@ -458,6 +585,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       authModalInitialTab,
       guestPromptDismissed,
       oneTapReady,
+      pendingResetAction,
+      pendingActionNotice,
+      clearPendingActionNotice,
+      clearPendingResetAction,
       openAuthModal,
       closeAuthModal,
       dismissGuestPrompt,
@@ -468,7 +599,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       signInWithGooglePopup,
       signInWithOneTapToken,
       sendPasswordReset,
+      confirmPasswordResetCode,
       resendVerification,
+      refreshUserSession,
+      updateProfileName,
       logoutUser,
     }),
     [
@@ -478,6 +612,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       authModalInitialTab,
       guestPromptDismissed,
       oneTapReady,
+      pendingResetAction,
+      pendingActionNotice,
+      clearPendingActionNotice,
+      clearPendingResetAction,
       openAuthModal,
       closeAuthModal,
       dismissGuestPrompt,
@@ -488,7 +626,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       signInWithGooglePopup,
       signInWithOneTapToken,
       sendPasswordReset,
+      confirmPasswordResetCode,
       resendVerification,
+      refreshUserSession,
+      updateProfileName,
       logoutUser,
     ]
   );

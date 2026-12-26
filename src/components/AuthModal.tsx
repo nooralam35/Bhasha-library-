@@ -48,11 +48,18 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const {
     user: ctxUser,
     authModalInitialTab,
+    pendingResetAction,
+    pendingActionNotice,
+    clearPendingActionNotice,
+    clearPendingResetAction,
     signInWithEmail,
     signUpWithEmail,
     signInWithGooglePopup,
     sendPasswordReset,
+    confirmPasswordResetCode,
     resendVerification,
+    refreshUserSession,
+    updateProfileName,
     logoutUser,
     triggerOneTapPrompt,
   } = useAuth();
@@ -66,22 +73,28 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const [passwordTouched, setPasswordTouched] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
   const [displayName, setDisplayName] = useState('');
+  const [profileNameDraft, setProfileNameDraft] = useState('');
   const [resetEmail, setResetEmail] = useState('');
   const [resetSentTo, setResetSentTo] = useState<string | null>(null);
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmNewPassword, setConfirmNewPassword] = useState('');
   const [busyAction, setBusyAction] = useState<
-    null | 'google' | 'email' | 'reset' | 'resend' | 'logout'
+    null | 'google' | 'email' | 'reset' | 'confirm-reset' | 'resend' | 'refresh' | 'profile' | 'logout'
   >(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [infoMsg, setInfoMsg] = useState<string | null>(null);
 
   useEffect(() => {
     if (!open) return;
-    setTab(authModalInitialTab || 'signin');
+    setTab(pendingResetAction ? 'confirm-reset' : authModalInitialTab || 'signin');
     setErrorMsg(null);
+    setInfoMsg(pendingActionNotice || null);
     setResetSentTo(null);
+    setProfileNameDraft(user?.displayName || '');
     if (!user) {
       triggerOneTapPrompt();
     }
-  }, [open, authModalInitialTab, user, triggerOneTapPrompt]);
+  }, [open, authModalInitialTab, user, triggerOneTapPrompt, pendingResetAction, pendingActionNotice]);
 
   const emailValidation = useMemo(() => validateEmailSyntax(email), [email]);
   const resetEmailValidation = useMemo(
@@ -211,9 +224,11 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const handleResendVerification = async () => {
     if (isBusy) return;
     setBusyAction('resend');
+    setErrorMsg(null);
     try {
       await resendVerification();
-      onNotify?.('Verification email sent. Check your inbox and reload.', 'success');
+      setInfoMsg('Verification email sent. Check your inbox and click Refresh Status.');
+      onNotify?.('Verification email sent. Check your inbox.', 'success');
     } catch (err) {
       onNotify?.(
         err instanceof Error
@@ -221,6 +236,94 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           : 'Wait a minute before requesting another email.',
         'info'
       );
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleRefreshVerification = async () => {
+    if (isBusy) return;
+    setBusyAction('refresh');
+    setErrorMsg(null);
+    try {
+      const updated = await refreshUserSession();
+      if (updated?.emailVerified) {
+        setInfoMsg('Email verified! Cloud Sync is now active.');
+        onNotify?.('Email verified! Cloud Sync is now active.', 'success');
+        await onSyncNow();
+      } else {
+        setInfoMsg('Verification link not clicked yet. Please check your inbox or spam folder.');
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to refresh account status.');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleSaveProfileName = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (isBusy) return;
+    const clean = profileNameDraft.trim();
+    if (!clean) {
+      setErrorMsg('Display name cannot be empty.');
+      return;
+    }
+    setBusyAction('profile');
+    setErrorMsg(null);
+    try {
+      const saved = await updateProfileName(clean);
+      setProfileNameDraft(saved);
+      setInfoMsg('Profile name updated.');
+      onNotify?.('Profile name updated.', 'success');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Could not update profile name.');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleSendResetForCurrentUser = async () => {
+    if (isBusy || !user?.email) return;
+    setBusyAction('reset');
+    setErrorMsg(null);
+    try {
+      await sendPasswordReset(user.email);
+      setInfoMsg(`Password reset email sent to ${user.email}.`);
+      onNotify?.(`Password reset link sent to ${user.email}.`, 'success');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Could not send password reset email.');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleConfirmPasswordResetSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (isBusy) return;
+    const strength = validatePasswordStrength(newPassword);
+    if (!strength.valid) {
+      setErrorMsg(strength.error || 'Password must be at least 8 characters with a number and symbol.');
+      return;
+    }
+    if (newPassword !== confirmNewPassword) {
+      setErrorMsg('Passwords do not match.');
+      return;
+    }
+    setBusyAction('confirm-reset');
+    setErrorMsg(null);
+    try {
+      const targetEmail = pendingResetAction?.email || '';
+      await confirmPasswordResetCode(newPassword);
+      clearPendingActionNotice();
+      setNewPassword('');
+      setConfirmNewPassword('');
+      if (targetEmail) setEmail(targetEmail);
+      setTab('signin');
+      setInfoMsg('Password updated! You can now log in with your new password.');
+      onNotify?.('Password updated successfully. Please sign in.', 'success');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Reset link expired or invalid.');
     } finally {
       setBusyAction(null);
     }
@@ -234,8 +337,10 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       setEmail('');
       setPassword('');
       setDisplayName('');
+      setProfileNameDraft('');
       setEmailTouched(false);
       setPasswordTouched(false);
+      setInfoMsg(null);
       onNotify?.(
         'Signed out. Switched to Guest mode and reset local Pro/progress state.',
         'info'
@@ -262,7 +367,9 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             )}
             <h2 id="auth-modal-title" className="font-serif text-lg font-bold truncate">
               {user
-                ? 'Cloud Account & Device Sync'
+                ? 'Cloud Account & Profile'
+                : tab === 'confirm-reset'
+                ? 'Choose a New Password'
                 : tab === 'reset'
                 ? 'Reset Your Password'
                 : 'Sign In to Sync Across Devices'}
@@ -271,7 +378,11 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           <button
             type="button"
             disabled={isBusy}
-            onClick={onClose}
+            onClick={() => {
+              clearPendingActionNotice();
+              clearPendingResetAction();
+              onClose();
+            }}
             aria-label="Close account modal"
             className="w-7 h-7 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] flex items-center justify-center cursor-pointer disabled:opacity-50"
           >
@@ -280,6 +391,13 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         </div>
 
         <div className="p-5 space-y-4 text-xs">
+          {infoMsg && (
+            <div className="p-2.5 rounded border border-[#15803D]/35 bg-[#15803D]/10 text-[#15803D] dark:text-[#86EFAC] text-[11px] flex items-start gap-1.5">
+              <CheckCircle2 className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+              <span>{infoMsg}</span>
+            </div>
+          )}
+
           {user ? (
             <div className="space-y-4">
               <div className="p-3.5 rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6]/60 dark:bg-[#201D1A] space-y-1.5">
@@ -308,17 +426,69 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               </div>
 
               {!user.emailVerified && (
-                <button
-                  type="button"
-                  disabled={isBusy}
-                  onClick={() => void handleResendVerification()}
-                  className="h-[34px] w-full rounded-md border border-[#9A3412]/40 bg-[#9A3412]/10 text-[#9A3412] dark:text-[#FDBA74] font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    disabled={isBusy}
+                    onClick={() => void handleResendVerification()}
+                    className="h-[34px] px-3 rounded-md border border-[#9A3412]/40 bg-[#9A3412]/10 text-[#9A3412] dark:text-[#FDBA74] font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  >
+                    {busyAction === 'resend' && (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    )}
+                    Resend Email
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isBusy}
+                    onClick={() => void handleRefreshVerification()}
+                    className="h-[34px] px-3 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#201D1A] text-[#1C1917] dark:text-[#F5F2EB] font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  >
+                    {busyAction === 'refresh' && (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    )}
+                    Refresh Status
+                  </button>
+                </div>
+              )}
+
+              {/* Edit Profile Display Name */}
+              <form onSubmit={handleSaveProfileName} className="space-y-1.5">
+                <label
+                  htmlFor="auth-profile-display-name"
+                  className="block text-[11px] font-medium text-[#57534E] dark:text-[#B8B0A4]"
                 >
-                  {busyAction === 'resend' && (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  )}
-                  Resend Verification Email
-                </button>
+                  Reader Profile Name
+                </label>
+                <div className="flex items-center gap-2">
+                  <input
+                    id="auth-profile-display-name"
+                    type="text"
+                    disabled={isBusy}
+                    value={profileNameDraft}
+                    onChange={(e) => setProfileNameDraft(e.target.value)}
+                    placeholder="Enter your name"
+                    className="flex-1 min-w-0 h-[34px] px-3 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] focus:outline-none focus:border-[#9A3412]"
+                  />
+                  <button
+                    type="submit"
+                    disabled={isBusy || !profileNameDraft.trim() || profileNameDraft.trim() === (user.displayName || '').trim()}
+                    className="h-[34px] px-3 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#201D1A] hover:bg-[#EBE6DF] dark:hover:bg-[#2A2622] text-[11px] font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                  >
+                    {busyAction === 'profile' && <Loader2 className="w-3 h-3 animate-spin" />}
+                    Save Name
+                  </button>
+                </div>
+              </form>
+
+              {errorMsg && (
+                <div
+                  role="alert"
+                  className="flex items-start gap-1.5 text-[11px] text-[#B91C1C] dark:text-[#FCA5A5]"
+                >
+                  <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                  <span>{errorMsg}</span>
+                </div>
               )}
 
               {lastSyncedAt && (
@@ -327,21 +497,32 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                 </p>
               )}
 
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
                   disabled={isSyncing || !user.emailVerified || isBusy}
                   onClick={() => void onSyncNow()}
-                  className="h-[38px] flex-1 rounded-md bg-[#1C1917] dark:bg-[#F5F2EB] text-[#FBF9F5] dark:text-[#161412] font-semibold inline-flex items-center justify-center gap-1.5 disabled:opacity-50 cursor-pointer"
+                  className="h-[38px] flex-1 rounded-md bg-[#1C1917] dark:bg-[#F5F2EB] text-[#FBF9F5] dark:text-[#161412] font-semibold inline-flex items-center justify-center gap-1.5 disabled:opacity-50 cursor-pointer whitespace-nowrap"
                 >
                   <RefreshCw className={`w-3.5 h-3.5 ${isSyncing ? 'animate-spin' : ''}`} />
                   {isSyncing ? 'Syncing…' : 'Sync Cloud Now'}
                 </button>
+                {user.email && user.providerData.some((p) => p.providerId === 'password') && (
+                  <button
+                    type="button"
+                    disabled={isBusy}
+                    onClick={() => void handleSendResetForCurrentUser()}
+                    className="h-[38px] px-3 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] font-medium inline-flex items-center gap-1.5 cursor-pointer hover:bg-[#F3EFE6] dark:hover:bg-[#2A2622] disabled:opacity-50 whitespace-nowrap"
+                  >
+                    <KeyRound className="w-3.5 h-3.5" />
+                    Reset Password
+                  </button>
+                )}
                 <button
                   type="button"
                   disabled={isBusy}
                   onClick={() => void handleLogout()}
-                  className="h-[38px] px-4 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] font-medium inline-flex items-center gap-1.5 cursor-pointer hover:bg-[#F3EFE6] dark:hover:bg-[#2A2622] disabled:opacity-50"
+                  className="h-[38px] px-4 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] font-medium inline-flex items-center gap-1.5 cursor-pointer hover:bg-[#F3EFE6] dark:hover:bg-[#2A2622] disabled:opacity-50 whitespace-nowrap"
                 >
                   {busyAction === 'logout' ? (
                     <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -352,6 +533,90 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                 </button>
               </div>
             </div>
+          ) : tab === 'confirm-reset' ? (
+            <form onSubmit={handleConfirmPasswordResetSubmit} className="space-y-3">
+              {pendingResetAction?.email && (
+                <p className="text-[#57534E] dark:text-[#B8B0A4] leading-relaxed">
+                  Updating password for{' '}
+                  <span className="font-mono font-semibold text-[#1C1917] dark:text-[#F5F2EB]">
+                    {pendingResetAction.email}
+                  </span>
+                </p>
+              )}
+              <div className="space-y-1">
+                <label
+                  htmlFor="auth-confirm-new-password"
+                  className="block text-[11px] font-medium text-[#57534E] dark:text-[#B8B0A4]"
+                >
+                  New Password
+                </label>
+                <input
+                  id="auth-confirm-new-password"
+                  type="password"
+                  required
+                  autoComplete="new-password"
+                  disabled={isBusy}
+                  placeholder="Min 8 chars, number & symbol"
+                  value={newPassword}
+                  onChange={(e) => {
+                    setNewPassword(e.target.value);
+                    setErrorMsg(null);
+                  }}
+                  className="w-full h-[36px] px-3 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] focus:outline-none focus:border-[#9A3412]"
+                />
+              </div>
+              <div className="space-y-1">
+                <label
+                  htmlFor="auth-confirm-repeat-password"
+                  className="block text-[11px] font-medium text-[#57534E] dark:text-[#B8B0A4]"
+                >
+                  Confirm New Password
+                </label>
+                <input
+                  id="auth-confirm-repeat-password"
+                  type="password"
+                  required
+                  autoComplete="new-password"
+                  disabled={isBusy}
+                  placeholder="Re-enter new password"
+                  value={confirmNewPassword}
+                  onChange={(e) => {
+                    setConfirmNewPassword(e.target.value);
+                    setErrorMsg(null);
+                  }}
+                  className="w-full h-[36px] px-3 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] focus:outline-none focus:border-[#9A3412]"
+                />
+              </div>
+              {errorMsg && (
+                <div
+                  role="alert"
+                  className="flex items-start gap-1.5 text-[11px] text-[#B91C1C] dark:text-[#FCA5A5]"
+                >
+                  <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                  <span>{errorMsg}</span>
+                </div>
+              )}
+              <button
+                type="submit"
+                disabled={isBusy || !newPassword || !confirmNewPassword}
+                className="h-[38px] w-full rounded-md bg-[#9A3412] hover:bg-[#7C2D12] disabled:opacity-50 text-[#FBF9F5] font-semibold inline-flex items-center justify-center gap-2 cursor-pointer"
+              >
+                {busyAction === 'confirm-reset' && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                Update Password
+              </button>
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={() => {
+                  clearPendingResetAction();
+                  switchTab('signin');
+                }}
+                className="inline-flex items-center gap-1.5 text-[#9A3412] dark:text-[#FDBA74] font-medium hover:underline cursor-pointer"
+              >
+                <ArrowLeft className="w-3.5 h-3.5" />
+                Back to Sign In
+              </button>
+            </form>
           ) : tab === 'reset' ? (
             <div className="space-y-4">
               {resetSentTo ? (

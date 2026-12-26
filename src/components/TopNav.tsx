@@ -22,6 +22,7 @@ interface TopNavProps {
 }
 
 const TABS: Array<{ id: AppTab; label: string }> = [
+  { id: 'welcome', label: 'Home' },
   { id: 'world', label: 'World Books' },
   { id: 'reader', label: 'Reader' },
   { id: 'library', label: 'Library' },
@@ -113,7 +114,7 @@ export const TopNav: React.FC<TopNavProps> = ({
       >
         <button
           type="button"
-          onClick={() => onSelectTab('reader')}
+          onClick={() => onSelectTab('welcome')}
           aria-label="Bhasha Library home"
           className="flex items-center gap-2 shrink-0 cursor-pointer text-left rounded-md focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#9A3412] dark:focus-visible:outline-[#EA580C]"
         >

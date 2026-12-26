@@ -67,6 +67,9 @@ import { QuranAudioBar } from './quran/QuranAudioBar';
 import { QuranMushafBookView } from './quran/QuranMushafBookView';
 import { QuranStudyHubView } from './quran/QuranStudyHubView';
 
+export type QuranWorkspaceTab = 'reader' | 'tafsir' | 'hadith' | 'books' | 'study_hub';
+type BrowseByMode = 'surah' | 'juz' | 'manzil' | 'ruku';
+
 interface QuranViewProps {
   targetLang: string;
   translationMode: TranslationMode;
@@ -75,10 +78,9 @@ interface QuranViewProps {
   onListenTranslated: (sentences: string[], langCode: string, title: string) => void;
   onWordLookup: (word: string, contextSentence: string, x: number, y: number, srcLang: string) => void;
   isActive?: boolean;
+  initialWorkspaceTab?: QuranWorkspaceTab | null;
+  onConsumeInitialWorkspaceTab?: () => void;
 }
-
-type QuranWorkspaceTab = 'reader' | 'tafsir' | 'hadith' | 'books' | 'study_hub';
-type BrowseByMode = 'surah' | 'juz' | 'manzil' | 'ruku';
 
 const HIGHLIGHT_STYLES: Record<HighlightColor, string> = {
   amber: 'bg-[#FEF3C7]/75 dark:bg-[#451A03]/45 border-[#D97706]/50',
@@ -94,8 +96,12 @@ export const QuranView: React.FC<QuranViewProps> = ({
   onListenTranslated,
   onWordLookup,
   isActive = true,
+  initialWorkspaceTab = null,
+  onConsumeInitialWorkspaceTab,
 }) => {
-  const [workspaceTab, setWorkspaceTab] = useState<QuranWorkspaceTab>('reader');
+  const [workspaceTab, setWorkspaceTab] = useState<QuranWorkspaceTab>(
+    initialWorkspaceTab || 'reader'
+  );
   const [browseBy, setBrowseBy] = useState<BrowseByMode>('juz');
   const [selectedSurah, setSelectedSurah] = useState<number>(() => loadSessionPrefs().quranSelectedSurah);
   const [selectedJuz, setSelectedJuz] = useState<number>(1);
@@ -161,6 +167,13 @@ export const QuranView: React.FC<QuranViewProps> = ({
     () => ALL_114_SURAHS.find((s) => s.number === selectedSurah) || ALL_114_SURAHS[0],
     [selectedSurah]
   );
+
+  // Consume external sub-workspace deep-links (e.g. from WelcomePage -> Hadith / Arabic Books)
+  useEffect(() => {
+    if (!initialWorkspaceTab) return;
+    setWorkspaceTab(initialWorkspaceTab);
+    onConsumeInitialWorkspaceTab?.();
+  }, [initialWorkspaceTab, onConsumeInitialWorkspaceTab]);
 
   // Persist selected Surah into existing session prefs cleanly
   useEffect(() => {

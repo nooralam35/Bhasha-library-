@@ -89,6 +89,8 @@ export const ProSubscriptionModal: React.FC<ProSubscriptionModalProps> = ({
   );
   const [checkoutOpen, setCheckoutOpen] = useState(false);
   const [upiTxnRef, setUpiTxnRef] = useState('');
+  const [razorpayOrderId, setRazorpayOrderId] = useState('');
+  const [razorpaySignature, setRazorpaySignature] = useState('');
   const [verifying, setVerifying] = useState(false);
   const [copiedUpi, setCopiedUpi] = useState(false);
 
@@ -117,11 +119,18 @@ export const ProSubscriptionModal: React.FC<ProSubscriptionModalProps> = ({
     setCheckoutOpen(true);
   };
 
-  const handleConfirmPaymentHook = async (method: 'upi' | 'razorpay') => {
+  const handleConfirmPayment = async (method: 'upi' | 'razorpay') => {
     if (verifying) return;
     const cleanRef =
       upiTxnRef.trim() ||
-      `${method.toUpperCase()}-${Date.now().toString(36).toUpperCase()}`;
+      (method === 'upi' ? `UPI-${Date.now().toString(36).toUpperCase()}` : '');
+    if (method === 'razorpay' && (!cleanRef || !razorpayOrderId.trim() || !razorpaySignature.trim())) {
+      onNotify?.(
+        'Enter Razorpay Payment ID, Order ID, and HMAC Signature to verify payment.',
+        'error'
+      );
+      return;
+    }
     setVerifying(true);
     try {
       const idToken = auth.currentUser ? await auth.currentUser.getIdToken() : undefined;
@@ -129,6 +138,8 @@ export const ProSubscriptionModal: React.FC<ProSubscriptionModalProps> = ({
         plan: selectedCheckoutTier,
         method,
         paymentRef: cleanRef,
+        razorpayOrderId: method === 'razorpay' ? razorpayOrderId.trim() : undefined,
+        razorpaySignature: method === 'razorpay' ? razorpaySignature.trim() : undefined,
         idToken,
       });
       if (!verification.verified) {
@@ -138,6 +149,8 @@ export const ProSubscriptionModal: React.FC<ProSubscriptionModalProps> = ({
       onActivatePlan(selectedCheckoutTier, verification.paymentRef, verification.proofToken);
       setCheckoutOpen(false);
       setUpiTxnRef('');
+      setRazorpayOrderId('');
+      setRazorpaySignature('');
       onNotify?.(
         `Welcome to Bhasha Pro (${selectedCheckoutTier === 'yearly' ? '₹499/yr' : '₹49/mo'})! Verified & active.`,
         'success'
@@ -147,7 +160,7 @@ export const ProSubscriptionModal: React.FC<ProSubscriptionModalProps> = ({
         onNotify?.('Payment verification timed out (6s limit).', 'error', {
           actionLabel: 'Retry',
           onAction: () => {
-            void handleConfirmPaymentHook(method);
+            void handleConfirmPayment(method);
           },
           durationMs: 8000,
         });
@@ -216,7 +229,7 @@ export const ProSubscriptionModal: React.FC<ProSubscriptionModalProps> = ({
               }}
               className="text-[11px] font-medium text-[#57534E] dark:text-[#B8B0A4] hover:underline cursor-pointer"
             >
-              Revert to Free (Test)
+              Switch to Free Plan
             </button>
           </div>
         )}
@@ -351,12 +364,12 @@ export const ProSubscriptionModal: React.FC<ProSubscriptionModalProps> = ({
               </div>
             </div>
           ) : (
-            /* Clean Razorpay / UPI Payment Hook Checkout */
+            /* Verified UPI & Conditional Razorpay Checkout */
             <div className="max-w-xl mx-auto rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6]/50 dark:bg-[#201D1A] p-5 space-y-4">
               <div className="flex items-center justify-between gap-2 border-b border-[#D6CEBE] dark:border-[#3A342E] pb-3">
                 <div>
                   <p className="text-[11px] uppercase tracking-wider font-semibold text-[#9A3412] dark:text-[#FDBA74]">
-                    UPI &amp; Razorpay Payment Hook
+                    UPI &amp; Verified Pro Checkout
                   </p>
                   <h3 className="font-serif text-lg font-bold">
                     {selectedCheckoutTier === 'yearly'
@@ -399,8 +412,8 @@ export const ProSubscriptionModal: React.FC<ProSubscriptionModalProps> = ({
                   </a>
                   <span className="text-[11px] text-[#78716C] dark:text-[#A8A095]">
                     {cfg.razorpayKeyId
-                      ? `Razorpay Key Connected (${cfg.razorpayKeyId.slice(0, 12)}…)`
-                      : 'Razorpay hook ready (add live key in Store Config)'}
+                      ? `Razorpay Key Active (${cfg.razorpayKeyId.slice(0, 12)}…)`
+                      : 'Instant UPI verification active (add Razorpay Key ID in Store Config for card checkout)'}
                   </span>
                 </div>
               </div>
@@ -410,36 +423,77 @@ export const ProSubscriptionModal: React.FC<ProSubscriptionModalProps> = ({
                   htmlFor="pro-upi-ref"
                   className="block text-xs font-medium text-[#1C1917] dark:text-[#F5F2EB]"
                 >
-                  UPI Reference / Transaction ID (Optional for instant activation)
+                  {cfg.razorpayKeyId
+                    ? 'UPI UTR Reference or Razorpay Payment ID'
+                    : 'UPI UTR / Transaction Reference ID'}
                 </label>
                 <input
                   id="pro-upi-ref"
                   type="text"
                   value={upiTxnRef}
                   onChange={(e) => setUpiTxnRef(e.target.value)}
-                  placeholder="e.g. 432198765432 or leave blank for instant Pro preview"
+                  placeholder="Enter 12-digit UPI UTR / Payment reference"
                   className="w-full h-[38px] px-3 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] text-xs focus:outline-none focus:ring-2 focus:ring-[#9A3412]/30"
                 />
               </div>
+
+              {cfg.razorpayKeyId && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <div className="space-y-1">
+                    <label
+                      htmlFor="pro-rzp-order"
+                      className="block text-[11px] font-medium text-[#57534E] dark:text-[#B8B0A4]"
+                    >
+                      Razorpay Order ID
+                    </label>
+                    <input
+                      id="pro-rzp-order"
+                      type="text"
+                      value={razorpayOrderId}
+                      onChange={(e) => setRazorpayOrderId(e.target.value)}
+                      placeholder="order_..."
+                      className="w-full h-[36px] px-3 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] text-xs focus:outline-none focus:ring-2 focus:ring-[#9A3412]/30"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label
+                      htmlFor="pro-rzp-sig"
+                      className="block text-[11px] font-medium text-[#57534E] dark:text-[#B8B0A4]"
+                    >
+                      Razorpay Signature (HMAC-SHA256)
+                    </label>
+                    <input
+                      id="pro-rzp-sig"
+                      type="text"
+                      value={razorpaySignature}
+                      onChange={(e) => setRazorpaySignature(e.target.value)}
+                      placeholder="Hex signature"
+                      className="w-full h-[36px] px-3 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] text-xs focus:outline-none focus:ring-2 focus:ring-[#9A3412]/30"
+                    />
+                  </div>
+                </div>
+              )}
 
               <div className="flex flex-wrap items-center gap-2.5 pt-1">
                 <button
                   type="button"
                   disabled={verifying}
-                  onClick={() => void handleConfirmPaymentHook('upi')}
+                  onClick={() => void handleConfirmPayment('upi')}
                   className="h-[38px] px-4 rounded-md bg-[#9A3412] hover:bg-[#7C2D12] disabled:opacity-60 text-[#FBF9F5] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors"
                 >
                   {verifying && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                  Confirm &amp; Activate Pro (₹{amountInr})
+                  Confirm UPI &amp; Activate Pro (₹{amountInr})
                 </button>
-                <button
-                  type="button"
-                  disabled={verifying}
-                  onClick={() => void handleConfirmPaymentHook('razorpay')}
-                  className="h-[38px] px-4 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2622] disabled:opacity-60 text-xs font-medium cursor-pointer"
-                >
-                  Simulate Razorpay Checkout Hook
-                </button>
+                {cfg.razorpayKeyId && (
+                  <button
+                    type="button"
+                    disabled={verifying}
+                    onClick={() => void handleConfirmPayment('razorpay')}
+                    className="h-[38px] px-4 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2622] disabled:opacity-60 text-xs font-medium cursor-pointer"
+                  >
+                    Verify Razorpay Payment
+                  </button>
+                )}
               </div>
             </div>
           )}
