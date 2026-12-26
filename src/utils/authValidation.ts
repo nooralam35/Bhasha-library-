@@ -118,7 +118,7 @@ export function mapFirebaseAuthError(err: unknown): string {
     return 'Too many attempts. Please wait a minute before trying again.';
   }
   if (combined.includes('auth/network-request-failed')) {
-    return 'Network error while reaching authentication. Check your connection and retry.';
+    return 'Network error while reaching authentication. Check your connection, open in a browser tab, or use Email & Password sign-in.';
   }
   if (combined.includes('auth/popup-closed-by-user')) {
     return 'Google sign-in popup was closed before finishing.';

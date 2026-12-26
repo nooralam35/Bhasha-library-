@@ -55,6 +55,19 @@ export interface QuranWordGloss {
   translation: string;
 }
 
+export interface MushafLineWordSpan {
+  verseKey: string;
+  surahNumber: number;
+  numberInSurah: number;
+  text: string;
+  isEndMark: boolean;
+}
+
+export interface MushafPageLine {
+  lineNumber: number; // 1..15 in 15-line Sunni Indo-Pak Mushaf
+  spans: MushafLineWordSpan[];
+}
+
 export interface QuranAyahRecord {
   number: number; // Global 1..6236
   surahNumber: number;
@@ -67,9 +80,13 @@ export interface QuranAyahRecord {
   ruku: number;
   hizbQuarter: number;
   arabic: string;
+  arabicIndoPak?: string;
   english: string;
+  englishAhmedRaza?: string;
   hindi?: string;
   urdu?: string;
+  urduKanzulIman?: string;
+  urduQadri?: string;
   transliteration?: string;
   muyassarArabic?: string;
 }
@@ -250,8 +267,28 @@ export function toArabicIndicDigits(value: number): string {
     .join('');
 }
 
+export function clampMushafPage(pageNumber: number): number {
+  if (!Number.isFinite(pageNumber)) return 1;
+  return Math.max(1, Math.min(TOTAL_MUSHAF_PAGES, Math.round(pageNumber)));
+}
+
+export function getJuzForMushafPage(pageNumber: number): JuzMeta {
+  const safe = clampMushafPage(pageNumber);
+  return (
+    ALL_30_JUZ.find((j) => safe >= j.startPage && safe <= j.endPage) ||
+    ALL_30_JUZ[0]
+  );
+}
+
+export function getOpenBookPagePair(pageNumber: number): { rightPage: number; leftPage: number | null } {
+  const safe = clampMushafPage(pageNumber);
+  const rightPage = safe % 2 === 1 ? safe : safe - 1;
+  const leftPage = rightPage + 1 <= TOTAL_MUSHAF_PAGES ? rightPage + 1 : null;
+  return { rightPage, leftPage };
+}
+
 const BISMILLAH_PREFIX_RE =
-  /^\s*بِسْمِ\s+ٱللَّهِ\s+ٱلرَّحْمَٰنِ\s+ٱلرَّحِيمِ\s*/;
+  /^\s*(?:بِسْمِ\s+ٱللَّهِ\s+ٱلرَّحْمَٰنِ\s+ٱلرَّحِيمِ|بِسۡمِ\s+اللهِ\s+الرَّحۡمٰنِ\s+الرَّحِيۡمِ)\s*/;
 
 export function stripLeadingBismillahForMushaf(
   arabicText: string,

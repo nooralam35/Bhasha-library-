@@ -1,8 +1,17 @@
 import { safeStorage } from './safeStorage';
-import type { HadithRecord, QuranAyahRecord } from '../data/quranMetadata';
+import type { HadithRecord, MushafPageLine, QuranAyahRecord } from '../data/quranMetadata';
 
 export type HighlightColor = 'amber' | 'emerald' | 'sky';
-export type QuranTranslationEditionChoice = 'app' | 'hi' | 'en' | 'ur';
+export type QuranTranslationEditionChoice =
+  | 'app'
+  | 'ur_kanzuliman'
+  | 'en_ahmedraza'
+  | 'ur_qadri'
+  | 'hi'
+  | 'en'
+  | 'ur';
+export type QuranArabicScriptChoice = 'indopak' | 'uthmani';
+export type QuranTranslationLayoutChoice = 'below' | 'facing';
 export type QuranAudioEngineMode = 'qari' | 'reader';
 
 export interface QuranBookmarkItem {
@@ -63,9 +72,13 @@ export interface QuranReadingGoal {
 }
 
 export type QuranBookViewMode = 'mushaf' | 'cards';
+export type QuranBookSpreadChoice = 'single' | 'double';
 
 export interface QuranStudentPreferences {
   bookViewMode: QuranBookViewMode;
+  bookSpreadMode: QuranBookSpreadChoice;
+  arabicScript: QuranArabicScriptChoice;
+  translationLayout: QuranTranslationLayoutChoice;
   arabicFontSize: number; // 20..42
   lineSpacing: number; // 1.7..2.6
   showTranslation: boolean;
@@ -86,6 +99,7 @@ export interface QuranResumeState {
   ayahNumber: number;
   juzNumber: number;
   manzilNumber: number;
+  pageNumber?: number;
   reciterId: string;
   mode: QuranAudioEngineMode;
   surahEnglishName: string;
@@ -106,9 +120,10 @@ export interface QuranStudentState {
 
 const STUDENT_STATE_KEY = 'bhasha_quran_student_state_v1';
 const IDB_NAME = 'bhasha_quran_offline_v1';
-const IDB_VERSION = 2;
+const IDB_VERSION = 3;
 const STORE_SURAHS = 'surahs';
 const STORE_JUZ = 'juzBundles';
+const STORE_PAGES = 'mushafPages';
 const STORE_AUDIO = 'audioBlobs';
 const STORE_HADITH = 'hadithSections';
 
@@ -138,10 +153,13 @@ export function getDefaultQuranStudentState(): QuranStudentState {
     },
     prefs: {
       bookViewMode: 'mushaf',
+      bookSpreadMode: 'single',
+      arabicScript: 'indopak',
+      translationLayout: 'below',
       arabicFontSize: 26,
       lineSpacing: 2.15,
       showTranslation: true,
-      translationEdition: 'app',
+      translationEdition: 'ur_kanzuliman',
       showTransliteration: true,
       showWordByWordInline: false,
       reciterId: 'ar.alafasy',
@@ -274,6 +292,15 @@ export interface OfflineJuzBundle {
   byteSize: number;
 }
 
+export interface OfflineMushafPageBundle {
+  pageNumber: number;
+  juzNumber: number;
+  ayahs: QuranAyahRecord[];
+  lines15: MushafPageLine[];
+  downloadedAt: number;
+  byteSize: number;
+}
+
 export interface OfflineStorageSummary {
   surahs: Array<{ surahNumber: number; englishName: string; ayahCount: number; byteSize: number; downloadedAt: number }>;
   juzList: Array<{ juzNumber: number; nameEnglish: string; ayahCount: number; byteSize: number; downloadedAt: number }>;
@@ -286,6 +313,7 @@ export interface OfflineStorageSummary {
 
 const memorySurahFallback = new Map<number, OfflineSurahBundle>();
 const memoryJuzFallback = new Map<number, OfflineJuzBundle>();
+const memoryPageFallback = new Map<number, OfflineMushafPageBundle>();
 const memoryAudioFallback = new Map<string, OfflineAudioRecord>();
 const memoryHadithFallback = new Map<string, OfflineHadithBundle>();
 
@@ -301,6 +329,9 @@ function openQuranOfflineDb(): Promise<IDBDatabase | null> {
         }
         if (!db.objectStoreNames.contains(STORE_JUZ)) {
           db.createObjectStore(STORE_JUZ, { keyPath: 'juzNumber' });
+        }
+        if (!db.objectStoreNames.contains(STORE_PAGES)) {
+          db.createObjectStore(STORE_PAGES, { keyPath: 'pageNumber' });
         }
         if (!db.objectStoreNames.contains(STORE_AUDIO)) {
           const store = db.createObjectStore(STORE_AUDIO, { keyPath: 'key' });
@@ -483,6 +514,37 @@ export async function deleteOfflineJuzBundle(juzNumber: number): Promise<void> {
   await withStore(STORE_JUZ, 'readwrite', (store) => store.delete(juzNumber));
 }
 
+export async function saveOfflineMushafPageBundle(
+  pageNumber: number,
+  juzNumber: number,
+  ayahs: QuranAyahRecord[],
+  lines15: MushafPageLine[]
+): Promise<void> {
+  const byteSize = JSON.stringify({ ayahs, lines15 }).length;
+  const bundle: OfflineMushafPageBundle = {
+    pageNumber,
+    juzNumber,
+    ayahs,
+    lines15,
+    downloadedAt: Date.now(),
+    byteSize,
+  };
+  memoryPageFallback.set(pageNumber, bundle);
+  await withStore(STORE_PAGES, 'readwrite', (store) => store.put(bundle));
+}
+
+export async function getOfflineMushafPageBundle(pageNumber: number): Promise<OfflineMushafPageBundle | null> {
+  const mem = memoryPageFallback.get(pageNumber);
+  if (mem) return mem;
+  const dbRes = await withStore<OfflineMushafPageBundle>(STORE_PAGES, 'readonly', (store) =>
+    store.get(pageNumber)
+  );
+  if (dbRes) {
+    memoryPageFallback.set(pageNumber, dbRes);
+  }
+  return dbRes;
+}
+
 export async function saveOfflineHadithSection(
   collectionId: string,
   sectionNumber: number,
@@ -600,12 +662,13 @@ export async function getOfflineStorageSummary(): Promise<OfflineStorageSummary>
 export async function clearAllQuranOfflineCache(): Promise<void> {
   memorySurahFallback.clear();
   memoryJuzFallback.clear();
+  memoryPageFallback.clear();
   memoryAudioFallback.clear();
   memoryHadithFallback.clear();
   const db = await openQuranOfflineDb();
   if (!db) return;
   await Promise.all(
-    [STORE_SURAHS, STORE_JUZ, STORE_AUDIO, STORE_HADITH].map(
+    [STORE_SURAHS, STORE_JUZ, STORE_PAGES, STORE_AUDIO, STORE_HADITH].map(
       (name) =>
         new Promise<void>((resolve) => {
           try {

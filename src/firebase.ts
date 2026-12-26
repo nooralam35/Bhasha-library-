@@ -1,7 +1,12 @@
 import { initializeApp, getApps, getApp } from 'firebase/app';
 import {
+  browserLocalPersistence,
+  browserPopupRedirectResolver,
+  browserSessionPersistence,
   getAuth,
   GoogleAuthProvider,
+  indexedDBLocalPersistence,
+  initializeAuth,
   onAuthStateChanged,
   signInWithEmailAndPassword,
   signInWithPopup,
@@ -42,9 +47,26 @@ function createFirestoreClient() {
   return getFirestore(app, firebaseConfig.firestoreDatabaseId);
 }
 
+function createAuthClient() {
+  try {
+    // Avoid attaching browserPopupRedirectResolver at startup: on mobile/Safari or nested
+    // preview iframes, proactive _openIframe probes to /__/auth/iframe can time out with
+    // auth/network-request-failed on boot. Pass the resolver only on explicit popup sign-in.
+    return initializeAuth(app, {
+      persistence: [
+        indexedDBLocalPersistence,
+        browserLocalPersistence,
+        browserSessionPersistence,
+      ],
+    });
+  } catch {
+    return getAuth(app);
+  }
+}
+
 // CRITICAL: Explicitly pass firebaseConfig.firestoreDatabaseId — never fall back to (default)
 export const db = createFirestoreClient();
-export const auth = getAuth(app);
+export const auth = createAuthClient();
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
 
@@ -55,8 +77,16 @@ export function isFirestorePersistentCacheEnabled(): boolean {
 export const signInUser = (email: string, password: string) =>
   signInWithEmailAndPassword(auth, email.trim(), password);
 
-export const signInWithGoogle = () =>
-  signInWithPopup(auth, googleProvider);
+export const signInWithGoogle = () => {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return Promise.reject(
+      Object.assign(new Error('You appear to be offline. Connect to the internet to sign in with Google.'), {
+        code: 'auth/network-request-failed',
+      })
+    );
+  }
+  return signInWithPopup(auth, googleProvider, browserPopupRedirectResolver);
+};
 
 export const signOutUser = () => signOut(auth);
 

@@ -133,7 +133,9 @@ export const ProSubscriptionModal: React.FC<ProSubscriptionModalProps> = ({
     }
     setVerifying(true);
     try {
-      const idToken = auth.currentUser ? await auth.currentUser.getIdToken() : undefined;
+      const idToken = auth.currentUser
+        ? await auth.currentUser.getIdToken().catch(() => undefined)
+        : undefined;
       const verification = await verifySubscriptionOnServer({
         plan: selectedCheckoutTier,
         method,

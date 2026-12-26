@@ -86,6 +86,11 @@ test('mapFirebaseAuthError strips internal Firebase prefixes and auth error code
   assert.equal(inUse.includes('auth/'), false);
   assert.match(inUse, /already exists/i);
 
+  const netErr = mapFirebaseAuthError(new Error('Firebase: Error (auth/network-request-failed).'));
+  assert.equal(netErr.includes('Firebase:'), false);
+  assert.equal(netErr.includes('auth/'), false);
+  assert.match(netErr, /Network error while reaching authentication/i);
+
   const unknown = mapFirebaseAuthError(new Error('Firebase: Custom failure (auth/unknown-code).'));
   assert.equal(unknown.includes('Firebase:'), false);
   assert.equal(unknown.includes('auth/unknown-code'), false);
@@ -179,9 +184,11 @@ test('Auth architecture contracts: AuthProvider wraps root App and zero regressi
     'export const signInWithGoogle',
     'export const signOutUser',
     'onAuthStateChanged',
+    'initializeAuth',
   ]) {
-    assert.ok(firebaseSrc.includes(sym), `src/firebase.ts must export ${sym}`);
+    assert.ok(firebaseSrc.includes(sym), `src/firebase.ts must export/use ${sym}`);
   }
+  assert.match(firebaseSrc, /signInWithPopup\(auth,\s*googleProvider,\s*browserPopupRedirectResolver\)/);
   assert.equal(firebaseSrc.includes('YOUR_API_KEY'), false);
 });
 

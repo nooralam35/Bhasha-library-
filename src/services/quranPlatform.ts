@@ -2,13 +2,17 @@ import {
   ALL_114_SURAHS,
   ALL_30_JUZ,
   ALL_7_MANZILS,
+  clampMushafPage,
   computeGlobalAyahNumber,
+  getJuzForMushafPage,
   HADITH_COLLECTIONS,
   OFFLINE_STARTER_HADITHS,
   OFFLINE_STARTER_SURAHS,
   QARI_RECITERS,
   type HadithCollectionMeta,
   type HadithRecord,
+  type MushafLineWordSpan,
+  type MushafPageLine,
   type QuranAyahRecord,
   type QuranWordGloss,
 } from '../data/quranMetadata';
@@ -16,10 +20,12 @@ import {
   getOfflineAudioBlob,
   getOfflineHadithSection,
   getOfflineJuzBundle,
+  getOfflineMushafPageBundle,
   getOfflineSurahBundle,
   saveOfflineAudioBlob,
   saveOfflineHadithSection,
   saveOfflineJuzBundle,
+  saveOfflineMushafPageBundle,
   saveOfflineSurahBundle,
 } from './quranOfflineStore';
 import { getOptimizationPolicy } from './resourceOptimizer';
@@ -42,6 +48,7 @@ export interface QuranVerseTafsirData {
   tafsirEnglishSource: string;
   tafsirEnglishHtmlOrText: string;
   tafsirArabicMuyassar: string;
+  tafsirArabicJalalayn?: string;
 }
 
 export interface HadithSectionMeta {
@@ -83,6 +90,9 @@ export interface ArabicIslamicBookItem {
 const memSurahCache = new Map<number, QuranAyahRecord[]>();
 const memJuzCache = new Map<number, QuranAyahRecord[]>();
 const memPageCache = new Map<number, QuranAyahRecord[]>();
+const memPageBundleCache = new Map<number, MushafPageBundleResult>();
+const inflightPageRequests = new Map<number, Promise<MushafPageBundleResult>>();
+const memSunniEditionCache = new Map<string, Record<string, string>>();
 const memTafsirCache = new Map<string, QuranVerseTafsirData>();
 const memHadithSectionsMetaCache = new Map<string, HadithSectionMeta[]>();
 const memHadithSectionCache = new Map<string, HadithRecord[]>();
@@ -518,68 +528,312 @@ export async function fetchJuzVerses(
   }
 }
 
+export interface MushafPageBundleResult {
+  pageNumber: number;
+  juzNumber: number;
+  ayahs: QuranAyahRecord[];
+  lines15: MushafPageLine[];
+  fromOffline: boolean;
+}
+
+interface QuranComByPageResponse {
+  verses?: Array<{
+    verse_key: string;
+    words?: Array<{
+      position: number;
+      char_type_name?: string;
+      text_indopak?: string;
+      text?: string;
+      line_number?: number;
+      translation?: { text?: string };
+      transliteration?: { text?: string };
+    }>;
+  }>;
+}
+
+function parseIndoPakPageWords(
+  verses: QuranComByPageResponse['verses'] | undefined
+): { lines15: MushafPageLine[]; verseTextMap: Map<string, string> } {
+  const lineBuckets = new Map<number, MushafLineWordSpan[]>();
+  const verseTextMap = new Map<string, string>();
+  if (!Array.isArray(verses)) return { lines15: [], verseTextMap };
+
+  for (const v of verses) {
+    const [sStr, aStr] = String(v.verse_key || '').split(':');
+    const surahNumber = Number(sStr) || 1;
+    const numberInSurah = Number(aStr) || 1;
+    const wordTexts: string[] = [];
+
+    for (const w of v.words || []) {
+      const spanText = String(w.text_indopak || w.text || '').trim();
+      if (!spanText) continue;
+      const isEndMark = w.char_type_name === 'end';
+      if (!isEndMark) {
+        wordTexts.push(spanText);
+      }
+      const lineNum = Math.max(1, Math.min(15, Number(w.line_number) || 1));
+      const list = lineBuckets.get(lineNum) || [];
+      list.push({
+        verseKey: v.verse_key,
+        surahNumber,
+        numberInSurah,
+        text: spanText,
+        isEndMark,
+      });
+      lineBuckets.set(lineNum, list);
+    }
+
+    if (wordTexts.length > 0) {
+      verseTextMap.set(v.verse_key, wordTexts.join(' '));
+    }
+  }
+
+  const lines15: MushafPageLine[] = Array.from(lineBuckets.entries())
+    .sort((a, b) => a[0] - b[0])
+    .map(([lineNumber, spans]) => ({ lineNumber, spans }));
+
+  return { lines15, verseTextMap };
+}
+
+export async function fetchMushafPageBundle(
+  pageNumber: number,
+  options?: { signal?: AbortSignal; forceRefresh?: boolean }
+): Promise<MushafPageBundleResult> {
+  const safePage = clampMushafPage(pageNumber);
+  const juzMeta = getJuzForMushafPage(safePage);
+
+  if (!options?.forceRefresh && memPageBundleCache.has(safePage)) {
+    return memPageBundleCache.get(safePage)!;
+  }
+
+  const offlineSaved = await getOfflineMushafPageBundle(safePage);
+  if (
+    offlineSaved &&
+    offlineSaved.ayahs.length > 0 &&
+    (getOptimizationPolicy().isOffline || (!options?.forceRefresh && offlineSaved.lines15.length > 0))
+  ) {
+    const cached: MushafPageBundleResult = {
+      pageNumber: safePage,
+      juzNumber: offlineSaved.juzNumber || juzMeta.number,
+      ayahs: offlineSaved.ayahs,
+      lines15: offlineSaved.lines15,
+      fromOffline: true,
+    };
+    memPageBundleCache.set(safePage, cached);
+    memPageCache.set(safePage, cached.ayahs);
+    return cached;
+  }
+
+  const signal = options?.signal;
+  if (!signal && inflightPageRequests.has(safePage)) {
+    return inflightPageRequests.get(safePage)!;
+  }
+
+  const runFetch = async (): Promise<MushafPageBundleResult> => {
+    try {
+      const [arRes, indoRes, kanzUrRes, kanzEnRes, hiRes] = await Promise.all([
+        fetch(`https://api.alquran.cloud/v1/page/${safePage}/quran-uthmani`, { signal }),
+        fetch(
+          `https://api.quran.com/api/v4/verses/by_page/${safePage}?words=true&word_fields=text_indopak,line_number&per_page=50`,
+          { signal }
+        ).catch(() => null),
+        fetch(`https://api.alquran.cloud/v1/page/${safePage}/ur.kanzuliman`, { signal }).catch(() => null),
+        fetch(`https://api.alquran.cloud/v1/page/${safePage}/en.ahmedraza`, { signal }).catch(() => null),
+        fetch(`https://api.alquran.cloud/v1/page/${safePage}/hi.hindi`, { signal }).catch(() => null),
+      ]);
+      if (!arRes.ok) throw new Error(`HTTP ${arRes.status}`);
+
+      const arJson = (await arRes.json()) as {
+        data?: {
+          ayahs?: Array<{
+            number: number;
+            numberInSurah: number;
+            text: string;
+            juz: number;
+            manzil: number;
+            page: number;
+            ruku: number;
+            hizbQuarter: number;
+            surah: { number: number; name: string; englishName: string };
+          }>;
+        };
+      };
+
+      const indoJson =
+        indoRes && indoRes.ok ? ((await indoRes.json()) as QuranComByPageResponse) : null;
+      const kanzUrJson =
+        kanzUrRes && kanzUrRes.ok
+          ? ((await kanzUrRes.json()) as { data?: { ayahs?: Array<{ text: string }> } })
+          : null;
+      const kanzEnJson =
+        kanzEnRes && kanzEnRes.ok
+          ? ((await kanzEnRes.json()) as { data?: { ayahs?: Array<{ text: string }> } })
+          : null;
+      const hiJson =
+        hiRes && hiRes.ok
+          ? ((await hiRes.json()) as { data?: { ayahs?: Array<{ text: string }> } })
+          : null;
+
+      const { lines15, verseTextMap } = parseIndoPakPageWords(indoJson?.verses);
+
+      const list = arJson.data?.ayahs || [];
+      const kanzUrList = kanzUrJson?.data?.ayahs || [];
+      const kanzEnList = kanzEnJson?.data?.ayahs || [];
+      const hiList = hiJson?.data?.ayahs || [];
+
+      const merged: QuranAyahRecord[] = list.map((a, idx) => {
+        const sNum = a.surah?.number || 1;
+        const vKey = `${sNum}:${a.numberInSurah}`;
+        return {
+          number: a.number,
+          surahNumber: sNum,
+          surahName: a.surah?.name,
+          surahEnglishName: a.surah?.englishName,
+          numberInSurah: a.numberInSurah,
+          juz: a.juz || juzMeta.number,
+          manzil: a.manzil || 1,
+          page: a.page || safePage,
+          ruku: a.ruku || 1,
+          hizbQuarter: a.hizbQuarter || 1,
+          arabic: a.text,
+          arabicIndoPak: verseTextMap.get(vKey) || a.text,
+          english: kanzEnList[idx]?.text || '',
+          englishAhmedRaza: kanzEnList[idx]?.text || '',
+          hindi: hiList[idx]?.text || '',
+          urdu: kanzUrList[idx]?.text || '',
+          urduKanzulIman: kanzUrList[idx]?.text || '',
+        };
+      });
+
+      const result: MushafPageBundleResult = {
+        pageNumber: safePage,
+        juzNumber: merged[0]?.juz || juzMeta.number,
+        ayahs: merged,
+        lines15,
+        fromOffline: false,
+      };
+
+      if (merged.length > 0) {
+        memPageBundleCache.set(safePage, result);
+        memPageCache.set(safePage, merged);
+        void saveOfflineMushafPageBundle(safePage, result.juzNumber, merged, lines15);
+      }
+      return result;
+    } catch (err) {
+      if (signal?.aborted) throw err;
+
+      if (offlineSaved && offlineSaved.ayahs.length > 0) {
+        return {
+          pageNumber: safePage,
+          juzNumber: offlineSaved.juzNumber || juzMeta.number,
+          ayahs: offlineSaved.ayahs,
+          lines15: offlineSaved.lines15,
+          fromOffline: true,
+        };
+      }
+
+      // Check if user saved the enclosing Juz offline
+      const juzOffline = await getOfflineJuzBundle(juzMeta.number);
+      if (juzOffline && juzOffline.ayahs.length > 0) {
+        const pageAyahs = juzOffline.ayahs.filter((a) => a.page === safePage);
+        if (pageAyahs.length > 0) {
+          return {
+            pageNumber: safePage,
+            juzNumber: juzMeta.number,
+            ayahs: pageAyahs,
+            lines15: [],
+            fromOffline: true,
+          };
+        }
+      }
+
+      // Offline starter fallback for Page 1 & Page 604
+      const starterMatches = Object.values(OFFLINE_STARTER_SURAHS)
+        .flat()
+        .filter((a) => a.page === safePage);
+      if (starterMatches.length > 0) {
+        return {
+          pageNumber: safePage,
+          juzNumber: starterMatches[0].juz,
+          ayahs: starterMatches,
+          lines15: [],
+          fromOffline: true,
+        };
+      }
+
+      throw err;
+    }
+  };
+
+  if (signal) {
+    return runFetch();
+  }
+  const p = runFetch().finally(() => inflightPageRequests.delete(safePage));
+  inflightPageRequests.set(safePage, p);
+  return p;
+}
+
+export function prefetchAdjacentMushafPages(pageNumber: number): void {
+  const policy = getOptimizationPolicy();
+  if (policy.isOffline || policy.isSlowNetwork || policy.isVeryLowBandwidth || policy.powerSaverActive) {
+    return;
+  }
+  const safe = clampMushafPage(pageNumber);
+  if (safe < 604 && !memPageBundleCache.has(safe + 1)) {
+    void fetchMushafPageBundle(safe + 1).catch(() => {});
+  }
+  if (safe > 1 && !memPageBundleCache.has(safe - 1)) {
+    void fetchMushafPageBundle(safe - 1).catch(() => {});
+  }
+}
+
 export async function fetchMushafPage(
   pageNumber: number,
   signal?: AbortSignal
 ): Promise<QuranAyahRecord[]> {
-  const safePage = Math.max(1, Math.min(604, Math.round(pageNumber)));
-  if (memPageCache.has(safePage)) {
-    return memPageCache.get(safePage)!;
+  const bundle = await fetchMushafPageBundle(pageNumber, { signal });
+  return bundle.ayahs;
+}
+
+export async function fetchSunniEditionForScope(
+  scopeType: 'page' | 'juz' | 'surah',
+  scopeId: number,
+  editionId: 'ur.kanzuliman' | 'en.ahmedraza' | 'ur.qadri' | 'en.sahih' | 'ur.jalandhry',
+  signal?: AbortSignal
+): Promise<Record<string, string>> {
+  const cacheKey = `${scopeType}:${scopeId}:${editionId}`;
+  if (memSunniEditionCache.has(cacheKey)) {
+    return memSunniEditionCache.get(cacheKey)!;
   }
+  const endpoint =
+    scopeType === 'page'
+      ? `https://api.alquran.cloud/v1/page/${clampMushafPage(scopeId)}/${editionId}`
+      : scopeType === 'juz'
+      ? `https://api.alquran.cloud/v1/juz/${Math.max(1, Math.min(30, scopeId))}/${editionId}`
+      : `https://api.alquran.cloud/v1/surah/${Math.max(1, Math.min(114, scopeId))}/${editionId}`;
 
-  const [arRes, enRes, hiRes, urRes] = await Promise.all([
-    fetch(`https://api.alquran.cloud/v1/page/${safePage}/quran-uthmani`, { signal }),
-    fetch(`https://api.alquran.cloud/v1/page/${safePage}/en.sahih`, { signal }).catch(() => null),
-    fetch(`https://api.alquran.cloud/v1/page/${safePage}/hi.hindi`, { signal }).catch(() => null),
-    fetch(`https://api.alquran.cloud/v1/page/${safePage}/ur.jalandhry`, { signal }).catch(() => null),
-  ]);
-  if (!arRes.ok) throw new Error(`HTTP ${arRes.status}`);
-
-  const arJson = (await arRes.json()) as {
+  const res = await fetch(endpoint, { signal });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const json = (await res.json()) as {
     data?: {
+      number?: number;
       ayahs?: Array<{
-        number: number;
         numberInSurah: number;
         text: string;
-        juz: number;
-        manzil: number;
-        page: number;
-        ruku: number;
-        hizbQuarter: number;
-        surah: { number: number; name: string; englishName: string };
+        surah?: { number: number };
       }>;
     };
   };
-  const enJson = enRes && enRes.ok ? ((await enRes.json()) as { data?: { ayahs?: Array<{ text: string }> } }) : null;
-  const hiJson = hiRes && hiRes.ok ? ((await hiRes.json()) as { data?: { ayahs?: Array<{ text: string }> } }) : null;
-  const urJson = urRes && urRes.ok ? ((await urRes.json()) as { data?: { ayahs?: Array<{ text: string }> } }) : null;
-
-  const list = arJson.data?.ayahs || [];
-  const enList = enJson?.data?.ayahs || [];
-  const hiList = hiJson?.data?.ayahs || [];
-  const urList = urJson?.data?.ayahs || [];
-
-  const merged: QuranAyahRecord[] = list.map((a, idx) => ({
-    number: a.number,
-    surahNumber: a.surah?.number || 1,
-    surahName: a.surah?.name,
-    surahEnglishName: a.surah?.englishName,
-    numberInSurah: a.numberInSurah,
-    juz: a.juz || 1,
-    manzil: a.manzil || 1,
-    page: a.page || safePage,
-    ruku: a.ruku || 1,
-    hizbQuarter: a.hizbQuarter || 1,
-    arabic: a.text,
-    english: enList[idx]?.text || '',
-    hindi: hiList[idx]?.text || '',
-    urdu: urList[idx]?.text || '',
-  }));
-
-  if (merged.length > 0) {
-    memPageCache.set(safePage, merged);
+  const surahFallback = scopeType === 'surah' ? json.data?.number || scopeId : 1;
+  const out: Record<string, string> = {};
+  for (const a of json.data?.ayahs || []) {
+    const sNum = a.surah?.number || surahFallback;
+    out[`${sNum}:${a.numberInSurah}`] = a.text;
   }
-  return merged;
+  if (Object.keys(out).length > 0) {
+    memSunniEditionCache.set(cacheKey, out);
+  }
+  return out;
 }
 
 export async function downloadAll30ParasSequential(options?: {
@@ -693,17 +947,34 @@ export async function fetchVerseTafsirAndWords(
     // Graceful fallback to AlQuran Cloud Muyassar
   }
 
+  let jalalayn = '';
+  const tafsirFetches: Array<Promise<void>> = [];
+
   if (!muyassar) {
-    try {
-      const arTaf = await fetch(`https://api.alquran.cloud/v1/ayah/${key}/ar.muyassar`, { signal });
-      if (arTaf.ok) {
-        const aj = (await arTaf.json()) as { data?: { text?: string } };
-        muyassar = aj.data?.text || '';
-      }
-    } catch {
-      // ignore
-    }
+    tafsirFetches.push(
+      fetch(`https://api.alquran.cloud/v1/ayah/${key}/ar.muyassar`, { signal })
+        .then(async (arTaf) => {
+          if (arTaf.ok) {
+            const aj = (await arTaf.json()) as { data?: { text?: string } };
+            muyassar = aj.data?.text || '';
+          }
+        })
+        .catch(() => {})
+    );
   }
+
+  tafsirFetches.push(
+    fetch(`https://api.alquran.cloud/v1/ayah/${key}/ar.jalalayn`, { signal })
+      .then(async (jalRes) => {
+        if (jalRes.ok) {
+          const jj = (await jalRes.json()) as { data?: { text?: string } };
+          jalalayn = jj.data?.text || '';
+        }
+      })
+      .catch(() => {})
+  );
+
+  await Promise.all(tafsirFetches);
 
   const result: QuranVerseTafsirData = {
     reference: key,
@@ -712,8 +983,9 @@ export async function fetchVerseTafsirAndWords(
     tafsirEnglishSource: tafsirSource,
     tafsirEnglishHtmlOrText: tafsirText,
     tafsirArabicMuyassar: muyassar,
+    tafsirArabicJalalayn: jalalayn,
   };
-  if (tafsirText || wordByWord.length > 0 || muyassar) {
+  if (tafsirText || wordByWord.length > 0 || muyassar || jalalayn) {
     memTafsirCache.set(key, result);
   }
   return result;
@@ -721,7 +993,14 @@ export async function fetchVerseTafsirAndWords(
 
 export async function searchQuranOnline(
   query: string,
-  edition: 'en.sahih' | 'hi.hindi' | 'ur.jalandhry' | 'quran-uthmani' = 'en.sahih',
+  edition:
+    | 'en.sahih'
+    | 'hi.hindi'
+    | 'ur.jalandhry'
+    | 'ur.kanzuliman'
+    | 'en.ahmedraza'
+    | 'ur.qadri'
+    | 'quran-uthmani' = 'en.sahih',
   signal?: AbortSignal
 ): Promise<QuranSearchHit[]> {
   const clean = query.trim();
@@ -742,7 +1021,7 @@ export async function searchQuranOnline(
   for (const [sNum, ayahs] of searchPool.entries()) {
     const meta = ALL_114_SURAHS.find((s) => s.number === sNum);
     for (const a of ayahs) {
-      const hay = `${normalizeArabicText(a.arabic)} ${a.english} ${a.hindi || ''} ${a.urdu || ''} ${a.transliteration || ''}`.toLowerCase();
+      const hay = `${normalizeArabicText(a.arabic)} ${a.english} ${a.englishAhmedRaza || ''} ${a.hindi || ''} ${a.urdu || ''} ${a.urduKanzulIman || ''} ${a.transliteration || ''}`.toLowerCase();
       if (hay.includes(normQ)) {
         hits.push({
           surahNumber: sNum,
@@ -764,7 +1043,8 @@ export async function searchQuranOnline(
   if (!getOptimizationPolicy().isOffline) {
     try {
       const isArabicQuery = /[\u0600-\u06FF]/.test(clean);
-      const effectiveEdition = isArabicQuery ? 'quran-clean' : edition;
+      const effectiveEdition =
+        isArabicQuery && !edition.startsWith('ur.') ? 'quran-clean' : edition;
       const res = await fetch(
         `https://api.alquran.cloud/v1/search/${encodeURIComponent(clean)}/all/${effectiveEdition}`,
         { signal }

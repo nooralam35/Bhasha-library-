@@ -212,8 +212,9 @@ test('Quran components enforce 30-Para Full Mushaf Book mode, separated Qari vs 
   const hadithViewSrc = readFileSync(join(process.cwd(), 'src/components/quran/HadithLibraryView.tsx'), 'utf8');
   const booksViewSrc = readFileSync(join(process.cwd(), 'src/components/quran/ArabicBooksView.tsx'), 'utf8');
 
-  // Verify 30-Para step-by-step Mushaf Book experience
-  assert.match(quranViewSrc, /useState<BrowseByMode>\('juz'\)/);
+  // Verify Complete Page-by-Page & 30-Para Mushaf Book experience
+  assert.match(quranViewSrc, /useState<BrowseByMode>\('page'\)/);
+  assert.match(quranViewSrc, /quranSelectedPage/);
   assert.match(quranViewSrc, /30 Paras \(Full Book\)/);
   assert.match(quranViewSrc, /Mushaf Book/);
   assert.match(mushafViewSrc, /Save All 30 Paras Offline/);
