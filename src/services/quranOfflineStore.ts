@@ -1,6 +1,12 @@
 import { safeStorage } from './safeStorage';
-import type { HadithRecord, MushafPageLine, QuranAyahRecord } from '../data/quranMetadata';
+import type {
+  HadithRecord,
+  MushafPageLine,
+  QuranAyahRecord,
+  QuranMushafVisualStyle,
+} from '../data/quranMetadata';
 
+export type { QuranMushafVisualStyle };
 export type HighlightColor = 'amber' | 'emerald' | 'sky';
 export type QuranTranslationEditionChoice =
   | 'app'
@@ -77,6 +83,7 @@ export type QuranBookSpreadChoice = 'single' | 'double';
 export interface QuranStudentPreferences {
   bookViewMode: QuranBookViewMode;
   bookSpreadMode: QuranBookSpreadChoice;
+  mushafVisualStyle: QuranMushafVisualStyle;
   arabicScript: QuranArabicScriptChoice;
   translationLayout: QuranTranslationLayoutChoice;
   arabicFontSize: number; // 20..42
@@ -154,6 +161,7 @@ export function getDefaultQuranStudentState(): QuranStudentState {
     prefs: {
       bookViewMode: 'mushaf',
       bookSpreadMode: 'single',
+      mushafVisualStyle: 'scan_color',
       arabicScript: 'indopak',
       translationLayout: 'below',
       arabicFontSize: 26,
@@ -190,6 +198,11 @@ export function loadQuranStudentState(): QuranStudentState {
         loadedGoal.streakDays = 0;
       }
     }
+    const rawVisual = parsed.prefs?.mushafVisualStyle;
+    const mushafVisualStyle: QuranMushafVisualStyle =
+      rawVisual === 'scan_color' || rawVisual === 'scan_ink' || rawVisual === 'script'
+        ? rawVisual
+        : def.prefs.mushafVisualStyle;
     return {
       bookmarks: Array.isArray(parsed.bookmarks) ? parsed.bookmarks : [],
       highlights: parsed.highlights && typeof parsed.highlights === 'object' ? parsed.highlights : {},
@@ -198,7 +211,7 @@ export function loadQuranStudentState(): QuranStudentState {
       playlist: Array.isArray(parsed.playlist) ? parsed.playlist : [],
       listeningHistory: Array.isArray(parsed.listeningHistory) ? parsed.listeningHistory : [],
       goal: loadedGoal,
-      prefs: { ...def.prefs, ...(parsed.prefs || {}) },
+      prefs: { ...def.prefs, ...(parsed.prefs || {}), mushafVisualStyle },
       resume: parsed.resume || null,
     };
   } catch {

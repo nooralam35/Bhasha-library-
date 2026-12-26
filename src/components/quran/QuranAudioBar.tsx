@@ -493,9 +493,9 @@ export const QuranAudioBar: React.FC<QuranAudioBarProps> = ({
   };
 
   return (
-    <div className="rounded-xl border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6]/90 dark:bg-[#201D1A] px-4 py-3.5 space-y-3">
+    <div className="rounded-xl border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6]/90 dark:bg-[#201D1A] px-3.5 py-2.5 space-y-2">
       {/* Row 1: Strict Separation between Authentic Qari Recitation and Arabic Reader Voice + Offline Save */}
-      <div className="flex flex-wrap items-center justify-between gap-2.5 pb-2.5 border-b border-[#E5DEC9] dark:border-[#2E2924]">
+      <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[#E5DEC9] dark:border-[#2E2924]">
         <div className="flex flex-wrap items-center gap-2.5">
           <div className="inline-flex rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] p-0.5 shrink-0">
             <button

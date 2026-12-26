@@ -6,6 +6,7 @@ import {
   ALL_30_JUZ,
   clampMushafPage,
   getJuzForMushafPage,
+  getMushafScanImageCandidates,
   getOpenBookPagePair,
   TOTAL_MUSHAF_PAGES,
 } from '../src/data/quranMetadata';
@@ -46,13 +47,23 @@ test('clampMushafPage & getJuzForMushafPage map all 1..604 pages seamlessly to P
   assert.deepEqual(getOpenBookPagePair(604), { rightPage: 603, leftPage: 604 });
 });
 
-test('Sunni Quran defaults enable 15-line Indo-Pak script, full-width below layout, Kanzul Iman edition, and quranSelectedPage session persistence', () => {
+test('Sunni Quran defaults enable Original Scan full book, 15-line Indo-Pak fallback script, full-width below layout, Kanzul Iman edition, and quranSelectedPage session persistence', () => {
   const def = getDefaultQuranStudentState();
   assert.equal(def.prefs.bookViewMode, 'mushaf');
+  assert.equal(def.prefs.mushafVisualStyle, 'scan_color');
   assert.equal(def.prefs.arabicScript, 'indopak');
   assert.equal(def.prefs.translationLayout, 'below');
   assert.equal(def.prefs.translationEdition, 'ur_kanzuliman');
   assert.equal(def.prefs.bookSpreadMode, 'single');
+
+  const colorCands1 = getMushafScanImageCandidates(1, 'scan_color');
+  assert.equal(colorCands1.length, 3);
+  assert.match(colorCands1[0], /001\.png$/);
+  assert.match(colorCands1[1], /page001\.png$/);
+
+  const inkCands604 = getMushafScanImageCandidates(604, 'scan_ink');
+  assert.equal(inkCands604.length, 2);
+  assert.match(inkCands604[0], /width_1280\/page604\.png$/);
 
   assert.equal(sanitizeSessionPreferences({ quranSelectedPage: 0 }).quranSelectedPage, 1);
   assert.equal(sanitizeSessionPreferences({ quranSelectedPage: 312 }).quranSelectedPage, 312);
@@ -119,6 +130,9 @@ test('Quran UI wires Page 1–604 full-page Sunni Mushaf, 15-line renderer, and 
   assert.match(quranViewSrc, /Kanzul Iman \(Ahmad Raza Khan/);
   assert.match(quranViewSrc, /Tafsir al-Jalalayn/);
 
+  assert.match(mushafViewSrc, /Original Scan/);
+  assert.match(mushafViewSrc, /Ink Scan/);
+  assert.match(mushafViewSrc, /#133829/);
   assert.match(mushafViewSrc, /Indo-Pak \(15-Line Sunni\)/);
   assert.match(mushafViewSrc, /Full Page/);
   assert.match(mushafViewSrc, /Full Page \+ Below/);

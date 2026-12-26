@@ -287,6 +287,31 @@ export function getOpenBookPagePair(pageNumber: number): { rightPage: number; le
   return { rightPage, leftPage };
 }
 
+export type QuranMushafVisualStyle = 'scan_color' | 'scan_ink' | 'script';
+
+/**
+ * Verified 604-page physical Mushaf scan image CDNs with automatic multi-host fallback.
+ * Page numbering matches standard 604-page Medina/Sunni layout (001..604).
+ */
+export function getMushafScanImageCandidates(
+  pageNumber: number,
+  style: Exclude<QuranMushafVisualStyle, 'script'> = 'scan_color'
+): string[] {
+  const safe = clampMushafPage(pageNumber);
+  const pad3 = String(safe).padStart(3, '0');
+  if (style === 'scan_ink') {
+    return [
+      `https://android.quran.com/data/width_1280/page${pad3}.png`,
+      `https://android.quran.com/data/width_1024/page${pad3}.png`,
+    ];
+  }
+  return [
+    `https://raw.githubusercontent.com/GovarJabbar/Quran-PNG/master/${pad3}.png`,
+    `https://android.quran.com/data/width_1280/page${pad3}.png`,
+    `https://android.quran.com/data/width_1024/page${pad3}.png`,
+  ];
+}
+
 const BISMILLAH_PREFIX_RE =
   /^\s*(?:بِسْمِ\s+ٱللَّهِ\s+ٱلرَّحْمَٰنِ\s+ٱلرَّحِيمِ|بِسۡمِ\s+اللهِ\s+الرَّحۡمٰنِ\s+الرَّحِيۡمِ)\s*/;
 

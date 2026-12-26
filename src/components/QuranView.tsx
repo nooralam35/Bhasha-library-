@@ -798,17 +798,17 @@ export const QuranView: React.FC<QuranViewProps> = ({
 
   return (
     <section
-      className={`max-w-[1280px] mx-auto px-3 sm:px-6 py-5 sm:py-6 space-y-5 transition-colors ${
+      className={`max-w-[1280px] mx-auto px-3 sm:px-6 py-3.5 sm:py-4 space-y-3.5 transition-colors ${
         readerSepiaCalm ? 'bg-[#F5EFE2] dark:bg-[#191613] rounded-2xl' : ''
       }`}
     >
       {/* Editorial Top Masthead: Title + Goal + Continue Listening */}
-      <div className="pb-4 border-b border-[#E5DEC9] dark:border-[#2E2924] flex flex-col lg:flex-row lg:items-end justify-between gap-4">
-        <div className="space-y-1">
-          <p className="text-[11px] uppercase tracking-[0.14em] text-[#57534E] dark:text-[#B8B0A4]">
+      <div className="pb-3 border-b border-[#E5DEC9] dark:border-[#2E2924] flex flex-col lg:flex-row lg:items-end justify-between gap-3">
+        <div className="space-y-0.5">
+          <p className="text-[10px] uppercase tracking-[0.14em] text-[#57534E] dark:text-[#B8B0A4]">
             Al-Quran, Hadith & Classical Arabic Study Platform
           </p>
-          <h1 className="font-serif text-2xl sm:text-3xl font-semibold text-[#1C1917] dark:text-[#F5F2EB] leading-tight">
+          <h1 className="font-serif text-xl sm:text-2xl font-semibold text-[#1C1917] dark:text-[#F5F2EB] leading-tight">
             {browseBy === 'page' ? (
               <>
                 Sunni Quran Mushaf · Page {selectedPage} / {TOTAL_MUSHAF_PAGES} ·{' '}
@@ -947,9 +947,9 @@ export const QuranView: React.FC<QuranViewProps> = ({
 
       {/* ---------------- WORKSPACE 1: QURAN READER ---------------- */}
       {workspaceTab === 'reader' && (
-        <div className="space-y-4">
+        <div className="space-y-3">
           {/* Streamlined Unified Search, Browse, Book Mode & Translation Bar */}
-          <div className="rounded-xl border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] px-4 py-3.5 space-y-3">
+          <div className="rounded-xl border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] px-3.5 py-2.5 space-y-2.5">
             <form onSubmit={handleExecuteSearch} className="flex flex-col sm:flex-row gap-2">
               <div className="relative flex-1">
                 <Search className="w-4 h-4 text-[#57534E] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -1461,6 +1461,7 @@ export const QuranView: React.FC<QuranViewProps> = ({
               showTranslation={prefs.showTranslation}
               translating={translating}
               translationEdition={prefs.translationEdition}
+              mushafVisualStyle={prefs.mushafVisualStyle || 'scan_color'}
               arabicScript={prefs.arabicScript || 'indopak'}
               bookSpreadMode={prefs.bookSpreadMode || 'single'}
               translationLayout={prefs.translationLayout || 'below'}
@@ -1477,6 +1478,7 @@ export const QuranView: React.FC<QuranViewProps> = ({
               savedJuzSet={savedJuzSet}
               pendingSheetEdge={pendingSheetEdge}
               onConsumePendingSheetEdge={() => setPendingSheetEdge(null)}
+              onChangeMushafVisualStyle={(mushafVisualStyle) => updatePrefs({ mushafVisualStyle })}
               onChangeArabicScript={(script) => updatePrefs({ arabicScript: script })}
               onChangeBookSpreadMode={(spread) => updatePrefs({ bookSpreadMode: spread })}
               onChangeTranslationLayout={(layout) => updatePrefs({ translationLayout: layout })}

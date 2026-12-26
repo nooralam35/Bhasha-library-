@@ -17,18 +17,22 @@ import {
   ScrollText,
   StickyNote,
   Volume2,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
 import {
   ALL_114_SURAHS,
   ALL_30_JUZ,
   clampMushafPage,
   getJuzForMushafPage,
+  getMushafScanImageCandidates,
   getOpenBookPagePair,
   stripLeadingBismillahForMushaf,
   toArabicIndicDigits,
   TOTAL_MUSHAF_PAGES,
   type MushafPageLine,
   type QuranAyahRecord,
+  type QuranMushafVisualStyle,
 } from '../../data/quranMetadata';
 import { groupAyahsByMushafPage, type MushafPageGroup } from '../../services/quranPlatform';
 import type {
@@ -53,6 +57,7 @@ interface QuranMushafBookViewProps {
   showTranslation: boolean;
   translating: boolean;
   translationEdition: QuranTranslationEditionChoice;
+  mushafVisualStyle: QuranMushafVisualStyle;
   arabicScript: QuranArabicScriptChoice;
   bookSpreadMode: QuranBookSpreadChoice;
   translationLayout: QuranTranslationLayoutChoice;
@@ -69,6 +74,7 @@ interface QuranMushafBookViewProps {
   savedJuzSet: Set<number>;
   pendingSheetEdge?: 'first' | 'last' | null;
   onConsumePendingSheetEdge?: () => void;
+  onChangeMushafVisualStyle: (style: QuranMushafVisualStyle) => void;
   onChangeArabicScript: (script: QuranArabicScriptChoice) => void;
   onChangeBookSpreadMode: (spread: QuranBookSpreadChoice) => void;
   onChangeTranslationLayout: (layout: QuranTranslationLayoutChoice) => void;
@@ -135,15 +141,20 @@ const EDITION_LABEL: Record<QuranTranslationEditionChoice, string> = {
 interface MushafSingleLeafProps {
   page: MushafPageGroup;
   lines15: MushafPageLine[];
+  mushafVisualStyle: QuranMushafVisualStyle;
   arabicScript: QuranArabicScriptChoice;
   arabicFontSize: number;
   lineSpacing: number;
+  scanZoomPct: number;
   pageAnimClass: string;
+  bookPosition?: 'single' | 'right-leaf' | 'left-leaf';
   ayahIndexMap: Map<string, number>;
   activeAyahIndex: number;
   activeAyah?: QuranAyahRecord;
   highlights: Record<string, { color: HighlightColor }>;
   isReadOnlyCompanion?: boolean;
+  onTurnPrevPage?: () => void;
+  onTurnNextPage?: () => void;
   onSelectAyah: (idx: number) => void;
   onWordLookup: (word: string, contextSentence: string, x: number, y: number, srcLang: string) => void;
 }
@@ -151,15 +162,20 @@ interface MushafSingleLeafProps {
 const MushafSingleLeaf: React.FC<MushafSingleLeafProps> = ({
   page,
   lines15,
+  mushafVisualStyle,
   arabicScript,
   arabicFontSize,
   lineSpacing,
+  scanZoomPct,
   pageAnimClass,
+  bookPosition = 'single',
   ayahIndexMap,
   activeAyahIndex,
   activeAyah,
   highlights,
   isReadOnlyCompanion = false,
+  onTurnPrevPage,
+  onTurnNextPage,
   onSelectAyah,
   onWordLookup,
 }) => {
@@ -169,8 +185,29 @@ const MushafSingleLeaf: React.FC<MushafSingleLeafProps> = ({
   const isOpeningFrontispiece = page.pageNumber === 1 || page.pageNumber === 2;
   const use15LineRenderer = arabicScript === 'indopak' && lines15.length > 0;
 
+  const isScanStyle = mushafVisualStyle !== 'script';
+  const scanCandidates = useMemo(
+    () =>
+      isScanStyle
+        ? getMushafScanImageCandidates(page.pageNumber, mushafVisualStyle)
+        : [],
+    [isScanStyle, page.pageNumber, mushafVisualStyle]
+  );
+  const [scanCandidateIdx, setScanCandidateIdx] = useState(0);
+  const [scanImgLoaded, setScanImgLoaded] = useState(false);
+
+  useEffect(() => {
+    setScanCandidateIdx(0);
+    setScanImgLoaded(false);
+  }, [page.pageNumber, mushafVisualStyle]);
+
+  const activeScanUrl =
+    isScanStyle && scanCandidateIdx < scanCandidates.length
+      ? scanCandidates[scanCandidateIdx]
+      : null;
+
   const surahStartLineMap = new Map<number, number[]>();
-  if (use15LineRenderer) {
+  if ((!activeScanUrl || !isScanStyle) && use15LineRenderer) {
     const seenFirstSurah = new Set<number>();
     for (const line of lines15) {
       for (const sp of line.spans) {
@@ -190,36 +227,150 @@ const MushafSingleLeaf: React.FC<MushafSingleLeafProps> = ({
     }
   }
 
+  const spineGradientClass =
+    bookPosition === 'right-leaf'
+      ? 'lg:shadow-[inset_18px_0_24px_-18px_rgba(28,25,23,0.38)]'
+      : bookPosition === 'left-leaf'
+      ? 'lg:shadow-[inset_-18px_0_24px_-18px_rgba(28,25,23,0.38)]'
+      : '';
+
+  const leafBgClass =
+    activeScanUrl && mushafVisualStyle === 'scan_color'
+      ? 'bg-[#FDF8EB] text-[#1C1917]'
+      : activeScanUrl && mushafVisualStyle === 'scan_ink'
+      ? 'bg-[#FDFBF5] dark:bg-[#151311] text-[#1C1917] dark:text-[#F5F2EB]'
+      : 'bg-[#FDF9EF] dark:bg-[#191613] text-[#1C1917] dark:text-[#F5F2EB]';
+
+  const mutedTextClass =
+    activeScanUrl && mushafVisualStyle === 'scan_color'
+      ? 'text-[#57534E]'
+      : 'text-[#57534E] dark:text-[#B8B0A4]';
+
+  const hairlineBorderClass =
+    activeScanUrl && mushafVisualStyle === 'scan_color'
+      ? 'border-[#D6CEBE]'
+      : 'border-[#D6CEBE] dark:border-[#3A342E]';
+
   return (
     <div
-      className={`${pageAnimClass} relative rounded-xl border-2 border-[#B45309]/60 dark:border-[#B45309]/55 bg-[#FDF9EF] dark:bg-[#191613] p-3 sm:p-5 min-h-[540px] sm:min-h-[640px] flex flex-col`}
+      className={`${pageAnimClass} ${leafBgClass} ${spineGradientClass} relative p-2.5 sm:p-4 min-h-[520px] sm:min-h-[640px] flex flex-col ${
+        bookPosition === 'single' ? 'rounded-xl border border-[#B45309]/55' : ''
+      }`}
     >
-      <CornerFiligree className="absolute top-2.5 left-2.5" />
-      <CornerFiligree className="absolute top-2.5 right-2.5 scale-x-[-1]" />
-      <CornerFiligree className="absolute bottom-2.5 left-2.5 scale-y-[-1]" />
-      <CornerFiligree className="absolute bottom-2.5 right-2.5 scale-[-1]" />
+      {!activeScanUrl && (
+        <>
+          <CornerFiligree className="absolute top-2.5 left-2.5" />
+          <CornerFiligree className="absolute top-2.5 right-2.5 scale-x-[-1]" />
+          <CornerFiligree className="absolute bottom-2.5 left-2.5 scale-y-[-1]" />
+          <CornerFiligree className="absolute bottom-2.5 right-2.5 scale-[-1]" />
+        </>
+      )}
 
-      <div className="flex-1 rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] px-4 py-4 sm:px-7 sm:py-5 flex flex-col justify-between space-y-4">
+      <div
+        className={`flex-1 rounded-lg border ${hairlineBorderClass} px-2.5 py-2.5 sm:px-5 sm:py-4 flex flex-col justify-between space-y-2.5`}
+      >
         {/* Authentic Running Book Header */}
-        <div className="flex items-center justify-between gap-2 text-xs pb-2.5 border-b-2 border-[#D6CEBE] dark:border-[#3A342E] text-[#57534E] dark:text-[#B8B0A4]">
+        <div
+          className={`flex items-center justify-between gap-2 text-xs pb-2 border-b ${hairlineBorderClass} ${mutedTextClass}`}
+        >
           <span className="font-mono tabular-nums font-semibold">
-            Page {page.pageNumber} / {TOTAL_MUSHAF_PAGES}
+            p. {page.pageNumber}/{TOTAL_MUSHAF_PAGES}
           </span>
-          <span className={`${MUSHAF_ARABIC_FONT} font-semibold text-sm text-[#9A3412] dark:text-[#FDBA74] text-center`}>
+          <span
+            className={`${MUSHAF_ARABIC_FONT} font-semibold text-sm ${
+              activeScanUrl && mushafVisualStyle === 'scan_color'
+                ? 'text-[#9A3412]'
+                : 'text-[#9A3412] dark:text-[#FDBA74]'
+            } text-center`}
+          >
             الجزء {toArabicIndicDigits(page.juzNumber)} · Para {page.juzNumber} ({juzForPage.nameEnglish})
           </span>
-          <span className={`${MUSHAF_ARABIC_FONT} font-semibold text-sm text-[#1C1917] dark:text-[#F5F2EB]`}>
+          <span
+            className={`${MUSHAF_ARABIC_FONT} font-semibold text-sm ${
+              activeScanUrl && mushafVisualStyle === 'scan_color'
+                ? 'text-[#1C1917]'
+                : 'text-[#1C1917] dark:text-[#F5F2EB]'
+            }`}
+          >
             {firstSurahMeta?.name || firstAyah?.surahName}
           </span>
         </div>
 
-        {/* Authentic 15-Line Sunni Indo-Pak Page OR Continuous Script */}
+        {/* Original Printed Scan Leaf OR Authentic 15-Line Sunni Indo-Pak Calligraphy */}
         <div
           className={`flex-1 flex flex-col ${
-            isOpeningFrontispiece ? 'justify-center py-4' : 'justify-between'
+            activeScanUrl
+              ? 'justify-center'
+              : isOpeningFrontispiece
+              ? 'justify-center py-4'
+              : 'justify-between'
           }`}
         >
-          {use15LineRenderer ? (
+          {activeScanUrl ? (
+            <div className="relative group flex flex-col items-center justify-center flex-1">
+              {onTurnPrevPage && (
+                <button
+                  type="button"
+                  aria-label="Turn to Previous Quran Page"
+                  onClick={onTurnPrevPage}
+                  className="hidden sm:flex absolute left-0 inset-y-4 w-11 z-10 items-center justify-start pl-1 text-[#57534E]/0 group-hover:text-[#9A3412] transition-colors cursor-pointer"
+                >
+                  <span className="w-8 h-8 rounded-full bg-[#FDF8EB]/90 border border-[#D6CEBE] shadow-sm flex items-center justify-center">
+                    <ChevronLeft className="w-4 h-4" />
+                  </span>
+                </button>
+              )}
+
+              {onTurnNextPage && (
+                <button
+                  type="button"
+                  aria-label="Turn to Next Quran Page"
+                  onClick={onTurnNextPage}
+                  className="hidden sm:flex absolute right-0 inset-y-4 w-11 z-10 items-center justify-end pr-1 text-[#57534E]/0 group-hover:text-[#9A3412] transition-colors cursor-pointer"
+                >
+                  <span className="w-8 h-8 rounded-full bg-[#FDF8EB]/90 border border-[#D6CEBE] shadow-sm flex items-center justify-center">
+                    <ChevronRight className="w-4 h-4" />
+                  </span>
+                </button>
+              )}
+
+              <div className="w-full overflow-x-auto flex justify-center">
+                <div
+                  className="relative mx-auto transition-[width] duration-200"
+                  style={{
+                    width: scanZoomPct !== 100 ? `${scanZoomPct}%` : '100%',
+                    maxWidth: scanZoomPct === 100 ? '640px' : 'none',
+                  }}
+                >
+                  {!scanImgLoaded && (
+                    <div
+                      aria-label={`Loading Quran Page ${page.pageNumber} scan`}
+                      className="w-full aspect-[3/4.35] rounded-md bb-skeleton"
+                    />
+                  )}
+                  <img
+                    src={activeScanUrl}
+                    alt={`Original Quran Mushaf Page ${page.pageNumber} — Para ${page.juzNumber}`}
+                    referrerPolicy="no-referrer"
+                    decoding="async"
+                    draggable={false}
+                    onLoad={() => setScanImgLoaded(true)}
+                    onError={() => {
+                      setScanImgLoaded(false);
+                      setScanCandidateIdx((idx) => idx + 1);
+                    }}
+                    className={`w-full h-auto mx-auto object-contain select-none rounded-sm ${
+                      scanImgLoaded ? 'opacity-100' : 'opacity-0 absolute inset-0'
+                    } ${
+                      mushafVisualStyle === 'scan_ink'
+                        ? 'dark:invert dark:brightness-95'
+                        : ''
+                    }`}
+                  />
+                </div>
+              </div>
+            </div>
+          ) : use15LineRenderer ? (
             <div
               dir="rtl"
               style={{
@@ -419,16 +570,57 @@ const MushafSingleLeaf: React.FC<MushafSingleLeafProps> = ({
           )}
         </div>
 
+        {/* Quick Ayah Selector Strip inside Scan Mode + Authentic Folio Footer */}
+        {activeScanUrl && !isReadOnlyCompanion && page.ayahs.length > 0 && (
+          <div className="pt-2 border-t border-[#D6CEBE]/75 flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+            <span className="text-[10px] uppercase tracking-wider text-[#57534E] whitespace-nowrap shrink-0 mr-0.5">
+              Ayat:
+            </span>
+            {page.ayahs.map((a) => {
+              const key = `${a.surahNumber}:${a.numberInSurah}`;
+              const idx = ayahIndexMap.get(key) ?? -1;
+              const isSelected = idx >= 0 && idx === activeAyahIndex;
+              return (
+                <button
+                  key={`chip-${key}`}
+                  type="button"
+                  onClick={() => idx >= 0 && onSelectAyah(idx)}
+                  className={`h-[24px] px-2 rounded text-[11px] font-mono tabular-nums whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                    isSelected
+                      ? 'bg-[#9A3412] text-[#FBF9F5] font-semibold'
+                      : 'bg-[#F3EFE6] text-[#1C1917] hover:bg-[#E5DEC9]'
+                  }`}
+                >
+                  {key}
+                </button>
+              );
+            })}
+          </div>
+        )}
+
         {/* Authentic Bottom Mushaf Page Folio Footer */}
-        <div className="pt-2.5 border-t-2 border-[#D6CEBE] dark:border-[#3A342E] flex items-center justify-between text-xs text-[#57534E] dark:text-[#B8B0A4]">
+        <div
+          className={`pt-2 border-t ${hairlineBorderClass} flex items-center justify-between text-xs ${mutedTextClass}`}
+        >
           <span>
             Ruku {page.ayahs[0]?.ruku}
             {page.ayahs[page.ayahs.length - 1]?.ruku !== page.ayahs[0]?.ruku
               ? `–${page.ayahs[page.ayahs.length - 1]?.ruku}`
               : ''}
           </span>
-          <span className={`${MUSHAF_ARABIC_FONT} font-semibold text-[#1C1917] dark:text-[#F5F2EB] text-sm`}>
+          <span
+            className={`${MUSHAF_ARABIC_FONT} font-semibold ${
+              activeScanUrl && mushafVisualStyle === 'scan_color'
+                ? 'text-[#1C1917]'
+                : 'text-[#1C1917] dark:text-[#F5F2EB]'
+            } text-sm`}
+          >
             ﴿ {toArabicIndicDigits(page.pageNumber)} ﴾
+            {isScanStyle && !activeScanUrl && (
+              <span className="font-sans text-[10px] font-normal ml-1.5 opacity-75">
+                (Offline Script)
+              </span>
+            )}
           </span>
           <span>Manzil {page.ayahs[0]?.manzil}</span>
         </div>
@@ -449,6 +641,7 @@ export const QuranMushafBookView: React.FC<QuranMushafBookViewProps> = ({
   showTranslation,
   translating,
   translationEdition,
+  mushafVisualStyle,
   arabicScript,
   bookSpreadMode,
   translationLayout,
@@ -465,6 +658,7 @@ export const QuranMushafBookView: React.FC<QuranMushafBookViewProps> = ({
   savedJuzSet,
   pendingSheetEdge = null,
   onConsumePendingSheetEdge,
+  onChangeMushafVisualStyle,
   onChangeArabicScript,
   onChangeBookSpreadMode,
   onChangeTranslationLayout,
@@ -489,6 +683,7 @@ export const QuranMushafBookView: React.FC<QuranMushafBookViewProps> = ({
   const [continuousScrollPages, setContinuousScrollPages] = useState(false);
   const [fullPageFocus, setFullPageFocus] = useState(false);
   const [pageJumpDraft, setPageJumpDraft] = useState('');
+  const [scanZoomPct, setScanZoomPct] = useState(100);
   const touchStartXRef = useRef<number | null>(null);
 
   const pageGroups = useMemo(() => groupAyahsByMushafPage(ayahs), [ayahs]);
@@ -527,6 +722,24 @@ export const QuranMushafBookView: React.FC<QuranMushafBookViewProps> = ({
       onActiveMushafPageChange?.(activeRenderedPageNumber);
     }
   }, [activeRenderedPageNumber, onActiveMushafPageChange]);
+
+  // Background prefetch neighboring scanned pages for crisp instant page turning
+  useEffect(() => {
+    if (mushafVisualStyle === 'script' || typeof window === 'undefined') return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+    const neighbors = [
+      activeRenderedPageNumber - 1,
+      activeRenderedPageNumber + 1,
+      activeRenderedPageNumber + 2,
+    ].filter((p) => p >= 1 && p <= TOTAL_MUSHAF_PAGES);
+    neighbors.forEach((p) => {
+      const [primaryUrl] = getMushafScanImageCandidates(p, mushafVisualStyle);
+      if (!primaryUrl) return;
+      const img = new window.Image();
+      img.referrerPolicy = 'no-referrer';
+      img.src = primaryUrl;
+    });
+  }, [activeRenderedPageNumber, mushafVisualStyle]);
 
   const ayahIndexMap = useMemo(() => {
     const m = new Map<string, number>();
@@ -668,13 +881,38 @@ export const QuranMushafBookView: React.FC<QuranMushafBookViewProps> = ({
             </div>
 
             <div className="flex flex-wrap items-center gap-1.5">
-              {/* Indo-Pak vs Uthmani Script */}
-              <div className="inline-flex rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] p-0.5">
+              {/* Visual Style Switcher: Original Scan (Color / Night Ink) vs Interactive 15-Line / Uthmani */}
+              <div className="inline-flex flex-wrap rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] p-0.5">
                 <button
                   type="button"
-                  onClick={() => onChangeArabicScript('indopak')}
+                  onClick={() => onChangeMushafVisualStyle('scan_color')}
                   className={`h-[30px] px-2.5 rounded-md text-[11px] font-medium whitespace-nowrap cursor-pointer transition-colors ${
-                    arabicScript === 'indopak'
+                    mushafVisualStyle === 'scan_color'
+                      ? 'bg-[#133829] text-[#FDF8EB]'
+                      : 'text-[#57534E] dark:text-[#B8B0A4]'
+                  }`}
+                >
+                  Original Scan
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onChangeMushafVisualStyle('scan_ink')}
+                  className={`h-[30px] px-2.5 rounded-md text-[11px] font-medium whitespace-nowrap cursor-pointer transition-colors ${
+                    mushafVisualStyle === 'scan_ink'
+                      ? 'bg-[#133829] text-[#FDF8EB]'
+                      : 'text-[#57534E] dark:text-[#B8B0A4]'
+                  }`}
+                >
+                  Ink Scan
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onChangeMushafVisualStyle('script');
+                    onChangeArabicScript('indopak');
+                  }}
+                  className={`h-[30px] px-2.5 rounded-md text-[11px] font-medium whitespace-nowrap cursor-pointer transition-colors ${
+                    mushafVisualStyle === 'script' && arabicScript === 'indopak'
                       ? 'bg-[#9A3412] text-[#FBF9F5]'
                       : 'text-[#57534E] dark:text-[#B8B0A4]'
                   }`}
@@ -683,9 +921,12 @@ export const QuranMushafBookView: React.FC<QuranMushafBookViewProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={() => onChangeArabicScript('uthmani')}
+                  onClick={() => {
+                    onChangeMushafVisualStyle('script');
+                    onChangeArabicScript('uthmani');
+                  }}
                   className={`h-[30px] px-2.5 rounded-md text-[11px] font-medium whitespace-nowrap cursor-pointer transition-colors ${
-                    arabicScript === 'uthmani'
+                    mushafVisualStyle === 'script' && arabicScript === 'uthmani'
                       ? 'bg-[#9A3412] text-[#FBF9F5]'
                       : 'text-[#57534E] dark:text-[#B8B0A4]'
                   }`}
@@ -917,8 +1158,45 @@ export const QuranMushafBookView: React.FC<QuranMushafBookViewProps> = ({
         </div>
 
         <div className="flex items-center gap-2">
+          {mushafVisualStyle !== 'script' && (
+            <div className="inline-flex items-center rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#161412] p-0.5">
+              <button
+                type="button"
+                aria-label="Zoom out Quran page scan"
+                disabled={scanZoomPct <= 85}
+                onClick={() => setScanZoomPct((z) => Math.max(85, z - 15))}
+                className="h-[26px] w-[26px] rounded flex items-center justify-center text-[#1C1917] dark:text-[#F5F2EB] disabled:opacity-40 cursor-pointer"
+              >
+                <ZoomOut className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setScanZoomPct(100)}
+                className="px-1.5 text-[11px] font-mono tabular-nums text-[#57534E] dark:text-[#B8B0A4] cursor-pointer"
+                title="Reset scan zoom"
+              >
+                {scanZoomPct}%
+              </button>
+              <button
+                type="button"
+                aria-label="Zoom in Quran page scan"
+                disabled={scanZoomPct >= 145}
+                onClick={() => setScanZoomPct((z) => Math.min(145, z + 15))}
+                className="h-[26px] w-[26px] rounded flex items-center justify-center text-[#1C1917] dark:text-[#F5F2EB] disabled:opacity-40 cursor-pointer"
+              >
+                <ZoomIn className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
           <span className="text-[11px] text-[#57534E] dark:text-[#B8B0A4] hidden sm:inline">
-            {arabicScript === 'indopak' ? '15-Line Sunni Indo-Pak Mushaf' : 'Madani Uthmani Mushaf'}
+            {mushafVisualStyle === 'scan_color'
+              ? 'Original Illuminated Printed Scan'
+              : mushafVisualStyle === 'scan_ink'
+              ? 'High-Contrast Printed Ink Scan'
+              : arabicScript === 'indopak'
+              ? '15-Line Sunni Indo-Pak Mushaf'
+              : 'Madani Uthmani Mushaf'}
             {showTranslation ? ` · ${EDITION_LABEL[translationEdition] || effectiveLangShortLabel}` : ''}
           </span>
           {fullPageFocus && (
@@ -934,7 +1212,7 @@ export const QuranMushafBookView: React.FC<QuranMushafBookViewProps> = ({
         </div>
       </div>
 
-      {/* Open Mushaf Book Leaf / 2-Page Spread with Mobile Swipe Support */}
+      {/* Open Physical Hardcover Quran Book Shell with Mobile Swipe Support */}
       <div
         className="space-y-6"
         onTouchStart={(e) => {
@@ -960,47 +1238,62 @@ export const QuranMushafBookView: React.FC<QuranMushafBookViewProps> = ({
               ? 'bb-page-turn-prev'
               : '';
 
-          // Two-Page Open Quran Book Spread (RTL: Right leaf = Odd Page, Left leaf = Even Page)
+          // Two-Page Open Quran Book Spread inside Unified Emerald & Gold Hardcover Binding
           if (isDoubleBookSpread && companionGroup) {
             const primaryIsRight = page.pageNumber === openBookPair.rightPage;
             const rightGroup = primaryIsRight ? page : companionGroup;
             const leftGroup = primaryIsRight ? companionGroup : page;
             return (
               <div key={`spread-${rightGroup.pageNumber}`} className="space-y-5">
-                <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 lg:gap-3 items-stretch">
-                  <div className="lg:order-2">
-                    <MushafSingleLeaf
-                      page={rightGroup}
-                      lines15={lines15ByPage[rightGroup.pageNumber] || []}
-                      arabicScript={arabicScript}
-                      arabicFontSize={arabicFontSize}
-                      lineSpacing={lineSpacing}
-                      pageAnimClass={pageAnimClass}
-                      ayahIndexMap={ayahIndexMap}
-                      activeAyahIndex={activeAyahIndex}
-                      activeAyah={activeAyah}
-                      highlights={highlights}
-                      isReadOnlyCompanion={!primaryIsRight}
-                      onSelectAyah={onSelectAyah}
-                      onWordLookup={onWordLookup}
+                <div className="rounded-2xl bg-[#133829] dark:bg-[#0B2319] p-2 sm:p-3.5 border border-[#B45309]/80 ring-1 ring-inset ring-[#D97706]/40 shadow-[0_22px_50px_-14px_rgba(18,14,9,0.45)]">
+                  <div className="relative rounded-xl overflow-hidden border-x-[3px] border-b-[4px] border-[#DFD3BA] dark:border-[#2C251D] grid grid-cols-1 lg:grid-cols-2 gap-0 items-stretch">
+                    {/* Authentic Center Book Spine Shadow */}
+                    <div
+                      aria-hidden="true"
+                      className="hidden lg:block pointer-events-none absolute inset-y-0 left-1/2 -translate-x-1/2 w-8 z-20 bg-gradient-to-r from-transparent via-[#1C1917]/25 to-transparent dark:via-black/60"
                     />
-                  </div>
-                  <div className="lg:order-1">
-                    <MushafSingleLeaf
-                      page={leftGroup}
-                      lines15={lines15ByPage[leftGroup.pageNumber] || []}
-                      arabicScript={arabicScript}
-                      arabicFontSize={arabicFontSize}
-                      lineSpacing={lineSpacing}
-                      pageAnimClass={pageAnimClass}
-                      ayahIndexMap={ayahIndexMap}
-                      activeAyahIndex={activeAyahIndex}
-                      activeAyah={activeAyah}
-                      highlights={highlights}
-                      isReadOnlyCompanion={primaryIsRight}
-                      onSelectAyah={onSelectAyah}
-                      onWordLookup={onWordLookup}
-                    />
+                    <div className="lg:order-2">
+                      <MushafSingleLeaf
+                        page={rightGroup}
+                        lines15={lines15ByPage[rightGroup.pageNumber] || []}
+                        mushafVisualStyle={mushafVisualStyle}
+                        arabicScript={arabicScript}
+                        arabicFontSize={arabicFontSize}
+                        lineSpacing={lineSpacing}
+                        scanZoomPct={scanZoomPct}
+                        pageAnimClass={pageAnimClass}
+                        bookPosition="right-leaf"
+                        ayahIndexMap={ayahIndexMap}
+                        activeAyahIndex={activeAyahIndex}
+                        activeAyah={activeAyah}
+                        highlights={highlights}
+                        isReadOnlyCompanion={!primaryIsRight}
+                        onTurnNextPage={canGoNextPage ? handleNextPageClick : undefined}
+                        onSelectAyah={onSelectAyah}
+                        onWordLookup={onWordLookup}
+                      />
+                    </div>
+                    <div className="lg:order-1 lg:border-r lg:border-[#D6CEBE] dark:lg:border-[#3A342E]">
+                      <MushafSingleLeaf
+                        page={leftGroup}
+                        lines15={lines15ByPage[leftGroup.pageNumber] || []}
+                        mushafVisualStyle={mushafVisualStyle}
+                        arabicScript={arabicScript}
+                        arabicFontSize={arabicFontSize}
+                        lineSpacing={lineSpacing}
+                        scanZoomPct={scanZoomPct}
+                        pageAnimClass={pageAnimClass}
+                        bookPosition="left-leaf"
+                        ayahIndexMap={ayahIndexMap}
+                        activeAyahIndex={activeAyahIndex}
+                        activeAyah={activeAyah}
+                        highlights={highlights}
+                        isReadOnlyCompanion={primaryIsRight}
+                        onTurnPrevPage={canGoPrevPage ? handlePrevPageClick : undefined}
+                        onSelectAyah={onSelectAyah}
+                        onWordLookup={onWordLookup}
+                      />
+                    </div>
                   </div>
                 </div>
               </div>
@@ -1013,24 +1306,34 @@ export const QuranMushafBookView: React.FC<QuranMushafBookViewProps> = ({
               className={`grid gap-5 items-stretch ${
                 isFacingSpread
                   ? 'grid-cols-1 xl:grid-cols-12'
-                  : 'grid-cols-1 max-w-[900px] mx-auto w-full'
+                  : 'grid-cols-1 max-w-[820px] mx-auto w-full'
               }`}
             >
               <div className={isFacingSpread ? 'xl:col-span-7 xl:order-2' : ''}>
-                <MushafSingleLeaf
-                  page={page}
-                  lines15={lines15ByPage[page.pageNumber] || []}
-                  arabicScript={arabicScript}
-                  arabicFontSize={arabicFontSize}
-                  lineSpacing={lineSpacing}
-                  pageAnimClass={pageAnimClass}
-                  ayahIndexMap={ayahIndexMap}
-                  activeAyahIndex={activeAyahIndex}
-                  activeAyah={activeAyah}
-                  highlights={highlights}
-                  onSelectAyah={onSelectAyah}
-                  onWordLookup={onWordLookup}
-                />
+                {/* Physical Hardcover Emerald & Gold Book Casing */}
+                <div className="rounded-2xl bg-[#133829] dark:bg-[#0B2319] p-2 sm:p-3.5 border border-[#B45309]/80 ring-1 ring-inset ring-[#D97706]/40 shadow-[0_22px_50px_-14px_rgba(18,14,9,0.45)]">
+                  <div className="rounded-xl overflow-hidden border-r-[3px] border-b-[4px] border-[#DFD3BA] dark:border-[#2C251D]">
+                    <MushafSingleLeaf
+                      page={page}
+                      lines15={lines15ByPage[page.pageNumber] || []}
+                      mushafVisualStyle={mushafVisualStyle}
+                      arabicScript={arabicScript}
+                      arabicFontSize={arabicFontSize}
+                      lineSpacing={lineSpacing}
+                      scanZoomPct={scanZoomPct}
+                      pageAnimClass={pageAnimClass}
+                      bookPosition="single"
+                      ayahIndexMap={ayahIndexMap}
+                      activeAyahIndex={activeAyahIndex}
+                      activeAyah={activeAyah}
+                      highlights={highlights}
+                      onTurnPrevPage={canGoPrevPage ? handlePrevPageClick : undefined}
+                      onTurnNextPage={canGoNextPage ? handleNextPageClick : undefined}
+                      onSelectAyah={onSelectAyah}
+                      onWordLookup={onWordLookup}
+                    />
+                  </div>
+                </div>
               </div>
 
               {showTranslation && (
