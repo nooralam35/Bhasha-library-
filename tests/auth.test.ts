@@ -240,13 +240,22 @@ test('resolveCloudEndpointUrl ignores non-URL overrides like Firebase App IDs an
   );
 });
 
-test('AuthContext preserves Firebase User prototype via profileRevision and AuthModal exposes domain recovery guidance', () => {
+test('AuthContext preserves Firebase User prototype via profileRevision, guards One-Tap origin, and AuthModal exposes OAuth origin recovery', async () => {
+  const { canRunOneTapOnCurrentOrigin } = await import('../src/contexts/AuthContext.tsx');
+  assert.equal(canRunOneTapOnCurrentOrigin(), false);
+
+  const originErr = mapFirebaseAuthError(new Error('Error 400: origin_mismatch'));
+  assert.match(originErr, /origin mismatch/i);
+
   const ctxSrc = fs.readFileSync(path.join(process.cwd(), 'src/contexts/AuthContext.tsx'), 'utf8');
   assert.ok(ctxSrc.includes('profileRevision'));
+  assert.ok(ctxSrc.includes('canRunOneTapOnCurrentOrigin'));
   assert.equal(ctxSrc.includes('{ ...auth.currentUser }'), false);
 
   const modalSrc = fs.readFileSync(path.join(process.cwd(), 'src/components/AuthModal.tsx'), 'utf8');
-  assert.ok(modalSrc.includes('isUnauthorizedDomainError'));
-  assert.ok(modalSrc.includes('handleCopyHostname'));
+  assert.ok(modalSrc.includes('isGoogleSetupError'));
+  assert.ok(modalSrc.includes('handleCopyAuthValue'));
+  assert.ok(modalSrc.includes('apis/credentials'));
   assert.ok(modalSrc.includes('authentication/settings'));
 });
+

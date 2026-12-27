@@ -91,12 +91,23 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [infoMsg, setInfoMsg] = useState<string | null>(null);
   const [avatarImgError, setAvatarImgError] = useState(false);
-  const [domainCopied, setDomainCopied] = useState(false);
+  const [copiedField, setCopiedField] = useState<null | 'hostname' | 'origin' | 'handler'>(null);
 
   const currentHostname =
     typeof window !== 'undefined' ? window.location.hostname : '';
-  const isUnauthorizedDomainError = Boolean(
-    errorMsg && errorMsg.toLowerCase().includes('not authorized in firebase authentication')
+  const currentOrigin =
+    typeof window !== 'undefined' ? window.location.origin : '';
+  const firebaseAuthDomain =
+    (firebaseConfig as { authDomain?: string }).authDomain || 'ageless-citizen-nm2sj.firebaseapp.com';
+  const firebaseOAuthHandlerUrl = `https://${firebaseAuthDomain}/__/auth/handler`;
+  const firebaseOAuthClientId =
+    (firebaseConfig as { oAuthClientId?: string }).oAuthClientId || '';
+  const isGoogleSetupError = Boolean(
+    errorMsg &&
+      (errorMsg.toLowerCase().includes('not authorized in firebase authentication') ||
+        errorMsg.toLowerCase().includes('origin mismatch') ||
+        errorMsg.toLowerCase().includes('popup was closed before finishing') ||
+        errorMsg.toLowerCase().includes('popup was blocked'))
   );
   const firebaseProjectId =
     (firebaseConfig as { projectId?: string }).projectId || 'ageless-citizen-nm2sj';
@@ -108,7 +119,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     setInfoMsg(pendingActionNotice || null);
     setResetSentTo(null);
     setAvatarImgError(false);
-    setDomainCopied(false);
+    setCopiedField(null);
     setProfileNameDraft(user?.displayName || '');
     if (!user) {
       triggerOneTapPrompt();
@@ -381,15 +392,19 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     }
   };
 
-  const handleCopyHostname = async () => {
-    if (!currentHostname || typeof navigator === 'undefined' || !navigator.clipboard) return;
+  const handleCopyAuthValue = async (
+    field: 'hostname' | 'origin' | 'handler',
+    value: string,
+    label: string
+  ) => {
+    if (!value || typeof navigator === 'undefined' || !navigator.clipboard) return;
     try {
-      await navigator.clipboard.writeText(currentHostname);
-      setDomainCopied(true);
-      onNotify?.(`Copied domain "${currentHostname}" to clipboard.`, 'success');
-      window.setTimeout(() => setDomainCopied(false), 2500);
+      await navigator.clipboard.writeText(value);
+      setCopiedField(field);
+      onNotify?.(`Copied ${label} to clipboard.`, 'success');
+      window.setTimeout(() => setCopiedField(null), 2500);
     } catch {
-      onNotify?.(`Add "${currentHostname}" in Firebase Authorized Domains.`, 'info');
+      onNotify?.(`Copy value: ${value}`, 'info');
     }
   };
 
@@ -796,7 +811,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                   : 'Continue with Google'}
               </button>
 
-              {isUnauthorizedDomainError && errorMsg && (
+              {isGoogleSetupError && errorMsg && (
                 <div
                   role="alert"
                   className="p-2.5 rounded border border-[#B91C1C]/30 bg-[#B91C1C]/10 text-[11px] text-[#B91C1C] dark:text-[#FCA5A5] space-y-2"
@@ -805,46 +820,101 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                     <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
                     <span>{errorMsg}</span>
                   </div>
-                  {currentHostname && (
-                    <div className="pt-2 border-t border-[#B91C1C]/20 space-y-1.5 text-[#1C1917] dark:text-[#F5F2EB]">
+                  {(currentHostname || currentOrigin) && (
+                    <div className="pt-2 border-t border-[#B91C1C]/20 space-y-2 text-[#1C1917] dark:text-[#F5F2EB]">
                       <p className="leading-relaxed">
-                        Add this hostname under{' '}
-                        <strong>Firebase Authentication → Settings → Authorized domains</strong>:
+                        If Google shows <strong>Error 400: origin_mismatch</strong> or domain error, register these in{' '}
+                        <strong>Google Cloud Console → OAuth 2.0 Client</strong> and{' '}
+                        <strong>Firebase Authorized Domains</strong>:
                       </p>
-                      <div className="flex items-center gap-1.5">
-                        <code className="flex-1 min-w-0 truncate px-2 py-1 rounded bg-[#FBF9F5] dark:bg-[#161412] border border-[#D6CEBE] dark:border-[#3A342E] font-mono text-[10.5px]">
-                          {currentHostname}
-                        </code>
-                        <button
-                          type="button"
-                          onClick={() => void handleCopyHostname()}
-                          className="h-[26px] px-2 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] hover:bg-[#F3EFE6] dark:hover:bg-[#201D1A] text-[10.5px] font-medium inline-flex items-center gap-1 shrink-0 cursor-pointer"
-                        >
-                          {domainCopied ? (
-                            <>
-                              <Check className="w-3 h-3 text-[#15803D]" />
-                              Copied
-                            </>
-                          ) : (
-                            <>
-                              <Copy className="w-3 h-3" />
-                              Copy
-                            </>
-                          )}
-                        </button>
+                      {currentOrigin && (
+                        <div className="space-y-1">
+                          <span className="text-[10px] font-medium text-[#57534E] dark:text-[#B8B0A4] block">
+                            JavaScript Origin (add to Google Cloud OAuth Client):
+                          </span>
+                          <div className="flex items-center gap-1.5">
+                            <code className="flex-1 min-w-0 truncate px-2 py-1 rounded bg-[#FBF9F5] dark:bg-[#161412] border border-[#D6CEBE] dark:border-[#3A342E] font-mono text-[10.5px]">
+                              {currentOrigin}
+                            </code>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void handleCopyAuthValue('origin', currentOrigin, 'JavaScript origin')
+                              }
+                              className="h-[26px] px-2 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] hover:bg-[#F3EFE6] dark:hover:bg-[#201D1A] text-[10.5px] font-medium inline-flex items-center gap-1 shrink-0 cursor-pointer"
+                            >
+                              {copiedField === 'origin' ? (
+                                <>
+                                  <Check className="w-3 h-3 text-[#15803D]" />
+                                  Copied
+                                </>
+                              ) : (
+                                <>
+                                  <Copy className="w-3 h-3" />
+                                  Copy
+                                </>
+                              )}
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                      <div className="space-y-1">
+                        <span className="text-[10px] font-medium text-[#57534E] dark:text-[#B8B0A4] block">
+                          OAuth Redirect URI (and also add <code className="font-mono">https://{firebaseAuthDomain}</code> to JS Origins):
+                        </span>
+                        <div className="flex items-center gap-1.5">
+                          <code className="flex-1 min-w-0 truncate px-2 py-1 rounded bg-[#FBF9F5] dark:bg-[#161412] border border-[#D6CEBE] dark:border-[#3A342E] font-mono text-[10.5px]">
+                            {firebaseOAuthHandlerUrl}
+                          </code>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void handleCopyAuthValue('handler', firebaseOAuthHandlerUrl, 'OAuth redirect URI')
+                            }
+                            className="h-[26px] px-2 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] hover:bg-[#F3EFE6] dark:hover:bg-[#201D1A] text-[10.5px] font-medium inline-flex items-center gap-1 shrink-0 cursor-pointer"
+                          >
+                            {copiedField === 'handler' ? (
+                              <>
+                                <Check className="w-3 h-3 text-[#15803D]" />
+                                Copied
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="w-3 h-3" />
+                                Copy
+                              </>
+                            )}
+                          </button>
+                        </div>
                       </div>
+                      {firebaseOAuthClientId && (
+                        <p className="text-[10px] font-mono text-[#57534E] dark:text-[#B8B0A4] truncate">
+                          OAuth Client ID: {firebaseOAuthClientId}
+                        </p>
+                      )}
                       <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
-                        <a
-                          href={`https://console.firebase.google.com/project/${firebaseProjectId}/authentication/settings`}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="text-[11px] font-semibold text-[#9A3412] dark:text-[#FDBA74] hover:underline inline-flex items-center gap-1"
-                        >
-                          Open Firebase Auth Settings
-                          <ExternalLink className="w-3 h-3" />
-                        </a>
+                        <div className="flex flex-wrap items-center gap-3">
+                          <a
+                            href={`https://console.cloud.google.com/apis/credentials?project=${firebaseProjectId}`}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="text-[11px] font-semibold text-[#9A3412] dark:text-[#FDBA74] hover:underline inline-flex items-center gap-1"
+                          >
+                            Google OAuth Settings
+                            <ExternalLink className="w-3 h-3" />
+                          </a>
+                          <a
+                            href={`https://console.firebase.google.com/project/${firebaseProjectId}/authentication/settings`}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="text-[11px] font-semibold text-[#9A3412] dark:text-[#FDBA74] hover:underline inline-flex items-center gap-1"
+                          >
+                            Firebase Domains
+                            <ExternalLink className="w-3 h-3" />
+                          </a>
+                        </div>
                         <span className="text-[10.5px] text-[#57534E] dark:text-[#B8B0A4]">
-                          Or sign in below with Email &amp; Password
+                          Or use Email &amp; Password below
                         </span>
                       </div>
                     </div>
@@ -1074,7 +1144,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                   )}
                 </div>
 
-                {errorMsg && !isUnauthorizedDomainError && (
+                {errorMsg && !isGoogleSetupError && (
                   <div
                     role="alert"
                     className="flex items-start gap-1.5 p-2 rounded border border-[#B91C1C]/30 bg-[#B91C1C]/10 text-[11px] text-[#B91C1C] dark:text-[#FCA5A5]"

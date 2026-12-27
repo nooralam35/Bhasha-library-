@@ -4,6 +4,7 @@ import {
   confirmPasswordReset,
   createUserWithEmailAndPassword,
   GoogleAuthProvider,
+  indexedDBLocalPersistence,
   inMemoryPersistence,
   sendEmailVerification,
   sendPasswordResetEmail,
@@ -93,9 +94,10 @@ let persistenceInitPromise: Promise<void> | null = null;
 
 export function initAuthPersistence(): Promise<void> {
   if (!persistenceInitPromise) {
-    persistenceInitPromise = setPersistence(auth, browserLocalPersistence).catch(() =>
-      setPersistence(auth, inMemoryPersistence).catch(() => {})
-    );
+    persistenceInitPromise = setPersistence(auth, indexedDBLocalPersistence)
+      .catch(() => setPersistence(auth, browserLocalPersistence))
+      .catch(() => setPersistence(auth, inMemoryPersistence))
+      .catch(() => {});
   }
   return persistenceInitPromise;
 }

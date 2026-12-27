@@ -126,6 +126,9 @@ export function mapFirebaseAuthError(err: unknown): string {
   if (combined.includes('auth/popup-blocked')) {
     return 'Popup was blocked by your browser. Allow popups or use Email sign-in.';
   }
+  if (combined.includes('origin_mismatch')) {
+    return 'Google OAuth origin mismatch (Error 400): register this app origin and Firebase authDomain in Google Cloud Console OAuth 2.0 Client settings.';
+  }
   if (combined.includes('auth/unauthorized-domain')) {
     return 'This domain is not authorized in Firebase Authentication settings.';
   }
