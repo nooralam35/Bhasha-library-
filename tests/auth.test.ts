@@ -223,3 +223,20 @@ test('isOneTapPromptSupported skips FedCM One-Tap when identity-credentials-get 
     (globalThis as { document?: unknown }).document = prevDoc;
   }
 });
+
+test('resolveCloudEndpointUrl ignores non-URL overrides like Firebase App IDs and preserves valid https bases', async () => {
+  const { resolveCloudEndpointUrl } = await import('../src/services/firebaseService.ts');
+  assert.equal(
+    resolveCloudEndpointUrl('logRevenueEvent', '1:4455169575:web:6020c31f2a61146b441802'),
+    '/api/logRevenueEvent'
+  );
+  assert.equal(
+    resolveCloudEndpointUrl('searchBooksProxy', 'not a url'),
+    '/api/searchBooksProxy'
+  );
+  assert.equal(
+    resolveCloudEndpointUrl('fetchBookFile', 'https://us-central1-demo.cloudfunctions.net/'),
+    'https://us-central1-demo.cloudfunctions.net/fetchBookFile'
+  );
+});
+

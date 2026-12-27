@@ -344,11 +344,22 @@ export async function fetchWithTimeout(
 
 // ── Endpoint Resolver & Abortable Backend Calls ─────────────────────────────
 
-function resolveCloudEndpointUrl(functionName: 'searchBooksProxy' | 'fetchBookFile' | 'verifySubscription' | 'logRevenueEvent'): string {
+export function resolveCloudEndpointUrl(
+  functionName: 'searchBooksProxy' | 'fetchBookFile' | 'verifySubscription' | 'logRevenueEvent',
+  overrideBaseUrl?: string
+): string {
   const env = (import.meta as unknown as { env?: Record<string, string | undefined> }).env;
-  const customBase = (env?.VITE_FIREBASE_FUNCTIONS_URL || '').trim().replace(/\/+$/, '');
-  if (customBase) {
-    return `${customBase}/${functionName}`;
+  const customBase = (overrideBaseUrl ?? env?.VITE_FIREBASE_FUNCTIONS_URL ?? '').trim().replace(/\/+$/, '');
+  if (customBase && /^https?:\/\//i.test(customBase)) {
+    try {
+      const parsed = new URL(customBase);
+      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+        const cleanPath = parsed.pathname.replace(/\/+$/, '');
+        return `${parsed.origin}${cleanPath}/${functionName}`;
+      }
+    } catch {
+      // Ignore malformed custom base URL and fall back to same-origin Express /api/*
+    }
   }
   return `/api/${functionName}`;
 }

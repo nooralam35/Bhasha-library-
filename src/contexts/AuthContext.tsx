@@ -376,10 +376,18 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return true;
   }, [signInWithOneTapToken]);
 
+  const isEmbeddedIframe = (): boolean => {
+    try {
+      return typeof window !== 'undefined' && window.self !== window.top;
+    } catch {
+      return true;
+    }
+  };
+
   const triggerOneTapPrompt = useCallback(() => {
-    if (user || !isOneTapPromptSupported()) return;
+    if (user || isEmbeddedIframe() || !isOneTapPromptSupported()) return;
     void initGoogleOneTapIfPossible().then((ready) => {
-      if (!ready || !window.google?.accounts?.id || !isOneTapPromptSupported()) return;
+      if (!ready || !window.google?.accounts?.id || isEmbeddedIframe() || !isOneTapPromptSupported()) return;
       try {
         window.google.accounts.id.prompt();
       } catch {
@@ -388,10 +396,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     });
   }, [initGoogleOneTapIfPossible, user]);
 
-  // Offer Google One-Tap gently once on initial unauthenticated session load (non-blocking)
+  // Offer Google One-Tap gently once on initial top-level unauthenticated session load (non-blocking)
   useEffect(() => {
     if (!authReady || user || oneTapPromptedThisSessionRef.current) return;
-    if (!isOneTapPromptSupported()) return;
+    if (isEmbeddedIframe() || !isOneTapPromptSupported()) return;
     oneTapPromptedThisSessionRef.current = true;
     const timer = window.setTimeout(() => {
       triggerOneTapPrompt();
