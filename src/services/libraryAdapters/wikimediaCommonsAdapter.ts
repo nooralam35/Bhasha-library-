@@ -158,14 +158,14 @@ export const wikimediaCommonsAdapter: DigitalLibraryAdapter = {
     const searchStr = buildCommonsSearchString(ctx);
     const effectiveSearch = searchStr || 'filetype:pdf book history literature';
     const pageNum = Math.max(1, ctx.page || 1);
-    const offset = (pageNum - 1) * 12;
+    const offset = (pageNum - 1) * 20;
 
     const params = new URLSearchParams({
       action: 'query',
       generator: 'search',
       gsrnamespace: '6',
       gsrsearch: effectiveSearch,
-      gsrlimit: '12',
+      gsrlimit: '20',
       gsroffset: String(offset),
       prop: 'imageinfo',
       iiprop: 'url|size|mime|extmetadata|pagecount',

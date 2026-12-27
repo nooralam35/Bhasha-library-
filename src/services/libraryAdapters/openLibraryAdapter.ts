@@ -346,7 +346,7 @@ export function expandOpenLibraryDocVolumes(
       },
       previewUrl: sanitizeExternalHttpUrl(`https://archive.org/details/${encodeURIComponent(iaId)}`) || primary.previewUrl,
     });
-    if (list.length >= 9) break;
+    if (list.length >= 24) break;
   }
 
   return list;
@@ -392,7 +392,7 @@ export async function searchOpenLibrary(
   const mainParams = new URLSearchParams();
   mainParams.set('q', expandedMain || q || catOrQuery || 'world classics');
   mainParams.set('has_fulltext', 'true');
-  mainParams.set('limit', '24');
+  mainParams.set('limit', '36');
   mainParams.set('page', String(pageNum));
   mainParams.set('fields', SEARCH_FIELDS);
   if (olLang) {
@@ -410,13 +410,26 @@ export async function searchOpenLibrary(
       titleParams.set('author', parsed.authorQuery);
     }
     titleParams.set('has_fulltext', 'true');
-    titleParams.set('limit', '16');
+    titleParams.set('limit', '24');
     titleParams.set('page', String(pageNum));
     titleParams.set('fields', SEARCH_FIELDS);
     if (olLang) {
       titleParams.set('language', olLang);
     }
     batches.push(fetchOpenLibraryBatch(titleParams, timeoutMs, ctx.signal));
+  }
+
+  if (!parsed.authorQuery && q && !isExpanded && q.split(/\s+/).length <= 4) {
+    const authorParams = new URLSearchParams();
+    authorParams.set('author', q);
+    authorParams.set('has_fulltext', 'true');
+    authorParams.set('limit', '24');
+    authorParams.set('page', String(pageNum));
+    authorParams.set('fields', SEARCH_FIELDS);
+    if (olLang) {
+      authorParams.set('language', olLang);
+    }
+    batches.push(fetchOpenLibraryBatch(authorParams, timeoutMs, ctx.signal));
   }
 
   const settled = await Promise.allSettled(batches);

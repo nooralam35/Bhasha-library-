@@ -84,6 +84,7 @@ import {
   autocorrectBookSearchQuery,
   cleanBookSearchInput,
   expandStudentSearchQuery,
+  extractNormalizedEditionKey,
   extractNormalizedVolumeKey,
   extractParentBookTitle,
   extractVolumeSortOrder,
@@ -93,6 +94,7 @@ import {
   getCategoryUpstreamTerm,
   identifyPrimaryGenre,
   isWeakExternalPdfUrl,
+  normalizeAuthorNameForMatch,
   normalizeSearchText,
   scoreDirectFormatLinkQuality,
   scorePdfEditionQuality,
@@ -120,17 +122,17 @@ export { prewarmWorldBookFormats, resolveVerifiedFormatsDetailed, type ResolvedW
 const GENERIC_AUTHOR_FOR_DEDUP_RE =
   /^(?:internet archive|open library author|public domain author|google books open|wikisource archive|open archive|unknown author|unknown|anonymous|various)$/i;
 
+const TITLE_EDITION_STRIP_RE =
+  /(?:\s*[,;:\-–—(\[]*\s*(?:\b(?:\d+(?:st|nd|rd|th)|first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|revised|enlarged|expanded|updated|annotated|illustrated|critical|complete|abridged|unabridged|new|standard|student|centenary|definitive|collector'?s|bilingual|pocket|original|classic)\s+ed(?:ition)?\b|\bcomplete\s+works\b)\s*[\])]?)+/gi;
+
 const TITLE_VOLUME_STRIP_RE =
-  /(?:[,;\-–—|]*\s*(?:\b(?:vol(?:ume)?s?|v|pt|part|tome|bk|book|bhag|khand|kanda|parva|jild|hissa|teil|band|fasc(?:icle)?)\s*\.?\s*(?:xx|xix|xviii|xvii|xvi|xv|xiv|xiii|xii|xi|x|ix|i{1,3}|iv|vi{0,3}|\d{1,3})\b|(?:भाग|खण्ड|खंड|पर्व|अध्याय|جلد|حصہ|باب)\s*[-–:.]?\s*(?:[०-९]{1,3}|[۰-۹]{1,3}|[٠-٩]{1,3}|\d{1,3})))+/giu;
+  /(?:\s*[,;:\-–—(\[]*\s*(?:\b(?:vol(?:ume)?s?|v|pt|part|tome|bk|book|bhag|khand|kanda|parva|jild|hissa|teil|band|fasc(?:icle)?)\s*\.?\s*(?:xx|xix|xviii|xvii|xvi|xv|xiv|xiii|xii|xi|x|ix|i{1,3}|iv|vi{0,3}|\d{1,3})\b|(?:भाग|खण्ड|खंड|पर्व|अध्याय|جلد|حصہ|باب)\s*[-–:.]?\s*(?:[०-९]{1,3}|[۰-۹]{1,3}|[٠-٩]{1,3}|\d{1,3}))\s*[\])]?)+/giu;
 
 function normalizeTitleForDedup(title: string): string {
   const withoutExt = (title || '')
     .replace(/\.(pdf|epub|txt|djvu)\b/gi, ' ')
     .replace(/\s+\bby\b\s+[^:([\]]+$/i, '')
-    .replace(
-      /\s+[-–—]\s+(?:annotated|illustrated|complete(?:\s+edition)?|unabridged|classic(?:\s+edition)?|\d+(?:st|nd|rd|th)\s+ed(?:ition)?).*$/i,
-      ''
-    )
+    .replace(TITLE_EDITION_STRIP_RE, ' ')
     .trim();
   const beforeSubtitle = withoutExt.split(/[:(\[]/)[0].replace(TITLE_VOLUME_STRIP_RE, ' ');
   return normalizeSearchText(beforeSubtitle)
@@ -139,14 +141,13 @@ function normalizeTitleForDedup(title: string): string {
 }
 
 function extractAuthorSurname(author: string): string {
-  const cleanAuth = (author || '').replace(/\([^)]*\)/g, ' ').replace(/\s+/g, ' ').trim();
-  if (!cleanAuth || GENERIC_AUTHOR_FOR_DEDUP_RE.test(cleanAuth)) {
-    return 'generic';
-  }
-  const primaryAuthor = cleanAuth.split(/\s*(?:;|,|&|\band\b)\s*/i)[0].trim();
-  const cleaned = normalizeSearchText(primaryAuthor);
-  const parts = cleaned.split(/\s+/).filter(Boolean);
-  return parts[parts.length - 1] || 'generic';
+  return normalizeAuthorNameForMatch(author).dedupKey || 'generic';
+}
+
+function normalizeBookLangForDedup(lang?: string): string {
+  const clean = (lang || '').trim().toLowerCase();
+  if (!clean || clean === 'all' || clean === 'auto') return 'en';
+  return clean.split('-')[0] || 'en';
 }
 
 function buildDedupKey(title: string, author: string): string {
@@ -483,47 +484,88 @@ export function deduplicateAndRank(
     return aGen - bGen;
   });
 
-  // First pass: map base title+author groups and count distinct volumes/parts per book
-  // so multi-volume works (Vol. 1, Vol. 2, Part 1, Part 2, Bhag 1...) remain separate cards,
-  // while an isolated unlabelled partial IA scan still upgrades cleanly into a full edition.
-  const preTitleToPrimaryKey = new Map<string, string>();
+  // First pass: map base title+author+lang groups and count distinct volumes/parts AND editions per book
+  // so multi-volume works (Vol. 1, Vol. 2, Part 1, Part 2, Bhag 1...) AND distinct editions
+  // (2nd Ed, 3rd Ed, Revised Ed, Hindi vs English) remain distinct entries, while identical mirror
+  // scans or isolated partial stubs still upgrade cleanly.
+  const preTitleLangToPrimaryKey = new Map<string, string>();
   const groupVolumeTokens = new Map<string, Set<string>>();
+  const groupEditionTokens = new Map<string, Set<string>>();
+  const groupHasUnlabelledNonWeak = new Map<string, boolean>();
   for (const item of prioritizedItems) {
     if (!hasWorkingBookLink(item)) continue;
     const titleKey = normalizeTitleForDedup(item.title);
-    const authorSurname = extractAuthorSurname(item.author);
-    let baseKey = `${titleKey}::${authorSurname}`;
-    if (authorSurname === 'generic' && preTitleToPrimaryKey.has(titleKey)) {
-      baseKey = preTitleToPrimaryKey.get(titleKey)!;
-    } else if (!preTitleToPrimaryKey.has(titleKey)) {
-      preTitleToPrimaryKey.set(titleKey, baseKey);
+    const authorKey = extractAuthorSurname(item.author);
+    const langKey = normalizeBookLangForDedup(item.language);
+    const titleLangKey = `${titleKey}::${langKey}`;
+    let langScopedKey = `${titleKey}::${authorKey}::lang=${langKey}`;
+    if (authorKey === 'generic' && preTitleLangToPrimaryKey.has(titleLangKey)) {
+      langScopedKey = preTitleLangToPrimaryKey.get(titleLangKey)!;
+    } else if (!preTitleLangToPrimaryKey.has(titleLangKey)) {
+      preTitleLangToPrimaryKey.set(titleLangKey, langScopedKey);
     }
+
     const volToken = extractNormalizedVolumeKey(item.title, item.volumeInfo, item.iaIdentifier);
     if (volToken) {
-      let set = groupVolumeTokens.get(baseKey);
+      let set = groupVolumeTokens.get(langScopedKey);
       if (!set) {
         set = new Set<string>();
-        groupVolumeTokens.set(baseKey, set);
+        groupVolumeTokens.set(langScopedKey, set);
       }
       set.add(volToken);
+    }
+
+    const edToken = extractNormalizedEditionKey(item.title, item.edition);
+    if (edToken) {
+      let edSet = groupEditionTokens.get(langScopedKey);
+      if (!edSet) {
+        edSet = new Set<string>();
+        groupEditionTokens.set(langScopedKey, edSet);
+      }
+      edSet.add(edToken);
+    } else if (!isWeakExternalPdfUrl(item.formats?.pdf)) {
+      groupHasUnlabelledNonWeak.set(langScopedKey, true);
     }
   }
 
   for (const item of prioritizedItems) {
     if (!hasWorkingBookLink(item)) continue;
     const titleKey = normalizeTitleForDedup(item.title);
-    const authorSurname = extractAuthorSurname(item.author);
-    let baseKey = `${titleKey}::${authorSurname}`;
-    if (authorSurname === 'generic' && titleToPrimaryKey.has(titleKey)) {
-      baseKey = titleToPrimaryKey.get(titleKey)!;
-    } else if (!titleToPrimaryKey.has(titleKey)) {
-      titleToPrimaryKey.set(titleKey, baseKey);
+    const authorKey = extractAuthorSurname(item.author);
+    const langKey = normalizeBookLangForDedup(item.language);
+    const titleLangKey = `${titleKey}::${langKey}`;
+    let langScopedKey = `${titleKey}::${authorKey}::lang=${langKey}`;
+    if (authorKey === 'generic' && titleToPrimaryKey.has(titleLangKey)) {
+      langScopedKey = titleToPrimaryKey.get(titleLangKey)!;
+    } else if (!titleToPrimaryKey.has(titleLangKey)) {
+      titleToPrimaryKey.set(titleLangKey, langScopedKey);
     }
 
+    // Series grouping collapses volumes/editions/translations of the SAME work by the SAME author together
+    // while keeping works with the same title by DIFFERENT authors as distinct cards.
+    const seriesKey = langScopedKey.replace(/::lang=[^:]+$/, '');
+
     const volToken = extractNormalizedVolumeKey(item.title, item.volumeInfo, item.iaIdentifier);
-    const distinctVolumesCount = groupVolumeTokens.get(baseKey)?.size || 0;
+    const distinctVolumesCount = groupVolumeTokens.get(langScopedKey)?.size || 0;
     const keepDistinctVolume = Boolean(volToken && distinctVolumesCount >= 2);
-    const key = keepDistinctVolume ? `${baseKey}::vol=${volToken}` : baseKey;
+
+    const edToken = extractNormalizedEditionKey(item.title, item.edition);
+    const distinctEditionsCount = groupEditionTokens.get(langScopedKey)?.size || 0;
+    const isMajorDistinctNamedEdition = Boolean(
+      edToken &&
+        !isWeakExternalPdfUrl(item.formats?.pdf) &&
+        /^ed-(?:[2-9]|\d{2,}|revised|enlarged|expanded|updated|abridged|unabridged|illustrated|critical|centenary|student|new|definitive|bilingual)$/i.test(
+          edToken
+        ) &&
+        groupHasUnlabelledNonWeak.get(langScopedKey)
+    );
+    const keepDistinctEdition = Boolean(
+      edToken && (distinctEditionsCount >= 2 || isMajorDistinctNamedEdition)
+    );
+
+    const key = `${langScopedKey}${keepDistinctVolume ? `::vol=${volToken}` : ''}${
+      keepDistinctEdition ? `::ed=${edToken}` : ''
+    }`;
 
     const formattedVol =
       keepDistinctVolume
@@ -539,7 +581,7 @@ export function deduplicateAndRank(
         ...item,
         volumeInfo: formattedVol,
         parentTitle,
-        seriesGroupKey: baseKey,
+        seriesGroupKey: seriesKey,
         volumeSortOrder: volOrder,
         sources: [...item.sources],
         formats: { ...item.formats },
@@ -549,7 +591,7 @@ export function deduplicateAndRank(
       mergedMap.set(key, entry);
     } else {
       existing.parentTitle = existing.parentTitle || parentTitle;
-      existing.seriesGroupKey = existing.seriesGroupKey || baseKey;
+      existing.seriesGroupKey = existing.seriesGroupKey || seriesKey;
       if (typeof existing.volumeSortOrder !== 'number' || (existing.volumeSortOrder === 0 && volOrder > 0)) {
         existing.volumeSortOrder = volOrder;
       }

@@ -178,7 +178,7 @@ export const locAdapter: DigitalLibraryAdapter = {
     const langFa = buildLocLanguageParam(ctx.lang);
     const url = `https://www.loc.gov/books/?q=${encodeURIComponent(
       cleanQ
-    )}&fa=online-format:pdf${langFa}&fo=json&c=16&sp=${pageNum}`;
+    )}&fa=online-format:pdf${langFa}&fo=json&c=24&sp=${pageNum}`;
 
     const data = await fetchJsonWithTimeout<LocSearchResponse>(
       url,

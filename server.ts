@@ -61,12 +61,18 @@ import {
   cleanBookSearchInput,
   detectPartialVolumeMarker,
   expandStudentSearchQuery,
+  extractNormalizedEditionKey,
   extractNormalizedVolumeKey,
+  extractParentBookTitle,
+  extractVolumeSortOrder,
   filterBooksStrictlyByGenre,
+  formatVolumeBadgeLabel,
   getCategoryMatchKeywords,
   getCategoryUpstreamTerm,
   identifyPrimaryGenre,
   isWeakExternalPdfUrl,
+  normalizeAuthorNameForMatch,
+  normalizeSearchText,
   scoreWorldBookRelevance,
 } from './src/services/searchRelevance.ts';
 import {
@@ -1081,16 +1087,59 @@ async function createServer() {
     for (const item of items) {
       if (!item?.id || seen.has(item.id)) continue;
       seen.add(item.id);
-      unique.push(item);
+      const parentTitle = item.parentTitle || extractParentBookTitle(item.title);
+      const authDedup = normalizeAuthorNameForMatch(item.author || '').dedupKey;
+      const volOrder =
+        typeof item.volumeSortOrder === 'number'
+          ? item.volumeSortOrder
+          : extractVolumeSortOrder(item.title, item.volumeInfo, item.iaIdentifier);
+      const volInfo =
+        item.volumeInfo ||
+        formatVolumeBadgeLabel(undefined, item.title, item.iaIdentifier);
+      const edInfo = item.edition || extractNormalizedEditionKey(item.title);
+      const seriesGroupKey =
+        item.seriesGroupKey ||
+        `${normalizeSearchText(parentTitle) || normalizeSearchText(item.title)}::${authDedup}`;
+      unique.push({
+        ...item,
+        parentTitle,
+        seriesGroupKey,
+        volumeSortOrder: volOrder,
+        ...(volInfo ? { volumeInfo: volInfo } : {}),
+        ...(edInfo && !item.edition ? { edition: item.edition } : {}),
+      });
     }
     if (unique.length <= 1) return unique;
     if (!cleanQuery || cleanQuery.length < 2) {
       return unique.sort((a, b) => (b.downloadCount || 0) - (a.downloadCount || 0));
     }
+
+    const scoreMap = new Map<string, number>();
+    const groupMaxScore = new Map<string, number>();
+    const groupMaxDl = new Map<string, number>();
+    for (const entry of unique) {
+      const s = scoreWorldBookRelevance(entry, cleanQuery, resolvedCat, lang);
+      scoreMap.set(entry.id, s);
+      const gk = entry.seriesGroupKey!;
+      const prev = groupMaxScore.get(gk);
+      if (prev === undefined || s > prev) groupMaxScore.set(gk, s);
+      groupMaxDl.set(gk, Math.max(groupMaxDl.get(gk) || 0, entry.downloadCount || 0));
+    }
+
     return unique.sort((a, b) => {
-      const diff =
-        scoreWorldBookRelevance(b, cleanQuery, resolvedCat, lang) -
-        scoreWorldBookRelevance(a, cleanQuery, resolvedCat, lang);
+      const ga = a.seriesGroupKey!;
+      const gb = b.seriesGroupKey!;
+      if (ga !== gb) {
+        const grpDiff = (groupMaxScore.get(gb) || 0) - (groupMaxScore.get(ga) || 0);
+        if (grpDiff !== 0) return grpDiff;
+        const dlDiff = (groupMaxDl.get(gb) || 0) - (groupMaxDl.get(ga) || 0);
+        if (dlDiff !== 0) return dlDiff;
+      } else {
+        const ordA = a.volumeSortOrder ?? 0;
+        const ordB = b.volumeSortOrder ?? 0;
+        if (ordA !== ordB) return ordA - ordB;
+      }
+      const diff = (scoreMap.get(b.id) || 0) - (scoreMap.get(a.id) || 0);
       if (diff !== 0) return diff;
       return (b.downloadCount || 0) - (a.downloadCount || 0);
     });
@@ -1264,7 +1313,7 @@ async function createServer() {
                 s.iaIdentifier
               )
           )
-          .slice(0, 10);
+          .slice(0, 16);
 
         for (const cand of missingTop) {
           if (cand.book) {
@@ -1295,8 +1344,8 @@ async function createServer() {
       const shouldIncludeGlobalWeb =
         req.query.globalWeb !== '0' &&
         (wantsExplicitGlobalWeb ||
-          strongMatchCount < 5 ||
-          payload.results.length < 8 ||
+          strongMatchCount < 10 ||
+          payload.results.length < 14 ||
           hasNonEnglishLangOrScript);
 
       if (shouldIncludeGlobalWeb && eager?.globalWebPromise) {
@@ -2159,7 +2208,7 @@ async function createServer() {
             try {
               const oaUrl = `https://api.openalex.org/works?search=${encodeURIComponent(
                 cleanQ
-              )}&filter=is_oa:true&per-page=5`;
+              )}&filter=is_oa:true&per-page=8`;
               const oaData = await fetchJsonWithTimeout<{
                 results?: Array<{
                   id?: string;
@@ -2207,7 +2256,7 @@ async function createServer() {
                 try {
                   const wikiUrl = `https://${target.host}/w/api.php?action=query&generator=search&gsrsearch=${encodeURIComponent(
                     target.q
-                  )}&gsrlimit=2&prop=extlinks&ellimit=20&format=json&origin=*`;
+                  )}&gsrlimit=3&prop=extlinks&ellimit=20&format=json&origin=*`;
                   const wikiData = await fetchJsonWithTimeout<{
                     query?: {
                       pages?: Record<
@@ -2257,7 +2306,7 @@ async function createServer() {
               const strictIaQ = `mediatype:(texts) AND (${safeTerms.join(' AND ')}) AND NOT access-restricted-item:true AND NOT collection:(cia_reading_room)`;
               const iaUrl = `https://archive.org/advancedsearch.php?q=${encodeURIComponent(
                 strictIaQ
-              )}&fl[]=identifier,title,creator,year,downloads,language,imagecount&sort[]=downloads+desc&rows=7&page=1&output=json`;
+              )}&fl[]=identifier,title,creator,year,downloads,language,imagecount&sort[]=downloads+desc&rows=12&page=1&output=json`;
               const iaData = await fetchJsonWithTimeout<{
                 response?: {
                   docs?: Array<{
@@ -2273,7 +2322,7 @@ async function createServer() {
               }>(iaUrl, 3400, signal);
 
               let rawDocs = (iaData.response?.docs || []).filter((d) => Boolean(d.identifier));
-              if (rawDocs.length < 2 && safeTerms.length >= 2) {
+              if (rawDocs.length < 4 && safeTerms.length >= 2) {
                 try {
                   const relaxedIaQ = `mediatype:(texts) AND (${safeTerms
                     .slice(0, 4)
@@ -2294,7 +2343,7 @@ async function createServer() {
                   }>(
                     `https://archive.org/advancedsearch.php?q=${encodeURIComponent(
                       relaxedIaQ
-                    )}&fl[]=identifier,title,creator,year,downloads,language,imagecount&sort[]=downloads+desc&rows=5&page=1&output=json`,
+                    )}&fl[]=identifier,title,creator,year,downloads,language,imagecount&sort[]=downloads+desc&rows=8&page=1&output=json`,
                     2800,
                     signal
                   );

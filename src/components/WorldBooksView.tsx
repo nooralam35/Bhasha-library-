@@ -39,6 +39,7 @@ import {
   classifyTitleMatch,
   detectDirectBookUrl,
   extractEditionLabel,
+  extractNormalizedEditionKey,
   extractNormalizedVolumeKey,
   extractParentBookTitle,
   extractVolumeSortOrder,
@@ -47,6 +48,7 @@ import {
   formatVolumeBadgeLabel,
   identifyPrimaryGenre,
   matchesBookFilterQuery,
+  normalizeAuthorNameForMatch,
   normalizeSearchText,
   resolveBookAccessInfo,
   resolveGenreTabCategory,
@@ -722,9 +724,12 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
         const currentItems = resultsRef.current;
         const getUiBookDedupKey = (b: WorldBookResult) => {
           const volKey = extractNormalizedVolumeKey(b.title, b.volumeInfo, b.iaIdentifier);
-          return `${normalizeSearchText(b.title)}::${normalizeSearchText(b.author)}${
+          const edKey = extractNormalizedEditionKey(b.title, b.edition);
+          const langKey = normalizeWorldLanguageCode(b.language || 'en') || 'en';
+          const authKey = normalizeAuthorNameForMatch(b.author || '').dedupKey;
+          return `${normalizeSearchText(b.title)}::${authKey}::${langKey}${
             volKey ? `::${volKey}` : ''
-          }`;
+          }${edKey ? `::${edKey}` : ''}`;
         };
         const seenIds = new Set(currentItems.map((b) => b.id));
         const seenTitleAuthor = new Set(currentItems.map(getUiBookDedupKey));
@@ -1437,6 +1442,10 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
                   author: book.author,
                   language: book.language,
                   subjects: book.subjects,
+                  edition: book.edition,
+                  volumeInfo: book.volumeInfo,
+                  partInfo: book.partInfo,
+                  publisher: book.publisher,
                 },
                 activeFilterText,
                 searchScope
@@ -1466,7 +1475,7 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
         scoreById.set(b.id, s);
         const gk =
           b.seriesGroupKey ||
-          `${normalizeSearchText(extractParentBookTitle(b.title))}::${normalizeSearchText(b.author || 'generic')}`;
+          `${normalizeSearchText(extractParentBookTitle(b.title))}::${normalizeAuthorNameForMatch(b.author || '').dedupKey}`;
         const prev = groupBestScore.get(gk);
         if (prev === undefined || s > prev) {
           groupBestScore.set(gk, s);
@@ -1478,10 +1487,10 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
       if (sortBy === 'relevance') {
         const ga =
           a.seriesGroupKey ||
-          `${normalizeSearchText(extractParentBookTitle(a.title))}::${normalizeSearchText(a.author || 'generic')}`;
+          `${normalizeSearchText(extractParentBookTitle(a.title))}::${normalizeAuthorNameForMatch(a.author || '').dedupKey}`;
         const gb =
           b.seriesGroupKey ||
-          `${normalizeSearchText(extractParentBookTitle(b.title))}::${normalizeSearchText(b.author || 'generic')}`;
+          `${normalizeSearchText(extractParentBookTitle(b.title))}::${normalizeAuthorNameForMatch(b.author || '').dedupKey}`;
         if (ga !== gb) {
           const grpDiff = (groupBestScore.get(gb) || 0) - (groupBestScore.get(ga) || 0);
           if (grpDiff !== 0) return grpDiff;
@@ -1609,7 +1618,7 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
   }, [aggregatedGroups, safePage, totalPages, pageSize, streamedExtraCount]);
 
   const paginatedResults = useMemo(
-    () => paginatedGroups.flatMap((g) => g.installments.slice(0, 4)),
+    () => paginatedGroups.flatMap((g) => g.installments.slice(0, 6)),
     [paginatedGroups]
   );
 
@@ -3409,6 +3418,24 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
             group.installments.find((b) => b.id === selectedVolumeByGroup[group.groupKey]) ||
             group.primaryBook;
 
+          const hasVolumeParts = group.installments.some((inst) =>
+            Boolean(extractNormalizedVolumeKey(inst.title, inst.volumeInfo, inst.iaIdentifier))
+          );
+          const distinctEditionsCount = new Set(
+            group.installments
+              .map((inst) => extractNormalizedEditionKey(inst.title, inst.edition))
+              .filter(Boolean)
+          ).size;
+          const distinctLangsCount = new Set(
+            group.installments.map((inst) => normalizeWorldLanguageCode(inst.language || 'en') || 'en')
+          ).size;
+          const groupKindLabel =
+            hasVolumeParts && (distinctEditionsCount > 1 || distinctLangsCount > 1)
+              ? `${group.installments.length} Volumes, Parts & Editions`
+              : !hasVolumeParts && (distinctEditionsCount > 0 || distinctLangsCount > 1)
+              ? `${group.installments.length} Editions & Translations`
+              : `${group.installments.length} Volumes & Parts`;
+
           return (
             <section
               key={`group:${group.groupKey}`}
@@ -3421,7 +3448,7 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
                   <div className="flex flex-wrap items-center gap-2 mb-0.5">
                     <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#9A3412]/12 border border-[#9A3412]/25 text-[#9A3412] dark:text-[#FDBA74] text-[10px] font-semibold uppercase tracking-wide">
                       <Layers className="w-3 h-3 shrink-0" />
-                      {group.installments.length} Volumes &amp; Parts
+                      {groupKindLabel}
                     </span>
                     <span className="text-[11px] text-[#57534E] dark:text-[#B8B0A4] truncate">
                       {group.author} · {formatDownloads(group.totalDownloads)}
@@ -3448,7 +3475,7 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
                       All Related Installments ({group.installments.length})
                     </span>
                     <span className="text-[10px] text-[#78716C] dark:text-[#A8A095]">
-                      Select any volume or part
+                      Select any volume, part or edition
                     </span>
                   </div>
 
@@ -3460,12 +3487,26 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
                         cardCategory,
                         enrichedPageCounts[inst.id]
                       );
+                      const instVolKey = extractNormalizedVolumeKey(
+                        inst.title,
+                        inst.volumeInfo,
+                        inst.iaIdentifier
+                      );
+                      const instEdition = extractEditionLabel(inst.title, inst.edition);
+                      const instLangCode = normalizeWorldLanguageCode(inst.language || 'en');
+                      const instLangMeta = findWorldLanguage(instLangCode);
+                      const instLangDisplay =
+                        distinctLangsCount > 1
+                          ? instLangMeta?.shortLabel || instLangMeta?.name || instLangCode.toUpperCase()
+                          : '';
                       const instBadge =
                         formatVolumeBadgeLabel(
                           inst.volumeInfo,
                           inst.title,
                           inst.iaIdentifier
-                        ) || (idx === 0 && !extractNormalizedVolumeKey(inst.title, inst.volumeInfo, inst.iaIdentifier) ? 'Complete' : `Part ${idx + 1}`);
+                        ) ||
+                        instEdition ||
+                        (idx === 0 && !instVolKey ? 'Complete' : `Edition ${idx + 1}`);
                       const instFmt = classifyBookFormats(instHandoff);
                       const instAccess = resolveBookAccessInfo(instHandoff);
                       const instHasPdf = Boolean(
@@ -3508,7 +3549,7 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
                                 {inst.title}
                               </span>
                             </div>
-                            <div className="flex items-center gap-1.5 text-[10px] text-[#78716C] dark:text-[#A8A095] mt-0.5 tabular-nums">
+                            <div className="flex items-center flex-wrap gap-1.5 text-[10px] text-[#78716C] dark:text-[#A8A095] mt-0.5 tabular-nums">
                               <span>
                                 {!instAccess.isDownloadable
                                   ? 'Preview'
@@ -3520,6 +3561,24 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
                                   ? 'EPUB'
                                   : 'TXT'}
                               </span>
+                              {instVolKey && instEdition ? (
+                                <>
+                                  <span aria-hidden="true">·</span>
+                                  <span className="truncate max-w-[110px]">{instEdition}</span>
+                                </>
+                              ) : null}
+                              {instLangDisplay ? (
+                                <>
+                                  <span aria-hidden="true">·</span>
+                                  <span>{instLangDisplay}</span>
+                                </>
+                              ) : null}
+                              {inst.publishedYear ? (
+                                <>
+                                  <span aria-hidden="true">·</span>
+                                  <span>{inst.publishedYear}</span>
+                                </>
+                              ) : null}
                               {instPages ? (
                                 <>
                                   <span aria-hidden="true">·</span>
