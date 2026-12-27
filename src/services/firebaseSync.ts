@@ -674,6 +674,111 @@ export async function deleteCloudStoreBook(user: User, bookId: string): Promise<
   }
 }
 
+export async function approveWorkflowBookInstance(
+  user: User,
+  instanceId: string,
+  options: {
+    approved?: boolean;
+    editedDescription?: string;
+    notes?: string;
+    book?: StoreBook;
+  } = {}
+): Promise<{ ok: boolean; error?: string }> {
+  if (!isAdminUser(user)) {
+    return { ok: false, error: 'Verified admin sign-in is required.' };
+  }
+  const idToken = await user.getIdToken();
+  const res = await fetch(`/api/admin/books/${encodeURIComponent(instanceId)}/approve`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${idToken}`,
+    },
+    body: JSON.stringify({
+      approved: options.approved !== false,
+      editedDescription: options.editedDescription,
+      notes: options.notes,
+    }),
+  });
+  const payload = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+  if (!res.ok || payload.ok === false) {
+    return { ok: false, error: payload.error || `Approval failed (${res.status}).` };
+  }
+
+  if (options.approved !== false && options.book) {
+    await upsertCloudStoreBook(user, options.book);
+  }
+  return { ok: true };
+}
+
+export async function syncWorkflowPendingBooksToFirestore(user: User): Promise<StoreBook[]> {
+  if (!isAdminUser(user)) return [];
+  const idToken = await user.getIdToken();
+  const res = await fetch('/api/admin/books/pending-publish', {
+    headers: {
+      Authorization: `Bearer ${idToken}`,
+    },
+  });
+  if (!res.ok) return [];
+  const data = (await res.json().catch(() => ({}))) as {
+    ok?: boolean;
+    books?: Array<{
+      id: string;
+      title: string;
+      author: string;
+      isbn?: string;
+      category: StoreBook['category'];
+      coverUrl?: string;
+      mrp: number;
+      price: number;
+      badgeText?: string;
+      description: string;
+      inStock: boolean;
+      language?: string;
+      rating?: number;
+      pages?: number;
+      edition?: string;
+      isBestSeller?: boolean;
+      receivedAt?: number;
+    }>;
+  };
+  if (!data.ok || !Array.isArray(data.books) || data.books.length === 0) {
+    return [];
+  }
+
+  const synced: StoreBook[] = [];
+  for (const pending of data.books) {
+    const storeBook: StoreBook = {
+      id: pending.id,
+      title: pending.title,
+      author: pending.author,
+      isbn: pending.isbn,
+      category: (pending.category || 'Literature & Classics') as StoreBook['category'],
+      coverUrl: pending.coverUrl,
+      mrp: pending.mrp,
+      price: pending.price,
+      badgeText: pending.badgeText,
+      description: pending.description || '',
+      inStock: pending.inStock !== false,
+      language: pending.language,
+      rating: pending.rating,
+      pages: pending.pages,
+      edition: pending.edition,
+      isBestSeller: pending.isBestSeller,
+      createdAt: pending.receivedAt || Date.now(),
+    };
+    await upsertCloudStoreBook(user, storeBook);
+    await fetch(`/api/admin/books/${encodeURIComponent(pending.id)}/ack-published`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${idToken}`,
+      },
+    }).catch(() => {});
+    synced.push(storeBook);
+  }
+  return synced;
+}
+
 // ── Analytics Events (`analytics_events`) ───────────────────────────────────
 
 export async function logAnalyticsEventToCloud(

@@ -49,6 +49,7 @@ import {
   deleteCloudStoreBook,
   isAdminUser,
   loadCloudStoreCatalog,
+  syncWorkflowPendingBooksToFirestore,
   upsertCloudStoreBook,
 } from '../services/firebaseSync';
 import type { StoreBook, StoreCategory } from '../types';
@@ -137,23 +138,31 @@ export const StorefrontView: React.FC<StorefrontViewProps> = ({
   useEffect(() => {
     if (typeof window === 'undefined' || resourcePolicy.isOffline) return;
     let active = true;
-    void loadCloudStoreCatalog()
-      .then((cloudBooks) => {
-        if (!active || cloudBooks.length === 0) return;
-        setBooks((prev) => {
-          const merged = new Map<string, StoreBook>();
-          for (const b of prev) merged.set(b.id, b);
-          for (const cb of cloudBooks) merged.set(cb.id, cb);
-          return saveStoreBooks(Array.from(merged.values()));
-        });
-      })
-      .catch(() => {
-        // Offline or public catalog empty; keep local catalog
+    const syncAndLoad = async () => {
+      let syncedWorkflowBooks: StoreBook[] = [];
+      if (isAdminUser(authUser)) {
+        try {
+          syncedWorkflowBooks = await syncWorkflowPendingBooksToFirestore(authUser);
+        } catch {
+          // Ignore network errors cleanly
+        }
+      }
+      const cloudBooks = await loadCloudStoreCatalog().catch(() => []);
+      if (!active) return;
+      if (cloudBooks.length === 0 && syncedWorkflowBooks.length === 0) return;
+      setBooks((prev) => {
+        const merged = new Map<string, StoreBook>();
+        for (const b of prev) merged.set(b.id, b);
+        for (const cb of cloudBooks) merged.set(cb.id, cb);
+        for (const sb of syncedWorkflowBooks) merged.set(sb.id, sb);
+        return saveStoreBooks(Array.from(merged.values()));
       });
+    };
+    void syncAndLoad();
     return () => {
       active = false;
     };
-  }, [authUser?.uid, resourcePolicy.isOffline]);
+  }, [authUser, resourcePolicy.isOffline]);
 
   const analyticsSummary = useMemo(
     () => getRevenueAnalyticsSummary(),
