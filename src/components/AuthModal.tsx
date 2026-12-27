@@ -7,6 +7,8 @@ import {
   CheckCircle2,
   Circle,
   Cloud,
+  Copy,
+  ExternalLink,
   Eye,
   EyeOff,
   KeyRound,
@@ -17,6 +19,7 @@ import {
   ShieldCheck,
   X,
 } from 'lucide-react';
+import firebaseConfig from '../../firebase-applet-config.json';
 import { useAuth, type AuthModalTab } from '../contexts/AuthContext';
 import type { ProSubscriptionState } from '../types';
 import {
@@ -27,6 +30,7 @@ import {
 interface AuthModalProps {
   open: boolean;
   user?: User | null;
+  profileRevision?: number;
   proState: ProSubscriptionState;
   isSyncing: boolean;
   lastSyncedAt: number | null;
@@ -38,6 +42,7 @@ interface AuthModalProps {
 export const AuthModal: React.FC<AuthModalProps> = ({
   open,
   user: propUser,
+  profileRevision: propProfileRevision,
   proState,
   isSyncing,
   lastSyncedAt,
@@ -47,6 +52,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
 }) => {
   const {
     user: ctxUser,
+    profileRevision: ctxProfileRevision,
     authModalInitialTab,
     pendingResetAction,
     pendingActionNotice,
@@ -65,6 +71,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   } = useAuth();
 
   const user = propUser !== undefined ? propUser : ctxUser;
+  const effectiveProfileRevision = propProfileRevision ?? ctxProfileRevision;
 
   const [tab, setTab] = useState<AuthModalTab>(authModalInitialTab || 'signin');
   const [email, setEmail] = useState('');
@@ -83,6 +90,16 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   >(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [infoMsg, setInfoMsg] = useState<string | null>(null);
+  const [avatarImgError, setAvatarImgError] = useState(false);
+  const [domainCopied, setDomainCopied] = useState(false);
+
+  const currentHostname =
+    typeof window !== 'undefined' ? window.location.hostname : '';
+  const isUnauthorizedDomainError = Boolean(
+    errorMsg && errorMsg.toLowerCase().includes('not authorized in firebase authentication')
+  );
+  const firebaseProjectId =
+    (firebaseConfig as { projectId?: string }).projectId || 'ageless-citizen-nm2sj';
 
   useEffect(() => {
     if (!open) return;
@@ -90,11 +107,21 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     setErrorMsg(null);
     setInfoMsg(pendingActionNotice || null);
     setResetSentTo(null);
+    setAvatarImgError(false);
+    setDomainCopied(false);
     setProfileNameDraft(user?.displayName || '');
     if (!user) {
       triggerOneTapPrompt();
     }
-  }, [open, authModalInitialTab, user, triggerOneTapPrompt, pendingResetAction, pendingActionNotice]);
+  }, [
+    open,
+    authModalInitialTab,
+    user,
+    effectiveProfileRevision,
+    triggerOneTapPrompt,
+    pendingResetAction,
+    pendingActionNotice,
+  ]);
 
   const emailValidation = useMemo(() => validateEmailSyntax(email), [email]);
   const resetEmailValidation = useMemo(
@@ -332,8 +359,10 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const handleLogout = async () => {
     if (isBusy) return;
     setBusyAction('logout');
+    setErrorMsg(null);
     try {
       await logoutUser();
+      setTab('signin');
       setEmail('');
       setPassword('');
       setDisplayName('');
@@ -345,8 +374,22 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         'Signed out. Switched to Guest mode and reset local Pro/progress state.',
         'info'
       );
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to sign out cleanly.');
     } finally {
       setBusyAction(null);
+    }
+  };
+
+  const handleCopyHostname = async () => {
+    if (!currentHostname || typeof navigator === 'undefined' || !navigator.clipboard) return;
+    try {
+      await navigator.clipboard.writeText(currentHostname);
+      setDomainCopied(true);
+      onNotify?.(`Copied domain "${currentHostname}" to clipboard.`, 'success');
+      window.setTimeout(() => setDomainCopied(false), 2500);
+    } catch {
+      onNotify?.(`Add "${currentHostname}" in Firebase Authorized Domains.`, 'info');
     }
   };
 
@@ -400,17 +443,37 @@ export const AuthModal: React.FC<AuthModalProps> = ({
 
           {user ? (
             <div className="space-y-4">
-              <div className="p-3.5 rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6]/60 dark:bg-[#201D1A] space-y-1.5">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-serif text-base font-bold truncate">
-                    {user.displayName || user.email}
-                  </span>
-                  <span className="text-[11px] font-mono font-semibold text-[#9A3412] dark:text-[#FDBA74] whitespace-nowrap">
+              <div className="p-3.5 rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6]/60 dark:bg-[#201D1A] space-y-2">
+                <div className="flex items-start justify-between gap-2.5">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    {user.photoURL && !avatarImgError ? (
+                      <img
+                        src={user.photoURL}
+                        alt={user.displayName || user.email || 'Reader avatar'}
+                        referrerPolicy="no-referrer"
+                        onError={() => setAvatarImgError(true)}
+                        className="w-10 h-10 rounded-full object-cover border border-[#D6CEBE] dark:border-[#3A342E] shrink-0"
+                      />
+                    ) : (
+                      <div
+                        aria-hidden="true"
+                        className="w-10 h-10 rounded-full border border-[#D6CEBE] dark:border-[#3A342E] bg-[#9A3412]/12 text-[#9A3412] dark:text-[#FDBA74] font-serif font-bold text-base flex items-center justify-center shrink-0"
+                      >
+                        {(user.displayName || user.email || 'R').trim().charAt(0).toUpperCase()}
+                      </div>
+                    )}
+                    <div className="min-w-0">
+                      <span className="font-serif text-base font-bold truncate block">
+                        {user.displayName || user.email?.split('@')[0] || 'Reader'}
+                      </span>
+                      <p className="text-[#57534E] dark:text-[#B8B0A4] truncate">{user.email}</p>
+                    </div>
+                  </div>
+                  <span className="text-[11px] font-mono font-semibold text-[#9A3412] dark:text-[#FDBA74] whitespace-nowrap shrink-0">
                     {proState.isProUser ? `PRO (${proState.plan})` : 'FREE'}
                   </span>
                 </div>
-                <p className="text-[#57534E] dark:text-[#B8B0A4] truncate">{user.email}</p>
-                <div className="flex items-center gap-1.5 pt-1 text-[11px]">
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[11px]">
                   {user.emailVerified ? (
                     <span className="inline-flex items-center gap-1 text-[#15803D] dark:text-[#86EFAC] font-medium">
                       <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
@@ -422,6 +485,11 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                       Email verification pending for Cloud Firestore sync
                     </span>
                   )}
+                  <span className="text-[10.5px] font-mono text-[#78716C] dark:text-[#A8A095]">
+                    {user.providerData?.some((p) => p.providerId === 'google.com')
+                      ? 'Google Account'
+                      : 'Email Account'}
+                  </span>
                 </div>
               </div>
 
@@ -728,6 +796,62 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                   : 'Continue with Google'}
               </button>
 
+              {isUnauthorizedDomainError && errorMsg && (
+                <div
+                  role="alert"
+                  className="p-2.5 rounded border border-[#B91C1C]/30 bg-[#B91C1C]/10 text-[11px] text-[#B91C1C] dark:text-[#FCA5A5] space-y-2"
+                >
+                  <div className="flex items-start gap-1.5">
+                    <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                    <span>{errorMsg}</span>
+                  </div>
+                  {currentHostname && (
+                    <div className="pt-2 border-t border-[#B91C1C]/20 space-y-1.5 text-[#1C1917] dark:text-[#F5F2EB]">
+                      <p className="leading-relaxed">
+                        Add this hostname under{' '}
+                        <strong>Firebase Authentication → Settings → Authorized domains</strong>:
+                      </p>
+                      <div className="flex items-center gap-1.5">
+                        <code className="flex-1 min-w-0 truncate px-2 py-1 rounded bg-[#FBF9F5] dark:bg-[#161412] border border-[#D6CEBE] dark:border-[#3A342E] font-mono text-[10.5px]">
+                          {currentHostname}
+                        </code>
+                        <button
+                          type="button"
+                          onClick={() => void handleCopyHostname()}
+                          className="h-[26px] px-2 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] hover:bg-[#F3EFE6] dark:hover:bg-[#201D1A] text-[10.5px] font-medium inline-flex items-center gap-1 shrink-0 cursor-pointer"
+                        >
+                          {domainCopied ? (
+                            <>
+                              <Check className="w-3 h-3 text-[#15803D]" />
+                              Copied
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="w-3 h-3" />
+                              Copy
+                            </>
+                          )}
+                        </button>
+                      </div>
+                      <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                        <a
+                          href={`https://console.firebase.google.com/project/${firebaseProjectId}/authentication/settings`}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="text-[11px] font-semibold text-[#9A3412] dark:text-[#FDBA74] hover:underline inline-flex items-center gap-1"
+                        >
+                          Open Firebase Auth Settings
+                          <ExternalLink className="w-3 h-3" />
+                        </a>
+                        <span className="text-[10.5px] text-[#57534E] dark:text-[#B8B0A4]">
+                          Or sign in below with Email &amp; Password
+                        </span>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
               <div className="flex items-center gap-2 text-[11px] text-[#78716C]">
                 <span className="h-px flex-1 bg-[#D6CEBE] dark:bg-[#3A342E]" />
                 <span>or use Email</span>
@@ -950,7 +1074,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                   )}
                 </div>
 
-                {errorMsg && (
+                {errorMsg && !isUnauthorizedDomainError && (
                   <div
                     role="alert"
                     className="flex items-start gap-1.5 p-2 rounded border border-[#B91C1C]/30 bg-[#B91C1C]/10 text-[11px] text-[#B91C1C] dark:text-[#FCA5A5]"

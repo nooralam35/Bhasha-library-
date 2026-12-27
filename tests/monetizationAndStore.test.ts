@@ -17,6 +17,7 @@ import {
   resetProPlanToFree,
   resetRevenueAnalytics,
   resetStoreBooksToDefault,
+  resolveNumericAdSenseSlot,
   sanitizeExternalHttpUrl,
   STORE_CATEGORIES,
   trackRevenueEvent,
@@ -236,4 +237,22 @@ test('StorefrontView uses streamlined Price Comparison summary, distinct Buy Dir
   assert.ok(storeSrc.includes('resourcePolicy.isOffline'));
 });
 
+test('AdSlot renders real Google AdSense <ins className="adsbygoogle"> and validates numeric slot IDs cleanly', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
 
+  assert.equal(resolveNumericAdSenseSlot('store-catalog-bottom', ''), null);
+  assert.equal(resolveNumericAdSenseSlot('store-catalog-bottom', '9876543210'), '9876543210');
+  assert.equal(resolveNumericAdSenseSlot('1122334455', '9876543210'), '1122334455');
+  assert.equal(resolveNumericAdSenseSlot('123', 'abc'), null);
+
+  const updated = updateAffiliateConfig({ adSenseSlotId: ' 4455667788-x ' });
+  assert.equal(updated.adSenseSlotId, '4455667788');
+  updateAffiliateConfig({ adSenseSlotId: '' });
+
+  const adSlotSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/components/AdSlot.tsx'), 'utf8');
+  assert.ok(adSlotSrc.includes('className="adsbygoogle'));
+  assert.ok(adSlotSrc.includes('window.adsbygoogle = window.adsbygoogle || []'));
+  assert.ok(adSlotSrc.includes('data-ad-client={cleanClient}'));
+  assert.ok(adSlotSrc.includes('data-ad-slot={numericAdSlot}'));
+});

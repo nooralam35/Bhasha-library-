@@ -118,6 +118,7 @@ export async function executeCleanLogout(deps: PerformLogoutResetDeps = {}): Pro
 
 export interface AuthContextValue {
   user: User | null;
+  profileRevision: number;
   authReady: boolean;
   isAuthenticated: boolean;
   isVerified: boolean;
@@ -230,6 +231,7 @@ export function isOneTapPromptSupported(): boolean {
 
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [user, setUser] = useState<User | null>(null);
+  const [profileRevision, setProfileRevision] = useState<number>(0);
   const [authReady, setAuthReady] = useState<boolean>(false);
   const [authModalOpen, setAuthModalOpen] = useState<boolean>(false);
   const [authModalInitialTab, setAuthModalInitialTab] = useState<AuthModalTab>('signin');
@@ -304,7 +306,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             void applyEmailVerificationCode(oobCode)
               .then(() => {
                 if (auth.currentUser) {
-                  setUser({ ...auth.currentUser } as User);
+                  setUser(auth.currentUser);
+                  setProfileRevision((r) => r + 1);
                 }
                 setPendingActionNotice('Email verified! Cloud Sync is now unlocked.');
                 setAuthModalOpen(true);
@@ -341,6 +344,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
     try {
       const signedIn = await signInWithGoogleCredential(credential);
+      setUser(signedIn);
+      setProfileRevision((r) => r + 1);
       setAuthModalOpen(false);
       return signedIn;
     } catch (err) {
@@ -434,7 +439,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
     isActionBusyRef.current = true;
     try {
-      return await signInWithEmailPassword(emailCheck.normalized, password);
+      const signedIn = await signInWithEmailPassword(emailCheck.normalized, password);
+      setUser(signedIn);
+      setProfileRevision((r) => r + 1);
+      return signedIn;
     } catch (err) {
       throw new Error(mapFirebaseAuthError(err));
     } finally {
@@ -457,7 +465,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
       isActionBusyRef.current = true;
       try {
-        return await registerWithEmailPassword(emailCheck.normalized, password, displayName);
+        const created = await registerWithEmailPassword(emailCheck.normalized, password, displayName);
+        setUser(created);
+        setProfileRevision((r) => r + 1);
+        return created;
       } catch (err) {
         throw new Error(mapFirebaseAuthError(err));
       } finally {
@@ -473,7 +484,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
     isActionBusyRef.current = true;
     try {
-      return await signInWithGoogle();
+      const signedIn = await signInWithGoogle();
+      setUser(signedIn);
+      setProfileRevision((r) => r + 1);
+      return signedIn;
     } catch (err) {
       throw new Error(mapFirebaseAuthError(err));
     } finally {
@@ -543,6 +557,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           lastAuthenticatedAt: Date.now(),
         });
         setUser(updated);
+        setProfileRevision((r) => r + 1);
       }
       return updated;
     } catch (err) {
@@ -557,6 +572,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     try {
       const clean = await updateUserDisplayName(auth.currentUser, displayName);
       setUser(auth.currentUser);
+      setProfileRevision((r) => r + 1);
       return clean;
     } catch (err) {
       throw new Error(mapFirebaseAuthError(err));
@@ -567,6 +583,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     async (options?: { openLoginModal?: boolean; onAfterReset?: () => void }): Promise<void> => {
       await executeCleanLogout({
         onResetAppState: () => {
+          setUser(null);
+          setProfileRevision((r) => r + 1);
+          setPendingActionNotice(null);
+          setPendingResetAction(null);
           setGuestPromptDismissed(false);
           logoutResetHandlerRef.current?.();
           options?.onAfterReset?.();
@@ -585,6 +605,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const value = useMemo<AuthContextValue>(
     () => ({
       user,
+      profileRevision,
       authReady,
       isAuthenticated: Boolean(user),
       isVerified: isUserVerifiedForCloudSync(user),
@@ -615,6 +636,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }),
     [
       user,
+      profileRevision,
       authReady,
       authModalOpen,
       authModalInitialTab,

@@ -24,6 +24,7 @@ export interface AffiliateConfig {
   upiPayeeName: string;
   razorpayKeyId: string;
   adSenseClientId: string;
+  adSenseSlotId: string;
   storeAdminPin: string;
 }
 
@@ -45,6 +46,7 @@ export const AFFILIATE_CONFIG: AffiliateConfig = {
   upiPayeeName: 'Bhasha Library Store',
   razorpayKeyId: '', // Drop in live Razorpay Key ID (e.g. rzp_live_...) when activating gateway
   adSenseClientId: 'ca-pub-1854091458611995',
+  adSenseSlotId: '', // Numeric AdSense Display Unit Slot ID (e.g. '1234567890') when manual in-page units are created
   storeAdminPin: '1234',
 };
 
@@ -91,6 +93,19 @@ export function sanitizeExternalHttpUrl(rawUrl?: string | null): string | null {
   }
 }
 
+export function resolveNumericAdSenseSlot(
+  overrideSlot?: string | null,
+  configuredSlot?: string | null
+): string | null {
+  for (const candidate of [overrideSlot, configuredSlot]) {
+    const clean = String(candidate || '').trim();
+    if (/^\d{6,16}$/.test(clean)) {
+      return clean;
+    }
+  }
+  return null;
+}
+
 export function getAffiliateConfig(): AffiliateConfig {
   const stored = safeStorage.getJson<Partial<AffiliateConfig> | null>(
     STORAGE_KEYS.affiliateConfig,
@@ -102,6 +117,8 @@ export function getAffiliateConfig(): AffiliateConfig {
   return {
     ...AFFILIATE_CONFIG,
     ...stored,
+    adSenseClientId: String(stored.adSenseClientId || AFFILIATE_CONFIG.adSenseClientId).trim() || AFFILIATE_CONFIG.adSenseClientId,
+    adSenseSlotId: String(stored.adSenseSlotId || AFFILIATE_CONFIG.adSenseSlotId).replace(/[^\d]/g, '').slice(0, 16),
     ownerWhatsApp: String(stored.ownerWhatsApp || AFFILIATE_CONFIG.ownerWhatsApp).replace(/[^\d]/g, '') || AFFILIATE_CONFIG.ownerWhatsApp,
     storeAdminPin: String(stored.storeAdminPin || AFFILIATE_CONFIG.storeAdminPin).trim() || AFFILIATE_CONFIG.storeAdminPin,
   };
@@ -113,6 +130,12 @@ export function updateAffiliateConfig(patch: Partial<AffiliateConfig>): Affiliat
     ...current,
     ...patch,
   };
+  if (patch.adSenseClientId !== undefined) {
+    next.adSenseClientId = String(patch.adSenseClientId).trim() || AFFILIATE_CONFIG.adSenseClientId;
+  }
+  if (patch.adSenseSlotId !== undefined) {
+    next.adSenseSlotId = String(patch.adSenseSlotId).replace(/[^\d]/g, '').slice(0, 16);
+  }
   if (patch.ownerWhatsApp !== undefined) {
     next.ownerWhatsApp = String(patch.ownerWhatsApp).replace(/[^\d]/g, '') || AFFILIATE_CONFIG.ownerWhatsApp;
   }

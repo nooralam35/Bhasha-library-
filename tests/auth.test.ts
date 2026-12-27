@@ -240,3 +240,13 @@ test('resolveCloudEndpointUrl ignores non-URL overrides like Firebase App IDs an
   );
 });
 
+test('AuthContext preserves Firebase User prototype via profileRevision and AuthModal exposes domain recovery guidance', () => {
+  const ctxSrc = fs.readFileSync(path.join(process.cwd(), 'src/contexts/AuthContext.tsx'), 'utf8');
+  assert.ok(ctxSrc.includes('profileRevision'));
+  assert.equal(ctxSrc.includes('{ ...auth.currentUser }'), false);
+
+  const modalSrc = fs.readFileSync(path.join(process.cwd(), 'src/components/AuthModal.tsx'), 'utf8');
+  assert.ok(modalSrc.includes('isUnauthorizedDomainError'));
+  assert.ok(modalSrc.includes('handleCopyHostname'));
+  assert.ok(modalSrc.includes('authentication/settings'));
+});

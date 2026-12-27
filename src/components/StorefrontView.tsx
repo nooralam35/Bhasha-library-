@@ -1580,6 +1580,24 @@ export const StorefrontView: React.FC<StorefrontViewProps> = ({
                       </div>
                       <div>
                         <label className="block text-[11px] font-medium mb-1">
+                          AdSense Display Slot ID (Numeric, optional)
+                        </label>
+                        <input
+                          type="text"
+                          inputMode="numeric"
+                          placeholder="e.g. 1234567890"
+                          value={affiliateCfg.adSenseSlotId}
+                          onChange={(e) =>
+                            setAffiliateCfg((c) => ({
+                              ...c,
+                              adSenseSlotId: e.target.value.replace(/[^\d]/g, '').slice(0, 16),
+                            }))
+                          }
+                          className="w-full h-[34px] px-2.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] font-mono"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-medium mb-1">
                           Store Admin PIN
                         </label>
                         <input

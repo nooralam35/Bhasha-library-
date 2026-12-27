@@ -311,6 +311,7 @@ export default function App() {
   const [proModalOpen, setProModalOpen] = useState<boolean>(false);
   const {
     user: authUser,
+    profileRevision,
     authReady,
     authModalOpen,
     openAuthModal,
@@ -3942,6 +3943,7 @@ export default function App() {
           setProModalOpen(true);
         }}
         authUser={authUser}
+        profileRevision={profileRevision}
         onOpenAuthModal={() => openAuthModal('signin')}
         canResume={Boolean(resumeBook)}
         resumeTitle={resumeBook?.title}
@@ -4698,6 +4700,7 @@ export default function App() {
       <AuthModal
         open={authModalOpen}
         user={authUser}
+        profileRevision={profileRevision}
         proState={proState}
         isSyncing={isCloudSyncing}
         lastSyncedAt={lastCloudSyncAt}

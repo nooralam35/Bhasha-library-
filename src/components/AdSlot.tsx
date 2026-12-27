@@ -1,12 +1,19 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { BookMarked, Crown, ExternalLink, Sparkles, X } from 'lucide-react';
 import {
   buildAffiliatePlatformLinks,
   FEATURED_STUDY_PICKS,
   getAffiliateConfig,
+  resolveNumericAdSenseSlot,
   trackRevenueEvent,
 } from '../services/monetization';
 import type { FeaturedStudyPick } from '../types';
+
+declare global {
+  interface Window {
+    adsbygoogle?: Array<Record<string, unknown>>;
+  }
+}
 
 export type AdSlotPlacement =
   | 'world_grid_bottom'
@@ -22,10 +29,39 @@ interface AdSlotProps {
   className?: string;
 }
 
+const injectedAdSenseClients = new Set<string>();
+
+function ensureAdSenseHeadScript(clientId: string): void {
+  if (typeof document === 'undefined' || !/^ca-pub-\d{10,20}$/.test(clientId)) return;
+  if (injectedAdSenseClients.has(clientId)) return;
+
+  const existing = document.querySelector<HTMLScriptElement>(
+    `script[src*="pagead2.googlesyndication.com/pagead/js/adsbygoogle.js"]`
+  );
+  if (existing) {
+    injectedAdSenseClients.add(clientId);
+    return;
+  }
+
+  try {
+    const script = document.createElement('script');
+    script.async = true;
+    script.src = `https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=${encodeURIComponent(
+      clientId
+    )}`;
+    script.crossOrigin = 'anonymous';
+    document.head.appendChild(script);
+    injectedAdSenseClients.add(clientId);
+  } catch {
+    // Ignore script injection failures in restricted environments
+  }
+}
+
 /**
- * Isolated Google AdSense-ready responsive placement.
+ * Live Google AdSense responsive display slot.
+ * Renders a real `<ins class="adsbygoogle">` tag and triggers `(window.adsbygoogle || []).push({})`
+ * whenever a valid publisher client ID and numeric Ad Unit Slot ID are configured.
  * Automatically unmounts when `isProUser === true`.
- * Never uses auto-popups or overlays reading text.
  */
 export const AdSlot: React.FC<AdSlotProps> = ({
   isProUser,
@@ -35,17 +71,63 @@ export const AdSlot: React.FC<AdSlotProps> = ({
   className = '',
 }) => {
   const loggedRef = useRef<string | null>(null);
+  const pushedSlotKeyRef = useRef<string | null>(null);
+  const insRef = useRef<HTMLModElement | null>(null);
+  const [adFilled, setAdFilled] = useState(false);
+
   const cfg = getAffiliateConfig();
+  const cleanClient = cfg.adSenseClientId.trim();
+  const numericAdSlot = resolveNumericAdSenseSlot(slotId, cfg.adSenseSlotId);
+  const hasValidClient = /^ca-pub-\d{10,20}$/.test(cleanClient);
+  const canRenderLiveUnit = hasValidClient && Boolean(numericAdSlot);
 
   useEffect(() => {
     if (isProUser) return;
-    if (loggedRef.current === `${placement}:${slotId}`) return;
-    loggedRef.current = `${placement}:${slotId}`;
-    trackRevenueEvent({
-      type: 'ad_impression',
-      source: placement,
-    });
+    if (loggedRef.current !== `${placement}:${slotId}`) {
+      loggedRef.current = `${placement}:${slotId}`;
+      trackRevenueEvent({
+        type: 'ad_impression',
+        source: placement,
+      });
+    }
   }, [isProUser, placement, slotId]);
+
+  useEffect(() => {
+    if (isProUser || !hasValidClient) return;
+    ensureAdSenseHeadScript(cleanClient);
+  }, [isProUser, hasValidClient, cleanClient]);
+
+  useEffect(() => {
+    if (isProUser || !canRenderLiveUnit || !numericAdSlot) return;
+    const el = insRef.current;
+    if (!el || typeof window === 'undefined') return;
+
+    const pushKey = `${placement}:${cleanClient}:${numericAdSlot}`;
+    if (pushedSlotKeyRef.current !== pushKey) {
+      pushedSlotKeyRef.current = pushKey;
+      try {
+        (window.adsbygoogle = window.adsbygoogle || []).push({});
+      } catch {
+        // Ignore AdSense push errors when blocked or running in restricted preview origins
+      }
+    }
+
+    const syncFilledState = () => {
+      const status = el.getAttribute('data-ad-status');
+      const hasIframe = el.querySelector('iframe') !== null;
+      setAdFilled(status === 'filled' || hasIframe);
+    };
+    syncFilledState();
+
+    if (typeof MutationObserver === 'undefined') return;
+    const observer = new MutationObserver(syncFilledState);
+    observer.observe(el, {
+      attributes: true,
+      attributeFilter: ['data-ad-status'],
+      childList: true,
+    });
+    return () => observer.disconnect();
+  }, [isProUser, canRenderLiveUnit, cleanClient, numericAdSlot, placement]);
 
   if (isProUser) return null;
 
@@ -54,36 +136,59 @@ export const AdSlot: React.FC<AdSlotProps> = ({
   return (
     <aside
       aria-label="Sponsored partner slot"
-      data-adsense-client={cfg.adSenseClientId}
-      data-adsense-slot={slotId}
-      className={`rounded-lg border border-dashed border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6]/60 dark:bg-[#1B1815] ${
+      data-adsense-client={cleanClient}
+      data-adsense-slot={numericAdSlot || slotId}
+      className={`rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6]/60 dark:bg-[#1B1815] ${
         isCompact ? 'px-3 py-2' : 'px-4 py-3'
-      } flex flex-wrap items-center justify-between gap-2.5 ${className}`}
+      } space-y-2 ${className}`}
     >
-      <div className="min-w-0 flex items-center gap-2.5">
-        <span className="text-[10px] uppercase tracking-[0.14em] font-semibold text-[#78716C] dark:text-[#A8A095] shrink-0">
-          Sponsored
-        </span>
-        <span aria-hidden="true" className="text-[#D6CEBE] dark:text-[#3A342E]">
-          ·
-        </span>
-        <p className="text-xs text-[#57534E] dark:text-[#B8B0A4] truncate">
-          AdSense Slot ({slotId}) · Study guides, bilingual print editions &amp; exam books
-        </p>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="min-w-0 flex items-center gap-2">
+          <span className="text-[10px] uppercase tracking-[0.14em] font-semibold text-[#78716C] dark:text-[#A8A095] shrink-0">
+            Sponsored
+          </span>
+          {!adFilled && (
+            <>
+              <span aria-hidden="true" className="text-[#D6CEBE] dark:text-[#3A342E]">
+                ·
+              </span>
+              <p className="text-[11.5px] text-[#57534E] dark:text-[#B8B0A4] truncate">
+                {canRenderLiveUnit
+                  ? `Google AdSense (${cleanClient}) · Ads appear on approved live domains`
+                  : `AdSense Auto Ads (${cleanClient}) · Set numeric Display Slot ID in Store Admin → Config for manual banners`}
+              </p>
+            </>
+          )}
+        </div>
+
+        {onUpgradeClick && (
+          <button
+            type="button"
+            onClick={() => {
+              trackRevenueEvent({ type: 'upgrade_click', source: `ad_slot_${placement}` });
+              onUpgradeClick();
+            }}
+            className="text-[11px] font-medium text-[#9A3412] dark:text-[#FDBA74] hover:underline inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Crown className="w-3 h-3" />
+            Remove Ads (₹49/mo)
+          </button>
+        )}
       </div>
 
-      {onUpgradeClick && (
-        <button
-          type="button"
-          onClick={() => {
-            trackRevenueEvent({ type: 'upgrade_click', source: `ad_slot_${placement}` });
-            onUpgradeClick();
+      {canRenderLiveUnit && numericAdSlot && (
+        <ins
+          ref={insRef}
+          className="adsbygoogle block w-full overflow-hidden"
+          style={{
+            display: 'block',
+            minHeight: adFilled ? (isCompact ? '60px' : '90px') : '0px',
           }}
-          className="text-[11px] font-medium text-[#9A3412] dark:text-[#FDBA74] hover:underline inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
-        >
-          <Crown className="w-3 h-3" />
-          Remove Ads (₹49/mo)
-        </button>
+          data-ad-client={cleanClient}
+          data-ad-slot={numericAdSlot}
+          data-ad-format="auto"
+          data-full-width-responsive="true"
+        />
       )}
     </aside>
   );
