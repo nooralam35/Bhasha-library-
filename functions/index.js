@@ -70,7 +70,14 @@ function isOriginAllowed(origin) {
     const parsed = new URL(origin);
     const host = parsed.hostname.toLowerCase();
     if (host === 'localhost' || host === '127.0.0.1') return true;
-    if (host.endsWith('.web.app') || host.endsWith('.firebaseapp.com')) return true;
+    if (
+      host.endsWith('.web.app') ||
+      host.endsWith('.firebaseapp.com') ||
+      host.endsWith('.pages.dev') ||
+      host.endsWith('.workers.dev')
+    ) {
+      return true;
+    }
     return getAllowedOrigins().has(parsed.origin);
   } catch {
     return false;

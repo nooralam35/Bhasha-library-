@@ -9,14 +9,32 @@ import {
   Languages,
   Loader2,
   LogOut,
+  Mic,
+  Moon,
   Pause,
   Play,
+  Search,
+  ShoppingBag,
+  Sun,
   Upload,
   Volume2,
 } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
+import {
+  getConfiguredApiBaseUrl,
+  isHtmlFallbackResponse,
+  resolveApiUrl,
+} from '../services/platformConfig';
 import type { AppTab } from '../types';
 import { BhashaLibraryMark } from './TopNav';
+
+interface WelcomeResumeSummary {
+  id: string;
+  title: string;
+  author?: string;
+  locationLabel: string;
+  progressPct: number;
+}
 
 interface WelcomeViewProps {
   booksCount: number;
@@ -26,6 +44,15 @@ interface WelcomeViewProps {
   onTriggerUpload: () => void;
   onOpenProModal: () => void;
   onNotify?: (msg: string, tone?: 'info' | 'success' | 'error') => void;
+  resumeBook?: WelcomeResumeSummary | null;
+  onResumeBook?: (bookId: string) => void;
+  onQuickSearchWorld?: (query: string) => void;
+  onQuickSearchStore?: (query: string) => void;
+  onOpenCommandPalette?: () => void;
+  onOpenConverter?: () => void;
+  onOpenVoiceTranslator?: () => void;
+  darkMode?: boolean;
+  onToggleDarkMode?: () => void;
 }
 
 type ReaderPreviewMode = 'original' | 'hindi' | 'urdu' | 'dual';
@@ -66,6 +93,15 @@ export const WelcomeView: React.FC<WelcomeViewProps> = ({
   onTriggerUpload,
   onOpenProModal,
   onNotify,
+  resumeBook,
+  onResumeBook,
+  onQuickSearchWorld,
+  onQuickSearchStore,
+  onOpenCommandPalette,
+  onOpenConverter,
+  onOpenVoiceTranslator,
+  darkMode = false,
+  onToggleDarkMode,
 }) => {
   const {
     user,
@@ -85,6 +121,7 @@ export const WelcomeView: React.FC<WelcomeViewProps> = ({
   const [audioImgError, setAudioImgError] = useState<boolean>(false);
 
   const [logoutBusy, setLogoutBusy] = useState<boolean>(false);
+  const [quickQuery, setQuickQuery] = useState<string>('');
 
   const demoTimerRef = useRef<number | null>(null);
   const demoAudioRef = useRef<HTMLAudioElement | null>(null);
@@ -216,9 +253,12 @@ export const WelcomeView: React.FC<WelcomeViewProps> = ({
             persona: selectedNarrator,
             gender: selectedNarrator === 'kabir' ? 'male' : 'female',
           });
-          const res = await fetch(`/api/tts?${params.toString()}`, { signal: controller.signal });
+          const configuredApi = getConfiguredApiBaseUrl();
+          const res = configuredApi
+            ? await fetch(resolveApiUrl(`/api/tts?${params.toString()}`), { signal: controller.signal })
+            : await fetch(`/api/tts?${params.toString()}`, { signal: controller.signal });
           if (demoSessionIdRef.current !== sessionId) return;
-          if (res.ok) {
+          if (res.ok && !isHtmlFallbackResponse(res)) {
             const blob = await res.blob();
             if (demoSessionIdRef.current !== sessionId) return;
             const url = URL.createObjectURL(blob);
@@ -404,6 +444,142 @@ export const WelcomeView: React.FC<WelcomeViewProps> = ({
                 </p>
               </div>
             )}
+
+            {/* Resume Last Reading Card + Unified Quick Jump Bar */}
+            {resumeBook && onResumeBook && (
+              <div className="p-3.5 rounded-xl border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6]/55 dark:bg-[#201D1A] flex flex-wrap items-center justify-between gap-3">
+                <div className="min-w-0 flex-1">
+                  <p className="text-[11px] font-mono uppercase tracking-wide text-[#9A3412] dark:text-[#EA580C]">
+                    Continue Reading · {resumeBook.progressPct}%
+                  </p>
+                  <p className="font-serif text-sm font-semibold truncate">{resumeBook.title}</p>
+                  <p className="text-xs text-[#57534E] dark:text-[#B8B0A4] truncate">
+                    {resumeBook.author ? `${resumeBook.author} · ` : ''}
+                    {resumeBook.locationLabel}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onResumeBook(resumeBook.id)}
+                  className="min-h-[40px] px-4 py-2 rounded-lg bg-[#1C1917] hover:bg-[#292524] dark:bg-[#F5F2EB] dark:hover:bg-[#E5DEC9] text-[#FBF9F5] dark:text-[#161412] text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                >
+                  <Play className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>Resume Now</span>
+                </button>
+              </div>
+            )}
+
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                const q = quickQuery.trim();
+                if (!q) {
+                  onOpenCommandPalette?.();
+                  return;
+                }
+                if (onQuickSearchWorld) {
+                  onQuickSearchWorld(q);
+                } else {
+                  onNavigateTab('world');
+                }
+              }}
+              className="flex flex-col sm:flex-row gap-2 pt-1"
+            >
+              <div className="relative flex-1 min-w-0">
+                <Search
+                  className="w-4 h-4 text-[#78716C] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                  aria-hidden="true"
+                />
+                <input
+                  type="text"
+                  value={quickQuery}
+                  onChange={(e) => setQuickQuery(e.target.value)}
+                  aria-label="Search any book across World Books or Print Store"
+                  placeholder="Search any book, author, NCERT, ISBN, Surah, or Hadith…"
+                  className="w-full h-[44px] pl-9 pr-3 rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] text-sm placeholder:text-[#78716C] focus:outline-none focus:ring-2 focus:ring-[#9A3412]/30"
+                />
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="submit"
+                  className="min-h-[44px] px-3.5 rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#201D1A] hover:bg-[#EBE6DF] dark:hover:bg-[#2A2622] text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                >
+                  <Globe2 className="w-3.5 h-3.5 text-[#9A3412] dark:text-[#EA580C]" aria-hidden="true" />
+                  <span>World Search</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const q = quickQuery.trim();
+                    if (q && onQuickSearchStore) {
+                      onQuickSearchStore(q);
+                    } else {
+                      onNavigateTab('store');
+                    }
+                  }}
+                  className="min-h-[44px] px-3.5 rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] hover:bg-[#F3EFE6] dark:hover:bg-[#201D1A] text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                >
+                  <ShoppingBag className="w-3.5 h-3.5 text-[#1D4ED8] dark:text-[#93C5FD]" aria-hidden="true" />
+                  <span>Buy Print</span>
+                </button>
+                {onOpenCommandPalette && (
+                  <button
+                    type="button"
+                    onClick={onOpenCommandPalette}
+                    aria-label="Open quick feature switcher (Ctrl+K)"
+                    className="min-h-[44px] px-3 rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] hover:bg-[#F3EFE6] dark:hover:bg-[#201D1A] text-xs font-mono whitespace-nowrap cursor-pointer"
+                  >
+                    Ctrl+K
+                  </button>
+                )}
+              </div>
+            </form>
+
+            {/* Quick Connected Utility Shortcuts */}
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              {onOpenConverter && (
+                <button
+                  type="button"
+                  onClick={onOpenConverter}
+                  className="min-h-[36px] px-3 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#1B1815] hover:bg-[#F3EFE6] dark:hover:bg-[#26221E] inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Languages className="w-3.5 h-3.5 text-[#9A3412] dark:text-[#EA580C]" aria-hidden="true" />
+                  <span>Text Converter</span>
+                </button>
+              )}
+              {onOpenVoiceTranslator && (
+                <button
+                  type="button"
+                  onClick={onOpenVoiceTranslator}
+                  className="min-h-[36px] px-3 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#1B1815] hover:bg-[#F3EFE6] dark:hover:bg-[#26221E] inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Mic className="w-3.5 h-3.5 text-[#9A3412] dark:text-[#EA580C]" aria-hidden="true" />
+                  <span>Live Voice Translator</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => onNavigateTab('export')}
+                className="min-h-[36px] px-3 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#1B1815] hover:bg-[#F3EFE6] dark:hover:bg-[#26221E] inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <BookOpen className="w-3.5 h-3.5 text-[#9A3412] dark:text-[#EA580C]" aria-hidden="true" />
+                <span>Export Bilingual PDF</span>
+              </button>
+              {onToggleDarkMode && (
+                <button
+                  type="button"
+                  onClick={onToggleDarkMode}
+                  className="min-h-[36px] px-3 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#1B1815] hover:bg-[#F3EFE6] dark:hover:bg-[#26221E] inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  {darkMode ? (
+                    <Sun className="w-3.5 h-3.5 text-[#B45309]" aria-hidden="true" />
+                  ) : (
+                    <Moon className="w-3.5 h-3.5 text-[#57534E]" aria-hidden="true" />
+                  )}
+                  <span>{darkMode ? 'Warm Paper' : 'Dark Mode'}</span>
+                </button>
+              )}
+            </div>
           </div>
         </div>
 

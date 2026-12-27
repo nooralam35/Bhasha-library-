@@ -17,6 +17,7 @@ import {
   ScanText,
   Search,
   ShieldCheck,
+  ShoppingBag,
   SlidersHorizontal,
   Sparkles,
   Star,
@@ -122,6 +123,8 @@ interface WorldBooksViewProps {
   isProUser?: boolean;
   onOpenProModal?: () => void;
   onOpenStoreWithBook?: (query: string) => void;
+  initialQuery?: string;
+  onConsumeInitialQuery?: () => void;
 }
 
 const POPULAR_SEARCHES = [
@@ -211,8 +214,10 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
   isProUser = false,
   onOpenProModal,
   onOpenStoreWithBook,
+  initialQuery,
+  onConsumeInitialQuery,
 }) => {
-  const [query, setQuery] = useState('');
+  const [query, setQuery] = useState(initialQuery || '');
   const [settledQuery, setSettledQuery] = useState('');
   const [activeCategory, setActiveCategory] = useState('All Books');
   const [resolvedPrimaryGenre, setResolvedPrimaryGenre] = useState('All Books');
@@ -777,6 +782,18 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
       }
     });
   };
+
+  useEffect(() => {
+    const cleanInit = (initialQuery || '').trim();
+    if (!cleanInit) return;
+    setQuery(cleanInit);
+    setActiveCategory('All Books');
+    onConsumeInitialQuery?.();
+    if (isActive) {
+      runSearch(cleanInit, 'All Books', languageFilter, searchScope);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialQuery, isActive]);
 
   // Initial, category, and language change search
   useEffect(() => {
@@ -3365,6 +3382,16 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
                     </div>
                   );
                 })()}
+                {onOpenStoreWithBook && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenStoreWithBook(handoffBook.title)}
+                    className="w-full h-[30px] px-2.5 rounded-md border border-dashed border-[#D6CEBE] dark:border-[#3A342E] hover:border-[#1D4ED8]/50 hover:bg-[#1D4ED8]/5 text-[11px] font-medium text-[#57534E] dark:text-[#B8B0A4] hover:text-[#1D4ED8] dark:hover:text-[#93C5FD] inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                  >
+                    <ShoppingBag className="w-3 h-3 shrink-0" aria-hidden="true" />
+                    <span>Compare Print Prices / Buy Physical Copy</span>
+                  </button>
+                )}
               </div>
             </article>
           );

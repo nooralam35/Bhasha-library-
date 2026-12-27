@@ -66,6 +66,7 @@ interface StorefrontViewProps {
   authUser?: User | null;
   initialSearchQuery?: string;
   onConsumeInitialQuery?: () => void;
+  onOpenWorldWithBook?: (query: string) => void;
   onOpenProModal: () => void;
   onNotify?: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }
@@ -94,6 +95,7 @@ export const StorefrontView: React.FC<StorefrontViewProps> = ({
   authUser = null,
   initialSearchQuery,
   onConsumeInitialQuery,
+  onOpenWorldWithBook,
   onOpenProModal,
   onNotify,
 }) => {
@@ -487,8 +489,18 @@ export const StorefrontView: React.FC<StorefrontViewProps> = ({
             No store listings matched your filter
           </p>
           <p className="text-xs text-[#57534E] dark:text-[#B8B0A4]">
-            Clear your search or add a custom book listing inside Manage Store.
+            Clear your search, add a custom book listing inside Manage Store, or check digital editions in World Books.
           </p>
+          {onOpenWorldWithBook && searchQuery.trim() && (
+            <button
+              type="button"
+              onClick={() => onOpenWorldWithBook(searchQuery.trim())}
+              className="mt-2 h-[36px] px-4 rounded-md bg-[#1C1917] dark:bg-[#F5F2EB] text-[#FBF9F5] dark:text-[#161412] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <Search className="w-3.5 h-3.5" />
+              Search “{searchQuery.trim()}” in Free World Books
+            </button>
+          )}
         </div>
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6 sm:gap-7">
@@ -757,13 +769,29 @@ export const StorefrontView: React.FC<StorefrontViewProps> = ({
                   <ShoppingBag className="w-3.5 h-3.5" />
                   Buy Direct via UPI / WhatsApp (₹{selectedBook.price})
                 </button>
-                <button
-                  type="button"
-                  onClick={() => setSelectedBook(null)}
-                  className="h-[38px] px-4 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] text-xs font-medium cursor-pointer"
-                >
-                  Close
-                </button>
+                <div className="flex flex-wrap items-center gap-2">
+                  {onOpenWorldWithBook && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const title = selectedBook.title;
+                        setSelectedBook(null);
+                        onOpenWorldWithBook(title);
+                      }}
+                      className="h-[38px] px-3.5 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2622] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Search className="w-3.5 h-3.5 text-[#9A3412]" />
+                      Find Free / Digital Copy
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setSelectedBook(null)}
+                    className="h-[38px] px-4 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] text-xs font-medium cursor-pointer"
+                  >
+                    Close
+                  </button>
+                </div>
               </div>
 
               <AdSlot

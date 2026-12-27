@@ -21,6 +21,11 @@ import {
 } from 'lucide-react';
 import firebaseConfig from '../../firebase-applet-config.json';
 import { useAuth, type AuthModalTab } from '../contexts/AuthContext';
+import {
+  detectBackendAvailability,
+  getConfiguredApiBaseUrl,
+  setCustomApiBaseUrl,
+} from '../services/platformConfig';
 import type { ProSubscriptionState } from '../types';
 import {
   validateEmailSyntax,
@@ -92,6 +97,32 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const [infoMsg, setInfoMsg] = useState<string | null>(null);
   const [avatarImgError, setAvatarImgError] = useState(false);
   const [copiedField, setCopiedField] = useState<null | 'hostname' | 'origin' | 'handler'>(null);
+  const [backendSettingsOpen, setBackendSettingsOpen] = useState(false);
+  const [backendUrlDraft, setBackendUrlDraft] = useState(() => getConfiguredApiBaseUrl());
+  const [backendStatus, setBackendStatus] = useState<
+    'checking' | 'connected' | 'cloudflare-edge' | 'static'
+  >('checking');
+
+  useEffect(() => {
+    if (!open) return;
+    let active = true;
+    setBackendUrlDraft(getConfiguredApiBaseUrl());
+    setBackendStatus('checking');
+    void detectBackendAvailability().then((res) => {
+      if (active) {
+        setBackendStatus(
+          !res.available
+            ? 'static'
+            : res.runtime === 'cloudflare-worker'
+            ? 'cloudflare-edge'
+            : 'connected'
+        );
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [open]);
 
   const currentHostname =
     typeof window !== 'undefined' ? window.location.hostname : '';
@@ -1188,6 +1219,80 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               </div>
             </div>
           )}
+
+          {/* Cross-Platform Runtime & Custom API Endpoint Connector */}
+          <div className="pt-3 border-t border-[#D6CEBE]/70 dark:border-[#3A342E] space-y-2">
+            <button
+              type="button"
+              onClick={() => setBackendSettingsOpen((o) => !o)}
+              className="w-full flex items-center justify-between text-[11px] text-[#57534E] dark:text-[#B8B0A4] hover:text-[#1C1917] dark:hover:text-[#F5F2EB] cursor-pointer"
+            >
+              <span>
+                Runtime Mode:{' '}
+                <strong className="text-[#1C1917] dark:text-[#F5F2EB]">
+                  {backendStatus === 'checking'
+                    ? 'Checking…'
+                    : backendStatus === 'cloudflare-edge'
+                    ? 'Cloudflare Edge Connected'
+                    : backendStatus === 'connected'
+                    ? 'Full-Stack Server Connected'
+                    : 'Standalone Static / Client Mode'}
+                </strong>
+              </span>
+              <span className="font-medium underline">
+                {backendSettingsOpen ? 'Hide Server URL' : 'Custom Server URL'}
+              </span>
+            </button>
+
+            {backendSettingsOpen && (
+              <div className="p-2.5 rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6]/60 dark:bg-[#201D1A] space-y-2 text-[11px]">
+                <p className="text-[#57534E] dark:text-[#B8B0A4] leading-relaxed">
+                  Optional: If hosting this frontend on GitHub Pages, Netlify, Vercel, or Cloudflare Pages without Workers, paste your Cloudflare Worker or Node backend URL to enable Neural TTS, OCR &amp; AI translation.
+                </p>
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="url"
+                    value={backendUrlDraft}
+                    onChange={(e) => setBackendUrlDraft(e.target.value)}
+                    placeholder="https://bhashalibrary-ai.your-account.workers.dev"
+                    className="flex-1 min-w-0 h-[32px] px-2.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] text-[11px]"
+                  />
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const saved = setCustomApiBaseUrl(backendUrlDraft);
+                      if (saved === null) {
+                        onNotify?.('Enter a valid http:// or https:// backend URL.', 'error');
+                        return;
+                      }
+                      setBackendStatus('checking');
+                      const probe = await detectBackendAvailability({ force: true });
+                      setBackendStatus(
+                        !probe.available
+                          ? 'static'
+                          : probe.runtime === 'cloudflare-worker'
+                          ? 'cloudflare-edge'
+                          : 'connected'
+                      );
+                      onNotify?.(
+                        probe.available
+                          ? probe.runtime === 'cloudflare-worker'
+                            ? 'Cloudflare Edge backend connected cleanly.'
+                            : 'Backend server connected cleanly.'
+                          : saved
+                          ? 'Saved URL, but /api/health did not respond — client fallback active.'
+                          : 'Cleared custom server URL. Using same-origin runtime.',
+                        probe.available ? 'success' : 'info'
+                      );
+                    }}
+                    className="h-[32px] px-3 rounded bg-[#1C1917] dark:bg-[#F5F2EB] text-[#FBF9F5] dark:text-[#161412] font-semibold cursor-pointer shrink-0"
+                  >
+                    Apply
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
         </div>
       </div>
     </div>

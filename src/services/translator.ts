@@ -13,6 +13,7 @@ import {
   preserveAndRepairDevanagari,
   stripBackstageTranslationArtifacts,
 } from '../utils/devanagariIntegrity';
+import { isHtmlFallbackResponse, resolveApiUrl } from './platformConfig';
 
 export interface TranslationOptions {
   mode?: TranslationMode;
@@ -559,7 +560,7 @@ async function fetchGoogleGtxWithRetry(
       let res: Response;
       if (preferServerDirect) {
         res = await fetchJsonWithTimeout(
-          '/api/translate',
+          resolveApiUrl('/api/translate'),
           {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -575,7 +576,7 @@ async function fetchGoogleGtxWithRetry(
           baseTimeoutMs,
           signal
         );
-        if (!res.ok) {
+        if (!res.ok || isHtmlFallbackResponse(res)) {
           if (mode === 'transliterate') {
             return transliterateTextLocally(text, sl, tl);
           }
@@ -626,7 +627,7 @@ async function fetchGoogleGtxWithRetry(
           } catch (altErr) {
             if (signal?.aborted) throw altErr;
             res = await fetchJsonWithTimeout(
-              '/api/translate',
+              resolveApiUrl('/api/translate'),
               {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
@@ -635,7 +636,7 @@ async function fetchGoogleGtxWithRetry(
               10000,
               signal
             );
-            if (!res.ok) {
+            if (!res.ok || isHtmlFallbackResponse(res)) {
               let errText = `Translation service HTTP ${res.status}`;
               try {
                 const errJson = (await res.json()) as { error?: string };
@@ -657,7 +658,7 @@ async function fetchGoogleGtxWithRetry(
       ) {
         try {
           const repairRes = await fetchJsonWithTimeout(
-            '/api/translate',
+            resolveApiUrl('/api/translate'),
             {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
@@ -673,7 +674,7 @@ async function fetchGoogleGtxWithRetry(
             12000,
             signal
           );
-          if (repairRes.ok) {
+          if (repairRes.ok && !isHtmlFallbackResponse(repairRes)) {
             const repairJson = await repairRes.json();
             const repaired = sanitizeDirectTranslation(parseGtxResponse(repairJson).translated);
             if (repaired && !looksPhoneticOrBrokenTranslation(text, repaired, tl, mode)) {
@@ -1164,7 +1165,7 @@ async function requestLiteraryRewriteChunk(
   styleContext?: string
 ): Promise<LiteraryRewriteResult> {
   const res = await fetchJsonWithTimeout(
-    '/api/literary-rewrite',
+    resolveApiUrl('/api/literary-rewrite'),
     {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -1179,7 +1180,7 @@ async function requestLiteraryRewriteChunk(
     signal
   );
 
-  if (!res.ok) {
+  if (!res.ok || isHtmlFallbackResponse(res)) {
     let errMsg = `HTTP ${res.status}`;
     try {
       const errBody = (await res.json()) as { error?: string };

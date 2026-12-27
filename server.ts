@@ -89,6 +89,7 @@ import {
   verifyWorkflowHmacSignature,
   type NormalizedStoreBookWebhookRecord,
 } from './server/workflowSecurity.ts';
+import { isCorsOriginAllowed } from './src/services/platformConfig.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -376,11 +377,33 @@ function resolveListenConfig() {
 
 async function createServer() {
   const app = express();
-  app.use((_req, res, next) => {
+  app.set('trust proxy', 1);
+  app.use((req, res, next) => {
     res.setHeader(
       'Permissions-Policy',
       'microphone=(self), autoplay=(self), identity-credentials-get=(self "https://accounts.google.com")'
     );
+    const reqOrigin = typeof req.headers.origin === 'string' ? req.headers.origin : '';
+    const corsAllowlist = process.env.CORS_ORIGIN || process.env.ALLOWED_ORIGINS || '';
+    if (reqOrigin && isCorsOriginAllowed(reqOrigin, corsAllowlist)) {
+      res.setHeader('Access-Control-Allow-Origin', reqOrigin);
+      res.setHeader('Vary', 'Origin');
+    } else if (!corsAllowlist) {
+      res.setHeader('Access-Control-Allow-Origin', '*');
+    }
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+    res.setHeader(
+      'Access-Control-Allow-Headers',
+      'Content-Type, Authorization, X-Cloudflare-Signature, Range'
+    );
+    res.setHeader(
+      'Access-Control-Expose-Headers',
+      'X-TTS-Engine, X-TTS-Model, X-BhashaBook-OCR-Cache, Content-Range, Accept-Ranges'
+    );
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
     next();
   });
   app.use(createHttpCompressionMiddleware(1024));
@@ -493,7 +516,20 @@ async function createServer() {
   }
 
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, port: PORT });
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      runtime: 'node-express',
+      port: PORT,
+      mode: isProd ? 'production' : 'development',
+      capabilities: {
+        ai: Boolean((process.env.GEMINI_API_KEY || '').trim()),
+        cloudflareWorkflows: Boolean(
+          (process.env.ACCOUNT_ID || '').trim() && (process.env.API_TOKEN || '').trim()
+        ),
+        razorpay: Boolean((process.env.RAZORPAY_KEY_SECRET || '').trim()),
+      },
+    });
   });
 
   /**

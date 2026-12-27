@@ -44,6 +44,7 @@ import {
 } from './firebaseSync';
 import type { User } from 'firebase/auth';
 import type { ProPlanTier, RevenueAnalyticsEvent } from '../types';
+import { resolveApiUrl } from './platformConfig';
 
 export const DEFAULT_CLOUD_TIMEOUT_MS = 6000;
 export const MAX_SEARCH_QUERY_LENGTH = 240;
@@ -361,7 +362,7 @@ export function resolveCloudEndpointUrl(
       // Ignore malformed custom base URL and fall back to same-origin Express /api/*
     }
   }
-  return `/api/${functionName}`;
+  return resolveApiUrl(`/api/${functionName}`);
 }
 
 export function createAbortableBookSearch() {

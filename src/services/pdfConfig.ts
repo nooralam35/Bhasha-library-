@@ -1,5 +1,6 @@
 import '../polyfills';
 import * as pdfjsLib from 'pdfjs-dist';
+import { resolveAppAssetUrl } from './platformConfig';
 
 const WORKER_SCRIPT_LOCAL_PATH = '/pdfjs/pdf.worker.min.mjs';
 
@@ -31,14 +32,7 @@ export function isSandboxRestrictedOrigin(): boolean {
 }
 
 export function resolvePdfJsAssetUrl(assetPath: string): string {
-  if (
-    typeof globalThis !== 'undefined' &&
-    globalThis.location?.origin &&
-    globalThis.location.origin !== 'null'
-  ) {
-    return new URL(assetPath, globalThis.location.origin).href;
-  }
-  return assetPath;
+  return resolveAppAssetUrl(assetPath);
 }
 
 export function getInitialPdfWorkerSrc(): string {

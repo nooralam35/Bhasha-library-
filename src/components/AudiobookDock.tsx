@@ -8,10 +8,12 @@ import {
   CloudRain,
   Download,
   Flame,
+  Keyboard,
   Languages,
   Loader2,
   Mic,
   Minimize2,
+  Monitor,
   Pause,
   Play,
   RotateCcw,
@@ -166,6 +168,9 @@ interface AudiobookDockProps {
   onOpenVoiceTranslator: () => void;
   onOpenVoiceStudio: () => void;
   onOpenCustomize: () => void;
+  keepScreenAwake?: boolean;
+  onToggleKeepScreenAwake?: () => void;
+  onOpenShortcuts?: () => void;
 }
 
 function formatClock(totalSeconds: number): string {
@@ -222,6 +227,9 @@ export const AudiobookDock: React.FC<AudiobookDockProps> = ({
   onOpenVoiceTranslator,
   onOpenVoiceStudio,
   onOpenCustomize,
+  keepScreenAwake = false,
+  onToggleKeepScreenAwake,
+  onOpenShortcuts,
 }) => {
   const [ambientOpen, setAmbientOpen] = useState(false);
   const [studioExpanded, setStudioExpanded] = useState(false);
@@ -607,6 +615,38 @@ export const AudiobookDock: React.FC<AudiobookDockProps> = ({
                 <span>
                   {offlineCachePct !== null ? `Caching ${offlineCachePct}%` : 'Save Offline'}
                 </span>
+              </button>
+            )}
+
+            {onToggleKeepScreenAwake && (
+              <button
+                type="button"
+                aria-pressed={keepScreenAwake}
+                onClick={onToggleKeepScreenAwake}
+                title="Keep screen awake while reading, or turn screen off anytime to keep listening in background"
+                className={`h-[28px] px-2.5 rounded border text-[11px] font-medium inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                  keepScreenAwake
+                    ? 'border-[#9A3412] bg-[#9A3412]/10 text-[#9A3412] dark:text-[#FDBA74]'
+                    : 'border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2622] text-[#1C1917] dark:text-[#F5F2EB]'
+                }`}
+              >
+                <Monitor className="w-3 h-3 text-[#9A3412] dark:text-[#EA580C]" />
+                <span>{keepScreenAwake ? 'Screen: Awake' : 'Screen Lock'}</span>
+              </button>
+            )}
+
+            {onOpenShortcuts && (
+              <button
+                type="button"
+                onClick={() => {
+                  setStudioExpanded(false);
+                  onOpenShortcuts();
+                }}
+                title="View all keyboard shortcuts (?)"
+                className="h-[28px] px-2.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2622] text-[11px] font-medium text-[#1C1917] dark:text-[#F5F2EB] inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Keyboard className="w-3 h-3 text-[#9A3412] dark:text-[#EA580C]" />
+                <span>Shortcuts</span>
               </button>
             )}
 

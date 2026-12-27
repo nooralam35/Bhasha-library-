@@ -1382,7 +1382,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
         if (useTranslated) {
           if (ctx.book.rawPdfBlob) {
-            const maxCand = Math.min(ctx.pdfTotalPages, ctx.pdfPage + 12);
+            const maxCand = ctx.pdfTotalPages;
             const ocrLang = resolveEffectiveOcrLang(
               ctx.scriptFilter,
               ctx.book.language,
@@ -1395,6 +1395,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             for (let candPage = ctx.pdfPage + 1; candPage <= maxCand; candPage++) {
               if (controller.signal.aborted) return false;
               setAutoAdvancingPage(candPage);
+              if (candPage > ctx.pdfPage + 1) {
+                await new Promise((r) => window.setTimeout(r, 0));
+              }
 
               const candKey = `${ctx.book.id}::page-${candPage}::${ctx.targetLang}::${ctx.translationMode}::${
                 ctx.keepTechTerms ? '1' : '0'
@@ -1522,6 +1525,16 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                   ctx.book.language || 'en'
                 ).flatSentences;
                 if (hasSpeakableSegments(origFlat)) {
+                  // Offline / transient network resilience: continue reading page in original text instead of skipping pages
+                  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+                    setDynamicPageParas(sourceParas);
+                    ctx.navigateToPdfPage(candPage, true);
+                    setAutoAdvancingPage(null);
+                    autoAdvanceActiveRef.current = false;
+                    ctx.onClickOriginalSentence(0, origFlat);
+                    document.querySelector('main')?.scrollTo({ top: 0, behavior: 'smooth' });
+                    return true;
+                  }
                   fallbackOriginal = { page: candPage, sourceParas, origFlat };
                 }
               }
@@ -1538,7 +1551,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             }
           } else {
             const totalChaps = ctx.book.chapters.length;
-            const maxCand = Math.min(totalChaps - 1, ctx.chapterIndex + 10);
+            const maxCand = totalChaps - 1;
             for (let candChap = ctx.chapterIndex + 1; candChap <= maxCand; candChap++) {
               if (controller.signal.aborted) return false;
               setAutoAdvancingPage(candChap + 1);
@@ -1600,7 +1613,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             }
           }
         } else if (ctx.book.rawPdfBlob) {
-          const maxCand = Math.min(ctx.pdfTotalPages, ctx.pdfPage + 12);
+          const maxCand = ctx.pdfTotalPages;
           const ocrLang = resolveEffectiveOcrLang(
             ctx.scriptFilter,
             ctx.book.language,
@@ -1610,6 +1623,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           for (let candPage = ctx.pdfPage + 1; candPage <= maxCand; candPage++) {
             if (controller.signal.aborted) return false;
             setAutoAdvancingPage(candPage);
+            if (candPage > ctx.pdfPage + 1) {
+              await new Promise((r) => window.setTimeout(r, 0));
+            }
             let sourceParas = (ctx.book.pageParagraphs?.[candPage - 1] || []).filter(
               (p) => p.trim().length > 0
             );
@@ -1669,7 +1685,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             }
           }
         } else {
-          const maxChap = Math.min(ctx.book.chapters.length - 1, ctx.chapterIndex + 10);
+          const maxChap = ctx.book.chapters.length - 1;
           for (let nextChap = ctx.chapterIndex + 1; nextChap <= maxChap; nextChap++) {
             const nextParas = ctx.book.chapters[nextChap]?.paragraphs || [];
             const flat = buildSegmentedParagraphModel(
@@ -2013,6 +2029,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   useEffect(() => {
     if (!book || !chapter || (subTab !== 'original' && subTab !== 'translated')) return;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.altKey || e.ctrlKey || e.metaKey) {
+        return;
+      }
       const target = e.target as HTMLElement | null;
       const isTextInput =
         target &&

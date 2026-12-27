@@ -49,6 +49,7 @@ import type {
   RevenueAnalyticsEvent,
   StoreBook,
 } from '../types';
+import { isHtmlFallbackResponse, resolveApiUrl } from './platformConfig';
 
 export const ADMIN_PRIMARY_EMAIL = 'nooralam35@gmail.com';
 const verifiedProfileUids = new Set<string>();
@@ -690,7 +691,7 @@ export async function approveWorkflowBookInstance(
     return { ok: false, error: 'Verified admin sign-in is required.' };
   }
   const idToken = await user.getIdToken();
-  const res = await fetch(`/api/admin/books/${encodeURIComponent(instanceId)}/approve`, {
+  const res = await fetch(resolveApiUrl(`/api/admin/books/${encodeURIComponent(instanceId)}/approve`), {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -716,12 +717,12 @@ export async function approveWorkflowBookInstance(
 export async function syncWorkflowPendingBooksToFirestore(user: User): Promise<StoreBook[]> {
   if (!isAdminUser(user)) return [];
   const idToken = await user.getIdToken();
-  const res = await fetch('/api/admin/books/pending-publish', {
+  const res = await fetch(resolveApiUrl('/api/admin/books/pending-publish'), {
     headers: {
       Authorization: `Bearer ${idToken}`,
     },
   });
-  if (!res.ok) return [];
+  if (!res.ok || isHtmlFallbackResponse(res)) return [];
   const data = (await res.json().catch(() => ({}))) as {
     ok?: boolean;
     books?: Array<{
@@ -770,7 +771,7 @@ export async function syncWorkflowPendingBooksToFirestore(user: User): Promise<S
       createdAt: pending.receivedAt || Date.now(),
     };
     await upsertCloudStoreBook(user, storeBook);
-    await fetch(`/api/admin/books/${encodeURIComponent(pending.id)}/ack-published`, {
+    await fetch(resolveApiUrl(`/api/admin/books/${encodeURIComponent(pending.id)}/ack-published`), {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${idToken}`,

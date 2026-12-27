@@ -12,6 +12,7 @@ import {
   setBackgroundAudioKeepAlive,
 } from './mediaSessionManager';
 import { getOptimizationPolicy, subscribeOptimizer } from './resourceOptimizer';
+import { isHtmlFallbackResponse, resolveApiUrl } from './platformConfig';
 import {
   computeEffectiveSpeechRate,
   detectAutoToneCue,
@@ -105,6 +106,7 @@ export interface NeuralFetchStyleOptions {
   modelLock?: 'auto' | TtsModelLock;
   pitch?: number;
   pitchSt?: string;
+  maxAttempts?: number;
 }
 
 class GeminiStreamUnavailableError extends Error {
@@ -304,10 +306,19 @@ async function fetchNeuralAudioAsset(
     pitchSt: pitchStParam,
   });
 
-  const urlStr = `/api/tts?${params.toString()}`;
+  const urlStr = resolveApiUrl(`/api/tts?${params.toString()}`);
+  const maxAttempts = Math.max(1, Math.min(3, styleOpts?.maxAttempts ?? 2));
+  const waitRetry = (ms: number) =>
+    new Promise<void>((resolve) => {
+      if (typeof window !== 'undefined' && typeof window.setTimeout === 'function') {
+        window.setTimeout(resolve, ms);
+      } else {
+        setTimeout(resolve, ms);
+      }
+    });
   const runFetch = (async (): Promise<CachedAudioAsset> => {
     let lastErr: unknown = null;
-    for (let attempt = 0; attempt < 3; attempt++) {
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
       if (isDeviceOffline()) {
         throw new Error('Offline mode: connection lost');
       }
@@ -315,15 +326,15 @@ async function fetchNeuralAudioAsset(
         // Use undefined signal on shared in-flight work if caller doesn't abort all consumers;
         // if caller passed signal and no other consumer shares, respect abort via promise race above.
         const res = await fetchWithTimeout(urlStr, 28000, signal);
-        if (!res.ok) {
+        if (!res.ok || isHtmlFallbackResponse(res)) {
           if (engineLockKey === 'gemini' && (res.status === 502 || res.status === 503 || res.status === 429)) {
             throw new GeminiStreamUnavailableError(`Gemini TTS unavailable (${res.status})`);
           }
-          if (res.status >= 500 && attempt < 2) {
-            await new Promise((r) => setTimeout(r, 350 * (attempt + 1)));
+          if (res.status >= 500 && attempt < maxAttempts - 1) {
+            await waitRetry(180 * (attempt + 1));
             continue;
           }
-          throw new Error(`Neural TTS HTTP ${res.status}`);
+          throw new Error(isHtmlFallbackResponse(res) ? 'Neural TTS backend unavailable in static mode' : `Neural TTS HTTP ${res.status}`);
         }
         const bytes = await res.arrayBuffer();
         if (bytes.byteLength < 64) {
@@ -360,8 +371,8 @@ async function fetchNeuralAudioAsset(
           throw err;
         }
         lastErr = err;
-        if (attempt < 2 && !isDeviceOffline()) {
-          await new Promise((r) => setTimeout(r, 350 * (attempt + 1)));
+        if (attempt < maxAttempts - 1 && !isDeviceOffline()) {
+          await waitRetry(180 * (attempt + 1));
         }
       }
     }
@@ -756,12 +767,15 @@ export class AudiobookEngine {
   private generationId = 0;
   private consecutiveSystemFailures = 0;
   private inOfflineLocalFallback = false;
+  private neuralCooldownUntil = 0;
+  private keepScreenAwake = false;
   private nativeSpeechService = new SpeechSynthesisService();
   private usingNativeSpeech = false;
   private pausedNativeSpeech = false;
   private activeSystemCharOffset = 0;
   private activeSystemSentenceIndex = -1;
   private visibilityListener: (() => void) | null = null;
+  private focusListener: (() => void) | null = null;
   private onlineListener: (() => void) | null = null;
   private offlineListener: (() => void) | null = null;
   private optimizerUnsub: (() => void) | null = null;
@@ -773,12 +787,26 @@ export class AudiobookEngine {
     }
   }
 
+  public isAwaitingContinuation(): boolean {
+    return this.awaitingContinuation;
+  }
+
+  public getKeepScreenAwake(): boolean {
+    return this.keepScreenAwake;
+  }
+
   private ensureBackgroundListeners(): void {
     if (typeof document !== 'undefined' && !this.visibilityListener) {
       this.visibilityListener = () => {
-        if (!this.isPlaying) return;
+        if (!this.isPlaying && !this.awaitingContinuation) return;
         resumeBackgroundKeepAliveIfActive();
-        getOrCreateAudioContext();
+        const ctx = getOrCreateAudioContext();
+        if (ctx && ((ctx.state as string) === 'suspended' || (ctx.state as string) === 'interrupted')) {
+          ctx.resume().catch(() => {});
+        }
+        if (this.isPlaying && this.activeAudio && this.activeAudio.paused && !this.activeAudio.ended) {
+          this.activeAudio.play().catch(() => {});
+        }
         if (document.visibilityState === 'visible') {
           void this.acquireWakeLock();
         } else {
@@ -788,10 +816,25 @@ export class AudiobookEngine {
       document.addEventListener('visibilitychange', this.visibilityListener);
     }
 
+    if (typeof window !== 'undefined' && !this.focusListener) {
+      this.focusListener = () => {
+        if (!this.isPlaying && !this.awaitingContinuation) return;
+        resumeBackgroundKeepAliveIfActive();
+        if (this.isPlaying && this.activeAudio && this.activeAudio.paused && !this.activeAudio.ended) {
+          this.activeAudio.play().catch(() => {});
+        }
+        if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+          void this.acquireWakeLock();
+        }
+      };
+      window.addEventListener('focus', this.focusListener);
+      window.addEventListener('pageshow', this.focusListener);
+    }
+
     if (!this.optimizerUnsub) {
       this.optimizerUnsub = subscribeOptimizer(() => {
         if (!this.isPlaying) return;
-        if (getOptimizationPolicy().allowWakeLock) {
+        if (this.keepScreenAwake || getOptimizationPolicy().allowWakeLock) {
           void this.acquireWakeLock();
         } else {
           this.releaseWakeLock();
@@ -801,6 +844,7 @@ export class AudiobookEngine {
 
     if (typeof window !== 'undefined' && !this.onlineListener) {
       this.onlineListener = () => {
+        this.neuralCooldownUntil = 0;
         if (!this.isPlaying) return;
         if (this.inOfflineLocalFallback && this.voiceMode === 'neural') {
           this.inOfflineLocalFallback = false;
@@ -829,6 +873,11 @@ export class AudiobookEngine {
       this.optimizerUnsub = null;
     }
     if (typeof window !== 'undefined') {
+      if (this.focusListener) {
+        window.removeEventListener('focus', this.focusListener);
+        window.removeEventListener('pageshow', this.focusListener);
+        this.focusListener = null;
+      }
       if (this.onlineListener) {
         window.removeEventListener('online', this.onlineListener);
         this.onlineListener = null;
@@ -1039,6 +1088,7 @@ export class AudiobookEngine {
     studioTone?: StudioTone;
     autoTone?: boolean;
     lockedVoiceId?: NeuralVoiceModel;
+    keepScreenAwake?: boolean;
     suppressAutoRestart?: boolean;
   }): void {
     const prevRate = this.rate;
@@ -1052,6 +1102,17 @@ export class AudiobookEngine {
     const prevTone = this.studioTone;
     const prevAutoTone = this.autoTone;
     const prevLockedVoice = this.lockedVoiceId;
+
+    if (typeof opts.keepScreenAwake === 'boolean') {
+      this.keepScreenAwake = opts.keepScreenAwake;
+      if (this.isPlaying) {
+        if (this.keepScreenAwake || getOptimizationPolicy().allowWakeLock) {
+          void this.acquireWakeLock();
+        } else {
+          this.releaseWakeLock();
+        }
+      }
+    }
 
     if (typeof opts.rate === 'number') this.rate = opts.rate;
     this.pitch = 1.0;
@@ -1431,10 +1492,13 @@ export class AudiobookEngine {
     this.callbacks.onSentenceChange(this.currentIndex);
 
     const fixedLang = resolveFixedSpeechLangCode(this.speechLang);
-    const useNaturalCloud = this.voiceMode === 'neural';
+    const isCoolingDownOnline =
+      !isDeviceOffline() && this.neuralCooldownUntil > 0 && Date.now() < this.neuralCooldownUntil;
+    const useNaturalCloud = this.voiceMode === 'neural' && !isCoolingDownOnline;
     if (useNaturalCloud) {
       this.speakNeuralSentence(text, fixedLang, activeGen)
         .then(() => {
+          this.neuralCooldownUntil = 0;
           if (this.inOfflineLocalFallback && !isDeviceOffline()) {
             this.inOfflineLocalFallback = false;
             this.callbacks.onFallbackNotice?.('neural-restored');
@@ -1442,21 +1506,28 @@ export class AudiobookEngine {
         })
         .catch(() => {
           if (!this.isPlaying || activeGen !== this.generationId) return;
+          // Never break playback on offline state OR transient online server/cellular/screen-off blips:
+          // hand off cleanly to local device/paced reading and auto-recover neural after cooldown.
           if (isDeviceOffline()) {
             if (!this.inOfflineLocalFallback) {
               this.inOfflineLocalFallback = true;
               this.callbacks.onFallbackNotice?.('offline-local');
             }
-            this.speakSystemSentence(text, fixedLang, activeGen);
-            return;
+          } else {
+            this.neuralCooldownUntil = Date.now() + 25000;
+            if (!this.inOfflineLocalFallback) {
+              this.inOfflineLocalFallback = true;
+              this.callbacks.onFallbackNotice?.('offline-local');
+            }
           }
-          // Never swap to an OS synthetic voice for a single transient cloud blip when online;
-          // pause cleanly at current sentence so single-voice continuity holds 100%.
-          this.stopInternal(true, false, 'system');
+          this.speakSystemSentence(text, fixedLang, activeGen);
         });
       return;
     }
 
+    if (!isDeviceOffline() && isCoolingDownOnline && Date.now() >= this.neuralCooldownUntil) {
+      this.neuralCooldownUntil = 0;
+    }
     this.speakSystemSentence(text, fixedLang, activeGen);
   }
 
@@ -1540,7 +1611,7 @@ export class AudiobookEngine {
         const estSegSeconds = segmentProsody
           ? estimateSentenceSeconds(segmentProsody.text, playbackRate)
           : 12;
-        const safetyTimeoutMs = Math.max(35000, Math.round(estSegSeconds * 1000) + 22000);
+        const safetyTimeoutMs = Math.max(45000, Math.round(estSegSeconds * 1000) + 35000);
         const safetyTimer = window.setTimeout(() => {
           failAudio('Audio element start/play timeout');
         }, safetyTimeoutMs);
@@ -1560,10 +1631,17 @@ export class AudiobookEngine {
               return;
             }
             const cur = audio.currentTime || 0;
+            const isHidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
+            const stallThresholdMs = isHidden ? 16000 : 8000;
             if (Math.abs(cur - lastTime) > 0.01) {
               lastTime = cur;
               lastProgressAt = Date.now();
-            } else if (Date.now() - lastProgressAt > 6500 && !audio.ended) {
+              nudgedRecovery = false;
+            } else if (
+              Date.now() - lastProgressAt > stallThresholdMs &&
+              !audio.ended &&
+              (audio.paused || !isHidden)
+            ) {
               if (!nudgedRecovery) {
                 nudgedRecovery = true;
                 lastProgressAt = Date.now();
@@ -1580,7 +1658,7 @@ export class AudiobookEngine {
           }, getOptimizationPolicy().wordFallbackIntervalMs);
         };
 
-        // Guard against OS transient pause during screen lock or app switch: resume immediately
+        // Guard against OS transient pause during screen lock or app switch: resume aggressively
         audio.onpause = () => {
           if (
             settled ||
@@ -1593,17 +1671,20 @@ export class AudiobookEngine {
           resumeBackgroundKeepAliveIfActive();
           if (hasStarted) {
             audio.play().catch(() => {
-              window.setTimeout(() => {
-                if (
-                  !settled &&
-                  !audio.ended &&
-                  audio.paused &&
-                  this.isPlaying &&
-                  activeGen === this.generationId
-                ) {
-                  audio.play().catch(() => {});
-                }
-              }, 60);
+              [90, 320].forEach((retryDelay) => {
+                window.setTimeout(() => {
+                  if (
+                    !settled &&
+                    !audio.ended &&
+                    audio.paused &&
+                    this.isPlaying &&
+                    activeGen === this.generationId
+                  ) {
+                    resumeBackgroundKeepAliveIfActive();
+                    audio.play().catch(() => {});
+                  }
+                }, retryDelay);
+              });
             });
           }
         };
@@ -1811,12 +1892,28 @@ export class AudiobookEngine {
             );
           }
         } else {
-          // One extra resilience retry for transient cloud hiccups while online
-          await new Promise((r) => window.setTimeout(r, 650));
+          // One fast resilience retry for transient cloud hiccups while online, then single fallback attempt before device/paced speech
+          await new Promise((r) => window.setTimeout(r, 220));
           if (!this.isPlaying || activeGen !== this.generationId || controller.signal.aborted) {
             return;
           }
-          asset = await fetchNeuralAudioAsset(segment.text, tl, controller.signal, makeStyleOpts());
+          try {
+            asset = await fetchNeuralAudioAsset(segment.text, tl, controller.signal, {
+              ...makeStyleOpts(),
+              maxAttempts: 1,
+            });
+          } catch (retryErr) {
+            if (!this.isPlaying || activeGen !== this.generationId || controller.signal.aborted) {
+              return;
+            }
+            void retryErr;
+            this.lockedStreamEngine = 'fallback';
+            this.lockedModelLock = null;
+            asset = await fetchNeuralAudioAsset(segment.text, tl, controller.signal, {
+              ...makeStyleOpts('fallback'),
+              maxAttempts: 1,
+            });
+          }
         }
       }
       if (!this.isPlaying || activeGen !== this.generationId || controller.signal.aborted) {
@@ -1971,7 +2068,14 @@ export class AudiobookEngine {
     const effectiveRate = this.getEffectiveRate();
     const lockedSpeech = this.resolveLockedSpeechVoice(effectiveLangCode);
     if (!lockedSpeech.voice) {
-      this.stopInternal(true, false, 'system');
+      // Never break reading/listening even on devices lacking pre-installed non-robotic system voices:
+      // continue smoothly with timed pacing so pages & chapters advance uninterrupted until manually stopped.
+      const estMs = Math.max(
+        1100,
+        Math.round(estimateSentenceSeconds(spokenText, effectiveRate) * 1000)
+      );
+      this.consecutiveSystemFailures = 0;
+      this.scheduleAdvance(estMs, activeGen);
       return;
     }
     const systemPitch = 1.0;
@@ -2157,7 +2261,9 @@ export class AudiobookEngine {
 
   private async acquireWakeLock(): Promise<void> {
     try {
-      if (!getOptimizationPolicy().allowWakeLock) {
+      const policy = getOptimizationPolicy();
+      const shouldKeepAwake = this.keepScreenAwake || policy.allowWakeLock;
+      if (!shouldKeepAwake) {
         this.releaseWakeLock();
         return;
       }

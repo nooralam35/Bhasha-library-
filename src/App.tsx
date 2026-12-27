@@ -8,6 +8,8 @@ import { CustomizeManagerModal } from './components/CustomizeManagerModal';
 import { DrawerPanel } from './components/DrawerPanel';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { ExportPdfView } from './components/ExportPdfView';
+import { GlobalCommandPalette } from './components/GlobalCommandPalette';
+import { KeyboardShortcutsModal } from './components/KeyboardShortcutsModal';
 import { LibraryView } from './components/LibraryView';
 import { NeuralVoiceStudioModal } from './components/NeuralVoiceStudioModal';
 import { OfflineIndicator } from './components/PWAInstallButton';
@@ -111,6 +113,11 @@ import {
 } from './services/sessionStateStore';
 import { recordReadingActivity, recordTranslatedPage } from './services/readingStats';
 import { safeStorage } from './services/safeStorage';
+import {
+  MAX_SPEECH_RATE,
+  MIN_SPEECH_RATE,
+  SPEECH_RATE_STEP,
+} from './services/speechProsody';
 import {
   activateProPlan,
   loadAdBannerDismissed,
@@ -327,6 +334,21 @@ export default function App() {
     loadAdBannerDismissed()
   );
   const [storeInitialQuery, setStoreInitialQuery] = useState<string>('');
+  const [worldInitialQuery, setWorldInitialQuery] = useState<string>('');
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState<boolean>(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState<boolean>(false);
+  const [isTransitioningAudio, setIsTransitioningAudio] = useState<boolean>(false);
+  const [keepScreenAwake, setKeepScreenAwake] = useState<boolean>(() => {
+    try {
+      return safeStorage.getItem('bhashabook_keep_awake_v1') === 'true';
+    } catch {
+      return false;
+    }
+  });
+  const lastNonZeroVolumeRef = useRef<number>(volume > 0 ? volume : 1.0);
+  if (volume > 0) {
+    lastNonZeroVolumeRef.current = volume;
+  }
   const [quranInitialWorkspaceTab, setQuranInitialWorkspaceTab] = useState<
     'reader' | 'tafsir' | 'hadith' | 'books' | 'study_hub' | null
   >(null);
@@ -655,6 +677,17 @@ export default function App() {
     [dismissToast]
   );
 
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handleSwUpdate = () => {
+      showNotice('A newer app update is cached and will activate automatically on reload.', 'info');
+    };
+    window.addEventListener('bhasha-sw-update', handleSwUpdate);
+    return () => {
+      window.removeEventListener('bhasha-sw-update', handleSwUpdate);
+    };
+  }, [showNotice]);
+
   // Load browser speech synthesis voices dynamically
   useEffect(() => {
     const langHint = isTranslatedAudio ? targetLang : activeBook?.language || 'en';
@@ -785,34 +818,38 @@ export default function App() {
           setSleepRemainingSeconds(null);
           return false;
         }
-        if (cur.activeTab === 'reader' && continuePlaybackHandlerRef.current) {
-          const handled = await continuePlaybackHandlerRef.current();
-          return handled !== false;
-        }
-        if (!cur.activeBook) return false;
+        setIsTransitioningAudio(true);
+        try {
+          if (cur.activeTab === 'reader' && continuePlaybackHandlerRef.current) {
+            const handled = await continuePlaybackHandlerRef.current();
+            return handled !== false;
+          }
+          if (!cur.activeBook) return false;
 
-        // Cross-tab PDF page-by-page auto-advance when user is minimized or on Library/World tab
-        if (cur.activeBook.rawPdfBlob && cur.activeBook.rawPdfBlob.size >= 64) {
-          const totalPages = Math.max(
-            1,
-            cur.activeBook.totalPages || cur.activeBook.chapters.length || 1
-          );
-          const maxCand = Math.min(totalPages, cur.pdfPage + 12);
-          for (let candPage = cur.pdfPage + 1; candPage <= maxCand; candPage++) {
-            let sourceParas = (cur.activeBook.pageParagraphs?.[candPage - 1] || []).filter(
-              (p) => p.trim().length > 0
+          // Cross-tab PDF page-by-page auto-advance when user is minimized or on Library/World tab
+          if (cur.activeBook.rawPdfBlob && cur.activeBook.rawPdfBlob.size >= 64) {
+            const totalPages = Math.max(
+              1,
+              cur.activeBook.totalPages || cur.activeBook.chapters.length || 1
             );
-            if (sourceParas.length > 0 && !hasReadablePdfParagraphs(sourceParas)) {
-              sourceParas = [];
-            }
-            if (sourceParas.length === 0) {
-              try {
-                sourceParas = await extractPdfSinglePageParagraphs(cur.activeBook.rawPdfBlob, candPage);
-              } catch {
+            for (let candPage = cur.pdfPage + 1; candPage <= totalPages; candPage++) {
+              if (candPage > cur.pdfPage + 1) {
+                await new Promise((r) => window.setTimeout(r, 0));
+              }
+              let sourceParas = (cur.activeBook.pageParagraphs?.[candPage - 1] || []).filter(
+                (p) => p.trim().length > 0
+              );
+              if (sourceParas.length > 0 && !hasReadablePdfParagraphs(sourceParas)) {
                 sourceParas = [];
               }
-            }
-            if (sourceParas.length === 0) continue;
+              if (sourceParas.length === 0) {
+                try {
+                  sourceParas = await extractPdfSinglePageParagraphs(cur.activeBook.rawPdfBlob, candPage);
+                } catch {
+                  sourceParas = [];
+                }
+              }
+              if (sourceParas.length === 0) continue;
 
             const matchedChap = cur.activeBook.chapters.findIndex(
               (c) =>
@@ -1004,6 +1041,9 @@ export default function App() {
         );
         engineRef.current?.play(0);
         return true;
+        } finally {
+          setIsTransitioningAudio(false);
+        }
       },
     });
   }
@@ -1289,13 +1329,15 @@ export default function App() {
   ]);
 
   useEffect(() => {
-    const state = isPlaying
+    const keepPlayingLockState =
+      isPlaying || isTransitioningAudio || Boolean(engineRef.current?.isAwaitingContinuation());
+    const state = keepPlayingLockState
       ? 'playing'
       : activeSentences.length > 0
       ? 'paused'
       : 'none';
     syncMediaSessionPlaybackState(state);
-  }, [isPlaying, activeSentences.length]);
+  }, [isPlaying, isTransitioningAudio, activeSentences.length]);
 
   useEffect(() => {
     syncMediaSessionPosition(activeSentences, sentenceIndex, rate);
@@ -1331,12 +1373,82 @@ export default function App() {
           engineRef.current?.prevSentence();
           return;
         }
-        if (cur.activeBook && cur.chapterIndex > 0 && !cur.isTranslatedAudio) {
+        if (!cur.activeBook) return;
+        if (cur.activeBook.rawPdfBlob && cur.pdfPage > 1) {
+          const prevPg = cur.pdfPage - 1;
+          const prevPageParas = (cur.activeBook.pageParagraphs?.[prevPg - 1] || []).filter((p) =>
+            p.trim()
+          );
+          if (cur.isTranslatedAudio) {
+            const k1 = buildTranslationCacheKey(
+              cur.activeBook.id,
+              `page-${prevPg}`,
+              cur.targetLang,
+              cur.translationMode,
+              cur.keepTechTerms,
+              cur.simpleOutput
+            );
+            const k2 = `${cur.activeBook.id}::page-${prevPg}::${cur.targetLang}`;
+            const cachedT = cur.translatedCache[k1] || cur.translatedCache[k2];
+            if (cachedT?.length) {
+              const sents = buildChapterSentenceModel(cachedT, cur.targetLang).flatSentences;
+              if (sents.length > 0) {
+                setPdfPage(prevPg);
+                setSentenceIndex(0);
+                setTranslatedQueueSentences(sents);
+                engineRef.current?.setQueue(sents, resolveSpeechLang(cur.targetLang), 0);
+                if (cur.isPlaying) engineRef.current?.play(0);
+                return;
+              }
+            }
+          }
+          if (prevPageParas.length > 0) {
+            const sents = buildChapterSentenceModel(
+              prevPageParas,
+              cur.activeBook.language
+            ).flatSentences;
+            if (sents.length > 0) {
+              preserveOriginalPageQueueRef.current = true;
+              setIsTranslatedAudio(false);
+              setCustomOriginalSentences(sents);
+              setPdfPage(prevPg);
+              setSentenceIndex(0);
+              engineRef.current?.setQueue(sents, resolveSpeechLang(cur.activeBook.language), 0);
+              if (cur.isPlaying) engineRef.current?.play(0);
+              return;
+            }
+          }
+        }
+        if (cur.chapterIndex > 0) {
           const prevChap = cur.chapterIndex - 1;
+          if (cur.isTranslatedAudio) {
+            const k1 = buildTranslationCacheKey(
+              cur.activeBook.id,
+              prevChap,
+              cur.targetLang,
+              cur.translationMode,
+              cur.keepTechTerms,
+              cur.simpleOutput
+            );
+            const k2 = `${cur.activeBook.id}::${prevChap}::${cur.targetLang}`;
+            const cachedT = cur.translatedCache[k1] || cur.translatedCache[k2];
+            if (cachedT?.length) {
+              const prevSents = buildChapterSentenceModel(cachedT, cur.targetLang).flatSentences;
+              if (prevSents.length > 0) {
+                setChapterIndex(prevChap);
+                setSentenceIndex(0);
+                setTranslatedQueueSentences(prevSents);
+                engineRef.current?.setQueue(prevSents, resolveSpeechLang(cur.targetLang), 0);
+                if (cur.isPlaying) engineRef.current?.play(0);
+                return;
+              }
+            }
+          }
           const prevSents = buildChapterSentenceModel(
             cur.activeBook.chapters[prevChap].paragraphs,
             cur.activeBook.language
           ).flatSentences;
+          setIsTranslatedAudio(false);
           setChapterIndex(prevChap);
           setSentenceIndex(0);
           engineRef.current?.setQueue(prevSents, resolveSpeechLang(cur.activeBook.language), 0);
@@ -1352,16 +1464,40 @@ export default function App() {
           engineRef.current?.nextSentence();
           return;
         }
-        if (
-          cur.activeBook &&
-          cur.chapterIndex < cur.activeBook.chapters.length - 1 &&
-          !cur.isTranslatedAudio
-        ) {
+        if (cur.activeTab === 'reader' && continuePlaybackHandlerRef.current) {
+          void continuePlaybackHandlerRef.current();
+          return;
+        }
+        if (cur.activeBook && cur.chapterIndex < cur.activeBook.chapters.length - 1) {
           const nextChap = cur.chapterIndex + 1;
+          if (cur.isTranslatedAudio) {
+            const k1 = buildTranslationCacheKey(
+              cur.activeBook.id,
+              nextChap,
+              cur.targetLang,
+              cur.translationMode,
+              cur.keepTechTerms,
+              cur.simpleOutput
+            );
+            const k2 = `${cur.activeBook.id}::${nextChap}::${cur.targetLang}`;
+            const cachedT = cur.translatedCache[k1] || cur.translatedCache[k2];
+            if (cachedT?.length) {
+              const nextSents = buildChapterSentenceModel(cachedT, cur.targetLang).flatSentences;
+              if (nextSents.length > 0) {
+                setChapterIndex(nextChap);
+                setSentenceIndex(0);
+                setTranslatedQueueSentences(nextSents);
+                engineRef.current?.setQueue(nextSents, resolveSpeechLang(cur.targetLang), 0);
+                if (cur.isPlaying) engineRef.current?.play(0);
+                return;
+              }
+            }
+          }
           const nextSents = buildChapterSentenceModel(
             cur.activeBook.chapters[nextChap].paragraphs,
             cur.activeBook.language
           ).flatSentences;
+          setIsTranslatedAudio(false);
           setChapterIndex(nextChap);
           setSentenceIndex(0);
           engineRef.current?.setQueue(nextSents, resolveSpeechLang(cur.activeBook.language), 0);
@@ -1480,6 +1616,7 @@ export default function App() {
       studioTone,
       autoTone,
       lockedVoiceId: binding.neuralVoiceName,
+      keepScreenAwake,
     });
   }, [
     rate,
@@ -1495,6 +1632,7 @@ export default function App() {
     studioCategory,
     studioTone,
     autoTone,
+    keepScreenAwake,
   ]);
 
   const applyStudioVoiceSelection = useCallback(
@@ -3827,6 +3965,388 @@ export default function App() {
     [activeBook, showNotice]
   );
 
+  const handleToggleKeepScreenAwake = useCallback(() => {
+    setKeepScreenAwake((prev) => {
+      const next = !prev;
+      try {
+        safeStorage.setItem('bhashabook_keep_awake_v1', next ? 'true' : 'false');
+      } catch {
+        // ignore storage errors
+      }
+      showNotice(
+        next
+          ? 'Screen Wake Lock enabled — screen stays awake while reading.'
+          : 'Screen Lock allowed — background playback continues with screen off.',
+        'info'
+      );
+      return next;
+    });
+  }, [showNotice]);
+
+  // Proactive lookahead pre-extraction / pre-translation near page or chapter boundaries so narration transitions have zero break
+  const prefetchedBoundaryRef = useRef<string>('');
+  useEffect(() => {
+    if (!isPlaying || !activeBook || activeSentences.length === 0) return;
+    if (sentenceIndex < Math.max(0, activeSentences.length - 2)) return;
+
+    const boundarySig = `${activeBook.id}::${pdfPage}::${chapterIndex}::${isTranslatedAudio ? targetLang : 'orig'}`;
+    if (prefetchedBoundaryRef.current === boundarySig) return;
+    prefetchedBoundaryRef.current = boundarySig;
+
+    if (activeBook.rawPdfBlob && activeBook.rawPdfBlob.size >= 64) {
+      const totalPages = Math.max(1, activeBook.totalPages || activeBook.chapters.length || 1);
+      if (pdfPage >= totalPages) return;
+      const nextPg = pdfPage + 1;
+      scheduleAdjacentPdfPrefetch({
+        pdfBlob: activeBook.rawPdfBlob,
+        anchorPage: pdfPage,
+        zoomPercent: 115,
+        stepSize: 1,
+        includeAnchor: false,
+      });
+      if (isTranslatedAudio && isOnline) {
+        const candKey = buildTranslationCacheKey(
+          activeBook.id,
+          `page-${nextPg}`,
+          targetLang,
+          translationMode,
+          keepTechTerms,
+          simpleOutput
+        );
+        if (!translatedCache[candKey]) {
+          void (async () => {
+            try {
+              let paras = (activeBook.pageParagraphs?.[nextPg - 1] || []).filter((p) => p.trim());
+              if (paras.length === 0 || !hasReadablePdfParagraphs(paras)) {
+                paras = await extractPdfSinglePageParagraphs(activeBook.rawPdfBlob!, nextPg);
+              }
+              if (paras.length > 0) {
+                const translated = await translateParagraphsAligned(
+                  paras,
+                  activeBook.language || 'auto',
+                  targetLang,
+                  () => {},
+                  undefined,
+                  { mode: translationMode, keepTechTerms, simple: simpleOutput }
+                );
+                if (translated.length > 0) {
+                  setTranslatedCache((prev) => ({
+                    ...prev,
+                    [candKey]: translated,
+                    [`${activeBook.id}::page-${nextPg}::${targetLang}`]: translated,
+                  }));
+                }
+              }
+            } catch {
+              // Silent background prefetch
+            }
+          })();
+        }
+      }
+    } else if (isTranslatedAudio && isOnline && chapterIndex + 1 < activeBook.chapters.length) {
+      const nextChap = chapterIndex + 1;
+      const nextParas = activeBook.chapters[nextChap]?.paragraphs || [];
+      const candKey = buildTranslationCacheKey(
+        activeBook.id,
+        nextChap,
+        targetLang,
+        translationMode,
+        keepTechTerms,
+        simpleOutput
+      );
+      if (nextParas.length > 0 && !translatedCache[candKey]) {
+        void translateParagraphsAligned(
+          nextParas,
+          activeBook.language || 'auto',
+          targetLang,
+          () => {},
+          undefined,
+          { mode: translationMode, keepTechTerms, simple: simpleOutput }
+        )
+          .then((translated) => {
+            if (translated.length > 0) {
+              setTranslatedCache((prev) => ({
+                ...prev,
+                [candKey]: translated,
+                [`${activeBook.id}::${nextChap}::${targetLang}`]: translated,
+              }));
+            }
+          })
+          .catch(() => {});
+      }
+    }
+  }, [
+    isPlaying,
+    activeBook,
+    activeSentences.length,
+    sentenceIndex,
+    pdfPage,
+    chapterIndex,
+    isTranslatedAudio,
+    isOnline,
+    targetLang,
+    translationMode,
+    keepTechTerms,
+    simpleOutput,
+    translatedCache,
+  ]);
+
+  // Comprehensive global & reader-aware keyboard shortcuts
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+
+    const isEditableElement = (el: HTMLElement | null): boolean => {
+      if (!el) return false;
+      const tag = el.tagName;
+      if (tag === 'TEXTAREA' || tag === 'SELECT' || el.isContentEditable) return true;
+      if (el.getAttribute('role') === 'textbox') return true;
+      if (tag === 'INPUT') {
+        const type = ((el as HTMLInputElement).type || 'text').toLowerCase();
+        return !['button', 'submit', 'reset', 'checkbox', 'radio', 'range'].includes(type);
+      }
+      return false;
+    };
+
+    const isNativeActionControl = (el: HTMLElement | null): boolean => {
+      if (!el) return false;
+      const tag = el.tagName;
+      if (tag === 'BUTTON' || tag === 'A' || tag === 'SUMMARY' || tag === 'SELECT' || tag === 'INPUT') {
+        return true;
+      }
+      return el.getAttribute('role') === 'button';
+    };
+
+    const toggleGlobalPlayback = () => {
+      unlockAudioPlayback();
+      ambientSoundEngine.unlock();
+      if (engineRef.current && isPlaying) {
+        cancelContinuationRef.current?.();
+        engineRef.current.togglePlay();
+        return;
+      }
+      if (
+        hasSeparateAudioResumeRef.current ||
+        (activeSentences.length === 0 && audioCheckpoint.bookId)
+      ) {
+        handleResumeAudio();
+        return;
+      }
+      if (activeSentences.length > 0) {
+        engineRef.current?.togglePlay();
+      }
+    };
+
+    const onGlobalKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setCommandPaletteOpen((prev) => !prev);
+        return;
+      }
+
+      if (e.key === 'Escape') {
+        if (shortcutsOpen) {
+          setShortcutsOpen(false);
+          return;
+        }
+        if (commandPaletteOpen) {
+          setCommandPaletteOpen(false);
+          return;
+        }
+      }
+
+      if (commandPaletteOpen) return;
+
+      const target = e.target as HTMLElement | null;
+      if (isEditableElement(target)) return;
+
+      if (e.key === 'F1' || (e.key === '?' && !e.ctrlKey && !e.metaKey && !e.altKey)) {
+        e.preventDefault();
+        setShortcutsOpen((prev) => !prev);
+        return;
+      }
+
+      if (shortcutsOpen) return;
+
+      if (e.altKey && !e.ctrlKey && !e.metaKey) {
+        const numTabs: AppTab[] = ['welcome', 'world', 'reader', 'library', 'quran', 'store'];
+        const digit = Number(e.key);
+        if (digit >= 1 && digit <= 6) {
+          e.preventDefault();
+          setActiveTab(numTabs[digit - 1]);
+          return;
+        }
+        if (e.key === 'ArrowLeft') {
+          e.preventDefault();
+          unlockAudioPlayback();
+          engineRef.current?.prevSentence();
+          return;
+        }
+        if (e.key === 'ArrowRight') {
+          e.preventDefault();
+          unlockAudioPlayback();
+          engineRef.current?.nextSentence();
+          return;
+        }
+      }
+
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+
+      const lower = e.key.toLowerCase();
+
+      if (e.key === ' ' || e.code === 'Space') {
+        if (isNativeActionControl(target)) return;
+        e.preventDefault();
+        toggleGlobalPlayback();
+        return;
+      }
+
+      if (lower === 'k' && !e.shiftKey) {
+        e.preventDefault();
+        toggleGlobalPlayback();
+        return;
+      }
+
+      if (lower === 'j' && !e.shiftKey) {
+        e.preventDefault();
+        unlockAudioPlayback();
+        engineRef.current?.prevSentence();
+        return;
+      }
+
+      if (lower === 'l' && !e.shiftKey) {
+        e.preventDefault();
+        unlockAudioPlayback();
+        engineRef.current?.nextSentence();
+        return;
+      }
+
+      if (lower === 's' && !e.shiftKey) {
+        e.preventDefault();
+        cancelContinuationRef.current?.();
+        engineRef.current?.stop();
+        showNotice('Audiobook playback stopped.', 'info');
+        return;
+      }
+
+      if (lower === 'm' && !e.shiftKey) {
+        e.preventDefault();
+        userModifiedVoicePrefsRef.current = true;
+        setVolume((prevVol) => {
+          if (prevVol > 0) {
+            lastNonZeroVolumeRef.current = prevVol;
+            showNotice('Audio muted (M to unmute).', 'info');
+            return 0;
+          }
+          const restored = lastNonZeroVolumeRef.current > 0 ? lastNonZeroVolumeRef.current : 1.0;
+          showNotice(`Audio unmuted (${Math.round(restored * 100)}%).`, 'info');
+          return restored;
+        });
+        return;
+      }
+
+      if (e.key === ',' || (e.shiftKey && e.key === 'ArrowDown')) {
+        e.preventDefault();
+        userModifiedVoicePrefsRef.current = true;
+        setRate((r) => {
+          const next = Math.max(MIN_SPEECH_RATE, Number((r - SPEECH_RATE_STEP).toFixed(2)));
+          showNotice(`Narration speed: ${next.toFixed(2).replace(/0$/, '')}x`, 'info');
+          return next;
+        });
+        return;
+      }
+
+      if (e.key === '.' || (e.shiftKey && e.key === 'ArrowUp')) {
+        e.preventDefault();
+        userModifiedVoicePrefsRef.current = true;
+        setRate((r) => {
+          const next = Math.min(MAX_SPEECH_RATE, Number((r + SPEECH_RATE_STEP).toFixed(2)));
+          showNotice(`Narration speed: ${next.toFixed(2).replace(/0$/, '')}x`, 'info');
+          return next;
+        });
+        return;
+      }
+
+      if (lower === 'r' && !e.shiftKey) {
+        e.preventDefault();
+        userModifiedVoicePrefsRef.current = true;
+        setRate(1.0);
+        showNotice('Narration speed reset to 1.0x Normal.', 'info');
+        return;
+      }
+
+      if (e.shiftKey && lower === 't') {
+        e.preventDefault();
+        setDarkMode((d) => {
+          const next = !d;
+          showNotice(next ? 'Dark theme enabled.' : 'Warm paper theme enabled.', 'info');
+          return next;
+        });
+        return;
+      }
+
+      if (e.shiftKey && activeTab !== 'reader' && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
+        if (!activeBook) return;
+        e.preventDefault();
+        if (e.key === 'ArrowLeft') {
+          if (chapterIndex > 0) handleSelectChapter(chapterIndex - 1);
+        } else if (chapterIndex < activeBook.chapters.length - 1) {
+          handleSelectChapter(chapterIndex + 1);
+        }
+        return;
+      }
+
+      if (activeBook && activeTab === 'reader') {
+        if (lower === 'd' && !e.shiftKey) {
+          e.preventDefault();
+          setIsDualPane((d) => {
+            const next = !d;
+            if (next && (readerSubTab === 'chapters' || readerSubTab === 'converter')) {
+              setReaderSubTab('original');
+            }
+            showNotice(next ? 'Dual-pane view enabled.' : 'Dual-pane view closed.', 'info');
+            return next;
+          });
+          return;
+        }
+        if (lower === 't' && !e.shiftKey) {
+          e.preventDefault();
+          const switchToOrig = readerSubTab === 'translated' || isDualPane;
+          setIsDualPane(false);
+          setReaderSubTab(switchToOrig ? 'original' : 'translated');
+          return;
+        }
+        if (lower === 'b' && !e.shiftKey && activeChapter) {
+          e.preventDefault();
+          const pageDisplay = activeBook.rawPdfBlob ? pdfPage : chapterIndex + 1;
+          const excerpt = activeSentences[sentenceIndex] || activeChapter.title;
+          void handleBookmarkPageOrSentence(pageDisplay, sentenceIndex, excerpt);
+          return;
+        }
+      }
+    };
+
+    window.addEventListener('keydown', onGlobalKeyDown);
+    return () => window.removeEventListener('keydown', onGlobalKeyDown);
+  }, [
+    activeBook,
+    activeChapter,
+    activeSentences,
+    activeTab,
+    audioCheckpoint.bookId,
+    chapterIndex,
+    commandPaletteOpen,
+    handleBookmarkPageOrSentence,
+    handleResumeAudio,
+    handleSelectChapter,
+    isDualPane,
+    isPlaying,
+    pdfPage,
+    readerSubTab,
+    sentenceIndex,
+    shortcutsOpen,
+    showNotice,
+  ]);
+
   const handleExportJson = useCallback(async () => {
     await actionLockRef.current.runLocked(
       'export-json',
@@ -3877,6 +4397,30 @@ export default function App() {
       null,
     [activeBook, books, progressMap]
   );
+
+  const welcomeResumeSummary = useMemo(() => {
+    if (!resumeBook) return null;
+    const prog = progressMap[resumeBook.id];
+    const chapCount = Math.max(1, resumeBook.chapters?.length || 1);
+    const totalPages = Math.max(0, resumeBook.totalPages || 0);
+    const chapIdx = prog ? Math.min(prog.chapterIndex, chapCount - 1) : 0;
+    const curPage = prog?.pageNumber || 1;
+    const progressPct =
+      totalPages > 1
+        ? Math.min(100, Math.max(2, Math.round((curPage / totalPages) * 100)))
+        : Math.min(100, Math.max(2, Math.round(((chapIdx + 1) / chapCount) * 100)));
+    const locationLabel =
+      totalPages > 1
+        ? `Page ${curPage} of ${totalPages} · ${targetLangName}`
+        : `Chapter ${chapIdx + 1} of ${chapCount} · ${targetLangName}`;
+    return {
+      id: resumeBook.id,
+      title: resumeBook.title,
+      author: resumeBook.author,
+      locationLabel,
+      progressPct,
+    };
+  }, [resumeBook, progressMap, targetLangName]);
 
   const isResumeTranslating = Boolean(
     lastReadingSubTab === 'translated' ||
@@ -3993,6 +4537,38 @@ export default function App() {
                   setProModalOpen(true);
                 }}
                 onNotify={showNotice}
+                resumeBook={welcomeResumeSummary}
+                onResumeBook={(bookId) => handleResumeBook(bookId)}
+                onQuickSearchWorld={(q) => {
+                  setWorldInitialQuery(q);
+                  setActiveTab('world');
+                }}
+                onQuickSearchStore={(q) => {
+                  setStoreInitialQuery(q);
+                  setActiveTab('store');
+                }}
+                onOpenCommandPalette={() => setCommandPaletteOpen(true)}
+                onOpenConverter={() => {
+                  setActiveTab('reader');
+                  setReaderSubTab('converter');
+                }}
+                onOpenVoiceTranslator={() => {
+                  unlockAudioPlayback();
+                  cancelContinuationRef.current?.();
+                  engineRef.current?.pause();
+                  setVoiceTranslatorOpen(true);
+                }}
+                darkMode={darkMode}
+                onToggleDarkMode={() => {
+                  setDarkMode((d) => {
+                    const next = !d;
+                    showNotice(
+                      next ? 'Dark theme enabled.' : 'Warm paper theme enabled.',
+                      'info'
+                    );
+                    return next;
+                  });
+                }}
               />
             </ErrorBoundary>
           )}
@@ -4030,6 +4606,8 @@ export default function App() {
                   setStoreInitialQuery(q);
                   setActiveTab('store');
                 }}
+                initialQuery={worldInitialQuery}
+                onConsumeInitialQuery={() => setWorldInitialQuery('')}
               />
             </ErrorBoundary>
           )}
@@ -4254,6 +4832,10 @@ export default function App() {
                 authUser={authUser}
                 initialSearchQuery={storeInitialQuery}
                 onConsumeInitialQuery={() => setStoreInitialQuery('')}
+                onOpenWorldWithBook={(q) => {
+                  setWorldInitialQuery(q);
+                  setActiveTab('world');
+                }}
                 onOpenProModal={() => setProModalOpen(true)}
                 onNotify={showNotice}
               />
@@ -4411,6 +4993,9 @@ export default function App() {
           }}
           onOpenVoiceStudio={() => setVoiceStudioOpen(true)}
           onOpenCustomize={() => setCustomizeOpen(true)}
+          keepScreenAwake={keepScreenAwake}
+          onToggleKeepScreenAwake={handleToggleKeepScreenAwake}
+          onOpenShortcuts={() => setShortcutsOpen(true)}
         />
       </ErrorBoundary>
       )}
@@ -4712,6 +5297,58 @@ export default function App() {
           }
         }}
         onNotify={showNotice}
+      />
+
+      <GlobalCommandPalette
+        open={commandPaletteOpen}
+        onClose={() => setCommandPaletteOpen(false)}
+        books={books}
+        darkMode={darkMode}
+        isProUser={proState.isProUser}
+        isSignedIn={Boolean(authUser)}
+        onSelectTab={setActiveTab}
+        onOpenQuranSection={(subTab) => {
+          setQuranInitialWorkspaceTab(subTab);
+          setActiveTab('quran');
+        }}
+        onOpenConverter={() => {
+          setActiveTab('reader');
+          setReaderSubTab('converter');
+        }}
+        onOpenBook={(bookId) => handleOpenBook(bookId, 'reader')}
+        onSearchWorldBooks={(q) => {
+          setWorldInitialQuery(q);
+          setActiveTab('world');
+        }}
+        onSearchStoreBooks={(q) => {
+          setStoreInitialQuery(q);
+          setActiveTab('store');
+        }}
+        onTriggerUpload={() => welcomeUploadInputRef.current?.click()}
+        onOpenVoiceTranslator={() => {
+          unlockAudioPlayback();
+          cancelContinuationRef.current?.();
+          engineRef.current?.pause();
+          setVoiceTranslatorOpen(true);
+        }}
+        onOpenVoiceStudio={() => setVoiceStudioOpen(true)}
+        onToggleDarkMode={() => {
+          setDarkMode((d) => {
+            const next = !d;
+            showNotice(next ? 'Dark theme enabled.' : 'Warm paper theme enabled.', 'info');
+            return next;
+          });
+        }}
+        onOpenAuthModal={() => openAuthModal('signin')}
+        onOpenProModal={() => setProModalOpen(true)}
+        onOpenShortcuts={() => setShortcutsOpen(true)}
+        keepScreenAwake={keepScreenAwake}
+        onToggleKeepScreenAwake={handleToggleKeepScreenAwake}
+      />
+
+      <KeyboardShortcutsModal
+        open={shortcutsOpen}
+        onClose={() => setShortcutsOpen(false)}
       />
 
       <ToastViewport toasts={toasts} onDismiss={dismissToast} />

@@ -21,8 +21,9 @@ import {
   persistentMultipleTabManager,
 } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
+import firebaseApp from '../Firebase.js';
 
-const app = getApps().length ? getApp() : initializeApp(firebaseConfig);
+const app = firebaseApp || (getApps().length ? getApp() : initializeApp(firebaseConfig));
 
 let firestorePersistenceEnabled = false;
 

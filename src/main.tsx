@@ -4,17 +4,21 @@ import {registerSW} from 'virtual:pwa-register';
 import App from './App.tsx';
 import {ErrorBoundary} from './components/ErrorBoundary.tsx';
 import {AuthProvider} from './contexts/AuthContext.tsx';
+import {resolveAppAssetUrl} from './services/platformConfig.ts';
 import './index.css';
 
 if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
   if (import.meta.env.PROD) {
     try {
-      registerSW({
+      const updateSW = registerSW({
         immediate: true,
         onOfflineReady() {
           if (navigator.onLine) {
-            fetch('/pdfjs/pdf.worker.min.mjs', {cache: 'force-cache'}).catch(() => {});
+            fetch(resolveAppAssetUrl('/pdfjs/pdf.worker.min.mjs'), {cache: 'force-cache'}).catch(() => {});
           }
+        },
+        onNeedRefresh() {
+          window.dispatchEvent(new CustomEvent('bhasha-sw-update', { detail: { updateSW } }));
         },
         onRegisterError() {
           // Non-fatal in sandboxed cross-origin preview iframes
