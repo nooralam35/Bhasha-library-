@@ -4,11 +4,8 @@ import {
   cleanBookSearchInput,
   computeCategoryScore,
   expandStudentSearchQuery,
-  extractNormalizedEditionKey,
-  extractNormalizedVolumeKey,
   getCategoryMatchKeywords,
   getCategoryUpstreamTerm,
-  normalizeAuthorNameForMatch,
   normalizeSearchText,
 } from '../searchRelevance.ts';
 import {
@@ -292,14 +289,7 @@ export function rankSuggestionCandidates(
       : -3_500;
     const totalScore = titleScore + catBonus + popBonus + resolvableBonus;
 
-    const normTitleKey = normalizeSearchText(cand.title).split(' ').slice(0, 8).join(' ');
-    const authDedup = normalizeAuthorNameForMatch(cand.author || '').dedupKey;
-    const volKey = extractNormalizedVolumeKey(cand.title, undefined, cand.iaIdentifier);
-    const edKey = extractNormalizedEditionKey(cand.title);
-    const langKey = (cand.language || 'en').split('-')[0].toLowerCase();
-    const key = `${normTitleKey}::${authDedup}::${langKey}${volKey ? `::${volKey}` : ''}${
-      edKey ? `::${edKey}` : ''
-    }`;
+    const key = normalizeSearchText(cand.title).split(' ').slice(0, 8).join(' ');
     const prev = dedup.get(key);
     const prevHasBook = Boolean(
       prev?.book || prev?.formats?.pdf || prev?.formats?.epub || prev?.formats?.txt
@@ -322,7 +312,7 @@ export function rankSuggestionCandidates(
     }
   }
 
-  return ranked.slice(0, 16).map((r) => ({
+  return ranked.slice(0, 10).map((r) => ({
     id: r.id,
     title: r.title,
     author: r.author,

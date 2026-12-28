@@ -128,7 +128,7 @@ export async function searchArchiveGutenbergMirror(
     .map((k) => (/\s/.test(k) ? `"${k}"` : k));
   const parts = [`mediatype:(texts)`, `collection:(gutenberg)`, `NOT access-restricted-item:true`];
   if (cleanQ) {
-    parts.push(`(title:(${cleanQ})^4 OR creator:(${cleanQ})^4 OR ${cleanQ})`);
+    parts.push(`(title:(${cleanQ})^4 OR ${cleanQ})`);
   } else if (catKeywords.length > 0) {
     parts.push(`(${catKeywords.join(' OR ')})`);
   }
@@ -140,7 +140,7 @@ export async function searchArchiveGutenbergMirror(
   const pageNum = Math.max(1, ctx.page || 1);
   const url = `https://archive.org/advancedsearch.php?q=${encodeURIComponent(
     parts.join(' AND ')
-  )}&fl[]=identifier&fl[]=title&fl[]=creator&fl[]=subject&fl[]=language&fl[]=downloads&fl[]=format&fl[]=year&sort[]=downloads+desc&rows=32&page=${pageNum}&output=json`;
+  )}&fl[]=identifier&fl[]=title&fl[]=creator&fl[]=subject&fl[]=language&fl[]=downloads&fl[]=format&fl[]=year&sort[]=downloads+desc&rows=20&page=${pageNum}&output=json`;
 
   const data = await fetchJsonWithTimeout<{
     response?: {
@@ -205,7 +205,7 @@ export async function searchGutendex(
       timeoutMs,
       ctx.signal
     );
-    return (data.results || []).map((item) => mapGutendexBook(item, ctx.lang));
+    return (data.results || []).slice(0, 24).map((item) => mapGutendexBook(item, ctx.lang));
   } catch (err) {
     if (ctx.signal?.aborted) throw err;
     return searchArchiveGutenbergMirror(ctx, 4200);

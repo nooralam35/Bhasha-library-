@@ -14,7 +14,7 @@ BhashaLibrary AI runs cleanly both as a **full-stack Node/Express + Vite server*
 ## 2. Static CDN Hosts (Vercel, Netlify, Cloudflare Pages, GitHub Pages)
 - **Vercel**: Uses `vercel.json` automatically (`npm run build` -> `dist`).
 - **Netlify**: Uses `netlify.toml` (`npm run build` -> `dist`).
-- **GitHub Pages (Subpath Ready)**: Ready-to-use workflow template in `deploy/github-workflows/deploy-pages.yml` (kept outside `.github/workflows` so direct AI Studio GitHub pushes never fail with workflow-permission errors; copy into `.github/workflows/` on GitHub when enabling Actions) automatically sets `VITE_BASE_PATH="/<repo>/"` so PDF.js workers, PWA icons, and `/404.html` work on project subpaths.
+- **GitHub Pages (Subpath Ready)**: Copy `deploy/github-workflows/deploy-pages.yml` into `.github/workflows/` directly inside GitHub (or with the `workflows` scope enabled); it automatically sets `VITE_BASE_PATH="/<repo>/"` so PDF.js workers, PWA icons, and `/404.html` work on project subpaths. Note: Workflow YAML files are stored in `deploy/github-workflows/` so AI Studio GitHub pushes succeed without requiring GitHub `workflows` App permission.
 - **Cloudflare Workers + Static Assets (Full-Stack Edge — Recommended for Cloudflare)**:
   Includes `wrangler.jsonc` and `cloudflare/worker.ts` serving `dist/` (SPA + `pdfjs` + `ads.txt`), `Permissions-Policy`, edge `/api/translate`, `/api/tts`, `/api/font-ttf`, SSRF-safe `/api/proxy-book`, subscription verification, and optional `BACKEND_ORIGIN` upstream Node relay:
   ```bash
@@ -24,7 +24,7 @@ BhashaLibrary AI runs cleanly both as a **full-stack Node/Express + Vite server*
   Optional secrets on Cloudflare (`npx wrangler secret put <NAME>`):
   `GEMINI_API_KEY`, `BACKEND_ORIGIN`, `WORKFLOW_WEBHOOK_SECRET`, `SUBSCRIPTION_SIGNING_SECRET`, `ACCOUNT_ID`, `API_TOKEN`.
 - **Cloudflare Pages + Terraform (`cloudflare/cloudflare ~> 5.0`)**:
-  Includes `public/_headers`, `public/_redirects`, and `deploy/github-workflows/deploy-cloudflare.yml` (copy into `.github/workflows/` on GitHub if deploying via GitHub Actions):
+  Includes `public/_headers`, `public/_redirects`, and the workflow template `deploy/github-workflows/deploy-cloudflare.yml` (copy into `.github/workflows/` in GitHub if automated CI deploys are desired):
   ```bash
   cd infra/terraform
   terraform init

@@ -91,9 +91,7 @@ import {
   hasReadableOcrParagraphs,
   isReadableOcrText,
 } from '../services/scannedOcr';
-const TextConverterView = React.lazy(() =>
-  import('./TextConverterView').then((m) => ({ default: m.TextConverterView }))
-);
+import { TextConverterView } from './TextConverterView';
 import { useAsyncActionLock } from '../utils/actionLock';
 import type {
   BookRecord,
@@ -1384,7 +1382,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
         if (useTranslated) {
           if (ctx.book.rawPdfBlob) {
-            const maxCand = ctx.pdfTotalPages;
+            const maxCand = Math.min(ctx.pdfTotalPages, ctx.pdfPage + 12);
             const ocrLang = resolveEffectiveOcrLang(
               ctx.scriptFilter,
               ctx.book.language,
@@ -1397,9 +1395,6 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             for (let candPage = ctx.pdfPage + 1; candPage <= maxCand; candPage++) {
               if (controller.signal.aborted) return false;
               setAutoAdvancingPage(candPage);
-              if (candPage > ctx.pdfPage + 1) {
-                await new Promise((r) => window.setTimeout(r, 0));
-              }
 
               const candKey = `${ctx.book.id}::page-${candPage}::${ctx.targetLang}::${ctx.translationMode}::${
                 ctx.keepTechTerms ? '1' : '0'
@@ -1527,16 +1522,6 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                   ctx.book.language || 'en'
                 ).flatSentences;
                 if (hasSpeakableSegments(origFlat)) {
-                  // Offline / transient network resilience: continue reading page in original text instead of skipping pages
-                  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-                    setDynamicPageParas(sourceParas);
-                    ctx.navigateToPdfPage(candPage, true);
-                    setAutoAdvancingPage(null);
-                    autoAdvanceActiveRef.current = false;
-                    ctx.onClickOriginalSentence(0, origFlat);
-                    document.querySelector('main')?.scrollTo({ top: 0, behavior: 'smooth' });
-                    return true;
-                  }
                   fallbackOriginal = { page: candPage, sourceParas, origFlat };
                 }
               }
@@ -1553,7 +1538,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             }
           } else {
             const totalChaps = ctx.book.chapters.length;
-            const maxCand = totalChaps - 1;
+            const maxCand = Math.min(totalChaps - 1, ctx.chapterIndex + 10);
             for (let candChap = ctx.chapterIndex + 1; candChap <= maxCand; candChap++) {
               if (controller.signal.aborted) return false;
               setAutoAdvancingPage(candChap + 1);
@@ -1615,7 +1600,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             }
           }
         } else if (ctx.book.rawPdfBlob) {
-          const maxCand = ctx.pdfTotalPages;
+          const maxCand = Math.min(ctx.pdfTotalPages, ctx.pdfPage + 12);
           const ocrLang = resolveEffectiveOcrLang(
             ctx.scriptFilter,
             ctx.book.language,
@@ -1625,9 +1610,6 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           for (let candPage = ctx.pdfPage + 1; candPage <= maxCand; candPage++) {
             if (controller.signal.aborted) return false;
             setAutoAdvancingPage(candPage);
-            if (candPage > ctx.pdfPage + 1) {
-              await new Promise((r) => window.setTimeout(r, 0));
-            }
             let sourceParas = (ctx.book.pageParagraphs?.[candPage - 1] || []).filter(
               (p) => p.trim().length > 0
             );
@@ -1687,7 +1669,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             }
           }
         } else {
-          const maxChap = ctx.book.chapters.length - 1;
+          const maxChap = Math.min(ctx.book.chapters.length - 1, ctx.chapterIndex + 10);
           for (let nextChap = ctx.chapterIndex + 1; nextChap <= maxChap; nextChap++) {
             const nextParas = ctx.book.chapters[nextChap]?.paragraphs || [];
             const flat = buildSegmentedParagraphModel(
@@ -2031,9 +2013,6 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   useEffect(() => {
     if (!book || !chapter || (subTab !== 'original' && subTab !== 'translated')) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.altKey || e.ctrlKey || e.metaKey) {
-        return;
-      }
       const target = e.target as HTMLElement | null;
       const isTextInput =
         target &&
@@ -2395,33 +2374,24 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         compact
         onReset={() => onChangeSubTab('original')}
       >
-        <React.Suspense
-          fallback={
-            <div className="mx-auto max-w-4xl px-4 py-12 flex items-center justify-center text-sm text-[#78716C]">
-              <Loader2 className="h-4 w-4 animate-spin mr-2" />
-              Loading converter…
-            </div>
-          }
-        >
-          <TextConverterView
-            targetLang={targetLang}
-            onChangeTargetLang={onChangeTargetLang}
-            translationMode={translationMode}
-            onChangeMode={onChangeMode}
-            keepTechTerms={keepTechTerms}
-            simpleOutput={Boolean(simpleOutput)}
-            onToggleSimpleOutput={onToggleSimpleOutput}
-            persona={voicePersona}
-            studioCategory={studioCategory}
-            studioTone={studioTone}
-            autoTone={autoTone}
-            rate={voiceRate}
-            pitch={voicePitch}
-            volume={voiceVolume}
-            onSaveAsBook={onSaveConvertedAsBook}
-            onNotify={onNotify}
-          />
-        </React.Suspense>
+        <TextConverterView
+          targetLang={targetLang}
+          onChangeTargetLang={onChangeTargetLang}
+          translationMode={translationMode}
+          onChangeMode={onChangeMode}
+          keepTechTerms={keepTechTerms}
+          simpleOutput={Boolean(simpleOutput)}
+          onToggleSimpleOutput={onToggleSimpleOutput}
+          persona={voicePersona}
+          studioCategory={studioCategory}
+          studioTone={studioTone}
+          autoTone={autoTone}
+          rate={voiceRate}
+          pitch={voicePitch}
+          volume={voiceVolume}
+          onSaveAsBook={onSaveConvertedAsBook}
+          onNotify={onNotify}
+        />
       </ErrorBoundary>
     );
   }
@@ -3210,44 +3180,33 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
       {/* Decoupled Content Sub-Views: kept mounted via CSS visibility so mode switches never unmount PDF canvases */}
       <div ref={tabStageRef} className="bb-chapter-stage">
-        {subTab === 'converter' && (
-          <div className="block">
-            <ErrorBoundary
-              scope="Text Converter"
-              compact
-              resetKeys={[book.id, targetLang]}
-              onReset={() => onChangeSubTab('original')}
-            >
-              <React.Suspense
-                fallback={
-                  <div className="mx-auto max-w-4xl px-4 py-12 flex items-center justify-center text-sm text-[#78716C]">
-                    <Loader2 className="h-4 w-4 animate-spin mr-2" />
-                    Loading converter…
-                  </div>
-                }
-              >
-                <TextConverterView
-                  targetLang={targetLang}
-                  onChangeTargetLang={onChangeTargetLang}
-                  translationMode={translationMode}
-                  onChangeMode={onChangeMode}
-                  keepTechTerms={keepTechTerms}
-                  simpleOutput={Boolean(simpleOutput)}
-                  onToggleSimpleOutput={onToggleSimpleOutput}
-                  persona={voicePersona}
-                  studioCategory={studioCategory}
-                  studioTone={studioTone}
-                  autoTone={autoTone}
-                  rate={voiceRate}
-                  pitch={voicePitch}
-                  volume={voiceVolume}
-                  onSaveAsBook={onSaveConvertedAsBook}
-                  onNotify={onNotify}
-                />
-              </React.Suspense>
-            </ErrorBoundary>
-          </div>
-        )}
+        <div className={subTab === 'converter' ? 'block' : 'hidden'}>
+          <ErrorBoundary
+            scope="Text Converter"
+            compact
+            resetKeys={[book.id, targetLang]}
+            onReset={() => onChangeSubTab('original')}
+          >
+            <TextConverterView
+              targetLang={targetLang}
+              onChangeTargetLang={onChangeTargetLang}
+              translationMode={translationMode}
+              onChangeMode={onChangeMode}
+              keepTechTerms={keepTechTerms}
+              simpleOutput={Boolean(simpleOutput)}
+              onToggleSimpleOutput={onToggleSimpleOutput}
+              persona={voicePersona}
+              studioCategory={studioCategory}
+              studioTone={studioTone}
+              autoTone={autoTone}
+              rate={voiceRate}
+              pitch={voicePitch}
+              volume={voiceVolume}
+              onSaveAsBook={onSaveConvertedAsBook}
+              onNotify={onNotify}
+            />
+          </ErrorBoundary>
+        </div>
 
         <div className={subTab === 'chapters' ? 'block' : 'hidden'}>
           <ErrorBoundary

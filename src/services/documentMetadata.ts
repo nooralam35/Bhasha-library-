@@ -151,18 +151,6 @@ export function isDirectPrintPlaceholderBook(
   );
 }
 
-export async function isLegacySyntheticBookPdf(blob: Blob): Promise<boolean> {
-  try {
-    const head = await blob.slice(0, 140).text();
-    return (
-      head.startsWith('%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>') &&
-      !head.includes('BhashaBook-BookPDF-v2')
-    );
-  } catch {
-    return false;
-  }
-}
-
 export function isBookMetadataIncomplete(book: BookRecord): boolean {
   if (!book.totalPages || book.totalPages < 1) return true;
   if (book.metadataStatus === 'missing' || book.metadataStatus === 'estimated') {

@@ -29,7 +29,7 @@ export interface MediaSessionActionCallbacks {
   onSeekTo: (targetSeconds: number) => void;
 }
 
-// 1.0s sub-audible (-90 dBFS) 8kHz 16-bit mono PCM WAV so mobile/desktop OSes treat playback as live active media across pauses & screen lock
+// 1.0s silent 8kHz 16-bit mono PCM WAV so OS keeps background audio focus alive smoothly across pauses & screen lock
 function createSilentKeepAliveWavUri(): string {
   const sampleRate = 8000;
   const numSamples = 8000; // 1.0s loop minimizes wakeup overhead while locking OS media focus
@@ -56,12 +56,6 @@ function createSilentKeepAliveWavUri(): string {
   view.setUint16(34, 16, true); // Bits per sample
   writeStr(36, 'data');
   view.setUint32(40, dataSize, true);
-
-  // Subtle +/-1 LSB (-90 dBFS) pattern prevents Chrome/WebKit from optimizing pure-zero buffers into idle suspend
-  for (let i = 0; i < numSamples; i++) {
-    const sample = i % 2 === 0 ? 1 : -1;
-    view.setInt16(44 + i * 2, sample, true);
-  }
 
   if (typeof btoa === 'function') {
     const bytes = new Uint8Array(buffer);
@@ -92,63 +86,6 @@ const keepAliveReasons = new Set<'narration' | 'ambient'>();
 let keepAliveAudio: HTMLAudioElement | null = null;
 let keepAliveWavUri: string | null = null;
 let keepAliveIntentActive = false;
-let keepAliveOscillator: OscillatorNode | null = null;
-let keepAliveOscGain: GainNode | null = null;
-let keepAliveAudioCtx: AudioContext | null = null;
-
-function ensureWebAudioKeepAlive(active: boolean): void {
-  if (typeof window === 'undefined') return;
-  if (!active) {
-    if (keepAliveOscillator) {
-      try {
-        keepAliveOscillator.stop();
-        keepAliveOscillator.disconnect();
-      } catch {
-        // ignore
-      }
-      keepAliveOscillator = null;
-    }
-    if (keepAliveOscGain) {
-      try {
-        keepAliveOscGain.disconnect();
-      } catch {
-        // ignore
-      }
-      keepAliveOscGain = null;
-    }
-    return;
-  }
-
-  try {
-    const Ctor =
-      window.AudioContext ||
-      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-    if (!Ctor) return;
-    if (!keepAliveAudioCtx) {
-      keepAliveAudioCtx = new Ctor();
-    }
-    if (
-      (keepAliveAudioCtx.state as string) === 'suspended' ||
-      (keepAliveAudioCtx.state as string) === 'interrupted'
-    ) {
-      keepAliveAudioCtx.resume().catch(() => {});
-    }
-    if (!keepAliveOscillator && typeof keepAliveAudioCtx.createOscillator === 'function') {
-      const osc = keepAliveAudioCtx.createOscillator();
-      const gain = keepAliveAudioCtx.createGain();
-      osc.type = 'sine';
-      osc.frequency.value = 30;
-      gain.gain.value = 0.00005;
-      osc.connect(gain);
-      gain.connect(keepAliveAudioCtx.destination);
-      osc.start();
-      keepAliveOscillator = osc;
-      keepAliveOscGain = gain;
-    }
-  } catch {
-    // Ignore restricted/headless AudioContext environments
-  }
-}
 
 function getKeepAliveAudio(): HTMLAudioElement | null {
   if (typeof window === 'undefined' || typeof Audio === 'undefined') return null;
@@ -171,14 +108,10 @@ function getKeepAliveAudio(): HTMLAudioElement | null {
   return keepAliveAudio;
 }
 
-export function isBackgroundKeepAliveActive(): boolean {
-  return keepAliveIntentActive && keepAliveReasons.size > 0;
-}
-
 /**
- * Maintains an active silent <audio> media stream + sub-audible AudioContext signal
- * whenever narration or continuous ambient audio is running, preventing mobile/desktop
- * OSes from suspending Web Audio playback or throttling sentence transitions when screen turns off.
+ * Maintains an active silent <audio> media stream in the browser whenever narration
+ * or continuous ambient audio is running, preventing mobile/desktop OSes from suspending
+ * Web Audio playback or throttling sentence transitions when the screen turns off.
  */
 export function setBackgroundAudioKeepAlive(
   reason: 'narration' | 'ambient',
@@ -191,7 +124,6 @@ export function setBackgroundAudioKeepAlive(
   }
 
   keepAliveIntentActive = keepAliveReasons.size > 0;
-  ensureWebAudioKeepAlive(keepAliveIntentActive);
   const audio = getKeepAliveAudio();
   if (!audio) return;
 
@@ -213,26 +145,10 @@ export function setBackgroundAudioKeepAlive(
 export function resumeBackgroundKeepAliveIfActive(): void {
   if (keepAliveReasons.size === 0) return;
   keepAliveIntentActive = true;
-  ensureWebAudioKeepAlive(true);
   const audio = getKeepAliveAudio();
   if (audio && audio.paused) {
     audio.play().catch(() => {});
   }
-}
-
-export function resetBackgroundKeepAliveForTests(): void {
-  keepAliveReasons.clear();
-  keepAliveIntentActive = false;
-  ensureWebAudioKeepAlive(false);
-  if (keepAliveAudio) {
-    try {
-      keepAliveAudio.pause();
-    } catch {
-      // ignore
-    }
-    keepAliveAudio = null;
-  }
-  keepAliveWavUri = null;
 }
 
 export function computeMediaPositionMetrics(

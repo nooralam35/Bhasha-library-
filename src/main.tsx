@@ -53,15 +53,9 @@ if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
 }
 
 if (typeof window !== 'undefined') {
-  const scheduleIdle =
-    typeof window.requestIdleCallback === 'function'
-      ? (fn: () => void) => window.requestIdleCallback(fn, { timeout: 600 })
-      : (fn: () => void) => window.setTimeout(fn, 120);
-  scheduleIdle(() => {
-    import('./services/pdfConfig')
-      .then(({ ensurePdfWorkerConfigured }) => ensurePdfWorkerConfigured(false))
-      .catch(() => {});
-  });
+  import('./services/pdfConfig')
+    .then(({ ensurePdfWorkerConfigured }) => ensurePdfWorkerConfigured(false))
+    .catch(() => {});
 
   window.addEventListener('unhandledrejection', (event) => {
     const reason = event.reason;

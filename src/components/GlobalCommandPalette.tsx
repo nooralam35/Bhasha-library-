@@ -9,11 +9,9 @@ import {
   Globe,
   Headphones,
   Home,
-  Keyboard,
   Languages,
   Library,
   Mic,
-  Monitor,
   Moon,
   Search,
   ShoppingBag,
@@ -54,9 +52,6 @@ interface GlobalCommandPaletteProps {
   onToggleDarkMode: () => void;
   onOpenAuthModal: () => void;
   onOpenProModal: () => void;
-  onOpenShortcuts?: () => void;
-  keepScreenAwake?: boolean;
-  onToggleKeepScreenAwake?: () => void;
 }
 
 export const GlobalCommandPalette: React.FC<GlobalCommandPaletteProps> = ({
@@ -78,9 +73,6 @@ export const GlobalCommandPalette: React.FC<GlobalCommandPaletteProps> = ({
   onToggleDarkMode,
   onOpenAuthModal,
   onOpenProModal,
-  onOpenShortcuts,
-  keepScreenAwake = false,
-  onToggleKeepScreenAwake,
 }) => {
   const [query, setQuery] = useState('');
   const [activeIndex, setActiveIndex] = useState(0);
@@ -251,32 +243,6 @@ export const GlobalCommandPalette: React.FC<GlobalCommandPaletteProps> = ({
         icon: <Crown className="w-4 h-4 text-[#9A3412] dark:text-[#EA580C]" />,
         run: closeAndRun(onOpenProModal),
       },
-      ...(onOpenShortcuts
-        ? [
-            {
-              id: 'tool-shortcuts',
-              label: 'Keyboard Shortcuts Guide (?)',
-              subtitle: 'Play/Pause (Space/K), Seek (J/L), Speed (,/.), Bookmark (B), Dual-Pane (D)',
-              group: 'Tools & Account' as const,
-              keywords: 'keyboard shortcuts hotkeys space play pause speed keybindings help',
-              icon: <Keyboard className="w-4 h-4 text-[#9A3412] dark:text-[#EA580C]" />,
-              run: closeAndRun(onOpenShortcuts),
-            },
-          ]
-        : []),
-      ...(onToggleKeepScreenAwake
-        ? [
-            {
-              id: 'tool-wake-lock',
-              label: keepScreenAwake ? 'Disable Screen Always Awake' : 'Keep Screen Awake While Reading',
-              subtitle: 'Prevent PC or mobile screen auto-sleep while audiobook is active',
-              group: 'Tools & Account' as const,
-              keywords: 'wake lock screen off awake background sleep keep alive',
-              icon: <Monitor className="w-4 h-4 text-[#9A3412] dark:text-[#EA580C]" />,
-              run: closeAndRun(onToggleKeepScreenAwake),
-            },
-          ]
-        : []),
     ];
 
     const dynamicSearchActions: GlobalCommandItem[] =
@@ -342,21 +308,18 @@ export const GlobalCommandPalette: React.FC<GlobalCommandPaletteProps> = ({
     darkMode,
     isProUser,
     isSignedIn,
-    keepScreenAwake,
     onClose,
     onOpenAuthModal,
     onOpenBook,
     onOpenConverter,
     onOpenProModal,
     onOpenQuranSection,
-    onOpenShortcuts,
     onOpenVoiceStudio,
     onOpenVoiceTranslator,
     onSearchStoreBooks,
     onSearchWorldBooks,
     onSelectTab,
     onToggleDarkMode,
-    onToggleKeepScreenAwake,
     onTriggerUpload,
     trimmed,
   ]);

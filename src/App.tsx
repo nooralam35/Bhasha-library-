@@ -1,65 +1,34 @@
-import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
 import { AuthGuard } from './components/AuthGuard';
 import { AudiobookDock } from './components/AudiobookDock';
+import { AuthModal } from './components/AuthModal';
 import { useAuth } from './contexts/AuthContext';
+import { CustomizeManagerModal } from './components/CustomizeManagerModal';
 import { DrawerPanel } from './components/DrawerPanel';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { ExportPdfView } from './components/ExportPdfView';
+import { GlobalCommandPalette } from './components/GlobalCommandPalette';
 import { LibraryView } from './components/LibraryView';
+import { NeuralVoiceStudioModal } from './components/NeuralVoiceStudioModal';
 import { OfflineIndicator } from './components/PWAInstallButton';
 import { ProAdBanner } from './components/AdSlot';
+import { ProSubscriptionModal } from './components/ProSubscriptionModal';
 import { recognizeAndCacheScannedPageOverlay } from './components/PdfPageCanvas';
+import { QuranView } from './components/QuranView';
 import { buildChapterSentenceModel, ReaderView } from './components/ReaderView';
-import type { SaveFileModalConfirmPayload } from './components/SaveFileLanguageModal';
+import {
+  SaveFileLanguageModal,
+  type SaveFileModalConfirmPayload,
+} from './components/SaveFileLanguageModal';
+import { ScanCopyQuickModal } from './components/ScanCopyQuickModal';
+import { StorefrontView } from './components/StorefrontView';
 import { TopNav } from './components/TopNav';
 import { ToastViewport, type ToastItem, type ToastTone } from './components/ToastViewport';
+import { VoiceTranslatorModal } from './components/VoiceTranslatorModal';
 import { WelcomeView } from './components/WelcomeView';
 import { WordPopover } from './components/WordPopover';
 import { WorldBooksView, type WorldBookActionMode } from './components/WorldBooksView';
-
-const ExportPdfView = lazy(() =>
-  import('./components/ExportPdfView').then((m) => ({ default: m.ExportPdfView }))
-);
-const QuranView = lazy(() =>
-  import('./components/QuranView').then((m) => ({ default: m.QuranView }))
-);
-const StorefrontView = lazy(() =>
-  import('./components/StorefrontView').then((m) => ({ default: m.StorefrontView }))
-);
-const AuthModal = lazy(() =>
-  import('./components/AuthModal').then((m) => ({ default: m.AuthModal }))
-);
-const CustomizeManagerModal = lazy(() =>
-  import('./components/CustomizeManagerModal').then((m) => ({ default: m.CustomizeManagerModal }))
-);
-const GlobalCommandPalette = lazy(() =>
-  import('./components/GlobalCommandPalette').then((m) => ({ default: m.GlobalCommandPalette }))
-);
-const KeyboardShortcutsModal = lazy(() =>
-  import('./components/KeyboardShortcutsModal').then((m) => ({ default: m.KeyboardShortcutsModal }))
-);
-const NeuralVoiceStudioModal = lazy(() =>
-  import('./components/NeuralVoiceStudioModal').then((m) => ({ default: m.NeuralVoiceStudioModal }))
-);
-const ProSubscriptionModal = lazy(() =>
-  import('./components/ProSubscriptionModal').then((m) => ({ default: m.ProSubscriptionModal }))
-);
-const SaveFileLanguageModal = lazy(() =>
-  import('./components/SaveFileLanguageModal').then((m) => ({ default: m.SaveFileLanguageModal }))
-);
-const ScanCopyQuickModal = lazy(() =>
-  import('./components/ScanCopyQuickModal').then((m) => ({ default: m.ScanCopyQuickModal }))
-);
-const VoiceTranslatorModal = lazy(() =>
-  import('./components/VoiceTranslatorModal').then((m) => ({ default: m.VoiceTranslatorModal }))
-);
-
-const LazyViewFallback: React.FC<{ label?: string }> = ({ label = 'Loading view…' }) => (
-  <div className="mx-auto max-w-5xl px-4 py-16 flex items-center justify-center text-sm text-[#78716C] dark:text-[#A8A29E]">
-    <span className="inline-block h-4 w-4 rounded-full border-2 border-[#9A3412] border-t-transparent animate-spin mr-2.5" />
-    <span>{label}</span>
-  </div>
-);
 import { findWorldLanguage } from './data/languages';
 import { useOnlineStatus } from './hooks/usePWA';
 import { createSafeId } from './utils/id';
@@ -91,7 +60,6 @@ import {
 import { generateTypographicCoverSvg } from './services/coverCropper';
 import {
   isDirectPrintPlaceholderBook,
-  isLegacySyntheticBookPdf,
   reconcilePageCountMonotonic,
 } from './services/documentMetadata';
 import {
@@ -123,6 +91,7 @@ import {
   ensureBookHasOriginalPdf,
   parseUploadedFile,
 } from './services/parsers';
+import { isLegacySyntheticBookPdf } from './services/pdfExporter';
 import {
   extractPdfSinglePageParagraphs,
   scheduleAdjacentPdfPrefetch,
@@ -143,11 +112,6 @@ import {
 } from './services/sessionStateStore';
 import { recordReadingActivity, recordTranslatedPage } from './services/readingStats';
 import { safeStorage } from './services/safeStorage';
-import {
-  MAX_SPEECH_RATE,
-  MIN_SPEECH_RATE,
-  SPEECH_RATE_STEP,
-} from './services/speechProsody';
 import {
   activateProPlan,
   loadAdBannerDismissed,
@@ -185,7 +149,6 @@ import { translateParagraphsAligned, translateTextCascaded } from './services/tr
 import { KeyedActionLock } from './utils/actionLock';
 import { triggerBlobDownload } from './utils/sandboxDownload';
 import {
-  cacheParsedWorldBookScanCopy,
   downloadFullPdfForWorldBook,
   downloadTranslatedWorldBookFile,
   fetchQuickViewPreview,
@@ -367,19 +330,6 @@ export default function App() {
   const [storeInitialQuery, setStoreInitialQuery] = useState<string>('');
   const [worldInitialQuery, setWorldInitialQuery] = useState<string>('');
   const [commandPaletteOpen, setCommandPaletteOpen] = useState<boolean>(false);
-  const [shortcutsOpen, setShortcutsOpen] = useState<boolean>(false);
-  const [isTransitioningAudio, setIsTransitioningAudio] = useState<boolean>(false);
-  const [keepScreenAwake, setKeepScreenAwake] = useState<boolean>(() => {
-    try {
-      return safeStorage.getItem('bhashabook_keep_awake_v1') === 'true';
-    } catch {
-      return false;
-    }
-  });
-  const lastNonZeroVolumeRef = useRef<number>(volume > 0 ? volume : 1.0);
-  if (volume > 0) {
-    lastNonZeroVolumeRef.current = volume;
-  }
   const [quranInitialWorkspaceTab, setQuranInitialWorkspaceTab] = useState<
     'reader' | 'tafsir' | 'hadith' | 'books' | 'study_hub' | null
   >(null);
@@ -554,26 +504,6 @@ export default function App() {
   }, [activePersonas, personaId]);
 
   useEffect(() => {
-    if (typeof window === 'undefined') return;
-    if (!getOptimizationPolicy().allowOverlayPrefetch) return;
-    const warmSecondaryViews = () => {
-      void import('./components/QuranView').catch(() => {});
-      void import('./components/StorefrontView').catch(() => {});
-      void import('./components/ExportPdfView').catch(() => {});
-    };
-    const w = window as unknown as {
-      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
-      cancelIdleCallback?: (id: number) => void;
-    };
-    if (typeof w.requestIdleCallback === 'function') {
-      const idleId = w.requestIdleCallback(warmSecondaryViews, { timeout: 2500 });
-      return () => w.cancelIdleCallback?.(idleId);
-    }
-    const timerId = window.setTimeout(warmSecondaryViews, 1500);
-    return () => window.clearTimeout(timerId);
-  }, []);
-
-  useEffect(() => {
     const globalPatch = {
       activeTab,
       readerSubTab,
@@ -730,11 +660,19 @@ export default function App() {
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
+    const handleGlobalKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setCommandPaletteOpen((prev) => !prev);
+      }
+    };
     const handleSwUpdate = () => {
       showNotice('A newer app update is cached and will activate automatically on reload.', 'info');
     };
+    window.addEventListener('keydown', handleGlobalKeyDown);
     window.addEventListener('bhasha-sw-update', handleSwUpdate);
     return () => {
+      window.removeEventListener('keydown', handleGlobalKeyDown);
       window.removeEventListener('bhasha-sw-update', handleSwUpdate);
     };
   }, [showNotice]);
@@ -869,38 +807,34 @@ export default function App() {
           setSleepRemainingSeconds(null);
           return false;
         }
-        setIsTransitioningAudio(true);
-        try {
-          if (cur.activeTab === 'reader' && continuePlaybackHandlerRef.current) {
-            const handled = await continuePlaybackHandlerRef.current();
-            return handled !== false;
-          }
-          if (!cur.activeBook) return false;
+        if (cur.activeTab === 'reader' && continuePlaybackHandlerRef.current) {
+          const handled = await continuePlaybackHandlerRef.current();
+          return handled !== false;
+        }
+        if (!cur.activeBook) return false;
 
-          // Cross-tab PDF page-by-page auto-advance when user is minimized or on Library/World tab
-          if (cur.activeBook.rawPdfBlob && cur.activeBook.rawPdfBlob.size >= 64) {
-            const totalPages = Math.max(
-              1,
-              cur.activeBook.totalPages || cur.activeBook.chapters.length || 1
+        // Cross-tab PDF page-by-page auto-advance when user is minimized or on Library/World tab
+        if (cur.activeBook.rawPdfBlob && cur.activeBook.rawPdfBlob.size >= 64) {
+          const totalPages = Math.max(
+            1,
+            cur.activeBook.totalPages || cur.activeBook.chapters.length || 1
+          );
+          const maxCand = Math.min(totalPages, cur.pdfPage + 12);
+          for (let candPage = cur.pdfPage + 1; candPage <= maxCand; candPage++) {
+            let sourceParas = (cur.activeBook.pageParagraphs?.[candPage - 1] || []).filter(
+              (p) => p.trim().length > 0
             );
-            for (let candPage = cur.pdfPage + 1; candPage <= totalPages; candPage++) {
-              if (candPage > cur.pdfPage + 1) {
-                await new Promise((r) => window.setTimeout(r, 0));
-              }
-              let sourceParas = (cur.activeBook.pageParagraphs?.[candPage - 1] || []).filter(
-                (p) => p.trim().length > 0
-              );
-              if (sourceParas.length > 0 && !hasReadablePdfParagraphs(sourceParas)) {
+            if (sourceParas.length > 0 && !hasReadablePdfParagraphs(sourceParas)) {
+              sourceParas = [];
+            }
+            if (sourceParas.length === 0) {
+              try {
+                sourceParas = await extractPdfSinglePageParagraphs(cur.activeBook.rawPdfBlob, candPage);
+              } catch {
                 sourceParas = [];
               }
-              if (sourceParas.length === 0) {
-                try {
-                  sourceParas = await extractPdfSinglePageParagraphs(cur.activeBook.rawPdfBlob, candPage);
-                } catch {
-                  sourceParas = [];
-                }
-              }
-              if (sourceParas.length === 0) continue;
+            }
+            if (sourceParas.length === 0) continue;
 
             const matchedChap = cur.activeBook.chapters.findIndex(
               (c) =>
@@ -1092,9 +1026,6 @@ export default function App() {
         );
         engineRef.current?.play(0);
         return true;
-        } finally {
-          setIsTransitioningAudio(false);
-        }
       },
     });
   }
@@ -1380,15 +1311,13 @@ export default function App() {
   ]);
 
   useEffect(() => {
-    const keepPlayingLockState =
-      isPlaying || isTransitioningAudio || Boolean(engineRef.current?.isAwaitingContinuation());
-    const state = keepPlayingLockState
+    const state = isPlaying
       ? 'playing'
       : activeSentences.length > 0
       ? 'paused'
       : 'none';
     syncMediaSessionPlaybackState(state);
-  }, [isPlaying, isTransitioningAudio, activeSentences.length]);
+  }, [isPlaying, activeSentences.length]);
 
   useEffect(() => {
     syncMediaSessionPosition(activeSentences, sentenceIndex, rate);
@@ -1424,82 +1353,12 @@ export default function App() {
           engineRef.current?.prevSentence();
           return;
         }
-        if (!cur.activeBook) return;
-        if (cur.activeBook.rawPdfBlob && cur.pdfPage > 1) {
-          const prevPg = cur.pdfPage - 1;
-          const prevPageParas = (cur.activeBook.pageParagraphs?.[prevPg - 1] || []).filter((p) =>
-            p.trim()
-          );
-          if (cur.isTranslatedAudio) {
-            const k1 = buildTranslationCacheKey(
-              cur.activeBook.id,
-              `page-${prevPg}`,
-              cur.targetLang,
-              cur.translationMode,
-              cur.keepTechTerms,
-              cur.simpleOutput
-            );
-            const k2 = `${cur.activeBook.id}::page-${prevPg}::${cur.targetLang}`;
-            const cachedT = cur.translatedCache[k1] || cur.translatedCache[k2];
-            if (cachedT?.length) {
-              const sents = buildChapterSentenceModel(cachedT, cur.targetLang).flatSentences;
-              if (sents.length > 0) {
-                setPdfPage(prevPg);
-                setSentenceIndex(0);
-                setTranslatedQueueSentences(sents);
-                engineRef.current?.setQueue(sents, resolveSpeechLang(cur.targetLang), 0);
-                if (cur.isPlaying) engineRef.current?.play(0);
-                return;
-              }
-            }
-          }
-          if (prevPageParas.length > 0) {
-            const sents = buildChapterSentenceModel(
-              prevPageParas,
-              cur.activeBook.language
-            ).flatSentences;
-            if (sents.length > 0) {
-              preserveOriginalPageQueueRef.current = true;
-              setIsTranslatedAudio(false);
-              setCustomOriginalSentences(sents);
-              setPdfPage(prevPg);
-              setSentenceIndex(0);
-              engineRef.current?.setQueue(sents, resolveSpeechLang(cur.activeBook.language), 0);
-              if (cur.isPlaying) engineRef.current?.play(0);
-              return;
-            }
-          }
-        }
-        if (cur.chapterIndex > 0) {
+        if (cur.activeBook && cur.chapterIndex > 0 && !cur.isTranslatedAudio) {
           const prevChap = cur.chapterIndex - 1;
-          if (cur.isTranslatedAudio) {
-            const k1 = buildTranslationCacheKey(
-              cur.activeBook.id,
-              prevChap,
-              cur.targetLang,
-              cur.translationMode,
-              cur.keepTechTerms,
-              cur.simpleOutput
-            );
-            const k2 = `${cur.activeBook.id}::${prevChap}::${cur.targetLang}`;
-            const cachedT = cur.translatedCache[k1] || cur.translatedCache[k2];
-            if (cachedT?.length) {
-              const prevSents = buildChapterSentenceModel(cachedT, cur.targetLang).flatSentences;
-              if (prevSents.length > 0) {
-                setChapterIndex(prevChap);
-                setSentenceIndex(0);
-                setTranslatedQueueSentences(prevSents);
-                engineRef.current?.setQueue(prevSents, resolveSpeechLang(cur.targetLang), 0);
-                if (cur.isPlaying) engineRef.current?.play(0);
-                return;
-              }
-            }
-          }
           const prevSents = buildChapterSentenceModel(
             cur.activeBook.chapters[prevChap].paragraphs,
             cur.activeBook.language
           ).flatSentences;
-          setIsTranslatedAudio(false);
           setChapterIndex(prevChap);
           setSentenceIndex(0);
           engineRef.current?.setQueue(prevSents, resolveSpeechLang(cur.activeBook.language), 0);
@@ -1515,40 +1374,16 @@ export default function App() {
           engineRef.current?.nextSentence();
           return;
         }
-        if (cur.activeTab === 'reader' && continuePlaybackHandlerRef.current) {
-          void continuePlaybackHandlerRef.current();
-          return;
-        }
-        if (cur.activeBook && cur.chapterIndex < cur.activeBook.chapters.length - 1) {
+        if (
+          cur.activeBook &&
+          cur.chapterIndex < cur.activeBook.chapters.length - 1 &&
+          !cur.isTranslatedAudio
+        ) {
           const nextChap = cur.chapterIndex + 1;
-          if (cur.isTranslatedAudio) {
-            const k1 = buildTranslationCacheKey(
-              cur.activeBook.id,
-              nextChap,
-              cur.targetLang,
-              cur.translationMode,
-              cur.keepTechTerms,
-              cur.simpleOutput
-            );
-            const k2 = `${cur.activeBook.id}::${nextChap}::${cur.targetLang}`;
-            const cachedT = cur.translatedCache[k1] || cur.translatedCache[k2];
-            if (cachedT?.length) {
-              const nextSents = buildChapterSentenceModel(cachedT, cur.targetLang).flatSentences;
-              if (nextSents.length > 0) {
-                setChapterIndex(nextChap);
-                setSentenceIndex(0);
-                setTranslatedQueueSentences(nextSents);
-                engineRef.current?.setQueue(nextSents, resolveSpeechLang(cur.targetLang), 0);
-                if (cur.isPlaying) engineRef.current?.play(0);
-                return;
-              }
-            }
-          }
           const nextSents = buildChapterSentenceModel(
             cur.activeBook.chapters[nextChap].paragraphs,
             cur.activeBook.language
           ).flatSentences;
-          setIsTranslatedAudio(false);
           setChapterIndex(nextChap);
           setSentenceIndex(0);
           engineRef.current?.setQueue(nextSents, resolveSpeechLang(cur.activeBook.language), 0);
@@ -1667,7 +1502,6 @@ export default function App() {
       studioTone,
       autoTone,
       lockedVoiceId: binding.neuralVoiceName,
-      keepScreenAwake,
     });
   }, [
     rate,
@@ -1683,7 +1517,6 @@ export default function App() {
     studioCategory,
     studioTone,
     autoTone,
-    keepScreenAwake,
   ]);
 
   const applyStudioVoiceSelection = useCallback(
@@ -2885,25 +2718,16 @@ export default function App() {
 
       setImportingWorldId(item.id);
       setImportingActionMode(mode);
-      setImportProgress({ stage: `Connecting to ${item.title}…`, percent: 12 });
+      setImportProgress({ stage: `Opening ${item.title}…`, percent: 8 });
       try {
         let parsedBook = await findValidCachedBookForWorldItem(item, true);
-        if (parsedBook) {
-          cacheParsedWorldBookScanCopy(item.id, parsedBook, item);
-        } else {
-          parsedBook = await importWorldBook(
-            item,
-            category,
-            (stage, percent) => {
-              setImportProgress({ stage, percent });
-            },
-            { fastOpen: true }
-          );
+        if (!parsedBook) {
+          parsedBook = await importWorldBook(item, category, (stage, percent) => {
+            setImportProgress({ stage, percent });
+          });
+          await saveBook(parsedBook);
+          syncBookToCloudIfSignedIn(parsedBook);
           setBooks((prev) => [parsedBook!, ...prev]);
-          // Persist heavy PDF blob + cloud sync asynchronously AFTER opening so Reader never stalls on disk I/O
-          void saveBook(parsedBook)
-            .then(() => syncBookToCloudIfSignedIn(parsedBook!))
-            .catch(() => {});
         }
 
         if (parsedBook.rawPdfBlob && parsedBook.rawPdfBlob.size >= 64) {
@@ -4025,388 +3849,6 @@ export default function App() {
     [activeBook, showNotice]
   );
 
-  const handleToggleKeepScreenAwake = useCallback(() => {
-    setKeepScreenAwake((prev) => {
-      const next = !prev;
-      try {
-        safeStorage.setItem('bhashabook_keep_awake_v1', next ? 'true' : 'false');
-      } catch {
-        // ignore storage errors
-      }
-      showNotice(
-        next
-          ? 'Screen Wake Lock enabled — screen stays awake while reading.'
-          : 'Screen Lock allowed — background playback continues with screen off.',
-        'info'
-      );
-      return next;
-    });
-  }, [showNotice]);
-
-  // Proactive lookahead pre-extraction / pre-translation near page or chapter boundaries so narration transitions have zero break
-  const prefetchedBoundaryRef = useRef<string>('');
-  useEffect(() => {
-    if (!isPlaying || !activeBook || activeSentences.length === 0) return;
-    if (sentenceIndex < Math.max(0, activeSentences.length - 2)) return;
-
-    const boundarySig = `${activeBook.id}::${pdfPage}::${chapterIndex}::${isTranslatedAudio ? targetLang : 'orig'}`;
-    if (prefetchedBoundaryRef.current === boundarySig) return;
-    prefetchedBoundaryRef.current = boundarySig;
-
-    if (activeBook.rawPdfBlob && activeBook.rawPdfBlob.size >= 64) {
-      const totalPages = Math.max(1, activeBook.totalPages || activeBook.chapters.length || 1);
-      if (pdfPage >= totalPages) return;
-      const nextPg = pdfPage + 1;
-      scheduleAdjacentPdfPrefetch({
-        pdfBlob: activeBook.rawPdfBlob,
-        anchorPage: pdfPage,
-        zoomPercent: 115,
-        stepSize: 1,
-        includeAnchor: false,
-      });
-      if (isTranslatedAudio && isOnline) {
-        const candKey = buildTranslationCacheKey(
-          activeBook.id,
-          `page-${nextPg}`,
-          targetLang,
-          translationMode,
-          keepTechTerms,
-          simpleOutput
-        );
-        if (!translatedCache[candKey]) {
-          void (async () => {
-            try {
-              let paras = (activeBook.pageParagraphs?.[nextPg - 1] || []).filter((p) => p.trim());
-              if (paras.length === 0 || !hasReadablePdfParagraphs(paras)) {
-                paras = await extractPdfSinglePageParagraphs(activeBook.rawPdfBlob!, nextPg);
-              }
-              if (paras.length > 0) {
-                const translated = await translateParagraphsAligned(
-                  paras,
-                  activeBook.language || 'auto',
-                  targetLang,
-                  () => {},
-                  undefined,
-                  { mode: translationMode, keepTechTerms, simple: simpleOutput }
-                );
-                if (translated.length > 0) {
-                  setTranslatedCache((prev) => ({
-                    ...prev,
-                    [candKey]: translated,
-                    [`${activeBook.id}::page-${nextPg}::${targetLang}`]: translated,
-                  }));
-                }
-              }
-            } catch {
-              // Silent background prefetch
-            }
-          })();
-        }
-      }
-    } else if (isTranslatedAudio && isOnline && chapterIndex + 1 < activeBook.chapters.length) {
-      const nextChap = chapterIndex + 1;
-      const nextParas = activeBook.chapters[nextChap]?.paragraphs || [];
-      const candKey = buildTranslationCacheKey(
-        activeBook.id,
-        nextChap,
-        targetLang,
-        translationMode,
-        keepTechTerms,
-        simpleOutput
-      );
-      if (nextParas.length > 0 && !translatedCache[candKey]) {
-        void translateParagraphsAligned(
-          nextParas,
-          activeBook.language || 'auto',
-          targetLang,
-          () => {},
-          undefined,
-          { mode: translationMode, keepTechTerms, simple: simpleOutput }
-        )
-          .then((translated) => {
-            if (translated.length > 0) {
-              setTranslatedCache((prev) => ({
-                ...prev,
-                [candKey]: translated,
-                [`${activeBook.id}::${nextChap}::${targetLang}`]: translated,
-              }));
-            }
-          })
-          .catch(() => {});
-      }
-    }
-  }, [
-    isPlaying,
-    activeBook,
-    activeSentences.length,
-    sentenceIndex,
-    pdfPage,
-    chapterIndex,
-    isTranslatedAudio,
-    isOnline,
-    targetLang,
-    translationMode,
-    keepTechTerms,
-    simpleOutput,
-    translatedCache,
-  ]);
-
-  // Comprehensive global & reader-aware keyboard shortcuts
-  useEffect(() => {
-    if (typeof window === 'undefined') return;
-
-    const isEditableElement = (el: HTMLElement | null): boolean => {
-      if (!el) return false;
-      const tag = el.tagName;
-      if (tag === 'TEXTAREA' || tag === 'SELECT' || el.isContentEditable) return true;
-      if (el.getAttribute('role') === 'textbox') return true;
-      if (tag === 'INPUT') {
-        const type = ((el as HTMLInputElement).type || 'text').toLowerCase();
-        return !['button', 'submit', 'reset', 'checkbox', 'radio', 'range'].includes(type);
-      }
-      return false;
-    };
-
-    const isNativeActionControl = (el: HTMLElement | null): boolean => {
-      if (!el) return false;
-      const tag = el.tagName;
-      if (tag === 'BUTTON' || tag === 'A' || tag === 'SUMMARY' || tag === 'SELECT' || tag === 'INPUT') {
-        return true;
-      }
-      return el.getAttribute('role') === 'button';
-    };
-
-    const toggleGlobalPlayback = () => {
-      unlockAudioPlayback();
-      ambientSoundEngine.unlock();
-      if (engineRef.current && isPlaying) {
-        cancelContinuationRef.current?.();
-        engineRef.current.togglePlay();
-        return;
-      }
-      if (
-        hasSeparateAudioResumeRef.current ||
-        (activeSentences.length === 0 && audioCheckpoint.bookId)
-      ) {
-        handleResumeAudio();
-        return;
-      }
-      if (activeSentences.length > 0) {
-        engineRef.current?.togglePlay();
-      }
-    };
-
-    const onGlobalKeyDown = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
-        e.preventDefault();
-        setCommandPaletteOpen((prev) => !prev);
-        return;
-      }
-
-      if (e.key === 'Escape') {
-        if (shortcutsOpen) {
-          setShortcutsOpen(false);
-          return;
-        }
-        if (commandPaletteOpen) {
-          setCommandPaletteOpen(false);
-          return;
-        }
-      }
-
-      if (commandPaletteOpen) return;
-
-      const target = e.target as HTMLElement | null;
-      if (isEditableElement(target)) return;
-
-      if (e.key === 'F1' || (e.key === '?' && !e.ctrlKey && !e.metaKey && !e.altKey)) {
-        e.preventDefault();
-        setShortcutsOpen((prev) => !prev);
-        return;
-      }
-
-      if (shortcutsOpen) return;
-
-      if (e.altKey && !e.ctrlKey && !e.metaKey) {
-        const numTabs: AppTab[] = ['welcome', 'world', 'reader', 'library', 'quran', 'store'];
-        const digit = Number(e.key);
-        if (digit >= 1 && digit <= 6) {
-          e.preventDefault();
-          setActiveTab(numTabs[digit - 1]);
-          return;
-        }
-        if (e.key === 'ArrowLeft') {
-          e.preventDefault();
-          unlockAudioPlayback();
-          engineRef.current?.prevSentence();
-          return;
-        }
-        if (e.key === 'ArrowRight') {
-          e.preventDefault();
-          unlockAudioPlayback();
-          engineRef.current?.nextSentence();
-          return;
-        }
-      }
-
-      if (e.ctrlKey || e.metaKey || e.altKey) return;
-
-      const lower = e.key.toLowerCase();
-
-      if (e.key === ' ' || e.code === 'Space') {
-        if (isNativeActionControl(target)) return;
-        e.preventDefault();
-        toggleGlobalPlayback();
-        return;
-      }
-
-      if (lower === 'k' && !e.shiftKey) {
-        e.preventDefault();
-        toggleGlobalPlayback();
-        return;
-      }
-
-      if (lower === 'j' && !e.shiftKey) {
-        e.preventDefault();
-        unlockAudioPlayback();
-        engineRef.current?.prevSentence();
-        return;
-      }
-
-      if (lower === 'l' && !e.shiftKey) {
-        e.preventDefault();
-        unlockAudioPlayback();
-        engineRef.current?.nextSentence();
-        return;
-      }
-
-      if (lower === 's' && !e.shiftKey) {
-        e.preventDefault();
-        cancelContinuationRef.current?.();
-        engineRef.current?.stop();
-        showNotice('Audiobook playback stopped.', 'info');
-        return;
-      }
-
-      if (lower === 'm' && !e.shiftKey) {
-        e.preventDefault();
-        userModifiedVoicePrefsRef.current = true;
-        setVolume((prevVol) => {
-          if (prevVol > 0) {
-            lastNonZeroVolumeRef.current = prevVol;
-            showNotice('Audio muted (M to unmute).', 'info');
-            return 0;
-          }
-          const restored = lastNonZeroVolumeRef.current > 0 ? lastNonZeroVolumeRef.current : 1.0;
-          showNotice(`Audio unmuted (${Math.round(restored * 100)}%).`, 'info');
-          return restored;
-        });
-        return;
-      }
-
-      if (e.key === ',' || (e.shiftKey && e.key === 'ArrowDown')) {
-        e.preventDefault();
-        userModifiedVoicePrefsRef.current = true;
-        setRate((r) => {
-          const next = Math.max(MIN_SPEECH_RATE, Number((r - SPEECH_RATE_STEP).toFixed(2)));
-          showNotice(`Narration speed: ${next.toFixed(2).replace(/0$/, '')}x`, 'info');
-          return next;
-        });
-        return;
-      }
-
-      if (e.key === '.' || (e.shiftKey && e.key === 'ArrowUp')) {
-        e.preventDefault();
-        userModifiedVoicePrefsRef.current = true;
-        setRate((r) => {
-          const next = Math.min(MAX_SPEECH_RATE, Number((r + SPEECH_RATE_STEP).toFixed(2)));
-          showNotice(`Narration speed: ${next.toFixed(2).replace(/0$/, '')}x`, 'info');
-          return next;
-        });
-        return;
-      }
-
-      if (lower === 'r' && !e.shiftKey) {
-        e.preventDefault();
-        userModifiedVoicePrefsRef.current = true;
-        setRate(1.0);
-        showNotice('Narration speed reset to 1.0x Normal.', 'info');
-        return;
-      }
-
-      if (e.shiftKey && lower === 't') {
-        e.preventDefault();
-        setDarkMode((d) => {
-          const next = !d;
-          showNotice(next ? 'Dark theme enabled.' : 'Warm paper theme enabled.', 'info');
-          return next;
-        });
-        return;
-      }
-
-      if (e.shiftKey && activeTab !== 'reader' && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
-        if (!activeBook) return;
-        e.preventDefault();
-        if (e.key === 'ArrowLeft') {
-          if (chapterIndex > 0) handleSelectChapter(chapterIndex - 1);
-        } else if (chapterIndex < activeBook.chapters.length - 1) {
-          handleSelectChapter(chapterIndex + 1);
-        }
-        return;
-      }
-
-      if (activeBook && activeTab === 'reader') {
-        if (lower === 'd' && !e.shiftKey) {
-          e.preventDefault();
-          setIsDualPane((d) => {
-            const next = !d;
-            if (next && (readerSubTab === 'chapters' || readerSubTab === 'converter')) {
-              setReaderSubTab('original');
-            }
-            showNotice(next ? 'Dual-pane view enabled.' : 'Dual-pane view closed.', 'info');
-            return next;
-          });
-          return;
-        }
-        if (lower === 't' && !e.shiftKey) {
-          e.preventDefault();
-          const switchToOrig = readerSubTab === 'translated' || isDualPane;
-          setIsDualPane(false);
-          setReaderSubTab(switchToOrig ? 'original' : 'translated');
-          return;
-        }
-        if (lower === 'b' && !e.shiftKey && activeChapter) {
-          e.preventDefault();
-          const pageDisplay = activeBook.rawPdfBlob ? pdfPage : chapterIndex + 1;
-          const excerpt = activeSentences[sentenceIndex] || activeChapter.title;
-          void handleBookmarkPageOrSentence(pageDisplay, sentenceIndex, excerpt);
-          return;
-        }
-      }
-    };
-
-    window.addEventListener('keydown', onGlobalKeyDown);
-    return () => window.removeEventListener('keydown', onGlobalKeyDown);
-  }, [
-    activeBook,
-    activeChapter,
-    activeSentences,
-    activeTab,
-    audioCheckpoint.bookId,
-    chapterIndex,
-    commandPaletteOpen,
-    handleBookmarkPageOrSentence,
-    handleResumeAudio,
-    handleSelectChapter,
-    isDualPane,
-    isPlaying,
-    pdfPage,
-    readerSubTab,
-    sentenceIndex,
-    shortcutsOpen,
-    showNotice,
-  ]);
-
   const handleExportJson = useCallback(async () => {
     await actionLockRef.current.runLocked(
       'export-json',
@@ -4853,58 +4295,52 @@ export default function App() {
 
           {activeTab === 'export' && (
             <ErrorBoundary key="export" scope="PDF Export">
-              <Suspense fallback={<LazyViewFallback label="Loading PDF Exporter…" />}>
-                <ExportPdfView
-                  book={activeBook}
-                  activeChapterIndex={chapterIndex}
-                  targetLang={targetLang}
-                  translationMode={translationMode}
-                  keepTechTerms={keepTechTerms}
-                  simpleOutput={simpleOutput}
-                  translatedCache={translatedCache}
-                  onGoToLibrary={() => setActiveTab('library')}
-                  onNotify={showNotice}
-                />
-              </Suspense>
+              <ExportPdfView
+                book={activeBook}
+                activeChapterIndex={chapterIndex}
+                targetLang={targetLang}
+                translationMode={translationMode}
+                keepTechTerms={keepTechTerms}
+                simpleOutput={simpleOutput}
+                translatedCache={translatedCache}
+                onGoToLibrary={() => setActiveTab('library')}
+                onNotify={showNotice}
+              />
             </ErrorBoundary>
           )}
 
           {activeTab === 'quran' && (
             <ErrorBoundary key="quran" scope="Al-Quran">
-              <Suspense fallback={<LazyViewFallback label="Loading Al-Quran…" />}>
-                <QuranView
-                  targetLang={targetLang}
-                  translationMode={translationMode}
-                  onChangeMode={setTranslationMode}
-                  keepTechTerms={keepTechTerms}
-                  onListenTranslated={(sents, langCode, title) =>
-                    handleListenTranslated(sents, 0, langCode, title)
-                  }
-                  onWordLookup={handleWordLookup}
-                  isActive={activeTab === 'quran'}
-                  initialWorkspaceTab={quranInitialWorkspaceTab}
-                  onConsumeInitialWorkspaceTab={() => setQuranInitialWorkspaceTab(null)}
-                />
-              </Suspense>
+              <QuranView
+                targetLang={targetLang}
+                translationMode={translationMode}
+                onChangeMode={setTranslationMode}
+                keepTechTerms={keepTechTerms}
+                onListenTranslated={(sents, langCode, title) =>
+                  handleListenTranslated(sents, 0, langCode, title)
+                }
+                onWordLookup={handleWordLookup}
+                isActive={activeTab === 'quran'}
+                initialWorkspaceTab={quranInitialWorkspaceTab}
+                onConsumeInitialWorkspaceTab={() => setQuranInitialWorkspaceTab(null)}
+              />
             </ErrorBoundary>
           )}
 
           {activeTab === 'store' && (
             <ErrorBoundary key="store" scope="Book Store">
-              <Suspense fallback={<LazyViewFallback label="Loading Book Store…" />}>
-                <StorefrontView
-                  isProUser={proState.isProUser}
-                  authUser={authUser}
-                  initialSearchQuery={storeInitialQuery}
-                  onConsumeInitialQuery={() => setStoreInitialQuery('')}
-                  onOpenWorldWithBook={(q) => {
-                    setWorldInitialQuery(q);
-                    setActiveTab('world');
-                  }}
-                  onOpenProModal={() => setProModalOpen(true)}
-                  onNotify={showNotice}
-                />
-              </Suspense>
+              <StorefrontView
+                isProUser={proState.isProUser}
+                authUser={authUser}
+                initialSearchQuery={storeInitialQuery}
+                onConsumeInitialQuery={() => setStoreInitialQuery('')}
+                onOpenWorldWithBook={(q) => {
+                  setWorldInitialQuery(q);
+                  setActiveTab('world');
+                }}
+                onOpenProModal={() => setProModalOpen(true)}
+                onNotify={showNotice}
+              />
             </ErrorBoundary>
           )}
         </div>
@@ -5059,9 +4495,6 @@ export default function App() {
           }}
           onOpenVoiceStudio={() => setVoiceStudioOpen(true)}
           onOpenCustomize={() => setCustomizeOpen(true)}
-          keepScreenAwake={keepScreenAwake}
-          onToggleKeepScreenAwake={handleToggleKeepScreenAwake}
-          onOpenShortcuts={() => setShortcutsOpen(true)}
         />
       </ErrorBoundary>
       )}
@@ -5141,317 +4574,273 @@ export default function App() {
         />
       </ErrorBoundary>
 
-      {saveModalTarget && (
-        <ErrorBoundary
-          scope="Save Translated PDF"
-          compact
-          autoResetDelayMs={1200}
-          resetKeys={[saveModalTarget?.item.id, targetLang]}
-          onReset={() => {
+      <ErrorBoundary
+        scope="Save Translated PDF"
+        compact
+        autoResetDelayMs={1200}
+        resetKeys={[saveModalTarget?.item.id, targetLang]}
+        onReset={() => {
+          setDownloadingOriginalId(null);
+          setImportProgress(null);
+          setSaveModalTarget(null);
+        }}
+      >
+        <SaveFileLanguageModal
+          book={saveModalTarget?.item || null}
+          defaultTargetLang={targetLang}
+          defaultTranslationMode={translationMode}
+          defaultKeepTechTerms={keepTechTerms}
+          defaultSimpleOutput={simpleOutput}
+          isProcessing={Boolean(downloadingOriginalId)}
+          progress={downloadingOriginalId ? importProgress : null}
+          onClose={() => {
+            saveModalAbortRef.current?.abort();
             setDownloadingOriginalId(null);
             setImportProgress(null);
             setSaveModalTarget(null);
           }}
-        >
-          <Suspense fallback={null}>
-            <SaveFileLanguageModal
-              book={saveModalTarget?.item || null}
-              defaultTargetLang={targetLang}
-              defaultTranslationMode={translationMode}
-              defaultKeepTechTerms={keepTechTerms}
-              defaultSimpleOutput={simpleOutput}
-              isProcessing={Boolean(downloadingOriginalId)}
-              progress={downloadingOriginalId ? importProgress : null}
-              onClose={() => {
-                saveModalAbortRef.current?.abort();
-                setDownloadingOriginalId(null);
-                setImportProgress(null);
-                setSaveModalTarget(null);
-              }}
-              onConfirm={handleConfirmSaveModal}
-            />
-          </Suspense>
-        </ErrorBoundary>
-      )}
+          onConfirm={handleConfirmSaveModal}
+        />
+      </ErrorBoundary>
 
-      {scanModalState && (
-        <ErrorBoundary
-          scope="OCR & Scan Copy"
-          compact
-          autoResetDelayMs={1200}
-          resetKeys={[scanModalState?.book.id, scanModalState?.loading]}
-          onReset={() => setScanModalState(null)}
-        >
-          <Suspense fallback={null}>
-            <ScanCopyQuickModal
-              book={scanModalState?.book || null}
-              preview={scanModalState?.preview || null}
-              previewLoading={Boolean(scanModalState?.previewLoading)}
-              payload={scanModalState?.payload || null}
-              loading={Boolean(scanModalState?.loading)}
-              progress={scanModalState?.progress || null}
-              error={scanModalState?.error || null}
-              downloadingFile={Boolean(downloadingWorldFileId)}
-              isProUser={proState.isProUser}
-              onOpenProModal={() => setProModalOpen(true)}
-              onOpenStoreWithBook={(q) => {
-                setStoreInitialQuery(q);
-                setActiveTab('store');
-              }}
-              onClose={() => {
-                scanCopyAbortRef.current?.abort();
-                setScanModalState(null);
-              }}
-              onInitiateFullScan={handleStartFullScanFromModal}
-              onDownloadPdf={handleDownloadWorldBookFile}
-              onOpenSaveFileModal={(book) => {
-                setSaveModalTarget({
-                  item: book,
-                  category: scanModalState?.category || 'All Books',
-                });
-              }}
-              onOpenFullPrintReader={async (book) => {
-                await handleImportWorldPrintBook(book, scanModalState?.category || 'All Books');
-              }}
-            />
-          </Suspense>
-        </ErrorBoundary>
-      )}
+      <ErrorBoundary
+        scope="OCR & Scan Copy"
+        compact
+        autoResetDelayMs={1200}
+        resetKeys={[scanModalState?.book.id, scanModalState?.loading]}
+        onReset={() => setScanModalState(null)}
+      >
+        <ScanCopyQuickModal
+          book={scanModalState?.book || null}
+          preview={scanModalState?.preview || null}
+          previewLoading={Boolean(scanModalState?.previewLoading)}
+          payload={scanModalState?.payload || null}
+          loading={Boolean(scanModalState?.loading)}
+          progress={scanModalState?.progress || null}
+          error={scanModalState?.error || null}
+          downloadingFile={Boolean(downloadingWorldFileId)}
+          isProUser={proState.isProUser}
+          onOpenProModal={() => setProModalOpen(true)}
+          onOpenStoreWithBook={(q) => {
+            setStoreInitialQuery(q);
+            setActiveTab('store');
+          }}
+          onClose={() => {
+            scanCopyAbortRef.current?.abort();
+            setScanModalState(null);
+          }}
+          onInitiateFullScan={handleStartFullScanFromModal}
+          onDownloadPdf={handleDownloadWorldBookFile}
+          onOpenSaveFileModal={(book) => {
+            setSaveModalTarget({
+              item: book,
+              category: scanModalState?.category || 'All Books',
+            });
+          }}
+          onOpenFullPrintReader={async (book) => {
+            await handleImportWorldPrintBook(book, scanModalState?.category || 'All Books');
+          }}
+        />
+      </ErrorBoundary>
 
-      {voiceTranslatorOpen && (
-        <ErrorBoundary
-          scope="Live Voice Translator"
-          compact
-          autoResetDelayMs={1200}
-          resetKeys={[voiceTranslatorOpen, voiceMode, targetLang]}
-          onReset={() => setVoiceTranslatorOpen(false)}
-        >
-          <Suspense fallback={null}>
-            <VoiceTranslatorModal
-              open={voiceTranslatorOpen}
-              languages={activeLanguages}
-              defaultTargetLang={targetLang}
-              voiceMode={voiceMode}
-              rate={rate}
-              pitch={pitch}
-              volume={volume}
-              persona={
-                activePersonas.find((p) => p.id === personaId) ||
-                activePersonas.find((p) => p.id === 'meera') ||
-                activePersonas[0]
-              }
-              studioCategory={studioCategory}
-              studioTone={studioTone}
-              autoTone={autoTone}
-              translationMode={translationMode}
-              keepTechTerms={keepTechTerms}
-              simpleOutput={simpleOutput}
-              onToggleSimpleOutput={() => setSimpleOutput((s) => !s)}
-              onChangeTranslationMode={setTranslationMode}
-              onClose={() => setVoiceTranslatorOpen(false)}
-              onChangeVoiceMode={(m) => {
-                setVoiceMode(m);
-                setSelectedVoiceURI('');
-              }}
-            />
-          </Suspense>
-        </ErrorBoundary>
-      )}
+      <ErrorBoundary
+        scope="Live Voice Translator"
+        compact
+        autoResetDelayMs={1200}
+        resetKeys={[voiceTranslatorOpen, voiceMode, targetLang]}
+        onReset={() => setVoiceTranslatorOpen(false)}
+      >
+        <VoiceTranslatorModal
+          open={voiceTranslatorOpen}
+          languages={activeLanguages}
+          defaultTargetLang={targetLang}
+          voiceMode={voiceMode}
+          rate={rate}
+          pitch={pitch}
+          volume={volume}
+          persona={
+            activePersonas.find((p) => p.id === personaId) ||
+            activePersonas.find((p) => p.id === 'meera') ||
+            activePersonas[0]
+          }
+          studioCategory={studioCategory}
+          studioTone={studioTone}
+          autoTone={autoTone}
+          translationMode={translationMode}
+          keepTechTerms={keepTechTerms}
+          simpleOutput={simpleOutput}
+          onToggleSimpleOutput={() => setSimpleOutput((s) => !s)}
+          onChangeTranslationMode={setTranslationMode}
+          onClose={() => setVoiceTranslatorOpen(false)}
+          onChangeVoiceMode={(m) => {
+            setVoiceMode(m);
+            setSelectedVoiceURI('');
+          }}
+        />
+      </ErrorBoundary>
 
-      {voiceStudioOpen && (
-        <ErrorBoundary
-          scope="Natural Voice Studio"
-          compact
-          autoResetDelayMs={1200}
-          resetKeys={[voiceStudioOpen, personaId, studioCategory, studioTone, voiceMode]}
-          onReset={() => setVoiceStudioOpen(false)}
-        >
-          <Suspense fallback={null}>
-            <NeuralVoiceStudioModal
-              open={voiceStudioOpen}
-              personas={activePersonas}
-              selectedPersonaId={personaId}
-              studioCategory={studioCategory}
-              studioTone={studioTone}
-              autoTone={autoTone}
-              voiceMode={voiceMode}
-              rate={rate}
-              pitch={pitch}
-              activeSpeechLangCode={isTranslatedAudio ? targetLang : activeBook?.language || 'en'}
-              languages={activeLanguages}
-              targetLang={targetLang}
-              translationMode={translationMode}
-              keepTechTerms={keepTechTerms}
-              simpleOutput={simpleOutput}
-              onClose={() => setVoiceStudioOpen(false)}
-              onApplySelection={applyStudioVoiceSelection}
-              onListenWithPersona={handleListenWithStudioPersona}
-              onPauseMainPlayback={() => engineRef.current?.pause()}
-              onOpenFullTextConverter={() => {
-                setActiveTab('reader');
-                setReaderSubTab('converter');
-              }}
-            />
-          </Suspense>
-        </ErrorBoundary>
-      )}
+      <ErrorBoundary
+        scope="Natural Voice Studio"
+        compact
+        autoResetDelayMs={1200}
+        resetKeys={[voiceStudioOpen, personaId, studioCategory, studioTone, voiceMode]}
+        onReset={() => setVoiceStudioOpen(false)}
+      >
+        <NeuralVoiceStudioModal
+          open={voiceStudioOpen}
+          personas={activePersonas}
+          selectedPersonaId={personaId}
+          studioCategory={studioCategory}
+          studioTone={studioTone}
+          autoTone={autoTone}
+          voiceMode={voiceMode}
+          rate={rate}
+          pitch={pitch}
+          activeSpeechLangCode={isTranslatedAudio ? targetLang : activeBook?.language || 'en'}
+          languages={activeLanguages}
+          targetLang={targetLang}
+          translationMode={translationMode}
+          keepTechTerms={keepTechTerms}
+          simpleOutput={simpleOutput}
+          onClose={() => setVoiceStudioOpen(false)}
+          onApplySelection={applyStudioVoiceSelection}
+          onListenWithPersona={handleListenWithStudioPersona}
+          onPauseMainPlayback={() => engineRef.current?.pause()}
+          onOpenFullTextConverter={() => {
+            setActiveTab('reader');
+            setReaderSubTab('converter');
+          }}
+        />
+      </ErrorBoundary>
 
-      {customizeOpen && (
-        <ErrorBoundary
-          scope="Customize Manager"
-          compact
-          autoResetDelayMs={1200}
-          resetKeys={[customizeOpen]}
-          onReset={() => setCustomizeOpen(false)}
-        >
-          <Suspense fallback={null}>
-            <CustomizeManagerModal
-              open={customizeOpen}
-              state={customState}
-              onClose={() => setCustomizeOpen(false)}
-              pendingSyncCount={pendingSyncCount}
-              isSyncing={isCloudSyncing}
-              canCloudSync={isUserVerifiedForCloudSync(authUser)}
-              onSyncNow={async () => {
-                if (authUser) {
-                  await runCloudHydrationAndSync(authUser);
-                  showNotice('Cloud Library, Progress, Voice & Translations synced.', 'success');
-                }
-              }}
-              onStorageBooksChanged={async () => {
-                const refreshedBooks = await getAllBooks();
-                setBooks(refreshedBooks);
-                saveLibrarySnapshot(refreshedBooks);
-                const cnt = await getOfflineAudioCacheCount();
-                setCachedAudioClipsCount(cnt);
-              }}
-              onNotify={showNotice}
-            />
-          </Suspense>
-        </ErrorBoundary>
-      )}
+      <ErrorBoundary
+        scope="Customize Manager"
+        compact
+        autoResetDelayMs={1200}
+        resetKeys={[customizeOpen]}
+        onReset={() => setCustomizeOpen(false)}
+      >
+        <CustomizeManagerModal
+          open={customizeOpen}
+          state={customState}
+          onClose={() => setCustomizeOpen(false)}
+          pendingSyncCount={pendingSyncCount}
+          isSyncing={isCloudSyncing}
+          canCloudSync={isUserVerifiedForCloudSync(authUser)}
+          onSyncNow={async () => {
+            if (authUser) {
+              await runCloudHydrationAndSync(authUser);
+              showNotice('Cloud Library, Progress, Voice & Translations synced.', 'success');
+            }
+          }}
+          onStorageBooksChanged={async () => {
+            const refreshedBooks = await getAllBooks();
+            setBooks(refreshedBooks);
+            saveLibrarySnapshot(refreshedBooks);
+            const cnt = await getOfflineAudioCacheCount();
+            setCachedAudioClipsCount(cnt);
+          }}
+          onNotify={showNotice}
+        />
+      </ErrorBoundary>
 
-      {proModalOpen && (
-        <Suspense fallback={null}>
-          <ProSubscriptionModal
-            open={proModalOpen}
-            proState={proState}
-            onClose={() => setProModalOpen(false)}
-            onActivatePlan={(plan, paymentRef, proofToken) => {
-              const next = activateProPlan(plan, paymentRef);
-              setProState(next);
-              if (isUserVerifiedForCloudSync(authUser) && proofToken) {
-                const payload = { proState: next, proofToken };
-                const entityKey = `${authUser.uid}::pro::status`;
-                if (!isOnline) {
-                  enqueueSyncTask({ entityKey, kind: 'pro', userId: authUser.uid, payload });
-                } else {
-                  void syncVerifiedProSubscriptionToCloud(authUser, payload).catch(() => {
-                    enqueueSyncTask({ entityKey, kind: 'pro', userId: authUser.uid, payload });
-                  });
-                }
-              }
-            }}
-            onSwitchToFree={() => {
-              const next = resetProPlanToFree();
-              setProState(next);
-              if (isUserVerifiedForCloudSync(authUser)) {
-                const payload = { proState: next };
-                const entityKey = `${authUser.uid}::pro::status`;
-                if (!isOnline) {
-                  enqueueSyncTask({ entityKey, kind: 'pro', userId: authUser.uid, payload });
-                } else {
-                  void syncVerifiedProSubscriptionToCloud(authUser, payload).catch(() => {
-                    enqueueSyncTask({ entityKey, kind: 'pro', userId: authUser.uid, payload });
-                  });
-                }
-              }
-            }}
-            onNotify={showNotice}
-          />
-        </Suspense>
-      )}
-
-      {authModalOpen && (
-        <Suspense fallback={null}>
-          <AuthModal
-            open={authModalOpen}
-            user={authUser}
-            profileRevision={profileRevision}
-            proState={proState}
-            isSyncing={isCloudSyncing}
-            lastSyncedAt={lastCloudSyncAt}
-            onClose={closeAuthModal}
-            onSyncNow={async () => {
-              if (authUser) {
-                await runCloudHydrationAndSync(authUser);
-                showNotice('Cloud Library, Progress, Voice & Translations synced.', 'success');
-              }
-            }}
-            onNotify={showNotice}
-          />
-        </Suspense>
-      )}
-
-      {commandPaletteOpen && (
-        <Suspense fallback={null}>
-          <GlobalCommandPalette
-            open={commandPaletteOpen}
-            onClose={() => setCommandPaletteOpen(false)}
-            books={books}
-            darkMode={darkMode}
-            isProUser={proState.isProUser}
-            isSignedIn={Boolean(authUser)}
-            onSelectTab={setActiveTab}
-            onOpenQuranSection={(subTab) => {
-              setQuranInitialWorkspaceTab(subTab);
-              setActiveTab('quran');
-            }}
-            onOpenConverter={() => {
-              setActiveTab('reader');
-              setReaderSubTab('converter');
-            }}
-            onOpenBook={(bookId) => handleOpenBook(bookId, 'reader')}
-            onSearchWorldBooks={(q) => {
-              setWorldInitialQuery(q);
-              setActiveTab('world');
-            }}
-            onSearchStoreBooks={(q) => {
-              setStoreInitialQuery(q);
-              setActiveTab('store');
-            }}
-            onTriggerUpload={() => welcomeUploadInputRef.current?.click()}
-            onOpenVoiceTranslator={() => {
-              unlockAudioPlayback();
-              cancelContinuationRef.current?.();
-              engineRef.current?.pause();
-              setVoiceTranslatorOpen(true);
-            }}
-            onOpenVoiceStudio={() => setVoiceStudioOpen(true)}
-            onToggleDarkMode={() => {
-              setDarkMode((d) => {
-                const next = !d;
-                showNotice(next ? 'Dark theme enabled.' : 'Warm paper theme enabled.', 'info');
-                return next;
+      <ProSubscriptionModal
+        open={proModalOpen}
+        proState={proState}
+        onClose={() => setProModalOpen(false)}
+        onActivatePlan={(plan, paymentRef, proofToken) => {
+          const next = activateProPlan(plan, paymentRef);
+          setProState(next);
+          if (isUserVerifiedForCloudSync(authUser) && proofToken) {
+            const payload = { proState: next, proofToken };
+            const entityKey = `${authUser.uid}::pro::status`;
+            if (!isOnline) {
+              enqueueSyncTask({ entityKey, kind: 'pro', userId: authUser.uid, payload });
+            } else {
+              void syncVerifiedProSubscriptionToCloud(authUser, payload).catch(() => {
+                enqueueSyncTask({ entityKey, kind: 'pro', userId: authUser.uid, payload });
               });
-            }}
-            onOpenAuthModal={() => openAuthModal('signin')}
-            onOpenProModal={() => setProModalOpen(true)}
-            onOpenShortcuts={() => setShortcutsOpen(true)}
-            keepScreenAwake={keepScreenAwake}
-            onToggleKeepScreenAwake={handleToggleKeepScreenAwake}
-          />
-        </Suspense>
-      )}
+            }
+          }
+        }}
+        onSwitchToFree={() => {
+          const next = resetProPlanToFree();
+          setProState(next);
+          if (isUserVerifiedForCloudSync(authUser)) {
+            const payload = { proState: next };
+            const entityKey = `${authUser.uid}::pro::status`;
+            if (!isOnline) {
+              enqueueSyncTask({ entityKey, kind: 'pro', userId: authUser.uid, payload });
+            } else {
+              void syncVerifiedProSubscriptionToCloud(authUser, payload).catch(() => {
+                enqueueSyncTask({ entityKey, kind: 'pro', userId: authUser.uid, payload });
+              });
+            }
+          }
+        }}
+        onNotify={showNotice}
+      />
 
-      {shortcutsOpen && (
-        <Suspense fallback={null}>
-          <KeyboardShortcutsModal
-            open={shortcutsOpen}
-            onClose={() => setShortcutsOpen(false)}
-          />
-        </Suspense>
-      )}
+      <AuthModal
+        open={authModalOpen}
+        user={authUser}
+        profileRevision={profileRevision}
+        proState={proState}
+        isSyncing={isCloudSyncing}
+        lastSyncedAt={lastCloudSyncAt}
+        onClose={closeAuthModal}
+        onSyncNow={async () => {
+          if (authUser) {
+            await runCloudHydrationAndSync(authUser);
+            showNotice('Cloud Library, Progress, Voice & Translations synced.', 'success');
+          }
+        }}
+        onNotify={showNotice}
+      />
+
+      <GlobalCommandPalette
+        open={commandPaletteOpen}
+        onClose={() => setCommandPaletteOpen(false)}
+        books={books}
+        darkMode={darkMode}
+        isProUser={proState.isProUser}
+        isSignedIn={Boolean(authUser)}
+        onSelectTab={setActiveTab}
+        onOpenQuranSection={(subTab) => {
+          setQuranInitialWorkspaceTab(subTab);
+          setActiveTab('quran');
+        }}
+        onOpenConverter={() => {
+          setActiveTab('reader');
+          setReaderSubTab('converter');
+        }}
+        onOpenBook={(bookId) => handleOpenBook(bookId, 'reader')}
+        onSearchWorldBooks={(q) => {
+          setWorldInitialQuery(q);
+          setActiveTab('world');
+        }}
+        onSearchStoreBooks={(q) => {
+          setStoreInitialQuery(q);
+          setActiveTab('store');
+        }}
+        onTriggerUpload={() => welcomeUploadInputRef.current?.click()}
+        onOpenVoiceTranslator={() => {
+          unlockAudioPlayback();
+          cancelContinuationRef.current?.();
+          engineRef.current?.pause();
+          setVoiceTranslatorOpen(true);
+        }}
+        onOpenVoiceStudio={() => setVoiceStudioOpen(true)}
+        onToggleDarkMode={() => {
+          setDarkMode((d) => {
+            const next = !d;
+            showNotice(next ? 'Dark theme enabled.' : 'Warm paper theme enabled.', 'info');
+            return next;
+          });
+        }}
+        onOpenAuthModal={() => openAuthModal('signin')}
+        onOpenProModal={() => setProModalOpen(true)}
+      />
 
       <ToastViewport toasts={toasts} onDismiss={dismissToast} />
     </div>

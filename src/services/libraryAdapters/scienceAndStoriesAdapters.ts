@@ -95,15 +95,15 @@ export const ncbiAdapter: DigitalLibraryAdapter = {
     // Query NCBI Bookshelf (db=books), NCBI PMC (db=pmc), and Europe PMC full-text API concurrently
     const ncbiBooksSearchUrl = `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?db=books&term=${encodeURIComponent(
       term
-    )}&retmode=json&retstart=${(pageNum - 1) * 12}&retmax=12`;
+    )}&retmode=json&retstart=${(pageNum - 1) * 8}&retmax=8`;
 
     const ncbiPmcSearchUrl = `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?db=pmc&term=${encodeURIComponent(
       `${term} AND open access[filter]`
-    )}&retmode=json&retstart=${(pageNum - 1) * 14}&retmax=14`;
+    )}&retmode=json&retstart=${(pageNum - 1) * 10}&retmax=10`;
 
     const europePmcUrl = `https://www.ebi.ac.uk/europepmc/webservices/rest/search?query=${encodeURIComponent(
       `${term} AND OPEN_ACCESS:Y`
-    )}&resultType=core&page=${pageNum}&pageSize=14&format=json`;
+    )}&resultType=core&page=${pageNum}&pageSize=10&format=json`;
 
     const [bookshelfRes, ncbiPmcRes, epmcRes] = await Promise.allSettled([
       (async (): Promise<WorldBookResult[]> => {
@@ -558,12 +558,12 @@ export const storyWeaverAdapter: DigitalLibraryAdapter = {
 
     const archUrl = `https://archive.org/advancedsearch.php?q=${encodeURIComponent(
       archParts.join(' AND ')
-    )}&fl[]=identifier&fl[]=title&fl[]=creator&fl[]=subject&fl[]=language&fl[]=downloads&fl[]=format&fl[]=year&fl[]=imagecount&sort[]=downloads+desc&rows=20&page=${pageNum}&output=json`;
+    )}&fl[]=identifier&fl[]=title&fl[]=creator&fl[]=subject&fl[]=language&fl[]=downloads&fl[]=format&fl[]=year&fl[]=imagecount&sort[]=downloads+desc&rows=12&page=${pageNum}&output=json`;
 
     const swTerm = q || (detectedLang === 'hi' ? 'Hindi' : detectedLang === 'ur' ? 'Urdu' : 'story');
     const swUrl = `https://storyweaver.org.in/api/v1/books-search?query=${encodeURIComponent(
       swTerm
-    )}&per_page=16&page=${pageNum}`;
+    )}&per_page=10&page=${pageNum}`;
 
     const [archRes, swRes] = await Promise.allSettled([
       fetchJsonWithTimeout<{

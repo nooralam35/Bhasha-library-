@@ -61,18 +61,12 @@ import {
   cleanBookSearchInput,
   detectPartialVolumeMarker,
   expandStudentSearchQuery,
-  extractNormalizedEditionKey,
   extractNormalizedVolumeKey,
-  extractParentBookTitle,
-  extractVolumeSortOrder,
   filterBooksStrictlyByGenre,
-  formatVolumeBadgeLabel,
   getCategoryMatchKeywords,
   getCategoryUpstreamTerm,
   identifyPrimaryGenre,
   isWeakExternalPdfUrl,
-  normalizeAuthorNameForMatch,
-  normalizeSearchText,
   scoreWorldBookRelevance,
 } from './src/services/searchRelevance.ts';
 import {
@@ -228,13 +222,11 @@ async function assertSafePublicUrl(rawUrl: string): Promise<URL> {
 
 interface CacheEntry<T> {
   timestamp: number;
-  expiresAt?: number;
   data: T;
 }
 
 const WORLD_SEARCH_CACHE_TTL_MS = 10 * 60 * 1000;
 const worldSearchCache = new Map<string, CacheEntry<unknown>>();
-const formattedWorldSearchCache = new Map<string, CacheEntry<unknown>>();
 const worldSuggestCache = new Map<string, CacheEntry<unknown>>();
 const resolveFormatCache = new Map<string, CacheEntry<unknown>>();
 interface IaInspectResult {
@@ -325,26 +317,19 @@ function evictProxyCacheIfNeeded(incomingSize: number): void {
 function getCached<T>(map: Map<string, CacheEntry<unknown>>, key: string): T | null {
   const entry = map.get(key);
   if (!entry) return null;
-  const now = Date.now();
-  if ((entry.expiresAt && now > entry.expiresAt) || now - entry.timestamp > WORLD_SEARCH_CACHE_TTL_MS) {
+  if (Date.now() - entry.timestamp > WORLD_SEARCH_CACHE_TTL_MS) {
     map.delete(key);
     return null;
   }
   return entry.data as T;
 }
 
-function setCached<T>(
-  map: Map<string, CacheEntry<unknown>>,
-  key: string,
-  data: T,
-  ttlMs = WORLD_SEARCH_CACHE_TTL_MS
-): void {
+function setCached<T>(map: Map<string, CacheEntry<unknown>>, key: string, data: T): void {
   if (map.size > 120) {
     const oldestKey = map.keys().next().value;
     if (oldestKey) map.delete(oldestKey);
   }
-  const now = Date.now();
-  map.set(key, { timestamp: now, expiresAt: now + ttlMs, data });
+  map.set(key, { timestamp: Date.now(), data });
 }
 
 function resolveListenConfig() {
@@ -993,14 +978,12 @@ async function createServer() {
     const effectiveSuggestQ = localSpell.changed ? localSpell.corrected : query;
 
     const cacheKey = `${effectiveSuggestQ.toLowerCase()}::${rawCat.toLowerCase()}::${lang.toLowerCase()}`;
-    res.setHeader('Cache-Control', 'public, max-age=300, stale-while-revalidate=600');
+    res.setHeader('Cache-Control', 'public, max-age=180, stale-while-revalidate=600');
     const cached = getCached<{ suggestions: unknown[]; correctedQuery?: string }>(worldSuggestCache, cacheKey);
     if (cached) {
-      res.setHeader('X-BhashaBook-Suggest-Cache', 'HIT');
       res.json(cached);
       return;
     }
-    res.setHeader('X-BhashaBook-Suggest-Cache', 'MISS');
 
     let suggestions = await aggregateBookTitleSuggestions(
       effectiveSuggestQ,
@@ -1098,59 +1081,16 @@ async function createServer() {
     for (const item of items) {
       if (!item?.id || seen.has(item.id)) continue;
       seen.add(item.id);
-      const parentTitle = item.parentTitle || extractParentBookTitle(item.title);
-      const authDedup = normalizeAuthorNameForMatch(item.author || '').dedupKey;
-      const volOrder =
-        typeof item.volumeSortOrder === 'number'
-          ? item.volumeSortOrder
-          : extractVolumeSortOrder(item.title, item.volumeInfo, item.iaIdentifier);
-      const volInfo =
-        item.volumeInfo ||
-        formatVolumeBadgeLabel(undefined, item.title, item.iaIdentifier);
-      const edInfo = item.edition || extractNormalizedEditionKey(item.title);
-      const seriesGroupKey =
-        item.seriesGroupKey ||
-        `${normalizeSearchText(parentTitle) || normalizeSearchText(item.title)}::${authDedup}`;
-      unique.push({
-        ...item,
-        parentTitle,
-        seriesGroupKey,
-        volumeSortOrder: volOrder,
-        ...(volInfo ? { volumeInfo: volInfo } : {}),
-        ...(edInfo && !item.edition ? { edition: item.edition } : {}),
-      });
+      unique.push(item);
     }
     if (unique.length <= 1) return unique;
     if (!cleanQuery || cleanQuery.length < 2) {
       return unique.sort((a, b) => (b.downloadCount || 0) - (a.downloadCount || 0));
     }
-
-    const scoreMap = new Map<string, number>();
-    const groupMaxScore = new Map<string, number>();
-    const groupMaxDl = new Map<string, number>();
-    for (const entry of unique) {
-      const s = scoreWorldBookRelevance(entry, cleanQuery, resolvedCat, lang);
-      scoreMap.set(entry.id, s);
-      const gk = entry.seriesGroupKey!;
-      const prev = groupMaxScore.get(gk);
-      if (prev === undefined || s > prev) groupMaxScore.set(gk, s);
-      groupMaxDl.set(gk, Math.max(groupMaxDl.get(gk) || 0, entry.downloadCount || 0));
-    }
-
     return unique.sort((a, b) => {
-      const ga = a.seriesGroupKey!;
-      const gb = b.seriesGroupKey!;
-      if (ga !== gb) {
-        const grpDiff = (groupMaxScore.get(gb) || 0) - (groupMaxScore.get(ga) || 0);
-        if (grpDiff !== 0) return grpDiff;
-        const dlDiff = (groupMaxDl.get(gb) || 0) - (groupMaxDl.get(ga) || 0);
-        if (dlDiff !== 0) return dlDiff;
-      } else {
-        const ordA = a.volumeSortOrder ?? 0;
-        const ordB = b.volumeSortOrder ?? 0;
-        if (ordA !== ordB) return ordA - ordB;
-      }
-      const diff = (scoreMap.get(b.id) || 0) - (scoreMap.get(a.id) || 0);
+      const diff =
+        scoreWorldBookRelevance(b, cleanQuery, resolvedCat, lang) -
+        scoreWorldBookRelevance(a, cleanQuery, resolvedCat, lang);
       if (diff !== 0) return diff;
       return (b.downloadCount || 0) - (a.downloadCount || 0);
     });
@@ -1209,7 +1149,6 @@ async function createServer() {
     const cacheKey = `${rawUserQuery.toLowerCase()}::${resolvedCat.toLowerCase()}::${lang.toLowerCase()}::p${page}${
       exactQueryMode ? '::exact' : ''
     }`;
-    const formattedCacheKey = `${cacheKey}::${strictCategory ? 's1' : 's0'}::${disableAutoGenre ? 'ag0' : 'ag1'}`;
 
     type SuggestPayload = {
       suggestions: Array<{
@@ -1325,7 +1264,7 @@ async function createServer() {
                 s.iaIdentifier
               )
           )
-          .slice(0, 16);
+          .slice(0, 10);
 
         for (const cand of missingTop) {
           if (cand.book) {
@@ -1356,8 +1295,8 @@ async function createServer() {
       const shouldIncludeGlobalWeb =
         req.query.globalWeb !== '0' &&
         (wantsExplicitGlobalWeb ||
-          strongMatchCount < 10 ||
-          payload.results.length < 14 ||
+          strongMatchCount < 5 ||
+          payload.results.length < 8 ||
           hasNonEnglishLangOrScript);
 
       if (shouldIncludeGlobalWeb && eager?.globalWebPromise) {
@@ -1457,20 +1396,10 @@ async function createServer() {
     };
 
     if (!isSelectiveRetry && !wantsExplicitGlobalWeb) {
-      const formattedHit = getCached<unknown>(formattedWorldSearchCache, formattedCacheKey);
-      if (formattedHit) {
-        res.setHeader('X-BhashaBook-Search-Cache', 'HIT');
-        res.setHeader('Cache-Control', 'public, max-age=180, stale-while-revalidate=600');
-        res.json(formattedHit);
-        return;
-      }
       const cached = getCached<WorldSearchPayload>(worldSearchCache, cacheKey);
       if (cached) {
-        const formatted = formatStrictPayload(cached);
-        setCached(formattedWorldSearchCache, formattedCacheKey, formatted);
         res.setHeader('X-BhashaBook-Search-Cache', 'HIT');
-        res.setHeader('Cache-Control', 'public, max-age=180, stale-while-revalidate=600');
-        res.json(formatted);
+        res.json(formatStrictPayload(cached));
         return;
       }
     }
@@ -1531,18 +1460,11 @@ async function createServer() {
         : await augmentWithGlobalAndSuggestions(basePayload, eager, streamAbort.signal);
 
       if (!streamAbort.signal.aborted && !res.writableEnded) {
-        const statuses = Object.values(payload.sourceStatus);
-        const hasAnyError = statuses.includes('error');
-        const okSourceCount = statuses.filter((s) => s === 'ok').length;
-        const cacheTtl = !hasAnyError ? WORLD_SEARCH_CACHE_TTL_MS : 90 * 1000;
-        const formattedPayload = formatStrictPayload(payload);
-        if (payload.results.length > 0 && (!hasAnyError || okSourceCount >= 2)) {
-          setCached(worldSearchCache, cacheKey, payload, cacheTtl);
-          if (!wantsExplicitGlobalWeb) {
-            setCached(formattedWorldSearchCache, formattedCacheKey, formattedPayload, cacheTtl);
-          }
+        const hasAnyError = Object.values(payload.sourceStatus).includes('error');
+        if (payload.results.length > 0 && !hasAnyError) {
+          setCached(worldSearchCache, cacheKey, payload);
         }
-        res.write(`${JSON.stringify({ type: 'done', ...formattedPayload })}\n`);
+        res.write(`${JSON.stringify({ type: 'done', ...formatStrictPayload(payload) })}\n`);
         res.end();
       }
       return;
@@ -1620,12 +1542,9 @@ async function createServer() {
               sourceCounts: filteredCounts,
             };
           }
-          const statuses = Object.values(payload.sourceStatus);
-          const hasAnyError = statuses.includes('error');
-          const okSourceCount = statuses.filter((s) => s === 'ok').length;
-          if (payload.results.length > 0 && (!hasAnyError || okSourceCount >= 2)) {
-            const cacheTtl = !hasAnyError ? WORLD_SEARCH_CACHE_TTL_MS : 90 * 1000;
-            setCached(worldSearchCache, cacheKey, payload, cacheTtl);
+          const hasAnyError = Object.values(payload.sourceStatus).includes('error');
+          if (payload.results.length > 0 && !hasAnyError) {
+            setCached(worldSearchCache, cacheKey, payload);
           }
           return payload;
         } finally {
@@ -1636,17 +1555,9 @@ async function createServer() {
     }
 
     const payload = await pending;
-    const formattedPayload = formatStrictPayload(payload);
-    const statuses = Object.values(payload.sourceStatus);
-    const hasAnyError = statuses.includes('error');
-    const okSourceCount = statuses.filter((s) => s === 'ok').length;
-    if (!isSelectiveRetry && !wantsExplicitGlobalWeb && payload.results.length > 0 && (!hasAnyError || okSourceCount >= 2)) {
-      const cacheTtl = !hasAnyError ? WORLD_SEARCH_CACHE_TTL_MS : 90 * 1000;
-      setCached(formattedWorldSearchCache, formattedCacheKey, formattedPayload, cacheTtl);
-    }
     res.setHeader('X-BhashaBook-Search-Cache', isSelectiveRetry ? 'RETRY' : 'MISS');
     res.setHeader('Cache-Control', 'public, max-age=180, stale-while-revalidate=600');
-    res.json(formattedPayload);
+    res.json(formatStrictPayload(payload));
   });
 
   /**
@@ -2248,7 +2159,7 @@ async function createServer() {
             try {
               const oaUrl = `https://api.openalex.org/works?search=${encodeURIComponent(
                 cleanQ
-              )}&filter=is_oa:true&per-page=8`;
+              )}&filter=is_oa:true&per-page=5`;
               const oaData = await fetchJsonWithTimeout<{
                 results?: Array<{
                   id?: string;
@@ -2296,7 +2207,7 @@ async function createServer() {
                 try {
                   const wikiUrl = `https://${target.host}/w/api.php?action=query&generator=search&gsrsearch=${encodeURIComponent(
                     target.q
-                  )}&gsrlimit=3&prop=extlinks&ellimit=20&format=json&origin=*`;
+                  )}&gsrlimit=2&prop=extlinks&ellimit=20&format=json&origin=*`;
                   const wikiData = await fetchJsonWithTimeout<{
                     query?: {
                       pages?: Record<
@@ -2346,7 +2257,7 @@ async function createServer() {
               const strictIaQ = `mediatype:(texts) AND (${safeTerms.join(' AND ')}) AND NOT access-restricted-item:true AND NOT collection:(cia_reading_room)`;
               const iaUrl = `https://archive.org/advancedsearch.php?q=${encodeURIComponent(
                 strictIaQ
-              )}&fl[]=identifier,title,creator,year,downloads,language,imagecount&sort[]=downloads+desc&rows=12&page=1&output=json`;
+              )}&fl[]=identifier,title,creator,year,downloads,language,imagecount&sort[]=downloads+desc&rows=7&page=1&output=json`;
               const iaData = await fetchJsonWithTimeout<{
                 response?: {
                   docs?: Array<{
@@ -2362,7 +2273,7 @@ async function createServer() {
               }>(iaUrl, 3400, signal);
 
               let rawDocs = (iaData.response?.docs || []).filter((d) => Boolean(d.identifier));
-              if (rawDocs.length < 4 && safeTerms.length >= 2) {
+              if (rawDocs.length < 2 && safeTerms.length >= 2) {
                 try {
                   const relaxedIaQ = `mediatype:(texts) AND (${safeTerms
                     .slice(0, 4)
@@ -2383,7 +2294,7 @@ async function createServer() {
                   }>(
                     `https://archive.org/advancedsearch.php?q=${encodeURIComponent(
                       relaxedIaQ
-                    )}&fl[]=identifier,title,creator,year,downloads,language,imagecount&sort[]=downloads+desc&rows=8&page=1&output=json`,
+                    )}&fl[]=identifier,title,creator,year,downloads,language,imagecount&sort[]=downloads+desc&rows=5&page=1&output=json`,
                     2800,
                     signal
                   );
@@ -3201,7 +3112,6 @@ async function createServer() {
     const cacheKey = `${baseKey}::${fastMode ? 'fast' : 'full'}`;
     const cachedFull = getCached(resolveFormatCache, `${baseKey}::full`);
     const cached = cachedFull || getCached(resolveFormatCache, cacheKey);
-    res.setHeader('Cache-Control', 'public, max-age=600, stale-while-revalidate=1800');
     if (cached) {
       res.setHeader('X-BhashaBook-Format-Cache', 'HIT');
       res.json(cached);
@@ -3732,8 +3642,6 @@ async function createServer() {
     const cacheKey = `${id}::${ia}::${previewUrl}::${pdfUrlHint}::${txtUrl}::${title.toLowerCase()}`;
     const cached = getCached(quickPreviewCache, cacheKey);
     if (cached) {
-      res.setHeader('Cache-Control', 'public, max-age=600, stale-while-revalidate=1800');
-      res.setHeader('X-BhashaBook-Preview-Cache', 'HIT');
       res.json(cached);
       return;
     }
@@ -4236,8 +4144,6 @@ async function createServer() {
     }
 
     const previewPayload = await pending;
-    res.setHeader('Cache-Control', 'public, max-age=600, stale-while-revalidate=1800');
-    res.setHeader('X-BhashaBook-Preview-Cache', 'MISS');
     res.json(previewPayload);
   });
 
@@ -7129,56 +7035,10 @@ async function createServer() {
     res.send('User-agent: Mediapartners-Google\nAllow: /\n\nUser-agent: Googlebot\nAllow: /\n\nUser-agent: *\nAllow: /\n');
   });
 
-  const prewarmInitialCatalog = () => {
-    if (process.env.NODE_ENV === 'test') return;
-    setTimeout(() => {
-      const warmSeedSearch = async (q: string) => {
-        const key = `${q.toLowerCase()}::all books::all::p1`;
-        const formattedKey = `${key}::s0::ag1`;
-        if (getCached(formattedWorldSearchCache, formattedKey)) return;
-        try {
-          const payload = await aggregateWorldBookSearch(q, 'All Books', undefined, defaultLibraryRegistry.list(), 1, 'all');
-          if (payload.results.length > 0) {
-            setCached(worldSearchCache, key, payload);
-            const ranked = rankServerBookResults(payload.results, q, 'All Books', 'all');
-            setCached(formattedWorldSearchCache, formattedKey, {
-              ...payload,
-              results: ranked,
-              resolvedCategory: 'All Books',
-            });
-          }
-        } catch {
-          // Non-fatal startup warm-up failure
-        }
-      };
-      void warmSeedSearch('');
-    }, 650);
-  };
-
   const distPath = path.resolve(__dirname, 'dist');
   const distIndexHtml = path.join(distPath, 'index.html');
   if (isProd && fs.existsSync(distIndexHtml)) {
-    app.use(
-      express.static(distPath, {
-        maxAge: '365d',
-        immutable: true,
-        setHeaders: (res, filePath) => {
-          const normalized = filePath.replace(/\\/g, '/');
-          if (
-            normalized.endsWith('/index.html') ||
-            normalized.endsWith('/sw.js') ||
-            normalized.endsWith('/registerSW.js') ||
-            normalized.endsWith('/manifest.webmanifest')
-          ) {
-            res.setHeader('Cache-Control', 'no-cache');
-          } else if (normalized.includes('/assets/')) {
-            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
-          } else {
-            res.setHeader('Cache-Control', 'public, max-age=604800, stale-while-revalidate=86400');
-          }
-        },
-      })
-    );
+    app.use(express.static(distPath));
     app.get('*', (req, res) => {
       if (
         req.path.startsWith('/assets/') ||
@@ -7194,7 +7054,6 @@ async function createServer() {
 
     app.listen(PORT, HOST, () => {
       console.log(`BhashaBook listening on http://${HOST}:${PORT}`);
-      prewarmInitialCatalog();
     });
     return;
   }
@@ -7292,7 +7151,6 @@ async function createServer() {
 
   const httpServer = app.listen(PORT, HOST, () => {
     console.log(`BhashaBook listening on http://${HOST}:${PORT}`);
-    prewarmInitialCatalog();
   });
 
   const viteReady = import('vite')

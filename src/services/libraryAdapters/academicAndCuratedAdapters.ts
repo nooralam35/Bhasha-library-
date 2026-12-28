@@ -132,7 +132,7 @@ async function searchArchiveOpenAccessFallback(
   const pageNum = Math.max(1, ctx.page || 1);
   const url = `https://archive.org/advancedsearch.php?q=${encodeURIComponent(
     parts.join(' AND ')
-  )}&fl[]=identifier&fl[]=title&fl[]=creator&fl[]=subject&fl[]=language&fl[]=downloads&fl[]=format&fl[]=year&fl[]=imagecount&sort[]=downloads+desc&rows=28&page=${pageNum}&output=json`;
+  )}&fl[]=identifier&fl[]=title&fl[]=creator&fl[]=subject&fl[]=language&fl[]=downloads&fl[]=format&fl[]=year&fl[]=imagecount&sort[]=downloads+desc&rows=18&page=${pageNum}&output=json`;
 
   const data = await fetchJsonWithTimeout<{
     response?: {
@@ -212,10 +212,10 @@ export const oapenAdapter: DigitalLibraryAdapter = {
     // 1. Try OAPEN REST + DOAB REST concurrently (strictly keeping verified PDF links)
     const oapenUrl = `https://library.oapen.org/rest/search?query=${encodeURIComponent(
       oapenTerm
-    )}&expand=metadata,bitstreams&limit=14&offset=${offset}`;
+    )}&expand=metadata,bitstreams&limit=12&offset=${offset}`;
     const doabUrl = `https://directory.doabooks.org/rest/search?query=${encodeURIComponent(
       oapenTerm
-    )}&expand=metadata,bitstreams&limit=14&offset=${offset}`;
+    )}&expand=metadata,bitstreams&limit=12&offset=${offset}`;
 
     const restSettled = await Promise.allSettled([
       fetchJsonWithTimeout<OapenRestItem[]>(oapenUrl, DEFAULT_HTTP_TIMEOUT_MS, ctx.signal).then((items) =>
@@ -256,7 +256,7 @@ export const oapenAdapter: DigitalLibraryAdapter = {
       const langFilter = explicitLang ? `,language:${explicitLang}` : '';
       const oaUrl = `https://api.openalex.org/works?search=${encodeURIComponent(
         searchParam
-      )}&filter=is_oa:true,type:book${langFilter}&per-page=24&page=${pageNum}`;
+      )}&filter=is_oa:true,type:book${langFilter}&per-page=16&page=${pageNum}`;
 
       const oaData = await fetchJsonWithTimeout<OpenAlexBookResponse>(oaUrl, DEFAULT_HTTP_TIMEOUT_MS, ctx.signal);
       openAlexReached = true;
@@ -325,7 +325,7 @@ export function parseStandardEbooksOpdsFeed(xml: string, filterQuery = ''): Worl
   const results: WorldBookResult[] = [];
 
   for (const entry of entries) {
-    if (results.length >= 32) break;
+    if (results.length >= 20) break;
     const titleMatch = entry.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
     if (!titleMatch) continue;
     const title = decodeBasicEntities(cleanWhitespace(titleMatch[1].replace(/<[^>]+>/g, '')));
@@ -404,7 +404,7 @@ function parseStandardEbooksHtml(html: string): WorldBookResult[] {
   const blockRegex = /<li[^>]*typeof="schema:Book"[^>]*>([\s\S]*?)<\/li>/gi;
   let match: RegExpExecArray | null;
 
-  while ((match = blockRegex.exec(html)) !== null && results.length < 24) {
+  while ((match = blockRegex.exec(html)) !== null && results.length < 15) {
     const block = match[1];
     const hrefMatch = block.match(/href="(\/ebooks\/[^"]+)"/);
     if (!hrefMatch) continue;
@@ -547,7 +547,7 @@ export const googleBooksAdapter: DigitalLibraryAdapter = {
     const keyParam = apiKey ? `&key=${encodeURIComponent(apiKey)}` : '';
     const url = `https://www.googleapis.com/books/v1/volumes?q=${encodeURIComponent(
       term
-    )}&filter=free-ebooks&startIndex=${(pageNum - 1) * 32}&maxResults=32${langParam}${keyParam}`;
+    )}&filter=free-ebooks&startIndex=${(pageNum - 1) * 16}&maxResults=16${langParam}${keyParam}`;
 
     try {
       const data = await fetchJsonWithTimeout<{ items?: GoogleBooksVolume[] }>(
@@ -838,7 +838,7 @@ export const wikisourceAdapter: DigitalLibraryAdapter = {
     const targets = resolveWikisourceTargets(ctx.lang, ctx.query, ctx.expansion?.inferredLang);
     const catWords = cat.split(/\s+/).filter(Boolean).slice(0, 3);
     const term = q || (catWords.length > 1 ? catWords.join(' OR ') : cat);
-    const perLangLimit = targets.length > 5 ? 8 : targets.length > 1 ? 12 : 18;
+    const perLangLimit = targets.length > 5 ? 4 : targets.length > 1 ? 6 : 10;
 
     const settled = await Promise.allSettled(
       targets.map((wikiLang) =>

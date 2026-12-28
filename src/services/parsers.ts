@@ -11,7 +11,7 @@ import {
   buildPdfRangeUrlParams,
   openPdfDocumentSafely,
 } from './pdfConfig';
-import { createNativeBookPdfWithMapping } from './nativeBookPdf';
+import { createNativeBookPdfWithMapping } from './pdfExporter';
 import { hasReadablePdfParagraphs, isReadablePdfText } from './pdfLayoutEngine';
 import { normalizeWorldLanguageCode } from '../data/languages';
 import { yieldToMainThread } from '../utils/asyncYield';
@@ -696,22 +696,11 @@ export async function parsePdfBook(
 export async function parsePdfBookDirectNoOcr(
   fileOrBuffer: File | ArrayBuffer,
   fileName: string,
-  metaOverrides?: Partial<Pick<BookRecord, 'title' | 'author' | 'category' | 'language' | 'sourceUrl'>> & {
-    fastOpen?: boolean;
-  },
+  metaOverrides?: Partial<Pick<BookRecord, 'title' | 'author' | 'category' | 'language' | 'sourceUrl'>>,
   onProgress?: ParseProgressCallback
 ): Promise<BookRecord> {
-  onProgress?.('Opening PDF engine…', 58);
-  const rawPdfBlob =
-    fileOrBuffer instanceof Blob
-      ? fileOrBuffer
-      : new Blob([fileOrBuffer], { type: 'application/pdf' });
-  if (rawPdfBlob.size < 64) {
-    throw new Error('Original PDF file is empty (0 bytes) or incomplete.');
-  }
-
-  const rawBuffer =
-    fileOrBuffer instanceof ArrayBuffer ? fileOrBuffer : await fileOrBuffer.arrayBuffer();
+  onProgress?.('Opening original PDF (no OCR)…', 15);
+  const rawBuffer = fileOrBuffer instanceof ArrayBuffer ? fileOrBuffer : await fileOrBuffer.arrayBuffer();
   if (rawBuffer.byteLength < 64) {
     throw new Error('Original PDF file is empty (0 bytes) or incomplete.');
   }
@@ -719,28 +708,18 @@ export async function parsePdfBookDirectNoOcr(
   if (!headerSlice.includes('%PDF-')) {
     throw new Error('Downloaded file does not contain a valid PDF header (%PDF-).');
   }
-
-  // Zero-copy Uint8Array on primary pass; re-hydrates from Blob only if worker detaches rawBuffer
-  const pdf = await openPdfDocumentSafely(async () => {
-    const activeBuf = rawBuffer.byteLength > 0 ? rawBuffer : await rawPdfBlob.arrayBuffer();
-    return buildPdfDocumentParams(new Uint8Array(activeBuf));
-  });
+  const intactBuffer = rawBuffer.slice(0);
+  const pdf = await openPdfDocumentSafely(() =>
+    buildPdfDocumentParams(new Uint8Array(intactBuffer.slice(0)))
+  );
 
   let title = sanitizeBookTitle(metaOverrides?.title || '') || cleanFileTitle(fileName) || 'Untitled Print Book';
   let author = metaOverrides?.author || 'Original Print Edition';
   const category = metaOverrides?.category || 'Original Print';
 
-  onProgress?.('Indexing pages & chapters…', 74);
-
-  const [metaResult, outlineResult] = await Promise.all([
-    !metaOverrides?.title || !metaOverrides?.author
-      ? pdf.getMetadata().catch(() => null)
-      : Promise.resolve(null),
-    pdf.getOutline().catch(() => null),
-  ]);
-
-  if (metaResult) {
-    const info = metaResult?.info as Record<string, unknown> | undefined;
+  try {
+    const meta = await pdf.getMetadata();
+    const info = meta?.info as Record<string, unknown> | undefined;
     if (!metaOverrides?.title && typeof info?.Title === 'string' && info.Title.trim().length > 1) {
       const sanitizedMetaTitle = sanitizeBookTitle(info.Title);
       if (sanitizedMetaTitle.length > 1) {
@@ -750,77 +729,68 @@ export async function parsePdfBookDirectNoOcr(
     if (!metaOverrides?.author && typeof info?.Author === 'string' && info.Author.trim().length > 1) {
       author = info.Author.trim();
     }
+  } catch {
+    // Metadata optional
   }
 
   let detectedLanguage = metaOverrides?.language
     ? normalizeWorldLanguageCode(metaOverrides.language)
     : 'auto';
 
+  onProgress?.('Rendering cover preview…', 45);
   let coverBlob: Blob | undefined;
-  const shouldSkipCoverRender = Boolean(metaOverrides?.fastOpen);
-  const needLangProbe = detectedLanguage === 'auto';
-
-  if (!shouldSkipCoverRender || needLangProbe) {
-    try {
-      const firstPage = await pdf.getPage(1);
-      if (needLangProbe) {
-        try {
-          const textContent = await firstPage.getTextContent();
-          const sample = (textContent.items as Array<{ str?: string }>)
-            .map((it) => it.str || '')
-            .join(' ')
-            .trim();
-          if (sample.length >= 24 && isReadablePdfText(sample)) {
-            detectedLanguage = detectTextLanguage(sample);
-          }
-        } catch {
-          // Text extraction optional for scanned PDFs
+  try {
+    const firstPage = await pdf.getPage(1);
+    if (detectedLanguage === 'auto') {
+      try {
+        const textContent = await firstPage.getTextContent();
+        const sample = (textContent.items as Array<{ str?: string }>)
+          .map((it) => it.str || '')
+          .join(' ')
+          .trim();
+        if (sample.length >= 24 && isReadablePdfText(sample)) {
+          detectedLanguage = detectTextLanguage(sample);
         }
+      } catch {
+        // Text extraction optional for scanned PDFs
       }
-      if (!shouldSkipCoverRender) {
-        onProgress?.('Rendering cover preview…', 82);
-        const viewport = firstPage.getViewport({ scale: 1.15 });
-        const canvas = document.createElement('canvas');
-        canvas.width = Math.max(1, Math.floor(viewport.width));
-        canvas.height = Math.max(1, Math.floor(viewport.height));
-        const ctx = canvas.getContext('2d');
-        if (ctx) {
-          await firstPage.render({ canvasContext: ctx, viewport, canvas }).promise;
-          coverBlob = await cropScannerBordersToWebp(canvas);
-        }
-      }
-    } catch {
-      coverBlob = undefined;
     }
+    const viewport = firstPage.getViewport({ scale: 1.35 });
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.floor(viewport.width));
+    canvas.height = Math.max(1, Math.floor(viewport.height));
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      await firstPage.render({ canvasContext: ctx, viewport, canvas }).promise;
+      coverBlob = await cropScannerBordersToWebp(canvas);
+    }
+  } catch {
+    coverBlob = undefined;
   }
 
   const numPages = pdf.numPages;
-  onProgress?.('Finalizing chapters…', 90);
+  onProgress?.('Indexing print pages…', 75);
 
   let chapters: BookChapter[] = [];
   try {
-    if (outlineResult && outlineResult.length >= 2) {
-      const resolved = (
-        await Promise.all(
-          outlineResult.slice(0, 120).map(async (item) => {
-            if (!item.title) return null;
-            let dest = item.dest;
-            if (typeof dest === 'string') {
-              dest = await pdf.getDestination(dest).catch(() => null);
-            }
-            if (Array.isArray(dest) && dest[0]) {
-              try {
-                const pageIndex = await pdf.getPageIndex(dest[0] as Parameters<typeof pdf.getPageIndex>[0]);
-                return { title: item.title.trim(), pageIndex };
-              } catch {
-                return null;
-              }
-            }
-            return null;
-          })
-        )
-      ).filter((entry): entry is { title: string; pageIndex: number } => Boolean(entry));
-
+    const outline = await pdf.getOutline();
+    if (outline && outline.length >= 2) {
+      const resolved: { title: string; pageIndex: number }[] = [];
+      for (const item of outline) {
+        if (!item.title) continue;
+        let dest = item.dest;
+        if (typeof dest === 'string') {
+          dest = await pdf.getDestination(dest);
+        }
+        if (Array.isArray(dest) && dest[0]) {
+          try {
+            const pageIndex = await pdf.getPageIndex(dest[0] as Parameters<typeof pdf.getPageIndex>[0]);
+            resolved.push({ title: item.title.trim(), pageIndex });
+          } catch {
+            // Skip invalid dest
+          }
+        }
+      }
       resolved.sort((a, b) => a.pageIndex - b.pageIndex);
       const unique: { title: string; pageIndex: number }[] = [];
       for (const entry of resolved) {
@@ -872,6 +842,7 @@ export async function parsePdfBookDirectNoOcr(
     // ignore
   }
 
+  const rawPdfBlob = new Blob([intactBuffer], { type: 'application/pdf' });
   if (rawPdfBlob.size === 0) {
     throw new Error('Original PDF integrity check failed (0 bytes).');
   }

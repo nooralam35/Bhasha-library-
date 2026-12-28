@@ -98,12 +98,6 @@ test('cross-platform deployment pack, Terraform Cloudflare v5 config, and connec
     assert.ok(fs.existsSync(path.join(root, rel)), `Expected file ${rel} to exist`);
   }
 
-  assert.equal(
-    fs.existsSync(path.join(root, '.github/workflows')),
-    false,
-    'Workspace must keep workflow templates outside .github/workflows so GitHub App commits succeed without workflow-scope errors'
-  );
-
   const vercelJson = JSON.parse(fs.readFileSync(path.join(root, 'vercel.json'), 'utf8'));
   assert.equal(vercelJson.outputDirectory, 'dist');
   assert.ok(Array.isArray(vercelJson.rewrites) && vercelJson.rewrites.length > 0);

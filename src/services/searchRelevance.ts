@@ -1626,77 +1626,6 @@ function fuzzyTokenMatchAgainstWords(
   return { matched: false, penalty: 0 };
 }
 
-export function normalizeAuthorNameForMatch(author: string): {
-  normalized: string;
-  reversed: string;
-  dedupKey: string;
-  words: string[];
-  isGeneric: boolean;
-} {
-  const cleanRaw = (author || '')
-    .normalize('NFKC')
-    .replace(/\([^)]*\)/g, ' ')
-    .replace(/\b\d{4}\s*[-–]?\s*(?:\d{4})?\b/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-
-  if (!cleanRaw || GENERIC_PLACEHOLDER_AUTHOR_RE.test(cleanRaw)) {
-    return { normalized: '', reversed: '', dedupKey: 'generic', words: [], isGeneric: true };
-  }
-
-  // Split multi-author strings on ";", "&", "and" first, avoiding breaking single "Last, First"
-  const primarySegment = cleanRaw.split(/\s*(?:;|&|\band\b)\s*/i)[0].trim();
-
-  let forward = primarySegment;
-  let swapped = primarySegment;
-  const commaParts = primarySegment
-    .split(',')
-    .map((p) => p.trim())
-    .filter(Boolean);
-  if (commaParts.length >= 2) {
-    const leftTokens = normalizeSearchText(commaParts[0]).split(' ').filter(Boolean);
-    const rightTokens = normalizeSearchText(commaParts[1]).split(' ').filter(Boolean);
-    // "Last, First" typically has 1-2 tokens before comma and 1-3 given-name tokens after
-    if (leftTokens.length >= 1 && leftTokens.length <= 2 && rightTokens.length >= 1 && rightTokens.length <= 3) {
-      swapped = `${commaParts[1]} ${commaParts[0]}`;
-      forward = commaParts[0];
-    } else {
-      forward = commaParts[0];
-      swapped = commaParts[0];
-    }
-  }
-
-  const normalized = normalizeSearchText(forward);
-  const reversed = normalizeSearchText(swapped);
-  const canonicalTokens = (reversed || normalized).split(' ').filter(Boolean);
-
-  // Drop single-character middle initials when >= 3 tokens so "Samuel J. Ling" == "Samuel Ling"
-  // while "R. K. Sharma" ("r sharma") stays distinct from "B. S. Sharma" ("b sharma").
-  const compactTokens =
-    canonicalTokens.length >= 3
-      ? [
-          canonicalTokens[0],
-          ...canonicalTokens.slice(1, -1).filter((t) => t.length > 1),
-          canonicalTokens[canonicalTokens.length - 1],
-        ]
-      : canonicalTokens;
-  const dedupKey = compactTokens.join(' ') || 'generic';
-
-  const wordSet = new Set<string>([
-    ...normalizeSearchText(cleanRaw).split(' ').filter(Boolean),
-    ...normalized.split(' ').filter(Boolean),
-    ...reversed.split(' ').filter(Boolean),
-  ]);
-
-  return {
-    normalized,
-    reversed,
-    dedupKey,
-    words: Array.from(wordSet),
-    isGeneric: false,
-  };
-}
-
 export function classifyTitleMatch(
   title: string,
   author: string,
@@ -1714,26 +1643,16 @@ export function classifyTitleMatch(
   const nqNoArticle = stripLeadingArticle(nq);
   const nMain = normalizeSearchText(stripSubtitlePart(cleanCandidateTitle));
   const nMainNoArticle = stripLeadingArticle(nMain);
-  const nParent = normalizeSearchText(extractParentBookTitle(cleanCandidateTitle));
-  const nParentNoArticle = stripLeadingArticle(nParent);
-
-  const authInfo = normalizeAuthorNameForMatch(author);
-  const na = authInfo.normalized;
-  const naRev = authInfo.reversed;
-  const hasRealAuthor = !authInfo.isGeneric && Boolean(na || naRev);
+  const na = normalizeSearchText(author);
+  const hasRealAuthor = Boolean(author && !GENERIC_PLACEHOLDER_AUTHOR_RE.test(author.trim()));
 
   const isDerivative =
     /\b(adaptation|summary|study guide|workbook|companion|cliff\s?notes|comic)\b/i.test(title) &&
     !/\b(adaptation|summary|study guide|workbook|companion|cliff\s?notes|comic)\b/i.test(query);
 
   // Explicit "Title by Author" match
-  if (nqAuthorHint && hasRealAuthor && (nt === nq || ntNoArticle === nqNoArticle || nMain === nq || nParent === nq)) {
-    const authorTokens = nqAuthorHint.split(' ').filter(Boolean);
-    const authorMatches =
-      na.includes(nqAuthorHint) ||
-      naRev.includes(nqAuthorHint) ||
-      (authorTokens.length > 0 &&
-        authorTokens.every((t) => authInfo.words.includes(t) || naRev.includes(t) || na.includes(t)));
+  if (nqAuthorHint && hasRealAuthor && (nt === nq || ntNoArticle === nqNoArticle || nMain === nq)) {
+    const authorMatches = na.includes(nqAuthorHint) || nqAuthorHint.split(' ').every((t) => na.includes(t));
     if (authorMatches) {
       return { matchType: 'exact', score: 112_000 };
     }
@@ -1742,17 +1661,6 @@ export function classifyTitleMatch(
   // Exact full-title matches (full title, sans leading article, or legitimate book subtitle)
   if (nt === nq || (nqNoArticle.length >= 2 && ntNoArticle === nqNoArticle)) {
     return { matchType: 'exact', score: nt === nq ? 108_000 : 104_000 };
-  }
-
-  // Exact parent-title match for numbered multi-volume / multi-part editions (e.g. "The Mahabharata (Vol. 1)")
-  if (
-    !isDerivative &&
-    nParent &&
-    nParent !== nt &&
-    (nParent === nq || (nqNoArticle.length >= 2 && nParentNoArticle === nqNoArticle))
-  ) {
-    const bloatPenalty = Math.min(800, Math.max(0, nt.length - nq.length) * 5);
-    return { matchType: 'exact', score: 97_000 - bloatPenalty };
   }
 
   if (
@@ -1773,30 +1681,6 @@ export function classifyTitleMatch(
     };
   }
 
-  // Compute author-match signals early so searching an author name ("Munshi Premchand", "Jane Austen", "Tagore")
-  // ranks works authored by them above commentaries/biographies written about them.
-  const rawTokens = nqFull.split(' ').filter(Boolean);
-  const qTokens = getSignificantTokens(rawTokens);
-  const titleWords = nt.split(' ').filter(Boolean);
-  const authorWords = hasRealAuthor ? authInfo.words : [];
-
-  const exactAuthorStringMatch =
-    hasRealAuthor &&
-    (na === nqFull ||
-      naRev === nqFull ||
-      authInfo.dedupKey === nqFull ||
-      (nqFull.length >= 5 && (naRev.includes(nqFull) || na.includes(nqFull))));
-
-  const allTokensMatchAuthor =
-    hasRealAuthor &&
-    !isDerivative &&
-    qTokens.length > 0 &&
-    qTokens.every(
-      (qt) =>
-        authorWords.includes(qt) ||
-        (qt.length >= 4 && authorWords.some((aw) => aw.startsWith(qt)))
-    );
-
   // Tier 4: Title starts cleanly with query prefix
   if (
     nt.startsWith(`${nq} `) ||
@@ -1806,27 +1690,7 @@ export function classifyTitleMatch(
       (ntNoArticle.startsWith(`${nqNoArticle} `) || (nqNoArticle.length >= 4 && ntNoArticle.startsWith(nqNoArticle))))
   ) {
     const lenPenalty = Math.min(1800, Math.max(0, nt.length - nq.length) * 10);
-    const authorWrittenBoost = exactAuthorStringMatch || allTokensMatchAuthor ? 22_000 : 0;
-    return { matchType: 'prefix', score: 68_000 - lenPenalty + authorWrittenBoost };
-  }
-
-  // Author-written book match: books BY the searched author rank competitively above third-party studies
-  if (exactAuthorStringMatch && !isDerivative) {
-    return {
-      matchType: 'exact',
-      score: 84_000 - Math.min(600, nt.length * 3),
-    };
-  }
-
-  if (allTokensMatchAuthor) {
-    const isMultiTokenAuthor = qTokens.length >= 2;
-    const exactSingleWordAuthor = qTokens.length === 1 && authorWords.includes(qTokens[0]);
-    if (isMultiTokenAuthor || exactSingleWordAuthor) {
-      return {
-        matchType: isMultiTokenAuthor ? 'exact' : 'phrase',
-        score: (isMultiTokenAuthor ? 78_000 : 72_000) - Math.min(600, nt.length * 3),
-      };
-    }
+    return { matchType: 'prefix', score: 68_000 - lenPenalty };
   }
 
   // Tier 3: Exact query phrase appears inside title
@@ -1839,8 +1703,12 @@ export function classifyTitleMatch(
   }
 
   // Tier 2 & 1: Stopword-aware token coverage across title + author
+  const rawTokens = nqFull.split(' ').filter(Boolean);
+  const qTokens = getSignificantTokens(rawTokens);
   if (qTokens.length === 0) return { matchType: 'none', score: 0 };
 
+  const titleWords = nt.split(' ').filter(Boolean);
+  const authorWords = hasRealAuthor ? na.split(' ').filter(Boolean) : [];
   let matchedWordTokens = 0;
   let matchedPrefixTokens = 0;
   let matchedTitleOrAuthorTokens = 0;
@@ -1855,15 +1723,13 @@ export function classifyTitleMatch(
       matchedTitleOrAuthorTokens++;
     } else if (
       hasRealAuthor &&
-      (authorWords.includes(qt) ||
-        authorWords.some((aw) => aw.startsWith(qt)) ||
-        (qt.length >= 4 && (naRev.includes(qt) || na.includes(qt))))
+      (authorWords.includes(qt) || authorWords.some((aw) => aw.startsWith(qt)) || (qt.length >= 4 && na.includes(qt)))
     ) {
       matchedTitleOrAuthorTokens++;
     }
   }
 
-  // Combined "Title + Author" match (e.g. "Atomic Habits James Clear", "Godaan Premchand", "Middlemarch George Eliot")
+  // Combined "Title + Author" match (e.g. "Atomic Habits James Clear", "Godaan Premchand")
   if (
     hasRealAuthor &&
     matchedPrefixTokens >= 1 &&
@@ -1883,10 +1749,8 @@ export function classifyTitleMatch(
     };
   }
 
-  const authorPhrase = hasRealAuthor && (naRev.includes(nq) || na.includes(nq));
-  const authorTokenHits = hasRealAuthor
-    ? qTokens.filter((qt) => authorWords.includes(qt) || naRev.includes(qt) || na.includes(qt)).length
-    : 0;
+  const authorPhrase = hasRealAuthor && na.includes(nq);
+  const authorTokenHits = hasRealAuthor ? qTokens.filter((qt) => na.includes(qt)).length : 0;
 
   // Fuzzy rescue when 1+ tokens matched literally and remaining tokens match with minor typos
   const allCombinedWords = hasRealAuthor ? [...titleWords, ...authorWords] : titleWords;
@@ -1917,7 +1781,7 @@ export function classifyTitleMatch(
       };
     }
     const titleRatio = matchedPrefixTokens / qTokens.length;
-    const authorBonus = authorPhrase ? 16_000 : (authorTokenHits / qTokens.length) * 6_500;
+    const authorBonus = authorPhrase ? 12_000 : (authorTokenHits / qTokens.length) * 4_500;
     return {
       matchType: 'partial',
       score: Math.round(titleRatio * 12_000 + matchedWordTokens * 600 + authorBonus),
@@ -2496,10 +2360,6 @@ export interface FilterableBookFields {
   category?: string;
   subjects?: string[];
   chapterTitles?: string[];
-  edition?: string;
-  volumeInfo?: string;
-  partInfo?: string;
-  publisher?: string;
 }
 
 export function buildLanguageSearchTerms(languageCode?: string | null): string {
@@ -2537,11 +2397,7 @@ export function matchesBookFilterQuery(
     return textMatchesNormalizedTokens(normalizeSearchText(item.title || ''), nq, qTokens);
   }
   if (scope === 'author') {
-    const authMatch = normalizeAuthorNameForMatch(item.author || '');
-    const authorHay = normalizeSearchText(
-      [item.author || '', authMatch.reversed, authMatch.normalized, authMatch.dedupKey].join(' ')
-    );
-    return textMatchesNormalizedTokens(authorHay, nq, qTokens);
+    return textMatchesNormalizedTokens(normalizeSearchText(item.author || ''), nq, qTokens);
   }
   if (scope === 'language') {
     return textMatchesNormalizedTokens(
@@ -2551,18 +2407,12 @@ export function matchesBookFilterQuery(
     );
   }
 
-  const authMatch = normalizeAuthorNameForMatch(item.author || '');
   const combined = normalizeSearchText(
     [
       item.title || '',
       item.author || '',
-      authMatch.reversed,
       buildLanguageSearchTerms(item.language),
       item.category || '',
-      item.edition || '',
-      item.volumeInfo || '',
-      item.partInfo || '',
-      item.publisher || '',
       ...(item.subjects || []),
       ...(item.chapterTitles || []),
     ].join(' ')
@@ -2771,51 +2621,13 @@ export function resolveLanguageCodeFromQuery(query: string): string | null {
 }
 
 const EDITION_LABEL_RE =
-  /\b(\d+(?:st|nd|rd|th)\s+ed(?:ition)?|(?:first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|revised|enlarged|expanded|updated|annotated|illustrated|critical|complete|abridged|unabridged|new|standard|student|centenary|definitive|collector'?s|bilingual|pocket|original|classic)\s+ed(?:ition)?|complete\s+works)\b/i;
+  /\b(\d+(?:st|nd|rd|th)\s+ed(?:ition)?|revised\s+ed(?:ition)?|annotated\s+ed(?:ition)?|illustrated\s+ed(?:ition)?|critical\s+ed(?:ition)?|complete\s+ed(?:ition)?|abridged\s+ed(?:ition)?|unabridged\s+ed(?:ition)?|first\s+ed(?:ition)?|second\s+ed(?:ition)?|third\s+ed(?:ition)?)\b/i;
 
 export function extractEditionLabel(title?: string, rawEdition?: string): string | undefined {
   const cleanRaw = (rawEdition || '').trim();
-  if (cleanRaw && !/^\d+\s+editions$/i.test(cleanRaw)) return cleanRaw;
+  if (cleanRaw) return cleanRaw;
   const m = (title || '').match(EDITION_LABEL_RE);
-  if (m) return m[1];
-  return cleanRaw || undefined;
-}
-
-const ORDINAL_EDITION_WORD_MAP: Record<string, string> = {
-  first: '1',
-  second: '2',
-  third: '3',
-  fourth: '4',
-  fifth: '5',
-  sixth: '6',
-  seventh: '7',
-  eighth: '8',
-  ninth: '9',
-  tenth: '10',
-};
-
-export function extractNormalizedEditionKey(title?: string, rawEdition?: string): string {
-  const cleanRaw = (rawEdition || '').trim();
-  const candidate =
-    cleanRaw && !/^\d+\s+editions$/i.test(cleanRaw)
-      ? cleanRaw
-      : (title || '').match(EDITION_LABEL_RE)?.[1] || '';
-  if (!candidate) return '';
-
-  const lower = normalizeSearchText(candidate)
-    .replace(/\beditions?\b/g, 'ed')
-    .replace(/\bed\b/g, '')
-    .trim();
-  if (!lower) return '';
-
-  const numMatch = lower.match(/^(\d+)(?:st|nd|rd|th)?$/);
-  if (numMatch) return `ed-${Number.parseInt(numMatch[1], 10)}`;
-
-  if (ORDINAL_EDITION_WORD_MAP[lower]) {
-    return `ed-${ORDINAL_EDITION_WORD_MAP[lower]}`;
-  }
-
-  return `ed-${lower.replace(/\s+/g, '-')}`;
+  return m ? m[1] : undefined;
 }
 
 export function classifyBookFormats(

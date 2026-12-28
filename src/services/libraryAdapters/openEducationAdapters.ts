@@ -183,7 +183,7 @@ function filterOpenStaxBooks(books: WorldBookResult[], ctx: LibraryQueryContext)
     .sort((a, b) => b.score - a.score);
 
   const pageNum = Math.max(1, ctx.page || 1);
-  const perPage = 20;
+  const perPage = 14;
   const start = (pageNum - 1) * perPage;
   return scored.slice(start, start + perPage).map((e) => e.book);
 }
@@ -262,7 +262,7 @@ export const libreTextsAdapter: DigitalLibraryAdapter = {
 
     const url = `https://commons.libretexts.org/api/v1/commons/catalog?search=${encodeURIComponent(
       searchParam
-    )}&limit=24&page=${pageNum}`;
+    )}&limit=16&page=${pageNum}`;
     const data = await fetchJsonWithCorsFallback<{ books?: LibreTextsCommonsBook[] }>(
       url,
       DEFAULT_HTTP_TIMEOUT_MS,
@@ -383,7 +383,7 @@ export const ncertAdapter: DigitalLibraryAdapter = {
     const pageNum = Math.max(1, ctx.page || 1);
     const url = `https://archive.org/advancedsearch.php?q=${encodeURIComponent(
       parts.join(' AND ')
-    )}&fl[]=identifier&fl[]=title&fl[]=creator&fl[]=subject&fl[]=language&fl[]=downloads&fl[]=format&fl[]=year&fl[]=imagecount&sort[]=downloads+desc&rows=24&page=${pageNum}&output=json`;
+    )}&fl[]=identifier&fl[]=title&fl[]=creator&fl[]=subject&fl[]=language&fl[]=downloads&fl[]=format&fl[]=year&fl[]=imagecount&sort[]=downloads+desc&rows=16&page=${pageNum}&output=json`;
 
     const data = await fetchJsonWithTimeout<{
       response?: {

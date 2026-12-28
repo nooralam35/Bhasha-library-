@@ -247,10 +247,9 @@ function buildArchiveTitleClause(
   let strictClause: string;
   if (titleTokens.length >= 2) {
     const allInTitle = titleTokens.map((w) => `title:(${w})`).join(' AND ');
-    const allInCreator = titleTokens.map((w) => `creator:(${w})`).join(' AND ');
-    strictClause = `(title:("${safeTitle}")^16 OR (${allInTitle})^8 OR creator:("${safeTitle}")^8 OR (${allInCreator})^6)`;
+    strictClause = `(title:("${safeTitle}")^16 OR (${allInTitle})^8 OR creator:("${safeTitle}")^4)`;
   } else {
-    strictClause = `(title:(${titleTokens[0]})^8 OR creator:(${titleTokens[0]})^6)`;
+    strictClause = `(title:(${titleTokens[0]})^8 OR creator:(${titleTokens[0]})^4)`;
   }
 
   // Add ASCII-folded fallback for accented European/Turkish/Vietnamese titles (e.g. "Les Misérables")
@@ -274,7 +273,7 @@ function buildArchiveTitleClause(
     strictClause = `((${strictClause} AND ${safeAuthor})^12 OR ${strictClause})`;
   }
 
-  const broadClause = `(title:(${safeFull})^4 OR creator:(${safeFull})^4 OR ${safeFull})`;
+  const broadClause = `(title:(${safeFull})^4 OR ${safeFull})`;
   return { strictClause, broadClause, wantsArchiveNoise };
 }
 
@@ -333,7 +332,7 @@ export const internetArchiveAdapter: DigitalLibraryAdapter = {
     const fmtClause = `NOT access-restricted-item:true${noiseFilter} AND (format:(PDF) OR format:("Text PDF") OR format:("Image Container PDF") OR format:(EPUB) OR format:(DjVuTXT) OR format:(DjVu) OR format:("Single Page Processed JP2 ZIP") OR format:(Scandata))`;
     const pageNum = Math.max(1, ctx.page || 1);
 
-    const buildUrl = (queryClause: string, rows = 36) => {
+    const buildUrl = (queryClause: string, rows = 32) => {
       const parts = [`mediatype:(texts)`];
       if (queryClause) parts.push(queryClause);
       if (catClause) parts.push(catClause);
@@ -345,7 +344,7 @@ export const internetArchiveAdapter: DigitalLibraryAdapter = {
     };
 
     const primaryData = await fetchJsonWithTimeout<InternetArchiveApiResponse>(
-      buildUrl(strictClause, strictClause ? 64 : 36),
+      buildUrl(strictClause, strictClause ? 48 : 32),
       6000,
       ctx.signal
     );
@@ -356,15 +355,13 @@ export const internetArchiveAdapter: DigitalLibraryAdapter = {
         String(d['access-restricted-item'] || '').toLowerCase() !== 'true'
     );
 
-    if (strictClause && broadClause && primaryDocs.length < 12 && pageNum === 1) {
+    if (strictClause && broadClause && primaryDocs.length < 6 && pageNum === 1) {
       const cleanRawQ = sanitizeLuceneTerm(ctx.query);
       const ocrTextClause =
-        cleanRawQ && cleanRawQ.length >= 3
-          ? `(${broadClause} OR creator:(${cleanRawQ})^4 OR text:("${cleanRawQ}")^3)`
-          : broadClause;
+        cleanRawQ && cleanRawQ.length >= 3 ? `(${broadClause} OR text:("${cleanRawQ}")^3)` : broadClause;
       try {
         const fallbackData = await fetchJsonWithTimeout<InternetArchiveApiResponse>(
-          buildUrl(ocrTextClause, 30),
+          buildUrl(ocrTextClause, 20),
           3500,
           ctx.signal
         );

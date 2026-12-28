@@ -86,28 +86,14 @@ export default defineConfig(() => {
               },
             },
             {
-              urlPattern: /^\/api\/(?:world-search|world-suggest|searchBooksProxy)(?:\?.*)?$/i,
+              urlPattern: /^\/api\/(?:world-search|world-suggest)(?:\?.*)?$/i,
               handler: 'NetworkFirst',
               options: {
                 cacheName: 'bhashabook-search-api-v1',
-                networkTimeoutSeconds: 2,
+                networkTimeoutSeconds: 5,
                 expiration: {
-                  maxEntries: 120,
+                  maxEntries: 80,
                   maxAgeSeconds: 60 * 60 * 24 * 7,
-                },
-                cacheableResponse: {
-                  statuses: [0, 200],
-                },
-              },
-            },
-            {
-              urlPattern: /^\/api\/(?:resolve-book-formats|quick-preview|extract-metadata|resolve-ia)(?:\?.*)?$/i,
-              handler: 'StaleWhileRevalidate',
-              options: {
-                cacheName: 'bhashabook-formats-meta-v1',
-                expiration: {
-                  maxEntries: 200,
-                  maxAgeSeconds: 60 * 60 * 24 * 14,
                 },
                 cacheableResponse: {
                   statuses: [0, 200],
@@ -134,7 +120,7 @@ export default defineConfig(() => {
               options: {
                 cacheName: 'bhashabook-tts-audio-v1',
                 expiration: {
-                  maxEntries: 600,
+                  maxEntries: 400,
                   maxAgeSeconds: 60 * 60 * 24 * 60,
                 },
                 cacheableResponse: {
@@ -151,7 +137,7 @@ export default defineConfig(() => {
               options: {
                 cacheName: 'bhashabook-covers-v1',
                 expiration: {
-                  maxEntries: 160,
+                  maxEntries: 120,
                   maxAgeSeconds: 60 * 60 * 24 * 30,
                 },
                 cacheableResponse: {
@@ -230,54 +216,6 @@ export default defineConfig(() => {
         },
       },
     ],
-    build: {
-      target: 'es2022',
-      cssCodeSplit: true,
-      chunkSizeWarningLimit: 1400,
-      rolldownOptions: {
-        output: {
-          codeSplitting: {
-            groups: [
-              {
-                name: 'vendor-react',
-                test: /node_modules[\\/](?:react|react-dom|scheduler)[\\/]/,
-                priority: 30,
-              },
-              {
-                name: 'vendor-pdfjs',
-                test: /node_modules[\\/]pdfjs-dist[\\/]/,
-                priority: 25,
-              },
-              {
-                name: 'vendor-pdf-export',
-                test: /node_modules[\\/](?:pdf-lib|@pdf-lib[\\/]fontkit|fontkit|pako|brotli|restructure|unicode-properties)[\\/]/,
-                priority: 24,
-              },
-              {
-                name: 'vendor-epub',
-                test: /node_modules[\\/](?:epubjs|jszip)[\\/]/,
-                priority: 23,
-              },
-              {
-                name: 'vendor-firebase',
-                test: /node_modules[\\/]@?firebase[\\/]/,
-                priority: 22,
-              },
-              {
-                name: 'vendor-genai',
-                test: /node_modules[\\/]@google[\\/]genai[\\/]/,
-                priority: 21,
-              },
-              {
-                name: 'vendor-ui',
-                test: /node_modules[\\/](?:lucide-react|motion|framer-motion)[\\/]/,
-                priority: 20,
-              },
-            ],
-          },
-        },
-      },
-    },
     resolve: {
       alias: [
         {find: '@', replacement: path.resolve(import.meta.dirname, '.')},
