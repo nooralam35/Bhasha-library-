@@ -4,9 +4,9 @@ import {
   extractAndReconcileBookMetadata,
   isBookMetadataIncomplete,
   isDirectPrintPlaceholderBook,
+  isLegacySyntheticBookPdf,
 } from './documentMetadata';
 import { ensureBookHasOriginalPdf } from './parsers';
-import { isLegacySyntheticBookPdf } from './pdfExporter';
 import { sanitizeBookTitle } from '../utils/bookTitle';
 import { MAX_SPEECH_RATE, MIN_SPEECH_RATE } from './speechProsody';
 import type {

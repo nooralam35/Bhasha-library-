@@ -179,13 +179,13 @@ export function isPdfWorkerError(err: unknown): boolean {
  *    self-contained Blob worker + disables offscreen worker rendering and retries cleanly.
  */
 export async function openPdfDocumentSafely(
-  createParams: () => Record<string, unknown>
+  createParams: () => Record<string, unknown> | Promise<Record<string, unknown>>
 ): Promise<pdfjsLib.PDFDocumentProxy> {
   await ensurePdfWorkerConfigured(false);
 
   try {
     const primaryTask = pdfjsLib.getDocument(
-      createParams() as unknown as Parameters<typeof pdfjsLib.getDocument>[0]
+      (await createParams()) as unknown as Parameters<typeof pdfjsLib.getDocument>[0]
     );
     return await primaryTask.promise;
   } catch (primaryErr) {
@@ -195,8 +195,9 @@ export async function openPdfDocumentSafely(
 
     await ensurePdfWorkerConfigured(true);
     try {
+      const retryParams = await createParams();
       const blobRetryTask = pdfjsLib.getDocument({
-        ...createParams(),
+        ...retryParams,
         useWorkerFetch: false,
         isOffscreenCanvasSupported: false,
       } as unknown as Parameters<typeof pdfjsLib.getDocument>[0]);
@@ -205,8 +206,9 @@ export async function openPdfDocumentSafely(
       if (!isPdfWorkerError(blobErr)) {
         throw blobErr;
       }
+      const noWorkerParams = await createParams();
       const noWorkerRenderTask = pdfjsLib.getDocument({
-        ...createParams(),
+        ...noWorkerParams,
         useWorkerFetch: false,
         disableWorkerRendering: true,
         isOffscreenCanvasSupported: false,

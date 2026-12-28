@@ -1,35 +1,65 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
 import { AuthGuard } from './components/AuthGuard';
 import { AudiobookDock } from './components/AudiobookDock';
-import { AuthModal } from './components/AuthModal';
 import { useAuth } from './contexts/AuthContext';
-import { CustomizeManagerModal } from './components/CustomizeManagerModal';
 import { DrawerPanel } from './components/DrawerPanel';
 import { ErrorBoundary } from './components/ErrorBoundary';
-import { ExportPdfView } from './components/ExportPdfView';
-import { GlobalCommandPalette } from './components/GlobalCommandPalette';
-import { KeyboardShortcutsModal } from './components/KeyboardShortcutsModal';
 import { LibraryView } from './components/LibraryView';
-import { NeuralVoiceStudioModal } from './components/NeuralVoiceStudioModal';
 import { OfflineIndicator } from './components/PWAInstallButton';
 import { ProAdBanner } from './components/AdSlot';
-import { ProSubscriptionModal } from './components/ProSubscriptionModal';
 import { recognizeAndCacheScannedPageOverlay } from './components/PdfPageCanvas';
-import { QuranView } from './components/QuranView';
 import { buildChapterSentenceModel, ReaderView } from './components/ReaderView';
-import {
-  SaveFileLanguageModal,
-  type SaveFileModalConfirmPayload,
-} from './components/SaveFileLanguageModal';
-import { ScanCopyQuickModal } from './components/ScanCopyQuickModal';
-import { StorefrontView } from './components/StorefrontView';
+import type { SaveFileModalConfirmPayload } from './components/SaveFileLanguageModal';
 import { TopNav } from './components/TopNav';
 import { ToastViewport, type ToastItem, type ToastTone } from './components/ToastViewport';
-import { VoiceTranslatorModal } from './components/VoiceTranslatorModal';
 import { WelcomeView } from './components/WelcomeView';
 import { WordPopover } from './components/WordPopover';
 import { WorldBooksView, type WorldBookActionMode } from './components/WorldBooksView';
+
+const ExportPdfView = lazy(() =>
+  import('./components/ExportPdfView').then((m) => ({ default: m.ExportPdfView }))
+);
+const QuranView = lazy(() =>
+  import('./components/QuranView').then((m) => ({ default: m.QuranView }))
+);
+const StorefrontView = lazy(() =>
+  import('./components/StorefrontView').then((m) => ({ default: m.StorefrontView }))
+);
+const AuthModal = lazy(() =>
+  import('./components/AuthModal').then((m) => ({ default: m.AuthModal }))
+);
+const CustomizeManagerModal = lazy(() =>
+  import('./components/CustomizeManagerModal').then((m) => ({ default: m.CustomizeManagerModal }))
+);
+const GlobalCommandPalette = lazy(() =>
+  import('./components/GlobalCommandPalette').then((m) => ({ default: m.GlobalCommandPalette }))
+);
+const KeyboardShortcutsModal = lazy(() =>
+  import('./components/KeyboardShortcutsModal').then((m) => ({ default: m.KeyboardShortcutsModal }))
+);
+const NeuralVoiceStudioModal = lazy(() =>
+  import('./components/NeuralVoiceStudioModal').then((m) => ({ default: m.NeuralVoiceStudioModal }))
+);
+const ProSubscriptionModal = lazy(() =>
+  import('./components/ProSubscriptionModal').then((m) => ({ default: m.ProSubscriptionModal }))
+);
+const SaveFileLanguageModal = lazy(() =>
+  import('./components/SaveFileLanguageModal').then((m) => ({ default: m.SaveFileLanguageModal }))
+);
+const ScanCopyQuickModal = lazy(() =>
+  import('./components/ScanCopyQuickModal').then((m) => ({ default: m.ScanCopyQuickModal }))
+);
+const VoiceTranslatorModal = lazy(() =>
+  import('./components/VoiceTranslatorModal').then((m) => ({ default: m.VoiceTranslatorModal }))
+);
+
+const LazyViewFallback: React.FC<{ label?: string }> = ({ label = 'Loading view…' }) => (
+  <div className="mx-auto max-w-5xl px-4 py-16 flex items-center justify-center text-sm text-[#78716C] dark:text-[#A8A29E]">
+    <span className="inline-block h-4 w-4 rounded-full border-2 border-[#9A3412] border-t-transparent animate-spin mr-2.5" />
+    <span>{label}</span>
+  </div>
+);
 import { findWorldLanguage } from './data/languages';
 import { useOnlineStatus } from './hooks/usePWA';
 import { createSafeId } from './utils/id';
@@ -61,6 +91,7 @@ import {
 import { generateTypographicCoverSvg } from './services/coverCropper';
 import {
   isDirectPrintPlaceholderBook,
+  isLegacySyntheticBookPdf,
   reconcilePageCountMonotonic,
 } from './services/documentMetadata';
 import {
@@ -92,7 +123,6 @@ import {
   ensureBookHasOriginalPdf,
   parseUploadedFile,
 } from './services/parsers';
-import { isLegacySyntheticBookPdf } from './services/pdfExporter';
 import {
   extractPdfSinglePageParagraphs,
   scheduleAdjacentPdfPrefetch,
@@ -155,6 +185,7 @@ import { translateParagraphsAligned, translateTextCascaded } from './services/tr
 import { KeyedActionLock } from './utils/actionLock';
 import { triggerBlobDownload } from './utils/sandboxDownload';
 import {
+  cacheParsedWorldBookScanCopy,
   downloadFullPdfForWorldBook,
   downloadTranslatedWorldBookFile,
   fetchQuickViewPreview,
@@ -521,6 +552,26 @@ export default function App() {
     if (!matched) return 'Meera';
     return (matched.name || matched.label.split('·')[0] || 'Meera').trim();
   }, [activePersonas, personaId]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    if (!getOptimizationPolicy().allowOverlayPrefetch) return;
+    const warmSecondaryViews = () => {
+      void import('./components/QuranView').catch(() => {});
+      void import('./components/StorefrontView').catch(() => {});
+      void import('./components/ExportPdfView').catch(() => {});
+    };
+    const w = window as unknown as {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    if (typeof w.requestIdleCallback === 'function') {
+      const idleId = w.requestIdleCallback(warmSecondaryViews, { timeout: 2500 });
+      return () => w.cancelIdleCallback?.(idleId);
+    }
+    const timerId = window.setTimeout(warmSecondaryViews, 1500);
+    return () => window.clearTimeout(timerId);
+  }, []);
 
   useEffect(() => {
     const globalPatch = {
@@ -2834,16 +2885,25 @@ export default function App() {
 
       setImportingWorldId(item.id);
       setImportingActionMode(mode);
-      setImportProgress({ stage: `Opening ${item.title}…`, percent: 8 });
+      setImportProgress({ stage: `Connecting to ${item.title}…`, percent: 12 });
       try {
         let parsedBook = await findValidCachedBookForWorldItem(item, true);
-        if (!parsedBook) {
-          parsedBook = await importWorldBook(item, category, (stage, percent) => {
-            setImportProgress({ stage, percent });
-          });
-          await saveBook(parsedBook);
-          syncBookToCloudIfSignedIn(parsedBook);
+        if (parsedBook) {
+          cacheParsedWorldBookScanCopy(item.id, parsedBook, item);
+        } else {
+          parsedBook = await importWorldBook(
+            item,
+            category,
+            (stage, percent) => {
+              setImportProgress({ stage, percent });
+            },
+            { fastOpen: true }
+          );
           setBooks((prev) => [parsedBook!, ...prev]);
+          // Persist heavy PDF blob + cloud sync asynchronously AFTER opening so Reader never stalls on disk I/O
+          void saveBook(parsedBook)
+            .then(() => syncBookToCloudIfSignedIn(parsedBook!))
+            .catch(() => {});
         }
 
         if (parsedBook.rawPdfBlob && parsedBook.rawPdfBlob.size >= 64) {
@@ -4793,52 +4853,58 @@ export default function App() {
 
           {activeTab === 'export' && (
             <ErrorBoundary key="export" scope="PDF Export">
-              <ExportPdfView
-                book={activeBook}
-                activeChapterIndex={chapterIndex}
-                targetLang={targetLang}
-                translationMode={translationMode}
-                keepTechTerms={keepTechTerms}
-                simpleOutput={simpleOutput}
-                translatedCache={translatedCache}
-                onGoToLibrary={() => setActiveTab('library')}
-                onNotify={showNotice}
-              />
+              <Suspense fallback={<LazyViewFallback label="Loading PDF Exporter…" />}>
+                <ExportPdfView
+                  book={activeBook}
+                  activeChapterIndex={chapterIndex}
+                  targetLang={targetLang}
+                  translationMode={translationMode}
+                  keepTechTerms={keepTechTerms}
+                  simpleOutput={simpleOutput}
+                  translatedCache={translatedCache}
+                  onGoToLibrary={() => setActiveTab('library')}
+                  onNotify={showNotice}
+                />
+              </Suspense>
             </ErrorBoundary>
           )}
 
           {activeTab === 'quran' && (
             <ErrorBoundary key="quran" scope="Al-Quran">
-              <QuranView
-                targetLang={targetLang}
-                translationMode={translationMode}
-                onChangeMode={setTranslationMode}
-                keepTechTerms={keepTechTerms}
-                onListenTranslated={(sents, langCode, title) =>
-                  handleListenTranslated(sents, 0, langCode, title)
-                }
-                onWordLookup={handleWordLookup}
-                isActive={activeTab === 'quran'}
-                initialWorkspaceTab={quranInitialWorkspaceTab}
-                onConsumeInitialWorkspaceTab={() => setQuranInitialWorkspaceTab(null)}
-              />
+              <Suspense fallback={<LazyViewFallback label="Loading Al-Quran…" />}>
+                <QuranView
+                  targetLang={targetLang}
+                  translationMode={translationMode}
+                  onChangeMode={setTranslationMode}
+                  keepTechTerms={keepTechTerms}
+                  onListenTranslated={(sents, langCode, title) =>
+                    handleListenTranslated(sents, 0, langCode, title)
+                  }
+                  onWordLookup={handleWordLookup}
+                  isActive={activeTab === 'quran'}
+                  initialWorkspaceTab={quranInitialWorkspaceTab}
+                  onConsumeInitialWorkspaceTab={() => setQuranInitialWorkspaceTab(null)}
+                />
+              </Suspense>
             </ErrorBoundary>
           )}
 
           {activeTab === 'store' && (
             <ErrorBoundary key="store" scope="Book Store">
-              <StorefrontView
-                isProUser={proState.isProUser}
-                authUser={authUser}
-                initialSearchQuery={storeInitialQuery}
-                onConsumeInitialQuery={() => setStoreInitialQuery('')}
-                onOpenWorldWithBook={(q) => {
-                  setWorldInitialQuery(q);
-                  setActiveTab('world');
-                }}
-                onOpenProModal={() => setProModalOpen(true)}
-                onNotify={showNotice}
-              />
+              <Suspense fallback={<LazyViewFallback label="Loading Book Store…" />}>
+                <StorefrontView
+                  isProUser={proState.isProUser}
+                  authUser={authUser}
+                  initialSearchQuery={storeInitialQuery}
+                  onConsumeInitialQuery={() => setStoreInitialQuery('')}
+                  onOpenWorldWithBook={(q) => {
+                    setWorldInitialQuery(q);
+                    setActiveTab('world');
+                  }}
+                  onOpenProModal={() => setProModalOpen(true)}
+                  onNotify={showNotice}
+                />
+              </Suspense>
             </ErrorBoundary>
           )}
         </div>
@@ -5075,281 +5141,317 @@ export default function App() {
         />
       </ErrorBoundary>
 
-      <ErrorBoundary
-        scope="Save Translated PDF"
-        compact
-        autoResetDelayMs={1200}
-        resetKeys={[saveModalTarget?.item.id, targetLang]}
-        onReset={() => {
-          setDownloadingOriginalId(null);
-          setImportProgress(null);
-          setSaveModalTarget(null);
-        }}
-      >
-        <SaveFileLanguageModal
-          book={saveModalTarget?.item || null}
-          defaultTargetLang={targetLang}
-          defaultTranslationMode={translationMode}
-          defaultKeepTechTerms={keepTechTerms}
-          defaultSimpleOutput={simpleOutput}
-          isProcessing={Boolean(downloadingOriginalId)}
-          progress={downloadingOriginalId ? importProgress : null}
-          onClose={() => {
-            saveModalAbortRef.current?.abort();
+      {saveModalTarget && (
+        <ErrorBoundary
+          scope="Save Translated PDF"
+          compact
+          autoResetDelayMs={1200}
+          resetKeys={[saveModalTarget?.item.id, targetLang]}
+          onReset={() => {
             setDownloadingOriginalId(null);
             setImportProgress(null);
             setSaveModalTarget(null);
           }}
-          onConfirm={handleConfirmSaveModal}
-        />
-      </ErrorBoundary>
+        >
+          <Suspense fallback={null}>
+            <SaveFileLanguageModal
+              book={saveModalTarget?.item || null}
+              defaultTargetLang={targetLang}
+              defaultTranslationMode={translationMode}
+              defaultKeepTechTerms={keepTechTerms}
+              defaultSimpleOutput={simpleOutput}
+              isProcessing={Boolean(downloadingOriginalId)}
+              progress={downloadingOriginalId ? importProgress : null}
+              onClose={() => {
+                saveModalAbortRef.current?.abort();
+                setDownloadingOriginalId(null);
+                setImportProgress(null);
+                setSaveModalTarget(null);
+              }}
+              onConfirm={handleConfirmSaveModal}
+            />
+          </Suspense>
+        </ErrorBoundary>
+      )}
 
-      <ErrorBoundary
-        scope="OCR & Scan Copy"
-        compact
-        autoResetDelayMs={1200}
-        resetKeys={[scanModalState?.book.id, scanModalState?.loading]}
-        onReset={() => setScanModalState(null)}
-      >
-        <ScanCopyQuickModal
-          book={scanModalState?.book || null}
-          preview={scanModalState?.preview || null}
-          previewLoading={Boolean(scanModalState?.previewLoading)}
-          payload={scanModalState?.payload || null}
-          loading={Boolean(scanModalState?.loading)}
-          progress={scanModalState?.progress || null}
-          error={scanModalState?.error || null}
-          downloadingFile={Boolean(downloadingWorldFileId)}
-          isProUser={proState.isProUser}
-          onOpenProModal={() => setProModalOpen(true)}
-          onOpenStoreWithBook={(q) => {
-            setStoreInitialQuery(q);
-            setActiveTab('store');
-          }}
-          onClose={() => {
-            scanCopyAbortRef.current?.abort();
-            setScanModalState(null);
-          }}
-          onInitiateFullScan={handleStartFullScanFromModal}
-          onDownloadPdf={handleDownloadWorldBookFile}
-          onOpenSaveFileModal={(book) => {
-            setSaveModalTarget({
-              item: book,
-              category: scanModalState?.category || 'All Books',
-            });
-          }}
-          onOpenFullPrintReader={async (book) => {
-            await handleImportWorldPrintBook(book, scanModalState?.category || 'All Books');
-          }}
-        />
-      </ErrorBoundary>
+      {scanModalState && (
+        <ErrorBoundary
+          scope="OCR & Scan Copy"
+          compact
+          autoResetDelayMs={1200}
+          resetKeys={[scanModalState?.book.id, scanModalState?.loading]}
+          onReset={() => setScanModalState(null)}
+        >
+          <Suspense fallback={null}>
+            <ScanCopyQuickModal
+              book={scanModalState?.book || null}
+              preview={scanModalState?.preview || null}
+              previewLoading={Boolean(scanModalState?.previewLoading)}
+              payload={scanModalState?.payload || null}
+              loading={Boolean(scanModalState?.loading)}
+              progress={scanModalState?.progress || null}
+              error={scanModalState?.error || null}
+              downloadingFile={Boolean(downloadingWorldFileId)}
+              isProUser={proState.isProUser}
+              onOpenProModal={() => setProModalOpen(true)}
+              onOpenStoreWithBook={(q) => {
+                setStoreInitialQuery(q);
+                setActiveTab('store');
+              }}
+              onClose={() => {
+                scanCopyAbortRef.current?.abort();
+                setScanModalState(null);
+              }}
+              onInitiateFullScan={handleStartFullScanFromModal}
+              onDownloadPdf={handleDownloadWorldBookFile}
+              onOpenSaveFileModal={(book) => {
+                setSaveModalTarget({
+                  item: book,
+                  category: scanModalState?.category || 'All Books',
+                });
+              }}
+              onOpenFullPrintReader={async (book) => {
+                await handleImportWorldPrintBook(book, scanModalState?.category || 'All Books');
+              }}
+            />
+          </Suspense>
+        </ErrorBoundary>
+      )}
 
-      <ErrorBoundary
-        scope="Live Voice Translator"
-        compact
-        autoResetDelayMs={1200}
-        resetKeys={[voiceTranslatorOpen, voiceMode, targetLang]}
-        onReset={() => setVoiceTranslatorOpen(false)}
-      >
-        <VoiceTranslatorModal
-          open={voiceTranslatorOpen}
-          languages={activeLanguages}
-          defaultTargetLang={targetLang}
-          voiceMode={voiceMode}
-          rate={rate}
-          pitch={pitch}
-          volume={volume}
-          persona={
-            activePersonas.find((p) => p.id === personaId) ||
-            activePersonas.find((p) => p.id === 'meera') ||
-            activePersonas[0]
-          }
-          studioCategory={studioCategory}
-          studioTone={studioTone}
-          autoTone={autoTone}
-          translationMode={translationMode}
-          keepTechTerms={keepTechTerms}
-          simpleOutput={simpleOutput}
-          onToggleSimpleOutput={() => setSimpleOutput((s) => !s)}
-          onChangeTranslationMode={setTranslationMode}
-          onClose={() => setVoiceTranslatorOpen(false)}
-          onChangeVoiceMode={(m) => {
-            setVoiceMode(m);
-            setSelectedVoiceURI('');
-          }}
-        />
-      </ErrorBoundary>
+      {voiceTranslatorOpen && (
+        <ErrorBoundary
+          scope="Live Voice Translator"
+          compact
+          autoResetDelayMs={1200}
+          resetKeys={[voiceTranslatorOpen, voiceMode, targetLang]}
+          onReset={() => setVoiceTranslatorOpen(false)}
+        >
+          <Suspense fallback={null}>
+            <VoiceTranslatorModal
+              open={voiceTranslatorOpen}
+              languages={activeLanguages}
+              defaultTargetLang={targetLang}
+              voiceMode={voiceMode}
+              rate={rate}
+              pitch={pitch}
+              volume={volume}
+              persona={
+                activePersonas.find((p) => p.id === personaId) ||
+                activePersonas.find((p) => p.id === 'meera') ||
+                activePersonas[0]
+              }
+              studioCategory={studioCategory}
+              studioTone={studioTone}
+              autoTone={autoTone}
+              translationMode={translationMode}
+              keepTechTerms={keepTechTerms}
+              simpleOutput={simpleOutput}
+              onToggleSimpleOutput={() => setSimpleOutput((s) => !s)}
+              onChangeTranslationMode={setTranslationMode}
+              onClose={() => setVoiceTranslatorOpen(false)}
+              onChangeVoiceMode={(m) => {
+                setVoiceMode(m);
+                setSelectedVoiceURI('');
+              }}
+            />
+          </Suspense>
+        </ErrorBoundary>
+      )}
 
-      <ErrorBoundary
-        scope="Natural Voice Studio"
-        compact
-        autoResetDelayMs={1200}
-        resetKeys={[voiceStudioOpen, personaId, studioCategory, studioTone, voiceMode]}
-        onReset={() => setVoiceStudioOpen(false)}
-      >
-        <NeuralVoiceStudioModal
-          open={voiceStudioOpen}
-          personas={activePersonas}
-          selectedPersonaId={personaId}
-          studioCategory={studioCategory}
-          studioTone={studioTone}
-          autoTone={autoTone}
-          voiceMode={voiceMode}
-          rate={rate}
-          pitch={pitch}
-          activeSpeechLangCode={isTranslatedAudio ? targetLang : activeBook?.language || 'en'}
-          languages={activeLanguages}
-          targetLang={targetLang}
-          translationMode={translationMode}
-          keepTechTerms={keepTechTerms}
-          simpleOutput={simpleOutput}
-          onClose={() => setVoiceStudioOpen(false)}
-          onApplySelection={applyStudioVoiceSelection}
-          onListenWithPersona={handleListenWithStudioPersona}
-          onPauseMainPlayback={() => engineRef.current?.pause()}
-          onOpenFullTextConverter={() => {
-            setActiveTab('reader');
-            setReaderSubTab('converter');
-          }}
-        />
-      </ErrorBoundary>
+      {voiceStudioOpen && (
+        <ErrorBoundary
+          scope="Natural Voice Studio"
+          compact
+          autoResetDelayMs={1200}
+          resetKeys={[voiceStudioOpen, personaId, studioCategory, studioTone, voiceMode]}
+          onReset={() => setVoiceStudioOpen(false)}
+        >
+          <Suspense fallback={null}>
+            <NeuralVoiceStudioModal
+              open={voiceStudioOpen}
+              personas={activePersonas}
+              selectedPersonaId={personaId}
+              studioCategory={studioCategory}
+              studioTone={studioTone}
+              autoTone={autoTone}
+              voiceMode={voiceMode}
+              rate={rate}
+              pitch={pitch}
+              activeSpeechLangCode={isTranslatedAudio ? targetLang : activeBook?.language || 'en'}
+              languages={activeLanguages}
+              targetLang={targetLang}
+              translationMode={translationMode}
+              keepTechTerms={keepTechTerms}
+              simpleOutput={simpleOutput}
+              onClose={() => setVoiceStudioOpen(false)}
+              onApplySelection={applyStudioVoiceSelection}
+              onListenWithPersona={handleListenWithStudioPersona}
+              onPauseMainPlayback={() => engineRef.current?.pause()}
+              onOpenFullTextConverter={() => {
+                setActiveTab('reader');
+                setReaderSubTab('converter');
+              }}
+            />
+          </Suspense>
+        </ErrorBoundary>
+      )}
 
-      <ErrorBoundary
-        scope="Customize Manager"
-        compact
-        autoResetDelayMs={1200}
-        resetKeys={[customizeOpen]}
-        onReset={() => setCustomizeOpen(false)}
-      >
-        <CustomizeManagerModal
-          open={customizeOpen}
-          state={customState}
-          onClose={() => setCustomizeOpen(false)}
-          pendingSyncCount={pendingSyncCount}
-          isSyncing={isCloudSyncing}
-          canCloudSync={isUserVerifiedForCloudSync(authUser)}
-          onSyncNow={async () => {
-            if (authUser) {
-              await runCloudHydrationAndSync(authUser);
-              showNotice('Cloud Library, Progress, Voice & Translations synced.', 'success');
-            }
-          }}
-          onStorageBooksChanged={async () => {
-            const refreshedBooks = await getAllBooks();
-            setBooks(refreshedBooks);
-            saveLibrarySnapshot(refreshedBooks);
-            const cnt = await getOfflineAudioCacheCount();
-            setCachedAudioClipsCount(cnt);
-          }}
-          onNotify={showNotice}
-        />
-      </ErrorBoundary>
+      {customizeOpen && (
+        <ErrorBoundary
+          scope="Customize Manager"
+          compact
+          autoResetDelayMs={1200}
+          resetKeys={[customizeOpen]}
+          onReset={() => setCustomizeOpen(false)}
+        >
+          <Suspense fallback={null}>
+            <CustomizeManagerModal
+              open={customizeOpen}
+              state={customState}
+              onClose={() => setCustomizeOpen(false)}
+              pendingSyncCount={pendingSyncCount}
+              isSyncing={isCloudSyncing}
+              canCloudSync={isUserVerifiedForCloudSync(authUser)}
+              onSyncNow={async () => {
+                if (authUser) {
+                  await runCloudHydrationAndSync(authUser);
+                  showNotice('Cloud Library, Progress, Voice & Translations synced.', 'success');
+                }
+              }}
+              onStorageBooksChanged={async () => {
+                const refreshedBooks = await getAllBooks();
+                setBooks(refreshedBooks);
+                saveLibrarySnapshot(refreshedBooks);
+                const cnt = await getOfflineAudioCacheCount();
+                setCachedAudioClipsCount(cnt);
+              }}
+              onNotify={showNotice}
+            />
+          </Suspense>
+        </ErrorBoundary>
+      )}
 
-      <ProSubscriptionModal
-        open={proModalOpen}
-        proState={proState}
-        onClose={() => setProModalOpen(false)}
-        onActivatePlan={(plan, paymentRef, proofToken) => {
-          const next = activateProPlan(plan, paymentRef);
-          setProState(next);
-          if (isUserVerifiedForCloudSync(authUser) && proofToken) {
-            const payload = { proState: next, proofToken };
-            const entityKey = `${authUser.uid}::pro::status`;
-            if (!isOnline) {
-              enqueueSyncTask({ entityKey, kind: 'pro', userId: authUser.uid, payload });
-            } else {
-              void syncVerifiedProSubscriptionToCloud(authUser, payload).catch(() => {
-                enqueueSyncTask({ entityKey, kind: 'pro', userId: authUser.uid, payload });
+      {proModalOpen && (
+        <Suspense fallback={null}>
+          <ProSubscriptionModal
+            open={proModalOpen}
+            proState={proState}
+            onClose={() => setProModalOpen(false)}
+            onActivatePlan={(plan, paymentRef, proofToken) => {
+              const next = activateProPlan(plan, paymentRef);
+              setProState(next);
+              if (isUserVerifiedForCloudSync(authUser) && proofToken) {
+                const payload = { proState: next, proofToken };
+                const entityKey = `${authUser.uid}::pro::status`;
+                if (!isOnline) {
+                  enqueueSyncTask({ entityKey, kind: 'pro', userId: authUser.uid, payload });
+                } else {
+                  void syncVerifiedProSubscriptionToCloud(authUser, payload).catch(() => {
+                    enqueueSyncTask({ entityKey, kind: 'pro', userId: authUser.uid, payload });
+                  });
+                }
+              }
+            }}
+            onSwitchToFree={() => {
+              const next = resetProPlanToFree();
+              setProState(next);
+              if (isUserVerifiedForCloudSync(authUser)) {
+                const payload = { proState: next };
+                const entityKey = `${authUser.uid}::pro::status`;
+                if (!isOnline) {
+                  enqueueSyncTask({ entityKey, kind: 'pro', userId: authUser.uid, payload });
+                } else {
+                  void syncVerifiedProSubscriptionToCloud(authUser, payload).catch(() => {
+                    enqueueSyncTask({ entityKey, kind: 'pro', userId: authUser.uid, payload });
+                  });
+                }
+              }
+            }}
+            onNotify={showNotice}
+          />
+        </Suspense>
+      )}
+
+      {authModalOpen && (
+        <Suspense fallback={null}>
+          <AuthModal
+            open={authModalOpen}
+            user={authUser}
+            profileRevision={profileRevision}
+            proState={proState}
+            isSyncing={isCloudSyncing}
+            lastSyncedAt={lastCloudSyncAt}
+            onClose={closeAuthModal}
+            onSyncNow={async () => {
+              if (authUser) {
+                await runCloudHydrationAndSync(authUser);
+                showNotice('Cloud Library, Progress, Voice & Translations synced.', 'success');
+              }
+            }}
+            onNotify={showNotice}
+          />
+        </Suspense>
+      )}
+
+      {commandPaletteOpen && (
+        <Suspense fallback={null}>
+          <GlobalCommandPalette
+            open={commandPaletteOpen}
+            onClose={() => setCommandPaletteOpen(false)}
+            books={books}
+            darkMode={darkMode}
+            isProUser={proState.isProUser}
+            isSignedIn={Boolean(authUser)}
+            onSelectTab={setActiveTab}
+            onOpenQuranSection={(subTab) => {
+              setQuranInitialWorkspaceTab(subTab);
+              setActiveTab('quran');
+            }}
+            onOpenConverter={() => {
+              setActiveTab('reader');
+              setReaderSubTab('converter');
+            }}
+            onOpenBook={(bookId) => handleOpenBook(bookId, 'reader')}
+            onSearchWorldBooks={(q) => {
+              setWorldInitialQuery(q);
+              setActiveTab('world');
+            }}
+            onSearchStoreBooks={(q) => {
+              setStoreInitialQuery(q);
+              setActiveTab('store');
+            }}
+            onTriggerUpload={() => welcomeUploadInputRef.current?.click()}
+            onOpenVoiceTranslator={() => {
+              unlockAudioPlayback();
+              cancelContinuationRef.current?.();
+              engineRef.current?.pause();
+              setVoiceTranslatorOpen(true);
+            }}
+            onOpenVoiceStudio={() => setVoiceStudioOpen(true)}
+            onToggleDarkMode={() => {
+              setDarkMode((d) => {
+                const next = !d;
+                showNotice(next ? 'Dark theme enabled.' : 'Warm paper theme enabled.', 'info');
+                return next;
               });
-            }
-          }
-        }}
-        onSwitchToFree={() => {
-          const next = resetProPlanToFree();
-          setProState(next);
-          if (isUserVerifiedForCloudSync(authUser)) {
-            const payload = { proState: next };
-            const entityKey = `${authUser.uid}::pro::status`;
-            if (!isOnline) {
-              enqueueSyncTask({ entityKey, kind: 'pro', userId: authUser.uid, payload });
-            } else {
-              void syncVerifiedProSubscriptionToCloud(authUser, payload).catch(() => {
-                enqueueSyncTask({ entityKey, kind: 'pro', userId: authUser.uid, payload });
-              });
-            }
-          }
-        }}
-        onNotify={showNotice}
-      />
+            }}
+            onOpenAuthModal={() => openAuthModal('signin')}
+            onOpenProModal={() => setProModalOpen(true)}
+            onOpenShortcuts={() => setShortcutsOpen(true)}
+            keepScreenAwake={keepScreenAwake}
+            onToggleKeepScreenAwake={handleToggleKeepScreenAwake}
+          />
+        </Suspense>
+      )}
 
-      <AuthModal
-        open={authModalOpen}
-        user={authUser}
-        profileRevision={profileRevision}
-        proState={proState}
-        isSyncing={isCloudSyncing}
-        lastSyncedAt={lastCloudSyncAt}
-        onClose={closeAuthModal}
-        onSyncNow={async () => {
-          if (authUser) {
-            await runCloudHydrationAndSync(authUser);
-            showNotice('Cloud Library, Progress, Voice & Translations synced.', 'success');
-          }
-        }}
-        onNotify={showNotice}
-      />
-
-      <GlobalCommandPalette
-        open={commandPaletteOpen}
-        onClose={() => setCommandPaletteOpen(false)}
-        books={books}
-        darkMode={darkMode}
-        isProUser={proState.isProUser}
-        isSignedIn={Boolean(authUser)}
-        onSelectTab={setActiveTab}
-        onOpenQuranSection={(subTab) => {
-          setQuranInitialWorkspaceTab(subTab);
-          setActiveTab('quran');
-        }}
-        onOpenConverter={() => {
-          setActiveTab('reader');
-          setReaderSubTab('converter');
-        }}
-        onOpenBook={(bookId) => handleOpenBook(bookId, 'reader')}
-        onSearchWorldBooks={(q) => {
-          setWorldInitialQuery(q);
-          setActiveTab('world');
-        }}
-        onSearchStoreBooks={(q) => {
-          setStoreInitialQuery(q);
-          setActiveTab('store');
-        }}
-        onTriggerUpload={() => welcomeUploadInputRef.current?.click()}
-        onOpenVoiceTranslator={() => {
-          unlockAudioPlayback();
-          cancelContinuationRef.current?.();
-          engineRef.current?.pause();
-          setVoiceTranslatorOpen(true);
-        }}
-        onOpenVoiceStudio={() => setVoiceStudioOpen(true)}
-        onToggleDarkMode={() => {
-          setDarkMode((d) => {
-            const next = !d;
-            showNotice(next ? 'Dark theme enabled.' : 'Warm paper theme enabled.', 'info');
-            return next;
-          });
-        }}
-        onOpenAuthModal={() => openAuthModal('signin')}
-        onOpenProModal={() => setProModalOpen(true)}
-        onOpenShortcuts={() => setShortcutsOpen(true)}
-        keepScreenAwake={keepScreenAwake}
-        onToggleKeepScreenAwake={handleToggleKeepScreenAwake}
-      />
-
-      <KeyboardShortcutsModal
-        open={shortcutsOpen}
-        onClose={() => setShortcutsOpen(false)}
-      />
+      {shortcutsOpen && (
+        <Suspense fallback={null}>
+          <KeyboardShortcutsModal
+            open={shortcutsOpen}
+            onClose={() => setShortcutsOpen(false)}
+          />
+        </Suspense>
+      )}
 
       <ToastViewport toasts={toasts} onDismiss={dismissToast} />
     </div>

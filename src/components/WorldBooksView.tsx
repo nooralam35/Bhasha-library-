@@ -70,9 +70,12 @@ import {
   deduplicateAndRank,
   fetchBookTitleSuggestions,
   fetchGlobalWebBookScans,
+  fetchQuickViewPreview,
   filterVerifiedWorkingResults,
+  getCachedScanCopy,
   getSyncCachedWorldBookSearch,
   prepareNormalizedBookHandoff,
+  prewarmCardQuickAction,
   prewarmWorldBookFormats,
   resolveSuggestionBook,
   retryFailedWorldBookSources,
@@ -2997,11 +3000,15 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
             ? 'TXT'
             : 'File';
 
+          const hasInstantScanCopy = Boolean(getCachedScanCopy(handoffBook.id)?.pdfBlob);
+          const isLocallyReady = isBookmarked || hasInstantScanCopy;
+
           return (
             <article
               key={handoffBook.id}
-              onMouseEnter={() => prewarmWorldBookFormats(handoffBook)}
-              onFocus={() => prewarmWorldBookFormats(handoffBook)}
+              onMouseEnter={() => prewarmCardQuickAction(handoffBook)}
+              onTouchStart={() => prewarmCardQuickAction(handoffBook)}
+              onFocus={() => prewarmCardQuickAction(handoffBook)}
               className={
                 embedded
                   ? 'flex flex-col justify-between'
@@ -3162,12 +3169,22 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
               {/* Bottom Action Grid: Quick View + Save File + Read/Translate/Listen/1-Click PDF (Copyright Compliant) */}
               <div className="space-y-2 mt-3.5">
                 {(() => {
-                  const activePct =
+                  const activePctNum =
                     importProgress &&
                     importProgress.percent > 0 &&
-                    importProgress.percent < 100
-                      ? ` ${importProgress.percent}%`
+                    importProgress.percent <= 100
+                      ? importProgress.percent
+                      : 0;
+                  const activePct =
+                    activePctNum > 0 && activePctNum < 100
+                      ? ` ${activePctNum}%`
                       : '';
+                  const warmQuickView = () => {
+                    prewarmCardQuickAction(handoffBook);
+                    if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+                      void fetchQuickViewPreview(handoffBook).catch(() => {});
+                    }
+                  };
                   if (isCopyrightRestricted) {
                     const legalUrl = accessSummary.legalAccessUrl || handoffBook.previewUrl;
                     return (
@@ -3176,15 +3193,17 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
                           type="button"
                           disabled={isAnyTransferActive}
                           aria-busy={scanLoadingBookId === handoffBook.id}
+                          onMouseEnter={warmQuickView}
+                          onTouchStart={warmQuickView}
                           onClick={() =>
                             void runLocked(
                               `quickview:${handoffBook.id}`,
                               () => onOpenScanCopy(handoffBook, cardCategory),
-                              { cooldownMs: 350 }
+                              { cooldownMs: 250 }
                             )
                           }
                           title="Quick View: inspect legal summary & edition metadata"
-                          className="h-[36px] px-2.5 rounded-md bg-[#1C1917] hover:bg-[#292524] dark:bg-[#F5F2EB] dark:hover:bg-[#E7E1D6] disabled:opacity-50 text-[#FBF9F5] dark:text-[#161412] text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
+                          className="relative overflow-hidden h-[36px] px-2.5 rounded-md bg-[#1C1917] hover:bg-[#292524] dark:bg-[#F5F2EB] dark:hover:bg-[#E7E1D6] disabled:opacity-50 text-[#FBF9F5] dark:text-[#161412] text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
                         >
                           {scanLoadingBookId === handoffBook.id ? (
                             <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
@@ -3218,15 +3237,17 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
                         type="button"
                         disabled={isAnyTransferActive}
                         aria-busy={scanLoadingBookId === handoffBook.id}
+                        onMouseEnter={warmQuickView}
+                        onTouchStart={warmQuickView}
                         onClick={() =>
                           void runLocked(
                             `quickview:${handoffBook.id}`,
                             () => onOpenScanCopy(handoffBook, cardCategory),
-                            { cooldownMs: 350 }
+                            { cooldownMs: 250 }
                           )
                         }
-                        title="Quick View: inspect summary, table of contents & opening pages before initiating a full scan"
-                        className="h-[36px] px-2.5 rounded-md bg-[#1C1917] hover:bg-[#292524] dark:bg-[#F5F2EB] dark:hover:bg-[#E7E1D6] disabled:opacity-50 text-[#FBF9F5] dark:text-[#161412] text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
+                        title="Quick View: instant summary, table of contents & opening pages before downloading"
+                        className="relative overflow-hidden h-[36px] px-2.5 rounded-md bg-[#1C1917] hover:bg-[#292524] dark:bg-[#F5F2EB] dark:hover:bg-[#E7E1D6] disabled:opacity-50 text-[#FBF9F5] dark:text-[#161412] text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
                       >
                         {scanLoadingBookId === handoffBook.id ? (
                           <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
@@ -3244,20 +3265,29 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
                           void runLocked(
                             `save-menu:${handoffBook.id}`,
                             () => onOpenSaveFileMenu(handoffBook, cardCategory),
-                            { cooldownMs: 300 }
+                            { cooldownMs: 250 }
                           )
                         }
-                        title="Save original scan PDF or translate & download in 115+ languages"
-                        className="h-[36px] px-2.5 rounded-md bg-[#B45309] hover:bg-[#9A3412] disabled:opacity-50 text-[#FBF9F5] text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
+                        title="Save original PDF or translate & export in 115+ languages"
+                        className="relative overflow-hidden h-[36px] px-2.5 rounded-md bg-[#B45309] hover:bg-[#9A3412] disabled:opacity-50 text-[#FBF9F5] text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
                       >
-                        {isSavingOriginalThis ? (
-                          <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
-                        ) : (
-                          <Download className="w-3.5 h-3.5 shrink-0" />
+                        {isSavingOriginalThis && activePctNum > 0 && (
+                          <span
+                            aria-hidden="true"
+                            className="absolute inset-y-0 left-0 bg-white/20 transition-all duration-200 pointer-events-none"
+                            style={{ width: `${activePctNum}%` }}
+                          />
                         )}
-                        {isSavingOriginalThis
-                          ? `Saving${activePct || '…'}`
-                          : `Save File (${originalExtLabel === 'File' ? 'PDF' : originalExtLabel})`}
+                        {isSavingOriginalThis ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0 relative z-10" />
+                        ) : (
+                          <Download className="w-3.5 h-3.5 shrink-0 relative z-10" />
+                        )}
+                        <span className="relative z-10">
+                          {isSavingOriginalThis
+                            ? `Saving${activePct || '…'}`
+                            : `Save File (${originalExtLabel === 'File' ? 'PDF' : originalExtLabel})`}
+                        </span>
                       </button>
 
                       {isStreamable ? (
@@ -3271,17 +3301,34 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
                                 onImportWorldBook(handoffBook, cardCategory, 'read')
                               )
                             }
-                            title="Import & Read Offline"
-                            className="h-[34px] px-2.5 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2622] disabled:opacity-50 text-[#1C1917] dark:text-[#F5F2EB] text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
+                            title={
+                              isImportingThis && importingActionMode === 'read' && importProgress?.stage
+                                ? importProgress.stage
+                                : isLocallyReady
+                                ? 'Instant Open — cached locally for zero-wait reading'
+                                : 'Open & Read Offline without OCR delay'
+                            }
+                            className="relative overflow-hidden h-[34px] px-2.5 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2622] disabled:opacity-60 text-[#1C1917] dark:text-[#F5F2EB] text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
                           >
-                            {isImportingThis && importingActionMode === 'read' ? (
-                              <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
-                            ) : (
-                              <BookOpen className="w-3.5 h-3.5 shrink-0" />
+                            {isImportingThis && importingActionMode === 'read' && activePctNum > 0 && (
+                              <span
+                                aria-hidden="true"
+                                className="absolute inset-y-0 left-0 bg-[#B45309]/15 dark:bg-[#B45309]/25 transition-all duration-200 pointer-events-none"
+                                style={{ width: `${activePctNum}%` }}
+                              />
                             )}
-                            {isImportingThis && importingActionMode === 'read'
-                              ? `Opening${activePct || '…'}`
-                              : 'Read Online'}
+                            {isImportingThis && importingActionMode === 'read' ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0 relative z-10" />
+                            ) : (
+                              <BookOpen className="w-3.5 h-3.5 shrink-0 relative z-10" />
+                            )}
+                            <span className="relative z-10">
+                              {isImportingThis && importingActionMode === 'read'
+                                ? `Opening${activePct || '…'}`
+                                : isLocallyReady
+                                ? 'Instant Read'
+                                : 'Read Online'}
+                            </span>
                           </button>
 
                           <button
@@ -3293,16 +3340,30 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
                                 onImportWorldBook(handoffBook, cardCategory, 'translate')
                               )
                             }
-                            className="h-[34px] px-2.5 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2622] disabled:opacity-50 text-[#1C1917] dark:text-[#F5F2EB] text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
+                            title={
+                              isImportingThis && importingActionMode === 'translate' && importProgress?.stage
+                                ? importProgress.stage
+                                : `Open Synchronized Dual View translated into ${targetLangLabel}`
+                            }
+                            className="relative overflow-hidden h-[34px] px-2.5 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2622] disabled:opacity-60 text-[#1C1917] dark:text-[#F5F2EB] text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
                           >
-                            {isImportingThis && importingActionMode === 'translate' ? (
-                              <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
-                            ) : (
-                              <Languages className="w-3.5 h-3.5 text-[#B45309] shrink-0" />
+                            {isImportingThis && importingActionMode === 'translate' && activePctNum > 0 && (
+                              <span
+                                aria-hidden="true"
+                                className="absolute inset-y-0 left-0 bg-[#B45309]/15 dark:bg-[#B45309]/25 transition-all duration-200 pointer-events-none"
+                                style={{ width: `${activePctNum}%` }}
+                              />
                             )}
-                            {isImportingThis && importingActionMode === 'translate'
-                              ? `Preparing${activePct || '…'}`
-                              : 'Translate & Read'}
+                            {isImportingThis && importingActionMode === 'translate' ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0 relative z-10" />
+                            ) : (
+                              <Languages className="w-3.5 h-3.5 text-[#B45309] shrink-0 relative z-10" />
+                            )}
+                            <span className="relative z-10">
+                              {isImportingThis && importingActionMode === 'translate'
+                                ? `Preparing${activePct || '…'}`
+                                : 'Translate & Read'}
+                            </span>
                           </button>
 
                           <button
@@ -3314,16 +3375,30 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
                                 onImportWorldBook(handoffBook, cardCategory, 'listen')
                               )
                             }
-                            className="h-[34px] px-2.5 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2622] disabled:opacity-50 text-[#1C1917] dark:text-[#F5F2EB] text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
+                            title={
+                              isImportingThis && importingActionMode === 'listen' && importProgress?.stage
+                                ? importProgress.stage
+                                : 'Continuous Audiobook Studio with background & screen-off playback'
+                            }
+                            className="relative overflow-hidden h-[34px] px-2.5 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2622] disabled:opacity-60 text-[#1C1917] dark:text-[#F5F2EB] text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
                           >
-                            {isImportingThis && importingActionMode === 'listen' ? (
-                              <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
-                            ) : (
-                              <Headphones className="w-3.5 h-3.5 shrink-0" />
+                            {isImportingThis && importingActionMode === 'listen' && activePctNum > 0 && (
+                              <span
+                                aria-hidden="true"
+                                className="absolute inset-y-0 left-0 bg-[#B45309]/15 dark:bg-[#B45309]/25 transition-all duration-200 pointer-events-none"
+                                style={{ width: `${activePctNum}%` }}
+                              />
                             )}
-                            {isImportingThis && importingActionMode === 'listen'
-                              ? `Starting${activePct || '…'}`
-                              : 'Listen Now'}
+                            {isImportingThis && importingActionMode === 'listen' ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0 relative z-10" />
+                            ) : (
+                              <Headphones className="w-3.5 h-3.5 shrink-0 relative z-10" />
+                            )}
+                            <span className="relative z-10">
+                              {isImportingThis && importingActionMode === 'listen'
+                                ? `Starting${activePct || '…'}`
+                                : 'Listen Now'}
+                            </span>
                           </button>
 
                           <button
@@ -3335,14 +3410,32 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
                                 onDownloadWorldBookFile(handoffBook)
                               )
                             }
-                            className="h-[34px] px-2.5 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6]/70 dark:bg-[#2A2622] hover:bg-[#EBE6DF] dark:hover:bg-[#35302A] disabled:opacity-50 text-[#1C1917] dark:text-[#F5F2EB] text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
+                            title={
+                              hasInstantScanCopy
+                                ? 'Instant PDF Download — already verified in memory (0ms)'
+                                : '1-Click full PDF download with HTTP range resume & local cache'
+                            }
+                            className="relative overflow-hidden h-[34px] px-2.5 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6]/70 dark:bg-[#2A2622] hover:bg-[#EBE6DF] dark:hover:bg-[#35302A] disabled:opacity-60 text-[#1C1917] dark:text-[#F5F2EB] text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
                           >
-                            {isDownloadingThis ? (
-                              <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
-                            ) : (
-                              <Download className="w-3.5 h-3.5 shrink-0" />
+                            {isDownloadingThis && activePctNum > 0 && (
+                              <span
+                                aria-hidden="true"
+                                className="absolute inset-y-0 left-0 bg-[#B45309]/15 dark:bg-[#B45309]/25 transition-all duration-200 pointer-events-none"
+                                style={{ width: `${activePctNum}%` }}
+                              />
                             )}
-                            {isDownloadingThis ? `Downloading${activePct || '…'}` : '1-Click PDF'}
+                            {isDownloadingThis ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0 relative z-10" />
+                            ) : (
+                              <Download className="w-3.5 h-3.5 shrink-0 relative z-10" />
+                            )}
+                            <span className="relative z-10">
+                              {isDownloadingThis
+                                ? `Downloading${activePct || '…'}`
+                                : hasInstantScanCopy
+                                ? 'Instant PDF'
+                                : '1-Click PDF'}
+                            </span>
                           </button>
                         </>
                       ) : (
@@ -3356,14 +3449,27 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
                                 onDownloadWorldBookFile(handoffBook)
                               )
                             }
-                            className="h-[34px] px-2.5 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6]/70 dark:bg-[#2A2622] hover:bg-[#EBE6DF] dark:hover:bg-[#35302A] disabled:opacity-50 text-[#1C1917] dark:text-[#F5F2EB] text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
+                            className="relative overflow-hidden h-[34px] px-2.5 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6]/70 dark:bg-[#2A2622] hover:bg-[#EBE6DF] dark:hover:bg-[#35302A] disabled:opacity-60 text-[#1C1917] dark:text-[#F5F2EB] text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
                           >
-                            {isDownloadingThis ? (
-                              <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
-                            ) : (
-                              <Download className="w-3.5 h-3.5 shrink-0" />
+                            {isDownloadingThis && activePctNum > 0 && (
+                              <span
+                                aria-hidden="true"
+                                className="absolute inset-y-0 left-0 bg-[#B45309]/15 dark:bg-[#B45309]/25 transition-all duration-200 pointer-events-none"
+                                style={{ width: `${activePctNum}%` }}
+                              />
                             )}
-                            {isDownloadingThis ? `Downloading${activePct || '…'}` : '1-Click PDF'}
+                            {isDownloadingThis ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0 relative z-10" />
+                            ) : (
+                              <Download className="w-3.5 h-3.5 shrink-0 relative z-10" />
+                            )}
+                            <span className="relative z-10">
+                              {isDownloadingThis
+                                ? `Downloading${activePct || '…'}`
+                                : hasInstantScanCopy
+                                ? 'Instant PDF'
+                                : '1-Click PDF'}
+                            </span>
                           </button>
 
                           <button
@@ -3375,16 +3481,27 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
                                 onImportWorldBook(handoffBook, cardCategory, 'read')
                               )
                             }
-                            className="h-[34px] px-2.5 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2622] disabled:opacity-50 text-[#1C1917] dark:text-[#F5F2EB] text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
+                            className="relative overflow-hidden h-[34px] px-2.5 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2622] disabled:opacity-60 text-[#1C1917] dark:text-[#F5F2EB] text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
                           >
-                            {isImportingThis && importingActionMode === 'read' ? (
-                              <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
-                            ) : (
-                              <BookOpen className="w-3.5 h-3.5 shrink-0" />
+                            {isImportingThis && importingActionMode === 'read' && activePctNum > 0 && (
+                              <span
+                                aria-hidden="true"
+                                className="absolute inset-y-0 left-0 bg-[#B45309]/15 dark:bg-[#B45309]/25 transition-all duration-200 pointer-events-none"
+                                style={{ width: `${activePctNum}%` }}
+                              />
                             )}
-                            {isImportingThis && importingActionMode === 'read'
-                              ? `Opening${activePct || '…'}`
-                              : 'Open Edition'}
+                            {isImportingThis && importingActionMode === 'read' ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0 relative z-10" />
+                            ) : (
+                              <BookOpen className="w-3.5 h-3.5 shrink-0 relative z-10" />
+                            )}
+                            <span className="relative z-10">
+                              {isImportingThis && importingActionMode === 'read'
+                                ? `Opening${activePct || '…'}`
+                                : isLocallyReady
+                                ? 'Instant Read'
+                                : 'Open Edition'}
+                            </span>
                           </button>
                         </>
                       )}

@@ -228,11 +228,13 @@ async function assertSafePublicUrl(rawUrl: string): Promise<URL> {
 
 interface CacheEntry<T> {
   timestamp: number;
+  expiresAt?: number;
   data: T;
 }
 
 const WORLD_SEARCH_CACHE_TTL_MS = 10 * 60 * 1000;
 const worldSearchCache = new Map<string, CacheEntry<unknown>>();
+const formattedWorldSearchCache = new Map<string, CacheEntry<unknown>>();
 const worldSuggestCache = new Map<string, CacheEntry<unknown>>();
 const resolveFormatCache = new Map<string, CacheEntry<unknown>>();
 interface IaInspectResult {
@@ -323,19 +325,26 @@ function evictProxyCacheIfNeeded(incomingSize: number): void {
 function getCached<T>(map: Map<string, CacheEntry<unknown>>, key: string): T | null {
   const entry = map.get(key);
   if (!entry) return null;
-  if (Date.now() - entry.timestamp > WORLD_SEARCH_CACHE_TTL_MS) {
+  const now = Date.now();
+  if ((entry.expiresAt && now > entry.expiresAt) || now - entry.timestamp > WORLD_SEARCH_CACHE_TTL_MS) {
     map.delete(key);
     return null;
   }
   return entry.data as T;
 }
 
-function setCached<T>(map: Map<string, CacheEntry<unknown>>, key: string, data: T): void {
+function setCached<T>(
+  map: Map<string, CacheEntry<unknown>>,
+  key: string,
+  data: T,
+  ttlMs = WORLD_SEARCH_CACHE_TTL_MS
+): void {
   if (map.size > 120) {
     const oldestKey = map.keys().next().value;
     if (oldestKey) map.delete(oldestKey);
   }
-  map.set(key, { timestamp: Date.now(), data });
+  const now = Date.now();
+  map.set(key, { timestamp: now, expiresAt: now + ttlMs, data });
 }
 
 function resolveListenConfig() {
@@ -984,12 +993,14 @@ async function createServer() {
     const effectiveSuggestQ = localSpell.changed ? localSpell.corrected : query;
 
     const cacheKey = `${effectiveSuggestQ.toLowerCase()}::${rawCat.toLowerCase()}::${lang.toLowerCase()}`;
-    res.setHeader('Cache-Control', 'public, max-age=180, stale-while-revalidate=600');
+    res.setHeader('Cache-Control', 'public, max-age=300, stale-while-revalidate=600');
     const cached = getCached<{ suggestions: unknown[]; correctedQuery?: string }>(worldSuggestCache, cacheKey);
     if (cached) {
+      res.setHeader('X-BhashaBook-Suggest-Cache', 'HIT');
       res.json(cached);
       return;
     }
+    res.setHeader('X-BhashaBook-Suggest-Cache', 'MISS');
 
     let suggestions = await aggregateBookTitleSuggestions(
       effectiveSuggestQ,
@@ -1198,6 +1209,7 @@ async function createServer() {
     const cacheKey = `${rawUserQuery.toLowerCase()}::${resolvedCat.toLowerCase()}::${lang.toLowerCase()}::p${page}${
       exactQueryMode ? '::exact' : ''
     }`;
+    const formattedCacheKey = `${cacheKey}::${strictCategory ? 's1' : 's0'}::${disableAutoGenre ? 'ag0' : 'ag1'}`;
 
     type SuggestPayload = {
       suggestions: Array<{
@@ -1445,10 +1457,20 @@ async function createServer() {
     };
 
     if (!isSelectiveRetry && !wantsExplicitGlobalWeb) {
+      const formattedHit = getCached<unknown>(formattedWorldSearchCache, formattedCacheKey);
+      if (formattedHit) {
+        res.setHeader('X-BhashaBook-Search-Cache', 'HIT');
+        res.setHeader('Cache-Control', 'public, max-age=180, stale-while-revalidate=600');
+        res.json(formattedHit);
+        return;
+      }
       const cached = getCached<WorldSearchPayload>(worldSearchCache, cacheKey);
       if (cached) {
+        const formatted = formatStrictPayload(cached);
+        setCached(formattedWorldSearchCache, formattedCacheKey, formatted);
         res.setHeader('X-BhashaBook-Search-Cache', 'HIT');
-        res.json(formatStrictPayload(cached));
+        res.setHeader('Cache-Control', 'public, max-age=180, stale-while-revalidate=600');
+        res.json(formatted);
         return;
       }
     }
@@ -1509,11 +1531,18 @@ async function createServer() {
         : await augmentWithGlobalAndSuggestions(basePayload, eager, streamAbort.signal);
 
       if (!streamAbort.signal.aborted && !res.writableEnded) {
-        const hasAnyError = Object.values(payload.sourceStatus).includes('error');
-        if (payload.results.length > 0 && !hasAnyError) {
-          setCached(worldSearchCache, cacheKey, payload);
+        const statuses = Object.values(payload.sourceStatus);
+        const hasAnyError = statuses.includes('error');
+        const okSourceCount = statuses.filter((s) => s === 'ok').length;
+        const cacheTtl = !hasAnyError ? WORLD_SEARCH_CACHE_TTL_MS : 90 * 1000;
+        const formattedPayload = formatStrictPayload(payload);
+        if (payload.results.length > 0 && (!hasAnyError || okSourceCount >= 2)) {
+          setCached(worldSearchCache, cacheKey, payload, cacheTtl);
+          if (!wantsExplicitGlobalWeb) {
+            setCached(formattedWorldSearchCache, formattedCacheKey, formattedPayload, cacheTtl);
+          }
         }
-        res.write(`${JSON.stringify({ type: 'done', ...formatStrictPayload(payload) })}\n`);
+        res.write(`${JSON.stringify({ type: 'done', ...formattedPayload })}\n`);
         res.end();
       }
       return;
@@ -1591,9 +1620,12 @@ async function createServer() {
               sourceCounts: filteredCounts,
             };
           }
-          const hasAnyError = Object.values(payload.sourceStatus).includes('error');
-          if (payload.results.length > 0 && !hasAnyError) {
-            setCached(worldSearchCache, cacheKey, payload);
+          const statuses = Object.values(payload.sourceStatus);
+          const hasAnyError = statuses.includes('error');
+          const okSourceCount = statuses.filter((s) => s === 'ok').length;
+          if (payload.results.length > 0 && (!hasAnyError || okSourceCount >= 2)) {
+            const cacheTtl = !hasAnyError ? WORLD_SEARCH_CACHE_TTL_MS : 90 * 1000;
+            setCached(worldSearchCache, cacheKey, payload, cacheTtl);
           }
           return payload;
         } finally {
@@ -1604,9 +1636,17 @@ async function createServer() {
     }
 
     const payload = await pending;
+    const formattedPayload = formatStrictPayload(payload);
+    const statuses = Object.values(payload.sourceStatus);
+    const hasAnyError = statuses.includes('error');
+    const okSourceCount = statuses.filter((s) => s === 'ok').length;
+    if (!isSelectiveRetry && !wantsExplicitGlobalWeb && payload.results.length > 0 && (!hasAnyError || okSourceCount >= 2)) {
+      const cacheTtl = !hasAnyError ? WORLD_SEARCH_CACHE_TTL_MS : 90 * 1000;
+      setCached(formattedWorldSearchCache, formattedCacheKey, formattedPayload, cacheTtl);
+    }
     res.setHeader('X-BhashaBook-Search-Cache', isSelectiveRetry ? 'RETRY' : 'MISS');
     res.setHeader('Cache-Control', 'public, max-age=180, stale-while-revalidate=600');
-    res.json(formatStrictPayload(payload));
+    res.json(formattedPayload);
   });
 
   /**
@@ -3161,6 +3201,7 @@ async function createServer() {
     const cacheKey = `${baseKey}::${fastMode ? 'fast' : 'full'}`;
     const cachedFull = getCached(resolveFormatCache, `${baseKey}::full`);
     const cached = cachedFull || getCached(resolveFormatCache, cacheKey);
+    res.setHeader('Cache-Control', 'public, max-age=600, stale-while-revalidate=1800');
     if (cached) {
       res.setHeader('X-BhashaBook-Format-Cache', 'HIT');
       res.json(cached);
@@ -3691,6 +3732,8 @@ async function createServer() {
     const cacheKey = `${id}::${ia}::${previewUrl}::${pdfUrlHint}::${txtUrl}::${title.toLowerCase()}`;
     const cached = getCached(quickPreviewCache, cacheKey);
     if (cached) {
+      res.setHeader('Cache-Control', 'public, max-age=600, stale-while-revalidate=1800');
+      res.setHeader('X-BhashaBook-Preview-Cache', 'HIT');
       res.json(cached);
       return;
     }
@@ -4193,6 +4236,8 @@ async function createServer() {
     }
 
     const previewPayload = await pending;
+    res.setHeader('Cache-Control', 'public, max-age=600, stale-while-revalidate=1800');
+    res.setHeader('X-BhashaBook-Preview-Cache', 'MISS');
     res.json(previewPayload);
   });
 
@@ -7084,10 +7129,56 @@ async function createServer() {
     res.send('User-agent: Mediapartners-Google\nAllow: /\n\nUser-agent: Googlebot\nAllow: /\n\nUser-agent: *\nAllow: /\n');
   });
 
+  const prewarmInitialCatalog = () => {
+    if (process.env.NODE_ENV === 'test') return;
+    setTimeout(() => {
+      const warmSeedSearch = async (q: string) => {
+        const key = `${q.toLowerCase()}::all books::all::p1`;
+        const formattedKey = `${key}::s0::ag1`;
+        if (getCached(formattedWorldSearchCache, formattedKey)) return;
+        try {
+          const payload = await aggregateWorldBookSearch(q, 'All Books', undefined, defaultLibraryRegistry.list(), 1, 'all');
+          if (payload.results.length > 0) {
+            setCached(worldSearchCache, key, payload);
+            const ranked = rankServerBookResults(payload.results, q, 'All Books', 'all');
+            setCached(formattedWorldSearchCache, formattedKey, {
+              ...payload,
+              results: ranked,
+              resolvedCategory: 'All Books',
+            });
+          }
+        } catch {
+          // Non-fatal startup warm-up failure
+        }
+      };
+      void warmSeedSearch('');
+    }, 650);
+  };
+
   const distPath = path.resolve(__dirname, 'dist');
   const distIndexHtml = path.join(distPath, 'index.html');
   if (isProd && fs.existsSync(distIndexHtml)) {
-    app.use(express.static(distPath));
+    app.use(
+      express.static(distPath, {
+        maxAge: '365d',
+        immutable: true,
+        setHeaders: (res, filePath) => {
+          const normalized = filePath.replace(/\\/g, '/');
+          if (
+            normalized.endsWith('/index.html') ||
+            normalized.endsWith('/sw.js') ||
+            normalized.endsWith('/registerSW.js') ||
+            normalized.endsWith('/manifest.webmanifest')
+          ) {
+            res.setHeader('Cache-Control', 'no-cache');
+          } else if (normalized.includes('/assets/')) {
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          } else {
+            res.setHeader('Cache-Control', 'public, max-age=604800, stale-while-revalidate=86400');
+          }
+        },
+      })
+    );
     app.get('*', (req, res) => {
       if (
         req.path.startsWith('/assets/') ||
@@ -7103,6 +7194,7 @@ async function createServer() {
 
     app.listen(PORT, HOST, () => {
       console.log(`BhashaBook listening on http://${HOST}:${PORT}`);
+      prewarmInitialCatalog();
     });
     return;
   }
@@ -7200,6 +7292,7 @@ async function createServer() {
 
   const httpServer = app.listen(PORT, HOST, () => {
     console.log(`BhashaBook listening on http://${HOST}:${PORT}`);
+    prewarmInitialCatalog();
   });
 
   const viteReady = import('vite')

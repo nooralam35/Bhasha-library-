@@ -91,7 +91,9 @@ import {
   hasReadableOcrParagraphs,
   isReadableOcrText,
 } from '../services/scannedOcr';
-import { TextConverterView } from './TextConverterView';
+const TextConverterView = React.lazy(() =>
+  import('./TextConverterView').then((m) => ({ default: m.TextConverterView }))
+);
 import { useAsyncActionLock } from '../utils/actionLock';
 import type {
   BookRecord,
@@ -2393,24 +2395,33 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         compact
         onReset={() => onChangeSubTab('original')}
       >
-        <TextConverterView
-          targetLang={targetLang}
-          onChangeTargetLang={onChangeTargetLang}
-          translationMode={translationMode}
-          onChangeMode={onChangeMode}
-          keepTechTerms={keepTechTerms}
-          simpleOutput={Boolean(simpleOutput)}
-          onToggleSimpleOutput={onToggleSimpleOutput}
-          persona={voicePersona}
-          studioCategory={studioCategory}
-          studioTone={studioTone}
-          autoTone={autoTone}
-          rate={voiceRate}
-          pitch={voicePitch}
-          volume={voiceVolume}
-          onSaveAsBook={onSaveConvertedAsBook}
-          onNotify={onNotify}
-        />
+        <React.Suspense
+          fallback={
+            <div className="mx-auto max-w-4xl px-4 py-12 flex items-center justify-center text-sm text-[#78716C]">
+              <Loader2 className="h-4 w-4 animate-spin mr-2" />
+              Loading converter…
+            </div>
+          }
+        >
+          <TextConverterView
+            targetLang={targetLang}
+            onChangeTargetLang={onChangeTargetLang}
+            translationMode={translationMode}
+            onChangeMode={onChangeMode}
+            keepTechTerms={keepTechTerms}
+            simpleOutput={Boolean(simpleOutput)}
+            onToggleSimpleOutput={onToggleSimpleOutput}
+            persona={voicePersona}
+            studioCategory={studioCategory}
+            studioTone={studioTone}
+            autoTone={autoTone}
+            rate={voiceRate}
+            pitch={voicePitch}
+            volume={voiceVolume}
+            onSaveAsBook={onSaveConvertedAsBook}
+            onNotify={onNotify}
+          />
+        </React.Suspense>
       </ErrorBoundary>
     );
   }
@@ -3199,33 +3210,44 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
       {/* Decoupled Content Sub-Views: kept mounted via CSS visibility so mode switches never unmount PDF canvases */}
       <div ref={tabStageRef} className="bb-chapter-stage">
-        <div className={subTab === 'converter' ? 'block' : 'hidden'}>
-          <ErrorBoundary
-            scope="Text Converter"
-            compact
-            resetKeys={[book.id, targetLang]}
-            onReset={() => onChangeSubTab('original')}
-          >
-            <TextConverterView
-              targetLang={targetLang}
-              onChangeTargetLang={onChangeTargetLang}
-              translationMode={translationMode}
-              onChangeMode={onChangeMode}
-              keepTechTerms={keepTechTerms}
-              simpleOutput={Boolean(simpleOutput)}
-              onToggleSimpleOutput={onToggleSimpleOutput}
-              persona={voicePersona}
-              studioCategory={studioCategory}
-              studioTone={studioTone}
-              autoTone={autoTone}
-              rate={voiceRate}
-              pitch={voicePitch}
-              volume={voiceVolume}
-              onSaveAsBook={onSaveConvertedAsBook}
-              onNotify={onNotify}
-            />
-          </ErrorBoundary>
-        </div>
+        {subTab === 'converter' && (
+          <div className="block">
+            <ErrorBoundary
+              scope="Text Converter"
+              compact
+              resetKeys={[book.id, targetLang]}
+              onReset={() => onChangeSubTab('original')}
+            >
+              <React.Suspense
+                fallback={
+                  <div className="mx-auto max-w-4xl px-4 py-12 flex items-center justify-center text-sm text-[#78716C]">
+                    <Loader2 className="h-4 w-4 animate-spin mr-2" />
+                    Loading converter…
+                  </div>
+                }
+              >
+                <TextConverterView
+                  targetLang={targetLang}
+                  onChangeTargetLang={onChangeTargetLang}
+                  translationMode={translationMode}
+                  onChangeMode={onChangeMode}
+                  keepTechTerms={keepTechTerms}
+                  simpleOutput={Boolean(simpleOutput)}
+                  onToggleSimpleOutput={onToggleSimpleOutput}
+                  persona={voicePersona}
+                  studioCategory={studioCategory}
+                  studioTone={studioTone}
+                  autoTone={autoTone}
+                  rate={voiceRate}
+                  pitch={voicePitch}
+                  volume={voiceVolume}
+                  onSaveAsBook={onSaveConvertedAsBook}
+                  onNotify={onNotify}
+                />
+              </React.Suspense>
+            </ErrorBoundary>
+          </div>
+        )}
 
         <div className={subTab === 'chapters' ? 'block' : 'hidden'}>
           <ErrorBoundary

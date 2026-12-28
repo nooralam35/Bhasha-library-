@@ -164,9 +164,10 @@ export async function getSharedPdfDocument(pdfBlob: Blob): Promise<pdfjsLib.PDFD
       throw new Error('Invalid PDF content: missing %PDF- header.');
     }
 
-    const doc = await openPdfDocumentSafely(() =>
-      buildPdfDocumentParams(new Uint8Array(buffer.slice(0)))
-    );
+    const doc = await openPdfDocumentSafely(async () => {
+      const activeBuffer = buffer.byteLength > 0 ? buffer : await pdfBlob.arrayBuffer();
+      return buildPdfDocumentParams(new Uint8Array(activeBuffer));
+    });
 
     if (!doc.numPages || doc.numPages < 1) {
       throw new Error('PDF document contains zero renderable pages.');

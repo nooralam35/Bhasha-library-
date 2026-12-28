@@ -1963,6 +1963,34 @@ export class AudiobookEngine {
           if (nextFirstSeg) {
             fetchNeuralAudioAsset(nextFirstSeg.text, tl, undefined, prefetchOpts).catch(() => {});
           }
+          if (!isDeviceOffline() && getOptimizationPolicy().allowOverlayPrefetch) {
+            let secondIdx = nextSentenceIdx + 1;
+            while (
+              secondIdx < this.sentences.length &&
+              !isSpeakableChunk(this.sentences[secondIdx] || '')
+            ) {
+              secondIdx++;
+            }
+            const secondText = this.sentences[secondIdx];
+            if (secondText) {
+              const secondSeg = splitProsodySegments(secondText, 240, tl, {
+                finePunctuation: secondText.length > 240,
+                expressive: binding.expressive ?? true,
+                autoTone,
+                continuous: false,
+                minClauseLen: 14,
+              })[0];
+              if (secondSeg) {
+                const secondCue = autoTone ? detectAutoToneCue(secondText) : 'statement';
+                fetchNeuralAudioAsset(
+                  secondSeg.text,
+                  tl,
+                  undefined,
+                  makeStyleOpts(undefined, undefined, secondCue)
+                ).catch(() => {});
+              }
+            }
+          }
         }
       }
 

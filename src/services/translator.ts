@@ -919,7 +919,7 @@ export async function translateTextCascaded(
   }
 
   let nextIdx = 0;
-  const maxConc = Math.max(1, Math.min(3, getOptimizationPolicy().translationConcurrency));
+  const maxConc = Math.max(1, Math.min(4, getOptimizationPolicy().translationConcurrency));
   const concurrency = Math.min(maxConc, chunks.length);
   const workers = Array.from({ length: concurrency }, async () => {
     while (true) {

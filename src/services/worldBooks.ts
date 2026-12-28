@@ -22,12 +22,6 @@ import {
 } from './parsers';
 import { buildPdfRangeUrlParams, ensurePdfWorkerConfigured } from './pdfConfig';
 import {
-  ensureUnicodePdfFontsReady,
-  exportLayoutPreservedPdfBlob,
-  exportScanImagesToPdfBlob,
-  exportSectionsToPdfBlob,
-} from './pdfExporter';
-import {
   googleBooksAdapter,
   oapenAdapter,
   standardEbooksAdapter,
@@ -1102,6 +1096,18 @@ export async function searchWorldBooks(
         const ttl =
           (resolved.failedSourceIds?.length || 0) === 0 ? SEARCH_CACHE_TTL_MS : PARTIAL_CACHE_TTL_MS;
         void searchCache.set(cacheKey, resolved, ttl);
+        if (
+          pageNum === 1 &&
+          resolved.hasMore &&
+          policy.allowOverlayPrefetch &&
+          !signal?.aborted
+        ) {
+          setTimeout(() => {
+            if (signal?.aborted) return;
+            const nextOpts = options ? { ...options, onPartialResults: undefined } : undefined;
+            void searchWorldBooks(rawQuery, category, undefined, 2, lang, nextOpts).catch(() => {});
+          }, 280);
+        }
         return resolved;
       }
     }
@@ -1126,6 +1132,18 @@ export async function searchWorldBooks(
         const ttl =
           (payload.failedSourceIds?.length || 0) === 0 ? SEARCH_CACHE_TTL_MS : PARTIAL_CACHE_TTL_MS;
         void searchCache.set(cacheKey, payload, ttl);
+        if (
+          pageNum === 1 &&
+          payload.hasMore &&
+          policy.allowOverlayPrefetch &&
+          !signal?.aborted
+        ) {
+          setTimeout(() => {
+            if (signal?.aborted) return;
+            const nextOpts = options ? { ...options, onPartialResults: undefined } : undefined;
+            void searchWorldBooks(rawQuery, category, undefined, 2, lang, nextOpts).catch(() => {});
+          }, 280);
+        }
         return payload;
       }
     }
@@ -1923,9 +1941,40 @@ export interface QuickViewPreviewData {
 
 const scanCopyCache = new Map<string, ScanCopyPayload>();
 const quickPreviewClientCache = new Map<string, QuickViewPreviewData>();
+const quickPreviewInFlight = new Map<string, Promise<QuickViewPreviewData>>();
 
 export function getCachedScanCopy(bookId: string): ScanCopyPayload | null {
   return scanCopyCache.get(bookId) || null;
+}
+
+export function cacheParsedWorldBookScanCopy(itemId: string, book: BookRecord, item?: WorldBookResult): void {
+  if (!itemId || !book.rawPdfBlob || book.rawPdfBlob.size < 64) return;
+  if (scanCopyCache.has(itemId)) return;
+  scanCopyCache.set(itemId, {
+    bookId: itemId,
+    mode: 'pdf',
+    isNativeOriginalPdf: book.directPrintNoOcr,
+    totalPages: book.totalPages,
+    title: book.title,
+    author: book.author,
+    language: book.language || item?.language || 'en',
+    sourceLabel: item?.sources?.[0] || book.category || 'World Archive',
+    pdfBlob: book.rawPdfBlob,
+    parsedBook: book,
+    previewUrl: item?.previewUrl,
+    resolvedFormats: {
+      pdf: item?.formats?.pdf || book.sourceUrl,
+      epub: item?.formats?.epub,
+      txt: item?.formats?.txt,
+      iaIdentifier: item?.iaIdentifier,
+      coverUrl: item?.coverUrl,
+    },
+  });
+}
+
+export function prewarmCardQuickAction(item: WorldBookResult): void {
+  if (!item?.id) return;
+  prewarmWorldBookFormats(item);
 }
 
 /**
@@ -1951,7 +2000,7 @@ export async function loadPdfQuickPreviewViaRange(
     : resolveApiUrl(`/api/proxy-book?url=${encodeURIComponent(pdfUrl)}&expect=pdf`);
 
   const timeoutCtrl = new AbortController();
-  const timer = setTimeout(() => timeoutCtrl.abort(), 14000);
+  const timer = setTimeout(() => timeoutCtrl.abort(), 8500);
   const onParentAbort = () => timeoutCtrl.abort();
   signal?.addEventListener('abort', onParentAbort, { once: true });
 
@@ -2089,94 +2138,109 @@ export async function fetchQuickViewPreview(
   const cached = quickPreviewClientCache.get(item.id);
   if (cached) return cached;
 
-  let data: QuickViewPreviewData | null = null;
-  try {
-    const params = new URLSearchParams();
-    params.set('id', item.id);
-    params.set('title', item.title);
-    params.set('author', item.author);
-    if (item.iaIdentifier) params.set('ia', item.iaIdentifier);
-    if (item.previewUrl) params.set('previewUrl', item.previewUrl);
-    const handoff = prepareNormalizedBookHandoff(item);
-    if (handoff.formats.pdf) params.set('pdf', handoff.formats.pdf);
-    if (handoff.formats.epub) params.set('epub', handoff.formats.epub);
-    if (handoff.formats.txt) params.set('txt', handoff.formats.txt);
-    if (item.language) params.set('language', item.language);
-    if (item.publishedYear) params.set('year', String(item.publishedYear));
-    if (item.pageCount) params.set('pages', String(item.pageCount));
-    if (item.subjects.length) params.set('subjects', item.subjects.slice(0, 6).join('||'));
-    if (item.description) params.set('description', item.description.slice(0, 1200));
-    if (item.authorDetails) params.set('authorDetails', item.authorDetails.slice(0, 400));
-    if (item.publisher) params.set('publisher', item.publisher);
+  const existingFlight = !signal ? quickPreviewInFlight.get(item.id) : undefined;
+  if (existingFlight) return existingFlight;
 
-    const res = await fetch(resolveApiUrl(`/api/quick-preview?${params.toString()}`), { signal });
-    if (res.ok && !isHtmlFallbackResponse(res)) {
-      data = (await res.json()) as QuickViewPreviewData;
+  const runPreview = async (): Promise<QuickViewPreviewData> => {
+    let data: QuickViewPreviewData | null = null;
+    try {
+      const params = new URLSearchParams();
+      params.set('id', item.id);
+      params.set('title', item.title);
+      params.set('author', item.author);
+      if (item.iaIdentifier) params.set('ia', item.iaIdentifier);
+      if (item.previewUrl) params.set('previewUrl', item.previewUrl);
+      const handoff = prepareNormalizedBookHandoff(item);
+      if (handoff.formats.pdf) params.set('pdf', handoff.formats.pdf);
+      if (handoff.formats.epub) params.set('epub', handoff.formats.epub);
+      if (handoff.formats.txt) params.set('txt', handoff.formats.txt);
+      if (item.language) params.set('language', item.language);
+      if (item.publishedYear) params.set('year', String(item.publishedYear));
+      if (item.pageCount) params.set('pages', String(item.pageCount));
+      if (item.subjects.length) params.set('subjects', item.subjects.slice(0, 6).join('||'));
+      if (item.description) params.set('description', item.description.slice(0, 1200));
+      if (item.authorDetails) params.set('authorDetails', item.authorDetails.slice(0, 400));
+      if (item.publisher) params.set('publisher', item.publisher);
+
+      const res = await fetch(resolveApiUrl(`/api/quick-preview?${params.toString()}`), { signal });
+      if (res.ok && !isHtmlFallbackResponse(res)) {
+        data = (await res.json()) as QuickViewPreviewData;
+      }
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') throw err;
     }
-  } catch (err) {
-    if (err instanceof DOMException && err.name === 'AbortError') throw err;
-  }
 
-  const basePreview: QuickViewPreviewData = data || {
-    summary:
-      item.description ||
-      `“${item.title}” by ${item.author}${
-        item.publishedYear ? ` (${item.publishedYear})` : ''
-      } from ${item.sources.join(', ') || 'World Archive'}.${
-        item.subjects.length ? ` Subjects: ${item.subjects.slice(0, 4).join(', ')}.` : ''
-      }`,
-    authorName: item.author,
-    authorDetails:
-      item.authorDetails ||
-      (item.subjects.length
-        ? `Attributed author with archival works in ${item.subjects.slice(0, 3).join(', ')}.`
-        : `Attributed author of “${item.title}”.`),
-    publisher: item.publisher,
-    publishedYear: item.publishedYear,
-    pageCount: item.pageCount,
-    language: item.language,
-    subjects: item.subjects.slice(0, 6),
-    tableOfContents: [],
-    initialPageImages: [],
-    initialPageExcerpts: [],
-    iaIdentifier: item.iaIdentifier,
-    resolvedFormats: {
-      pdf: item.formats?.pdf || item.normalized?.pdfUrl || undefined,
-      epub: item.formats?.epub || item.normalized?.epubUrl || undefined,
-      txt: item.formats?.txt || item.normalized?.textUrl || undefined,
-    },
+    const basePreview: QuickViewPreviewData = data || {
+      summary:
+        item.description ||
+        `“${item.title}” by ${item.author}${
+          item.publishedYear ? ` (${item.publishedYear})` : ''
+        } from ${item.sources.join(', ') || 'World Archive'}.${
+          item.subjects.length ? ` Subjects: ${item.subjects.slice(0, 4).join(', ')}.` : ''
+        }`,
+      authorName: item.author,
+      authorDetails:
+        item.authorDetails ||
+        (item.subjects.length
+          ? `Attributed author with archival works in ${item.subjects.slice(0, 3).join(', ')}.`
+          : `Attributed author of “${item.title}”.`),
+      publisher: item.publisher,
+      publishedYear: item.publishedYear,
+      pageCount: item.pageCount,
+      language: item.language,
+      subjects: item.subjects.slice(0, 6),
+      tableOfContents: [],
+      initialPageImages: [],
+      initialPageExcerpts: [],
+      iaIdentifier: item.iaIdentifier,
+      resolvedFormats: {
+        pdf: item.formats?.pdf || item.normalized?.pdfUrl || undefined,
+        epub: item.formats?.epub || item.normalized?.epubUrl || undefined,
+        txt: item.formats?.txt || item.normalized?.textUrl || undefined,
+      },
+    };
+
+    const effectivePdfUrl =
+      basePreview.resolvedFormats?.pdf || item.formats?.pdf || item.normalized?.pdfUrl || undefined;
+    if (effectivePdfUrl && basePreview.initialPageImages.length === 0) {
+      const pdfRangePreview = await loadPdfQuickPreviewViaRange(effectivePdfUrl, signal, 5);
+      if (pdfRangePreview.pageCount && (!basePreview.pageCount || basePreview.pageCount < pdfRangePreview.pageCount)) {
+        basePreview.pageCount = pdfRangePreview.pageCount;
+      }
+      if (
+        pdfRangePreview.tableOfContents.length > 0 &&
+        (!basePreview.tableOfContents || basePreview.tableOfContents.length === 0)
+      ) {
+        basePreview.tableOfContents = pdfRangePreview.tableOfContents;
+      }
+      if (pdfRangePreview.initialPageImages.length > 0) {
+        basePreview.initialPageImages = pdfRangePreview.initialPageImages;
+      }
+      if (pdfRangePreview.initialPageExcerpts.length > 0 && basePreview.initialPageExcerpts.length === 0) {
+        basePreview.initialPageExcerpts = pdfRangePreview.initialPageExcerpts;
+      }
+    }
+
+    if (
+      data !== null ||
+      basePreview.initialPageImages.length > 0 ||
+      basePreview.initialPageExcerpts.length > 0 ||
+      (basePreview.tableOfContents?.length || 0) > 0
+    ) {
+      quickPreviewClientCache.set(item.id, basePreview);
+    }
+    return basePreview;
   };
 
-  const effectivePdfUrl =
-    basePreview.resolvedFormats?.pdf || item.formats?.pdf || item.normalized?.pdfUrl || undefined;
-  if (effectivePdfUrl && basePreview.initialPageImages.length === 0) {
-    const pdfRangePreview = await loadPdfQuickPreviewViaRange(effectivePdfUrl, signal, 5);
-    if (pdfRangePreview.pageCount && (!basePreview.pageCount || basePreview.pageCount < pdfRangePreview.pageCount)) {
-      basePreview.pageCount = pdfRangePreview.pageCount;
-    }
-    if (
-      pdfRangePreview.tableOfContents.length > 0 &&
-      (!basePreview.tableOfContents || basePreview.tableOfContents.length === 0)
-    ) {
-      basePreview.tableOfContents = pdfRangePreview.tableOfContents;
-    }
-    if (pdfRangePreview.initialPageImages.length > 0) {
-      basePreview.initialPageImages = pdfRangePreview.initialPageImages;
-    }
-    if (pdfRangePreview.initialPageExcerpts.length > 0 && basePreview.initialPageExcerpts.length === 0) {
-      basePreview.initialPageExcerpts = pdfRangePreview.initialPageExcerpts;
-    }
+  if (!signal) {
+    const promise = runPreview().finally(() => {
+      quickPreviewInFlight.delete(item.id);
+    });
+    quickPreviewInFlight.set(item.id, promise);
+    return promise;
   }
 
-  if (
-    data !== null ||
-    basePreview.initialPageImages.length > 0 ||
-    basePreview.initialPageExcerpts.length > 0 ||
-    (basePreview.tableOfContents?.length || 0) > 0
-  ) {
-    quickPreviewClientCache.set(item.id, basePreview);
-  }
-  return basePreview;
+  return runPreview();
 }
 
 function isValidPdfBuffer(buffer: ArrayBuffer): boolean {
@@ -2277,6 +2341,7 @@ export async function compileScanImageUrlsToPdfBlob(
   }
 
   onProgress?.(`Compiling ${blobs.length || total} complete scan pages into Original PDF…`, 86);
+  const { exportScanImagesToPdfBlob } = await import('./pdfExporter');
   return exportScanImagesToPdfBlob(
     item.title,
     item.author,
@@ -2479,6 +2544,7 @@ export async function loadScanCopyForWorldBook(
   }
 
   onProgress?.('Generating complete scan PDF copy…', 85);
+  const { exportSectionsToPdfBlob, exportScanImagesToPdfBlob } = await import('./pdfExporter');
   const recordPdf =
     extraParagraphs.length > 0 || imageBlobs.length === 0
       ? await exportSectionsToPdfBlob(
@@ -2568,12 +2634,13 @@ export async function importWorldBook(
   item: WorldBookResult,
   activeCategory: string,
   onProgress?: ParseProgressCallback,
-  options?: { skipArchiveLookup?: boolean }
+  options?: { skipArchiveLookup?: boolean; fastOpen?: boolean }
 ): Promise<BookRecord> {
   const defaultCategory =
     activeCategory !== 'All Books'
       ? activeCategory
       : item.subjects[0] || 'World Books';
+  const useFastOpen = options?.fastOpen !== false;
 
   // Reuse already-loaded Quick View Original PDF / Scan Copy instantaneously if available
   const cachedScan = !options?.skipArchiveLookup ? scanCopyCache.get(item.id) : undefined;
@@ -2593,15 +2660,17 @@ export async function importWorldBook(
           category: defaultCategory,
           language: item.language || 'en',
           sourceUrl: cachedScan.resolvedFormats?.pdf || item.previewUrl || item.id,
+          fastOpen: useFastOpen,
         },
         onProgress
       );
+      cacheParsedWorldBookScanCopy(item.id, book, item);
       return book;
     }
     if (cachedScan.scanImageUrls && cachedScan.scanImageUrls.length > 0) {
       const compiled = await compileScanImageUrlsToPdfBlob(item, cachedScan.scanImageUrls, onProgress);
       const buf = await compiled.arrayBuffer();
-      return parsePdfBookDirectNoOcr(
+      const book = await parsePdfBookDirectNoOcr(
         buf,
         `${item.title}.pdf`,
         {
@@ -2610,17 +2679,24 @@ export async function importWorldBook(
           category: defaultCategory,
           language: item.language || 'en',
           sourceUrl: item.previewUrl || item.id,
+          fastOpen: useFastOpen,
         },
         onProgress
       );
+      cacheParsedWorldBookScanCopy(item.id, book, item);
+      return book;
     }
   }
 
-  onProgress?.(`Resolving complete Original PDF for ${item.title}…`, 6);
+  onProgress?.(`Connecting to ${item.sources[0] || 'library'}…`, 14);
   const handoffItem = prepareNormalizedBookHandoff(item, activeCategory);
+  const hasDirectFormatUrl = Boolean(
+    handoffItem.formats.pdf || handoffItem.formats.epub || handoffItem.formats.txt
+  );
+  // Skip blocking 6s metadata roundtrip when a direct verified URL is already present on the card
   const detailed = options?.skipArchiveLookup
     ? ({ ...handoffItem.formats, coverUrl: handoffItem.coverUrl } as ResolvedWorldFormats)
-    : await resolveVerifiedFormatsDetailed(handoffItem, undefined, false);
+    : await resolveVerifiedFormatsDetailed(handoffItem, undefined, hasDirectFormatUrl);
 
   const buildCandidates = (f: ResolvedWorldFormats) => {
     const list: Array<{ type: 'epub' | 'txt' | 'pdf'; url: string }> = [];
@@ -2640,6 +2716,7 @@ export async function importWorldBook(
           category: defaultCategory,
           language: item.language || 'en',
           sourceUrl: candidate.url,
+          fastOpen: useFastOpen,
         };
 
         let book: BookRecord;
@@ -2689,7 +2766,7 @@ export async function importWorldBook(
           }
         }
 
-        if (!book.coverBlob && item.coverUrl) {
+        if (!book.coverBlob && item.coverUrl && !useFastOpen) {
           try {
             const coverRes = await fetchWithCorsFallback(item.coverUrl);
             const rawBlob = await coverRes.blob();
@@ -2699,6 +2776,7 @@ export async function importWorldBook(
           }
         }
 
+        cacheParsedWorldBookScanCopy(item.id, book, item);
         onProgress?.('Complete', 100);
         return { book, error: null as unknown };
       } catch (err) {
@@ -2723,6 +2801,24 @@ export async function importWorldBook(
       return pdfAttempt.book;
     }
     lastAttemptError = pdfAttempt.error;
+  }
+
+  // If initial fastMode lookup bypassed deep IA resolution and failed, try full archive format discovery once
+  if (hasDirectFormatUrl && !options?.skipArchiveLookup && item.iaIdentifier) {
+    const fullDetailed = await resolveVerifiedFormatsDetailed(handoffItem, undefined, false);
+    const fullPdfOnly = buildCandidates(fullDetailed).filter(
+      (c) => c.type === 'pdf' && !pdfOnlyCandidates.some((prev) => prev.url === c.url)
+    );
+    if (fullPdfOnly.length > 0) {
+      const retryAttempt = await tryCandidateList(fullPdfOnly);
+      if (retryAttempt.book) return retryAttempt.book;
+      lastAttemptError = retryAttempt.error || lastAttemptError;
+    }
+    if (!detailed.scanPageUrls && fullDetailed.scanPageUrls) {
+      detailed.scanPageUrls = fullDetailed.scanPageUrls;
+    }
+    if (!detailed.epub && fullDetailed.epub) detailed.epub = fullDetailed.epub;
+    if (!detailed.txt && fullDetailed.txt) detailed.txt = fullDetailed.txt;
   }
 
   // If no standalone .pdf file was downloadable, compile ALL Archive scan pages into a complete Original PDF (matching Quick View)
@@ -2905,12 +3001,20 @@ export async function downloadFullPdfForWorldBook(
   signal?: AbortSignal,
   existingBook?: BookRecord
 ): Promise<string> {
-  onProgress?.(`Resolving full PDF for ${item.title}…`, 5);
+  onProgress?.(`Preparing full PDF for ${item.title}…`, 14);
   const safeName = buildSafeFilenameSlug(item.title);
 
-  if (existingBook?.rawPdfBlob && existingBook.rawPdfBlob.size >= 64) {
-    onProgress?.('Preparing cached offline PDF…', 70);
-    triggerBlobDownload(existingBook.rawPdfBlob, `${safeName}.pdf`);
+  const inMemoryScan = scanCopyCache.get(item.id);
+  const reusablePdfBlob =
+    existingBook?.rawPdfBlob && existingBook.rawPdfBlob.size >= 64
+      ? existingBook.rawPdfBlob
+      : inMemoryScan?.pdfBlob && inMemoryScan.pdfBlob.size >= 64
+      ? inMemoryScan.pdfBlob
+      : null;
+
+  if (reusablePdfBlob) {
+    onProgress?.('Preparing cached offline PDF…', 85);
+    triggerBlobDownload(reusablePdfBlob, `${safeName}.pdf`);
     onProgress?.('PDF Saved', 100);
     return 'PDF';
   }
@@ -2944,6 +3048,27 @@ export async function downloadFullPdfForWorldBook(
         return 'PDF';
       }
       const verified = await verifyPdfIntegrity(streamed.blob, onProgress);
+      if (!scanCopyCache.has(item.id)) {
+        scanCopyCache.set(item.id, {
+          bookId: item.id,
+          mode: 'pdf',
+          isNativeOriginalPdf: true,
+          totalPages: verified.numPages,
+          title: item.title,
+          author: item.author,
+          language: item.language || 'en',
+          sourceLabel: item.sources[0] || 'World Archive',
+          pdfBlob: verified.pdfBlob,
+          previewUrl: item.previewUrl,
+          resolvedFormats: {
+            pdf: directPdfUrl,
+            epub: handoffItem.formats.epub,
+            txt: handoffItem.formats.txt,
+            iaIdentifier: item.iaIdentifier,
+            coverUrl: item.coverUrl,
+          },
+        });
+      }
       triggerBlobDownload(verified.pdfBlob, `${safeName}.pdf`);
       onProgress?.('PDF Saved', 100);
       return 'PDF';
@@ -3015,6 +3140,7 @@ export async function downloadFullPdfForWorldBook(
   }
 
   onProgress?.(`Rendering full PDF (${sectionsToExport.length} sections)…`, 78);
+  const { exportSectionsToPdfBlob } = await import('./pdfExporter');
   const pdfBlob = await exportSectionsToPdfBlob(
     item.title,
     subtitle,
@@ -3039,17 +3165,25 @@ export async function downloadOriginalWorldBookFile(
   signal?: AbortSignal,
   existingBook?: BookRecord
 ): Promise<string> {
-  onProgress?.(`Resolving original file for ${item.title}…`, 5);
+  onProgress?.(`Preparing original file for ${item.title}…`, 14);
   const safeName = buildSafeFilenameSlug(item.title);
 
-  if (existingBook?.rawPdfBlob && existingBook.rawPdfBlob.size >= 64) {
-    onProgress?.('Saving offline cached PDF…', 75);
-    triggerBlobDownload(existingBook.rawPdfBlob, `${safeName}.pdf`);
+  const cachedScan = scanCopyCache.get(item.id);
+  const instantPdfBlob =
+    existingBook?.rawPdfBlob && existingBook.rawPdfBlob.size >= 64
+      ? existingBook.rawPdfBlob
+      : cachedScan?.pdfBlob && cachedScan.pdfBlob.size >= 64
+      ? cachedScan.pdfBlob
+      : null;
+
+  if (instantPdfBlob) {
+    onProgress?.('Saving offline cached PDF…', 85);
+    triggerBlobDownload(instantPdfBlob, `${safeName}.pdf`);
     onProgress?.('File Saved', 100);
     return 'PDF';
   }
 
-  const formats = await resolveVerifiedFormats(item, signal);
+  const formats = await resolveVerifiedFormats(item, signal, Boolean(item.formats?.pdf || item.formats?.epub || item.formats?.txt));
   const chosen = formats.pdf
     ? { ext: 'pdf', url: formats.pdf, mime: 'application/pdf' }
     : formats.epub
@@ -3333,6 +3467,7 @@ export async function downloadTranslatedWorldBookFile(
   if (outputFormat === 'pdf' && parsedBook.rawPdfBlob && parsedBook.rawPdfBlob.size >= 64 && preserveVisualLayout) {
     onProgress?.(`Translating PDF with original layout to ${langLabel}…`, 24);
     const collectedPages: string[][] = parsedBook.chapters.map((ch) => [...ch.paragraphs]);
+    const { exportLayoutPreservedPdfBlob } = await import('./pdfExporter');
     const pdfBlob = await exportLayoutPreservedPdfBlob(
       parsedBook.rawPdfBlob,
       sourceLang,
@@ -3495,6 +3630,7 @@ export async function downloadTranslatedWorldBookFile(
   }
 
   onProgress?.(`Building ${langLabel} PDF (${totalChapters} chapters)…`, 88);
+  const { ensureUnicodePdfFontsReady, exportSectionsToPdfBlob } = await import('./pdfExporter');
   await ensureUnicodePdfFontsReady(
     `${translatedTitle} ${translatedChapters[0]?.slice(0, 3).join(' ') || ''}`,
     targetLang
