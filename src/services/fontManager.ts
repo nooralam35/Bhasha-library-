@@ -1,4 +1,5 @@
 import { getCachedFontTtf, saveCachedFontTtf } from './db';
+import { isHtmlFallbackResponse, resolveApiUrl } from './platformConfig';
 
 export type SupportedFontFamily =
   | 'Noto Sans'
@@ -85,14 +86,17 @@ async function registerBrowserFontFace(
 }
 
 function buildFontEndpointUrl(family: SupportedFontFamily, weight: 400 | 700): string | null {
+  const path = `/api/font-ttf?family=${encodeURIComponent(family)}&weight=${weight}`;
+  const resolved = resolveApiUrl(path);
+  if (/^https?:\/\//i.test(resolved)) {
+    return resolved;
+  }
   if (
     typeof globalThis !== 'undefined' &&
     globalThis.location?.origin &&
     globalThis.location.origin !== 'null'
   ) {
-    return `${globalThis.location.origin}/api/font-ttf?family=${encodeURIComponent(
-      family
-    )}&weight=${weight}`;
+    return `${globalThis.location.origin}${resolved}`;
   }
   return null;
 }
@@ -137,7 +141,7 @@ export async function loadFontTtfBytes(
       for (const url of candidateUrls) {
         try {
           const res = await fetch(url, { signal: AbortSignal.timeout(10000) });
-          if (!res.ok) continue;
+          if (!res.ok || isHtmlFallbackResponse(res)) continue;
           const raw = await res.arrayBuffer();
           if (!isValidTrueTypeOrOpenType(raw)) continue;
 

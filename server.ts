@@ -4228,7 +4228,9 @@ async function createServer() {
                 if (!res.headersSent) res.status(502).end();
                 else res.destroy();
               });
-              req.on('close', () => sliceStream.destroy());
+              res.on('close', () => {
+                if (!res.writableEnded) sliceStream.destroy();
+              });
               sliceStream.pipe(res);
               return;
             }
@@ -4240,7 +4242,9 @@ async function createServer() {
             if (!res.headersSent) res.status(502).end();
             else res.destroy();
           });
-          req.on('close', () => readStream.destroy());
+          res.on('close', () => {
+            if (!res.writableEnded) readStream.destroy();
+          });
           readStream.pipe(res);
           return;
         }
@@ -4257,7 +4261,7 @@ async function createServer() {
     };
     armIdleTimeout(45000);
 
-    req.on('close', () => {
+    res.on('close', () => {
       if (!res.writableEnded) controller.abort();
     });
 
@@ -4292,17 +4296,37 @@ async function createServer() {
         upstreamHeaders.Range = validRangeHeader;
       }
 
-      const fetchedInitial = await fetchWithSafeRedirects(
-        parsed.toString(),
-        { headers: upstreamHeaders },
-        {
-          validateUrl: assertSafePublicUrl,
-          timeoutMs: 0,
-          signal: controller.signal,
+      let upstream!: Response;
+      let resolvedUpstreamUrl = parsed.toString();
+      for (let proxyAttempt = 0; proxyAttempt < 2; proxyAttempt++) {
+        try {
+          const fetchedInitial = await fetchWithSafeRedirects(
+            parsed.toString(),
+            { headers: upstreamHeaders },
+            {
+              validateUrl: assertSafePublicUrl,
+              timeoutMs: 0,
+              signal: controller.signal,
+            }
+          );
+          if (
+            proxyAttempt === 0 &&
+            (fetchedInitial.response.status === 502 ||
+              fetchedInitial.response.status === 503 ||
+              fetchedInitial.response.status === 504)
+          ) {
+            await fetchedInitial.response.body?.cancel().catch(() => {});
+            await new Promise((r) => setTimeout(r, 250));
+            continue;
+          }
+          upstream = fetchedInitial.response;
+          resolvedUpstreamUrl = fetchedInitial.finalUrl;
+          break;
+        } catch (attemptErr) {
+          if (proxyAttempt === 1 || controller.signal.aborted) throw attemptErr;
+          await new Promise((r) => setTimeout(r, 250));
         }
-      );
-      let upstream = fetchedInitial.response;
-      let resolvedUpstreamUrl = fetchedInitial.finalUrl;
+      }
 
       if (!upstream.ok || upstream.status === 204) {
         await upstream.body?.cancel().catch(() => {});

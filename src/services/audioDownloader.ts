@@ -6,6 +6,7 @@ import {
 } from './audiobookEngine';
 import { DEFAULT_VOICE_PERSONAS, resolveVoiceProfileBinding } from './customizationStore';
 import { triggerBlobDownload } from '../utils/sandboxDownload';
+import { fetchApiWithFallback, isHtmlFallbackResponse } from './platformConfig';
 import type { NeuralVoiceModel, StudioTone, StudioVoiceCategory } from '../types';
 
 export interface AudioDownloadVoiceOptions {
@@ -143,7 +144,7 @@ async function fetchTtsChunkWithRetry(
         : setTimeout(() => controller.abort(), 26000);
 
     try {
-      const res = await fetch('/api/tts', {
+      const res = await fetchApiWithFallback('/api/tts', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         signal: controller.signal,
@@ -161,9 +162,9 @@ async function fetchTtsChunkWithRetry(
           modelLock: engineLock === 'gemini' ? modelLock : 'auto',
         }),
       });
-      if (!res.ok) {
+      if (!res.ok || isHtmlFallbackResponse(res)) {
         if (engineLock === 'gemini' && (res.status === 502 || res.status === 503 || res.status === 429)) {
-          const fbRes = await fetch('/api/tts', {
+          const fbRes = await fetchApiWithFallback('/api/tts', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             signal: controller.signal,
@@ -181,7 +182,7 @@ async function fetchTtsChunkWithRetry(
               modelLock: 'auto',
             }),
           });
-          if (fbRes.ok) {
+          if (fbRes.ok && !isHtmlFallbackResponse(fbRes)) {
             const fbBytes = await fbRes.arrayBuffer();
             if (fbBytes.byteLength >= 64) {
               return { bytes: fbBytes, isWav: false, engine: 'fallback' };

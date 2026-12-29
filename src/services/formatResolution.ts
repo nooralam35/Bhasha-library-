@@ -1,13 +1,67 @@
 import type { WorldBookFormats, WorldBookResult } from '../types';
+import {
+  fetchApiWithFallback,
+  isHtmlFallbackResponse,
+} from './platformConfig';
 
 export interface ResolvedWorldFormats extends WorldBookFormats {
   iaIdentifier?: string;
   coverUrl?: string;
   scanPageUrls?: string[];
+  alternatePdfs?: string[];
 }
 
 const resolvedFormatsCache = new Map<string, ResolvedWorldFormats>();
 const resolvedFormatsInFlight = new Map<string, Promise<ResolvedWorldFormats>>();
+
+async function resolveIaFormatsClientFallback(
+  iaIdentifier: string,
+  signal?: AbortSignal
+): Promise<ResolvedWorldFormats | null> {
+  if (!iaIdentifier || !/^[a-zA-Z0-9._-]+$/.test(iaIdentifier)) return null;
+  try {
+    const res = await fetch(`https://archive.org/metadata/${encodeURIComponent(iaIdentifier)}`, {
+      signal,
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as {
+      metadata?: Record<string, unknown>;
+      files?: Array<{ name?: string; format?: string }>;
+    };
+    const meta = data.metadata || {};
+    const accessFlag = String(meta['access-restricted-item'] || '').toLowerCase();
+    if (accessFlag === 'true') return null;
+
+    const files = Array.isArray(data.files) ? data.files : [];
+    const base = `https://archive.org/download/${encodeURIComponent(iaIdentifier)}`;
+    let pdf: string | undefined;
+    let epub: string | undefined;
+    let txt: string | undefined;
+
+    for (const f of files) {
+      const name = String(f.name || '');
+      const fmt = String(f.format || '').toLowerCase();
+      if (!name || fmt.includes('acs') || fmt.includes('encrypted') || fmt.includes('lcp')) continue;
+      if (!pdf && (/\.pdf$/i.test(name) || fmt.includes('pdf')) && !/_text\.pdf$/i.test(name)) {
+        pdf = `${base}/${encodeURIComponent(name)}`;
+      } else if (!epub && (/\.epub$/i.test(name) || fmt === 'epub')) {
+        epub = `${base}/${encodeURIComponent(name)}`;
+      } else if (!txt && /_djvu\.txt$|\.txt$/i.test(name) && !/_files\.xml$/i.test(name)) {
+        txt = `${base}/${encodeURIComponent(name)}`;
+      }
+    }
+    if (!pdf && !epub && !txt) return null;
+    return {
+      pdf,
+      epub,
+      txt,
+      iaIdentifier,
+      coverUrl: `https://archive.org/services/img/${encodeURIComponent(iaIdentifier)}`,
+    };
+  } catch {
+    return null;
+  }
+}
 
 export async function resolveVerifiedFormatsDetailed(
   item: WorldBookResult,
@@ -80,10 +134,10 @@ export async function resolveVerifiedFormatsDetailed(
         );
 
         try {
-          const res = await fetch(`/api/resolve-book-formats?${params.toString()}`, {
+          const res = await fetchApiWithFallback(`/api/resolve-book-formats?${params.toString()}`, {
             signal: controller.signal,
           });
-          if (res.ok) {
+          if (res.ok && !isHtmlFallbackResponse(res)) {
             const resolved = (await res.json()) as ResolvedWorldFormats;
             const merged: ResolvedWorldFormats = {
               epub: resolved.epub || itemEpub,
@@ -92,6 +146,7 @@ export async function resolveVerifiedFormatsDetailed(
               iaIdentifier: resolved.iaIdentifier || item.iaIdentifier,
               coverUrl: resolved.coverUrl || itemCover,
               scanPageUrls: resolved.scanPageUrls,
+              alternatePdfs: resolved.alternatePdfs,
             };
             resolvedFormatsCache.set(modeKey, merged);
             if (!fastMode) resolvedFormatsCache.set(fullKey, merged);
@@ -104,6 +159,22 @@ export async function resolveVerifiedFormatsDetailed(
       } catch (err) {
         if (err instanceof DOMException && err.name === 'AbortError' && signal?.aborted) {
           throw err;
+        }
+      }
+
+      if (item.iaIdentifier) {
+        const directIa = await resolveIaFormatsClientFallback(item.iaIdentifier, signal);
+        if (directIa) {
+          const merged: ResolvedWorldFormats = {
+            epub: directIa.epub || itemEpub,
+            txt: directIa.txt || itemTxt,
+            pdf: directIa.pdf || itemPdf,
+            iaIdentifier: directIa.iaIdentifier || item.iaIdentifier,
+            coverUrl: directIa.coverUrl || itemCover,
+          };
+          resolvedFormatsCache.set(modeKey, merged);
+          if (!fastMode) resolvedFormatsCache.set(fullKey, merged);
+          return merged;
         }
       }
       return fallbackResult;

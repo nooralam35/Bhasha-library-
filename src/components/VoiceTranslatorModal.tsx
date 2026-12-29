@@ -20,6 +20,7 @@ import {
 } from 'lucide-react';
 import { findWorldLanguage, isIndianLanguageCode } from '../data/languages';
 import { downloadChapterAudioMp3 } from '../services/audioDownloader';
+import { fetchApiWithFallback, isHtmlFallbackResponse } from '../services/platformConfig';
 import {
   resolveSpeechLang,
   speakPhraseOnce,
@@ -482,7 +483,7 @@ export const VoiceTranslatorModal: React.FC<VoiceTranslatorModalProps> = ({
     setMicPermissionBlocked(false);
     try {
       const audioBase64 = await blobToBase64(blob);
-      const res = await fetch('/api/transcribe-audio', {
+      const res = await fetchApiWithFallback('/api/transcribe-audio', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -491,6 +492,9 @@ export const VoiceTranslatorModal: React.FC<VoiceTranslatorModalProps> = ({
           langHint: sourceLang,
         }),
       });
+      if (isHtmlFallbackResponse(res)) {
+        throw new Error('Speech transcription service is currently unavailable on this mirror.');
+      }
       const data = (await res.json().catch(() => ({}))) as {
         text?: string;
         empty?: boolean;

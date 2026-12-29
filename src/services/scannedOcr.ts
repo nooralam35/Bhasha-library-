@@ -13,6 +13,7 @@ import {
 } from './multiLayerCache';
 import { isReadablePdfText } from './pdfLayoutEngine';
 import { translateParagraphsAligned } from './translator';
+import { fetchApiWithFallback, isHtmlFallbackResponse } from './platformConfig';
 import type { TranslationMode } from '../types';
 
 export interface ScannedOcrItem {
@@ -530,7 +531,7 @@ async function repairSingleTranslatedBlock(
 ): Promise<string | null> {
   if (typeof navigator !== 'undefined' && navigator.onLine === false) return null;
   try {
-    const resp = await fetch('/api/translate', {
+    const resp = await fetchApiWithFallback('/api/translate', {
       method: 'POST',
       signal,
       headers: { 'Content-Type': 'application/json' },
@@ -543,7 +544,7 @@ async function repairSingleTranslatedBlock(
         preferGemini: true,
       }),
     });
-    if (!resp.ok) return null;
+    if (!resp.ok || isHtmlFallbackResponse(resp)) return null;
     const json = await resp.json();
     if (!Array.isArray(json) || !Array.isArray(json[0])) return null;
     const joined = (json[0] as Array<[string, ...unknown[]]>)
@@ -1013,7 +1014,7 @@ export async function recognizeScannedLayoutWithFallback(
         await sleepOcrWithAbort(750, jobSignal);
       }
       try {
-        const resp = await fetch('/api/ocr-layout', {
+        const resp = await fetchApiWithFallback('/api/ocr-layout', {
           method: 'POST',
           signal: jobSignal,
           headers: { 'Content-Type': 'application/json' },
@@ -1026,7 +1027,7 @@ export async function recognizeScannedLayoutWithFallback(
             simple: simpleOutput,
           }),
         });
-        if (resp.ok) {
+        if (resp.ok && !isHtmlFallbackResponse(resp)) {
           const data = (await resp.json()) as { blocks?: ScannedOcrItem[] };
           if (Array.isArray(data.blocks) && data.blocks.length > 0) {
             const sanitizedBlocks: ScannedOcrItem[] = [];

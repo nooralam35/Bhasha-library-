@@ -6,6 +6,12 @@ import {
   extractEditionLabel,
   resolveBookAccessInfo,
 } from '../searchRelevance.ts';
+import {
+  DEFAULT_CLOUDFLARE_WORKER_URL,
+  isHtmlFallbackResponse,
+  markSameOriginApiUnavailable,
+  resolveApiUrl,
+} from '../platformConfig.ts';
 
 const USER_AGENT = 'BhashaBook/2.0 (+global-open-library)';
 
@@ -36,8 +42,12 @@ function isThirdPartyCorsProxy(url: string): boolean {
   return url.includes('api.allorigins.win/') || url.includes('corsproxy.io/');
 }
 
+function isAppProxyUrl(url: string): boolean {
+  return url.startsWith('/api/proxy-book') || url.includes('/api/proxy-book?');
+}
+
 function isProxyUrl(url: string): boolean {
-  return url.startsWith('/api/proxy-book') || isThirdPartyCorsProxy(url);
+  return isAppProxyUrl(url) || isThirdPartyCorsProxy(url);
 }
 
 function clampTimeoutMs(timeoutMs?: number, maxTimeoutMs = DEFAULT_HTTP_TIMEOUT_MS): number {
@@ -83,7 +93,7 @@ export function buildCorsProxyUrls(
   const encoded = encodeURIComponent(url);
   if (options?.expectPdf && options?.includeLocalProxy) {
     const params = new URLSearchParams({ url, expect: 'pdf' });
-    return [`/api/proxy-book?${params.toString()}`];
+    return [resolveApiUrl(`/api/proxy-book?${params.toString()}`)];
   }
   const chain = [
     `https://api.allorigins.win/raw?url=${encoded}`,
@@ -92,7 +102,7 @@ export function buildCorsProxyUrls(
   if (options?.includeLocalProxy) {
     const params = new URLSearchParams({ url });
     if (options.expectPdf) params.set('expect', 'pdf');
-    chain.push(`/api/proxy-book?${params.toString()}`);
+    chain.push(resolveApiUrl(`/api/proxy-book?${params.toString()}`));
   }
   return chain;
 }
@@ -283,8 +293,8 @@ export async function fetchResponseWithCorsFallback(
       includeLocalProxy: includeLocalProxy && isBrowserRuntime(),
     });
     if (preferLocalProxyFirst && includeLocalProxy && isBrowserRuntime()) {
-      const localProxy = proxyList.find((u) => u.startsWith('/api/proxy-book'));
-      const otherProxies = proxyList.filter((u) => !u.startsWith('/api/proxy-book'));
+      const localProxy = proxyList.find((u) => isAppProxyUrl(u));
+      const otherProxies = proxyList.filter((u) => !isAppProxyUrl(u));
       if (localProxy) candidates.push(localProxy);
       candidates.push(url, ...otherProxies);
     } else {
@@ -297,21 +307,27 @@ export async function fetchResponseWithCorsFallback(
   let lastDirectError: unknown = null;
   let lastLocalProxyError: unknown = null;
   let lastFallbackError: unknown = null;
+  const browser = isBrowserRuntime();
 
-  for (const candidateUrl of candidates) {
+  for (let i = 0; i < candidates.length; i++) {
+    const candidateUrl = candidates[i];
     if (externalSignal?.aborted) {
       throw new DOMException('Aborted', 'AbortError');
     }
 
     const { signal, cleanup } = createLinkedSignal(attemptTimeout, externalSignal);
     try {
-      const headers: Record<string, string> = candidateUrl.startsWith('/')
-        ? { ...(extraHeaders || {}) }
-        : {
-            'User-Agent': USER_AGENT,
-            ...(expectJson ? { Accept: 'application/json, text/plain;q=0.9, */*;q=0.8' } : {}),
-            ...(extraHeaders || {}),
-          };
+      const headers: Record<string, string> =
+        candidateUrl.startsWith('/') || isAppProxyUrl(candidateUrl) || browser
+          ? {
+              ...(expectJson ? { Accept: 'application/json, text/plain;q=0.9, */*;q=0.8' } : {}),
+              ...(extraHeaders || {}),
+            }
+          : {
+              'User-Agent': USER_AGENT,
+              ...(expectJson ? { Accept: 'application/json, text/plain;q=0.9, */*;q=0.8' } : {}),
+              ...(extraHeaders || {}),
+            };
 
       const res = await fetch(candidateUrl, {
         signal,
@@ -325,6 +341,19 @@ export async function fetchResponseWithCorsFallback(
         throw new Error('Upstream returned empty (0-byte) response');
       }
       const ctype = (res.headers?.get?.('content-type') || '').toLowerCase();
+      if (isAppProxyUrl(candidateUrl) && (isHtmlFallbackResponse(res) || ctype.includes('text/html'))) {
+        const preview = typeof res.clone === 'function' ? await res.clone().text().catch(() => '') : '';
+        if (!preview || looksLikeSpaShellHtml(preview)) {
+          if (candidateUrl.startsWith('/api/proxy-book')) {
+            markSameOriginApiUnavailable();
+            const edgeCandidate = `${DEFAULT_CLOUDFLARE_WORKER_URL}${candidateUrl}`;
+            if (!candidates.includes(edgeCandidate)) {
+              candidates.splice(i + 1, 0, edgeCandidate);
+            }
+          }
+          throw new Error('Local proxy unavailable (SPA shell returned)');
+        }
+      }
       if (
         expectPdf &&
         (ctype.includes('text/html') ||
@@ -336,19 +365,9 @@ export async function fetchResponseWithCorsFallback(
       if (expectJson && ctype.includes('text/html')) {
         throw new Error('Expected JSON payload but received HTML page');
       }
-      if (
-        candidateUrl.startsWith('/api/proxy-book') &&
-        ctype.includes('text/html') &&
-        typeof res.clone === 'function'
-      ) {
-        const preview = await res.clone().text().catch(() => '');
-        if (looksLikeSpaShellHtml(preview)) {
-          throw new Error('Local proxy unavailable (SPA shell returned)');
-        }
-      }
       return res;
     } catch (err) {
-      if (candidateUrl.startsWith('/api/proxy-book')) {
+      if (isAppProxyUrl(candidateUrl)) {
         lastLocalProxyError = err;
       } else if (isThirdPartyCorsProxy(candidateUrl)) {
         lastFallbackError = err;
@@ -404,8 +423,8 @@ export async function fetchVerifiedPdfWithCorsFallback(
       includeLocalProxy: includeLocalProxy && isBrowserRuntime(),
     });
     if (preferLocalProxyFirst && includeLocalProxy && isBrowserRuntime()) {
-      const localProxy = proxyList.find((u) => u.startsWith('/api/proxy-book'));
-      const otherProxies = proxyList.filter((u) => !u.startsWith('/api/proxy-book'));
+      const localProxy = proxyList.find((u) => isAppProxyUrl(u));
+      const otherProxies = proxyList.filter((u) => !isAppProxyUrl(u));
       if (localProxy) candidates.push(localProxy);
       candidates.push(url, ...otherProxies);
     } else {
@@ -418,17 +437,20 @@ export async function fetchVerifiedPdfWithCorsFallback(
   let lastDirectError: unknown = null;
   let lastLocalProxyError: unknown = null;
   let lastFallbackError: unknown = null;
+  const browser = isBrowserRuntime();
 
-  for (const candidateUrl of candidates) {
+  for (let i = 0; i < candidates.length; i++) {
+    const candidateUrl = candidates[i];
     if (externalSignal?.aborted) {
       throw new DOMException('Aborted', 'AbortError');
     }
 
     const { signal, cleanup } = createLinkedSignal(attemptTimeout, externalSignal);
     try {
-      const headers: Record<string, string> = candidateUrl.startsWith('/')
-        ? { ...(extraHeaders || {}) }
-        : { 'User-Agent': USER_AGENT, ...(extraHeaders || {}) };
+      const headers: Record<string, string> =
+        candidateUrl.startsWith('/') || isAppProxyUrl(candidateUrl) || browser
+          ? { ...(extraHeaders || {}) }
+          : { 'User-Agent': USER_AGENT, ...(extraHeaders || {}) };
 
       const res = await fetch(candidateUrl, {
         signal,
@@ -447,6 +469,13 @@ export async function fetchVerifiedPdfWithCorsFallback(
         ctype.includes('application/xhtml') ||
         ctype.includes('application/json')
       ) {
+        if (candidateUrl.startsWith('/api/proxy-book') && ctype.includes('text/html')) {
+          markSameOriginApiUnavailable();
+          const edgeCandidate = `${DEFAULT_CLOUDFLARE_WORKER_URL}${candidateUrl}`;
+          if (!candidates.includes(edgeCandidate)) {
+            candidates.splice(i + 1, 0, edgeCandidate);
+          }
+        }
         throw new Error(`Expected PDF binary but received ${ctype}`);
       }
       const buffer = await res.arrayBuffer();
@@ -459,7 +488,7 @@ export async function fetchVerifiedPdfWithCorsFallback(
       }
       return { arrayBuffer: buffer, resolvedUrl: candidateUrl };
     } catch (err) {
-      if (candidateUrl.startsWith('/api/proxy-book')) {
+      if (isAppProxyUrl(candidateUrl)) {
         lastLocalProxyError = err;
       } else if (isThirdPartyCorsProxy(candidateUrl)) {
         lastFallbackError = err;
@@ -506,13 +535,16 @@ export async function fetchJsonWithTimeout<T>(
     const attemptTimeout = attempt > 1 ? DEFAULT_HTTP_TIMEOUT_MS : cappedTimeout;
     const { signal, cleanup } = createLinkedSignal(attemptTimeout, externalSignal);
     try {
+      const headers: Record<string, string> = isBrowserRuntime()
+        ? { Accept: 'application/json, text/plain;q=0.9, */*;q=0.8', ...extraHeaders }
+        : {
+            Accept: 'application/json, text/plain;q=0.9, */*;q=0.8',
+            'User-Agent': USER_AGENT,
+            ...extraHeaders,
+          };
       const res = await fetch(url, {
         signal,
-        headers: {
-          Accept: 'application/json, text/plain;q=0.9, */*;q=0.8',
-          'User-Agent': USER_AGENT,
-          ...extraHeaders,
-        },
+        headers,
       });
       if (!res.ok) throw await formatHttpResponseError(res, url);
       return (await res.json()) as T;
@@ -553,12 +585,12 @@ export async function fetchTextWithTimeout(
     : null;
   const { signal, cleanup } = createLinkedSignal(clampTimeoutMs(timeoutMs), externalSignal);
   try {
+    const headers: Record<string, string> | undefined = isBrowserRuntime()
+      ? extraHeaders
+      : { 'User-Agent': USER_AGENT, ...extraHeaders };
     const res = await fetch(url, {
       signal,
-      headers: {
-        'User-Agent': USER_AGENT,
-        ...extraHeaders,
-      },
+      headers,
     });
     if (!res.ok) throw await formatHttpResponseError(res, url);
     return await res.text();
@@ -905,7 +937,7 @@ async function runCorsAttemptWithBackoff<T>(
         externalSignal?.aborted ||
         attempt >= maxAttempts ||
         isPermanentClientHttpError(err) ||
-        url.startsWith('/api/proxy-book')
+        isAppProxyUrl(url)
       ) {
         throw err;
       }
@@ -957,6 +989,9 @@ export async function fetchTextWithCorsFallback(
               extraHeaders
             );
             if (!payload || !payload.trim() || looksLikeSpaShellHtml(payload)) {
+              if (proxyUrl.startsWith('/api/proxy-book')) {
+                markSameOriginApiUnavailable();
+              }
               throw new Error('Empty or SPA shell response from CORS proxy');
             }
             return payload;
@@ -965,7 +1000,7 @@ export async function fetchTextWithCorsFallback(
         );
         return text;
       } catch (proxyErr) {
-        if (proxyUrl.startsWith('/api/proxy-book')) {
+        if (isAppProxyUrl(proxyUrl)) {
           lastLocalProxyError = proxyErr;
         }
       }
@@ -985,13 +1020,16 @@ export async function fetchJsonWithCorsFallback<T>(
   const perAttemptTimeout = Math.min(cappedTimeout, 2600);
   const { signal, cleanup } = createLinkedSignal(cappedTimeout, externalSignal);
   try {
+    const jsonHeaders: Record<string, string> = isBrowserRuntime()
+      ? { Accept: 'application/json, text/plain;q=0.9, */*;q=0.8', ...extraHeaders }
+      : {
+          Accept: 'application/json, text/plain;q=0.9, */*;q=0.8',
+          'User-Agent': USER_AGENT,
+          ...extraHeaders,
+        };
     const res = await fetch(url, {
       signal,
-      headers: {
-        Accept: 'application/json, text/plain;q=0.9, */*;q=0.8',
-        'User-Agent': USER_AGENT,
-        ...extraHeaders,
-      },
+      headers: jsonHeaders,
     });
     if (!res.ok) throw await formatHttpResponseError(res, url);
     return (await res.json()) as T;
@@ -1015,6 +1053,9 @@ export async function fetchJsonWithCorsFallback<T>(
               ...extraHeaders,
             });
             if (!raw || !raw.trim() || looksLikeSpaShellHtml(raw)) {
+              if (proxyUrl.startsWith('/api/proxy-book')) {
+                markSameOriginApiUnavailable();
+              }
               throw new Error('Empty or SPA shell JSON response from CORS proxy');
             }
             return JSON.parse(raw) as T;
@@ -1023,7 +1064,7 @@ export async function fetchJsonWithCorsFallback<T>(
         );
         return parsed;
       } catch (proxyErr) {
-        if (proxyUrl.startsWith('/api/proxy-book')) {
+        if (isAppProxyUrl(proxyUrl)) {
           lastLocalProxyError = proxyErr;
         }
       }

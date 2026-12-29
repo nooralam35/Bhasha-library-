@@ -9,6 +9,11 @@ import {
 import { generateTypographicCoverSvg, imageBlobToCroppedWebp } from './coverCropper';
 import { getOptimizationPolicy } from './resourceOptimizer';
 import {
+  fetchApiWithFallback,
+  isHtmlFallbackResponse,
+  resolveApiUrl,
+} from './platformConfig';
+import {
   detectTextLanguage,
   ensureBookHasOriginalPdf,
   extractChaptersFromPlainText,
@@ -265,13 +270,13 @@ export async function fetchBookTitleSuggestions(
   }
 
   try {
-    const res = await fetch(
+    const res = await fetchApiWithFallback(
       `/api/world-suggest?q=${encodeURIComponent(trimmed)}&category=${encodeURIComponent(
         category
       )}&lang=${encodeURIComponent(normLang)}`,
       { signal }
     );
-    if (res.ok) {
+    if (res.ok && !isHtmlFallbackResponse(res)) {
       const data = (await res.json()) as { suggestions?: BookTitleSuggestion[] };
       if (Array.isArray(data.suggestions)) {
         if (data.suggestions.length > 0) {
@@ -332,13 +337,13 @@ export async function fetchGlobalWebBookScans(
   const cleanQ = cleanBookSearchInput(query);
   if (cleanQ.length < 2) return [];
   try {
-    const res = await fetch(
+    const res = await fetchApiWithFallback(
       `/api/global-web-search?q=${encodeURIComponent(cleanQ)}&lang=${encodeURIComponent(
         (lang || 'all').trim().toLowerCase() || 'all'
       )}`,
       { signal }
     );
-    if (!res.ok) return [];
+    if (!res.ok || isHtmlFallbackResponse(res)) return [];
     const data = (await res.json()) as { results?: WorldBookResult[] };
     return Array.isArray(data.results) ? filterVerifiedWorkingResults(data.results, 'All Books') : [];
   } catch (err) {
@@ -380,13 +385,13 @@ export async function resolveSuggestionBook(
   }
 
   try {
-    const res = await fetch('/api/resolve-suggestion-book', {
+    const res = await fetchApiWithFallback('/api/resolve-suggestion-book', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ ...suggestion, category, lang }),
       signal,
     });
-    if (!res.ok) return null;
+    if (!res.ok || isHtmlFallbackResponse(res)) return null;
     const data = (await res.json()) as { book?: WorldBookResult | null };
     return data.book ? normalizeAndValidateWorldBook(data.book, category) : null;
   } catch (err) {
@@ -420,12 +425,15 @@ export async function searchBooksByCoverImage(
   lang = 'all',
   signal?: AbortSignal
 ): Promise<CoverSearchResponse> {
-  const res = await fetch('/api/search-by-cover', {
+  const res = await fetchApiWithFallback('/api/search-by-cover', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ imageBase64, mimeType, lang }),
     signal,
   });
+  if (isHtmlFallbackResponse(res)) {
+    throw new Error('Cover search endpoint unavailable.');
+  }
   const payload = (await res.json().catch(() => ({}))) as Partial<CoverSearchResponse> & {
     error?: string;
   };
@@ -979,12 +987,12 @@ export async function searchWorldBooks(
       params.set('stream', '1');
     }
 
-    const res = await fetch(`/api/world-search?${params.toString()}`, {
+    const res = await fetchApiWithFallback(`/api/world-search?${params.toString()}`, {
       signal: timedController.signal,
     });
     const contentType = (res.headers.get('content-type') || '').toLowerCase();
 
-    if (res.ok && contentType.includes('application/x-ndjson') && res.body) {
+    if (res.ok && !isHtmlFallbackResponse(res) && contentType.includes('application/x-ndjson') && res.body) {
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
       let buffer = '';
@@ -1286,11 +1294,11 @@ export async function retryFailedWorldBookSources(options: {
       sources: targetIds.join(','),
     });
     if (isStrictGenre) params.set('strictCategory', '1');
-    const res = await fetch(`/api/world-search?${params.toString()}`, {
+    const res = await fetchApiWithFallback(`/api/world-search?${params.toString()}`, {
       signal: retryController.signal,
     });
     const ctype = (res.headers.get('content-type') || '').toLowerCase();
-    if (res.ok && ctype.includes('application/json')) {
+    if (res.ok && !isHtmlFallbackResponse(res) && ctype.includes('application/json')) {
       const data = (await res.json()) as {
         results: WorldBookResult[];
         sourceStatus: Record<string, 'ok' | 'error'>;
@@ -1895,8 +1903,10 @@ export async function loadPdfQuickPreviewViaRange(
   }
 
   const proxiedUrl = pdfUrl.startsWith('/api/')
+    ? resolveApiUrl(pdfUrl)
+    : pdfUrl.includes('/api/proxy-book?')
     ? pdfUrl
-    : `/api/proxy-book?url=${encodeURIComponent(pdfUrl)}&expect=pdf`;
+    : resolveApiUrl(`/api/proxy-book?url=${encodeURIComponent(pdfUrl)}&expect=pdf`);
 
   const timeoutCtrl = new AbortController();
   const timer = setTimeout(() => timeoutCtrl.abort(), 14000);
@@ -2057,8 +2067,8 @@ export async function fetchQuickViewPreview(
     if (item.authorDetails) params.set('authorDetails', item.authorDetails.slice(0, 400));
     if (item.publisher) params.set('publisher', item.publisher);
 
-    const res = await fetch(`/api/quick-preview?${params.toString()}`, { signal });
-    if (res.ok) {
+    const res = await fetchApiWithFallback(`/api/quick-preview?${params.toString()}`, { signal });
+    if (res.ok && !isHtmlFallbackResponse(res)) {
       data = (await res.json()) as QuickViewPreviewData;
     }
   } catch (err) {
@@ -2318,7 +2328,7 @@ export async function loadScanCopyForWorldBook(
             return `https://api.allorigins.win/raw?url=${encodeURIComponent(u)}`;
           }
           if (resolvedScanPrefix === 'direct') return u;
-          return `/api/proxy-book?url=${encodeURIComponent(u)}`;
+          return resolveApiUrl(`/api/proxy-book?url=${encodeURIComponent(u)}`);
         });
         const payload: ScanCopyPayload = {
           bookId: item.id,
@@ -2801,8 +2811,8 @@ export async function importDirectPrintFromUrl(
   if (!/\.pdf(\?|$)/i.test(url)) {
     onProgress?.('Checking website for original PDF…', 6);
     try {
-      const discRes = await fetch(`/api/discover-pdf?url=${encodeURIComponent(url)}`);
-      if (discRes.ok) {
+      const discRes = await fetchApiWithFallback(`/api/discover-pdf?url=${encodeURIComponent(url)}`);
+      if (discRes.ok && !isHtmlFallbackResponse(discRes)) {
         const disc = (await discRes.json()) as { pdf?: string };
         if (disc.pdf) targetUrl = disc.pdf;
       }
@@ -3064,8 +3074,8 @@ export async function importBookFromDirectUrl(
   let targetUrl = url;
   if (!/\.(pdf|epub|txt)(\?|$)/i.test(url)) {
     try {
-      const discRes = await fetch(`/api/discover-pdf?url=${encodeURIComponent(url)}`);
-      if (discRes.ok) {
+      const discRes = await fetchApiWithFallback(`/api/discover-pdf?url=${encodeURIComponent(url)}`);
+      if (discRes.ok && !isHtmlFallbackResponse(discRes)) {
         const disc = (await discRes.json()) as { pdf?: string };
         if (disc.pdf) targetUrl = disc.pdf;
       }

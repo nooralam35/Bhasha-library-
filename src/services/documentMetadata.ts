@@ -1,4 +1,5 @@
 import type { BookChapter, BookRecord, DocumentMetadataStatus, WorldBookResult } from '../types.ts';
+import { fetchApiWithFallback, isHtmlFallbackResponse } from './platformConfig.ts';
 
 /**
  * Extract total PDF page count directly from raw PDF bytes without booting a full worker.
@@ -325,7 +326,7 @@ export async function extractWorldResultMetadata(
 
   const promise = (async () => {
     try {
-      const res = await fetch('/api/extract-metadata', {
+      const res = await fetchApiWithFallback('/api/extract-metadata', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -333,7 +334,7 @@ export async function extractWorldResultMetadata(
           iaIdentifier,
         }),
       });
-      if (!res.ok) return null;
+      if (!res.ok || isHtmlFallbackResponse(res)) return null;
       const data = (await res.json()) as { pageCount?: number; source?: string };
       if (typeof data.pageCount === 'number' && data.pageCount > 0) {
         const result = { pageCount: data.pageCount, source: data.source || 'metadata-probe' };

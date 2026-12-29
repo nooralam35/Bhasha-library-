@@ -1,3 +1,5 @@
+import { resolveApiUrl } from '../services/platformConfig';
+
 export function sanitizeDownloadFilename(filename: string): string {
   const cleaned = (filename || 'download')
     .replace(/[<>:"/\\|?*\u0000-\u001f]+/g, '-')
@@ -72,7 +74,8 @@ export async function fetchAndDownloadBlob(
     mimeFallback?: string;
   }
 ): Promise<Blob> {
-  const proxyUrl = `${options?.proxyEndpoint || '/api/proxy-book'}?url=${encodeURIComponent(url)}`;
+  const proxyEndpoint = resolveApiUrl(options?.proxyEndpoint || '/api/proxy-book');
+  const proxyUrl = `${proxyEndpoint}?url=${encodeURIComponent(url)}`;
   let response: Response | null = null;
 
   try {
@@ -127,7 +130,8 @@ export function triggerProxyUrlDownload(
   }
 
   const anchor = document.createElement('a');
-  anchor.href = `${options?.proxyEndpoint || '/api/proxy-book'}?${params.toString()}`;
+  const resolvedEndpoint = resolveApiUrl(options?.proxyEndpoint || '/api/proxy-book');
+  anchor.href = `${resolvedEndpoint}?${params.toString()}`;
   anchor.download = safeName;
   anchor.rel = 'noopener noreferrer';
   anchor.style.display = 'none';

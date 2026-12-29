@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { generateTypographicCoverSvg } from '../services/coverCropper';
+import { resolveApiUrl } from '../services/platformConfig';
 
 interface BookCoverImageProps {
   title: string;
@@ -79,9 +80,9 @@ export const BookCoverImage: React.FC<BookCoverImageProps> = ({
         if (title.trim()) params.set('title', title.trim());
         if (author.trim()) params.set('author', author.trim());
       }
-      add(`/api/book-cover?${params.toString()}`);
+      add(resolveApiUrl(`/api/book-cover?${params.toString()}`));
     } else if (trimmedCover.startsWith('/api/')) {
-      add(trimmedCover);
+      add(resolveApiUrl(trimmedCover));
     }
 
     // 2. Extra verified candidates (e.g., initial page scan image from Quick View)

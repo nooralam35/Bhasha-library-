@@ -13,6 +13,7 @@ import {
   preserveAndRepairDevanagari,
   stripBackstageTranslationArtifacts,
 } from '../utils/devanagariIntegrity';
+import { fetchApiWithFallback, isHtmlFallbackResponse } from './platformConfig';
 
 export interface TranslationOptions {
   mode?: TranslationMode;
@@ -461,6 +462,9 @@ async function fetchJsonWithTimeout(
     externalSignal.addEventListener('abort', onAbort, { once: true });
   }
   try {
+    if (url.startsWith('/api/')) {
+      return await fetchApiWithFallback(url, { ...init, signal: controller.signal });
+    }
     return await fetch(url, { ...init, signal: controller.signal });
   } finally {
     clearTimeout(timer);
@@ -575,7 +579,7 @@ async function fetchGoogleGtxWithRetry(
           baseTimeoutMs,
           signal
         );
-        if (!res.ok) {
+        if (!res.ok || isHtmlFallbackResponse(res)) {
           if (mode === 'transliterate') {
             return transliterateTextLocally(text, sl, tl);
           }
@@ -591,7 +595,7 @@ async function fetchGoogleGtxWithRetry(
           for (const url of mirrorUrls) {
             try {
               const candidate = await fetchJsonWithTimeout(url, undefined, 8000, signal);
-              if (candidate.ok) {
+              if (candidate.ok && !isHtmlFallbackResponse(candidate)) {
                 mirrorRes = candidate;
                 break;
               }
@@ -608,7 +612,7 @@ async function fetchGoogleGtxWithRetry(
         )}&tl=${encodeURIComponent(tl)}&dt=t&q=${encodeURIComponent(text)}`;
         try {
           res = await fetchJsonWithTimeout(directUrl, undefined, 8500, signal);
-          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          if (!res.ok || isHtmlFallbackResponse(res)) throw new Error(`HTTP ${res.status}`);
         } catch (err) {
           if (signal?.aborted || (err instanceof DOMException && err.name === 'AbortError' && signal?.aborted)) {
             throw err;
@@ -618,7 +622,7 @@ async function fetchGoogleGtxWithRetry(
           )}&tl=${encodeURIComponent(tl)}&dt=t&q=${encodeURIComponent(text)}`;
           try {
             const altRes = await fetchJsonWithTimeout(altMirrorUrl, undefined, 7000, signal);
-            if (altRes.ok) {
+            if (altRes.ok && !isHtmlFallbackResponse(altRes)) {
               res = altRes;
             } else {
               throw new Error(`HTTP ${altRes.status}`);
@@ -635,13 +639,15 @@ async function fetchGoogleGtxWithRetry(
               10000,
               signal
             );
-            if (!res.ok) {
+            if (!res.ok || isHtmlFallbackResponse(res)) {
               let errText = `Translation service HTTP ${res.status}`;
-              try {
-                const errJson = (await res.json()) as { error?: string };
-                if (errJson?.error) errText = errJson.error;
-              } catch {
-                // ignore JSON parse errors
+              if (!isHtmlFallbackResponse(res)) {
+                try {
+                  const errJson = (await res.json()) as { error?: string };
+                  if (errJson?.error) errText = errJson.error;
+                } catch {
+                  // ignore JSON parse errors
+                }
               }
               throw new Error(formatCleanApiError(errText, 'translate'));
             }
@@ -673,7 +679,7 @@ async function fetchGoogleGtxWithRetry(
             12000,
             signal
           );
-          if (repairRes.ok) {
+          if (repairRes.ok && !isHtmlFallbackResponse(repairRes)) {
             const repairJson = await repairRes.json();
             const repaired = sanitizeDirectTranslation(parseGtxResponse(repairJson).translated);
             if (repaired && !looksPhoneticOrBrokenTranslation(text, repaired, tl, mode)) {
@@ -1179,13 +1185,15 @@ async function requestLiteraryRewriteChunk(
     signal
   );
 
-  if (!res.ok) {
+  if (!res.ok || isHtmlFallbackResponse(res)) {
     let errMsg = `HTTP ${res.status}`;
-    try {
-      const errBody = (await res.json()) as { error?: string };
-      if (errBody?.error) errMsg = errBody.error;
-    } catch {
-      // keep default HTTP status message
+    if (!isHtmlFallbackResponse(res)) {
+      try {
+        const errBody = (await res.json()) as { error?: string };
+        if (errBody?.error) errMsg = errBody.error;
+      } catch {
+        // keep default HTTP status message
+      }
     }
     throw new Error(formatCleanApiError(errMsg, 'literary'));
   }
