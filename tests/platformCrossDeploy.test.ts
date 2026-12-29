@@ -130,8 +130,16 @@ test('All deployment targets stay synced to cloudflare/worker.ts and bhasha-libr
   const netlifyToml = readRootFile('netlify.toml');
   assert.match(netlifyToml, /https:\/\/bhasha-library\.bhashalibrary\.workers\.dev\/api\/:splat/);
 
-  const redirects = readRootFile('public/_redirects');
-  assert.match(redirects, /https:\/\/bhasha-library\.bhashalibrary\.workers\.dev\/api\/:splat/);
+  assert.equal(
+    fs.existsSync(path.join(ROOT, 'public/_redirects')),
+    false,
+    'public/_redirects must not exist because Cloudflare Workers Assets rejects external 200 proxy rules'
+  );
+  assert.equal(
+    fs.existsSync(path.join(ROOT, 'package-lock.json')),
+    true,
+    'package-lock.json must exist so Cloudflare Workers Builds npm ci succeeds cleanly'
+  );
 
   const headers = readRootFile('public/_headers');
   assert.match(headers, /\/pdfjs\/\*/);

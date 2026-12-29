@@ -20,6 +20,6 @@ This repository is pre-configured so pushing updates from AI Studio to GitHub ke
 
 ## 2. GitHub Pages / Vercel / Netlify
 
-- `vercel.json`, `netlify.toml`, `public/_redirects`, and `deploy/github-workflows/deploy-pages.yml` automatically proxy or route `/api/*` requests to `https://bhasha-library.bhashalibrary.workers.dev/api/*`.
+- `vercel.json`, `netlify.toml`, `public/404.html`, and `deploy/github-workflows/deploy-pages.yml` automatically proxy or route `/api/*` requests to `https://bhasha-library.bhashalibrary.workers.dev/api/*` (and Cloudflare Workers Static Assets handle `/api/*` + SPA fallback natively via `wrangler.jsonc`).
 - Keeping optional Actions templates in `deploy/github-workflows/` ensures AI Studio **Sync to GitHub** succeeds without requiring extra GitHub App `workflows` permissions, while Cloudflare Workers GitHub Integration (`wrangler.jsonc`), Vercel, and Netlify still auto-deploy on every push.
 - Setting `VITE_API_BASE_URL` at build time overrides the remote API origin if you host a custom backend domain.
