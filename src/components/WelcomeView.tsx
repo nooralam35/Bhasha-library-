@@ -8,51 +8,26 @@ import {
   Headphones,
   Languages,
   Loader2,
+  LogIn,
   LogOut,
-  Mic,
-  Moon,
   Pause,
   Play,
-  Search,
-  ShoppingBag,
-  Sun,
+  ShieldCheck,
   Upload,
+  UserPlus,
   Volume2,
 } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
-import {
-  getConfiguredApiBaseUrl,
-  isHtmlFallbackResponse,
-  resolveApiUrl,
-} from '../services/platformConfig';
 import type { AppTab } from '../types';
 import { BhashaLibraryMark } from './TopNav';
-
-interface WelcomeResumeSummary {
-  id: string;
-  title: string;
-  author?: string;
-  locationLabel: string;
-  progressPct: number;
-}
 
 interface WelcomeViewProps {
   booksCount: number;
   isProUser: boolean;
   onNavigateTab: (tab: AppTab) => void;
-  onOpenQuranSection?: (subTab: 'reader' | 'hadith' | 'books') => void;
   onTriggerUpload: () => void;
   onOpenProModal: () => void;
   onNotify?: (msg: string, tone?: 'info' | 'success' | 'error') => void;
-  resumeBook?: WelcomeResumeSummary | null;
-  onResumeBook?: (bookId: string) => void;
-  onQuickSearchWorld?: (query: string) => void;
-  onQuickSearchStore?: (query: string) => void;
-  onOpenCommandPalette?: () => void;
-  onOpenConverter?: () => void;
-  onOpenVoiceTranslator?: () => void;
-  darkMode?: boolean;
-  onToggleDarkMode?: () => void;
 }
 
 type ReaderPreviewMode = 'original' | 'hindi' | 'urdu' | 'dual';
@@ -89,25 +64,16 @@ export const WelcomeView: React.FC<WelcomeViewProps> = ({
   booksCount,
   isProUser,
   onNavigateTab,
-  onOpenQuranSection,
   onTriggerUpload,
   onOpenProModal,
   onNotify,
-  resumeBook,
-  onResumeBook,
-  onQuickSearchWorld,
-  onQuickSearchStore,
-  onOpenCommandPalette,
-  onOpenConverter,
-  onOpenVoiceTranslator,
-  darkMode = false,
-  onToggleDarkMode,
 }) => {
   const {
     user,
     authReady,
     isAuthenticated,
     openAuthModal,
+    signInWithGooglePopup,
     logoutUser,
   } = useAuth();
 
@@ -120,29 +86,13 @@ export const WelcomeView: React.FC<WelcomeViewProps> = ({
   const [heroImgError, setHeroImgError] = useState<boolean>(false);
   const [audioImgError, setAudioImgError] = useState<boolean>(false);
 
+  const [googleBusy, setGoogleBusy] = useState<boolean>(false);
   const [logoutBusy, setLogoutBusy] = useState<boolean>(false);
-  const [quickQuery, setQuickQuery] = useState<string>('');
+  const [authFeedback, setAuthFeedback] = useState<string | null>(null);
 
   const demoTimerRef = useRef<number | null>(null);
-  const demoAudioRef = useRef<HTMLAudioElement | null>(null);
-  const demoAbortRef = useRef<AbortController | null>(null);
-  const demoSessionIdRef = useRef<number>(0);
 
   const stopDemoAudio = () => {
-    demoSessionIdRef.current += 1;
-    if (demoAbortRef.current) {
-      demoAbortRef.current.abort();
-      demoAbortRef.current = null;
-    }
-    if (demoAudioRef.current) {
-      try {
-        demoAudioRef.current.pause();
-        demoAudioRef.current.src = '';
-      } catch {
-        // ignore HTMLAudio cleanup error
-      }
-      demoAudioRef.current = null;
-    }
     if (demoTimerRef.current !== null && typeof window !== 'undefined') {
       window.clearTimeout(demoTimerRef.current);
       demoTimerRef.current = null;
@@ -169,11 +119,31 @@ export const WelcomeView: React.FC<WelcomeViewProps> = ({
       return;
     }
 
-    const sessionId = ++demoSessionIdRef.current;
     setIsDemoPlaying(true);
+    const speakStep = (idx: number) => {
+      if (idx >= SAMPLE_PASSAGE.length) {
+        setActiveDemoSentence(0);
+        setIsDemoPlaying(false);
+        return;
+      }
+      setActiveDemoSentence(idx);
+      const useHindi = readerMode === 'hindi';
+      const useUrdu = readerMode === 'urdu';
+      const phrase = useHindi
+        ? SAMPLE_PASSAGE[idx].hindi
+        : useUrdu
+        ? SAMPLE_PASSAGE[idx].urdu
+        : SAMPLE_PASSAGE[idx].original;
 
-    const speakFallbackStep = (idx: number, phrase: string, tlCode: string, advanceNext: () => void) => {
-      if (demoSessionIdRef.current !== sessionId) return;
+      let scheduledFallback = false;
+      const advanceNext = () => {
+        if (demoTimerRef.current !== null && typeof window !== 'undefined') {
+          window.clearTimeout(demoTimerRef.current);
+          demoTimerRef.current = null;
+        }
+        speakStep(idx + 1);
+      };
+
       if (
         typeof window !== 'undefined' &&
         'speechSynthesis' in window &&
@@ -182,14 +152,15 @@ export const WelcomeView: React.FC<WelcomeViewProps> = ({
         try {
           window.speechSynthesis.cancel();
           const utter = new SpeechSynthesisUtterance(phrase);
-          utter.lang = tlCode === 'hi' ? 'hi-IN' : tlCode === 'ur' ? 'ur-PK' : 'en-US';
+          utter.lang = useHindi ? 'hi-IN' : useUrdu ? 'ur-PK' : 'en-US';
           utter.rate = selectedSpeed;
           utter.pitch = selectedNarrator === 'kabir' ? 0.92 : 1.04;
           utter.onend = () => {
-            if (demoSessionIdRef.current === sessionId) advanceNext();
+            advanceNext();
           };
           utter.onerror = () => {
-            if (demoSessionIdRef.current === sessionId) {
+            if (!scheduledFallback) {
+              scheduledFallback = true;
               demoTimerRef.current = window.setTimeout(
                 advanceNext,
                 Math.round(2400 / selectedSpeed)
@@ -197,13 +168,15 @@ export const WelcomeView: React.FC<WelcomeViewProps> = ({
             }
           };
           window.speechSynthesis.speak(utter);
+          // Safety fallback in case embedded iframe suppresses onend
+          scheduledFallback = true;
           demoTimerRef.current = window.setTimeout(
             advanceNext,
             Math.round(4800 / selectedSpeed)
           );
           return;
         } catch {
-          // fall through to timer progression
+          // fall back cleanly to visual sentence cadence
         }
       }
 
@@ -215,87 +188,32 @@ export const WelcomeView: React.FC<WelcomeViewProps> = ({
       }
     };
 
-    const speakStep = async (idx: number) => {
-      if (demoSessionIdRef.current !== sessionId) return;
-      if (idx >= SAMPLE_PASSAGE.length) {
-        setActiveDemoSentence(0);
-        setIsDemoPlaying(false);
-        return;
-      }
-      setActiveDemoSentence(idx);
-      const useHindi = readerMode === 'hindi';
-      const useUrdu = readerMode === 'urdu';
-      const tlCode = useHindi ? 'hi' : useUrdu ? 'ur' : 'en';
-      const phrase = useHindi
-        ? SAMPLE_PASSAGE[idx].hindi
-        : useUrdu
-        ? SAMPLE_PASSAGE[idx].urdu
-        : SAMPLE_PASSAGE[idx].original;
+    speakStep(0);
+  };
 
-      const advanceNext = () => {
-        if (demoTimerRef.current !== null && typeof window !== 'undefined') {
-          window.clearTimeout(demoTimerRef.current);
-          demoTimerRef.current = null;
-        }
-        if (demoSessionIdRef.current === sessionId) {
-          void speakStep(idx + 1);
-        }
-      };
-
-      if (typeof window !== 'undefined' && typeof Audio !== 'undefined') {
-        try {
-          demoAbortRef.current?.abort();
-          const controller = new AbortController();
-          demoAbortRef.current = controller;
-          const params = new URLSearchParams({
-            tl: tlCode,
-            q: phrase,
-            persona: selectedNarrator,
-            gender: selectedNarrator === 'kabir' ? 'male' : 'female',
-          });
-          const configuredApi = getConfiguredApiBaseUrl();
-          const res = configuredApi
-            ? await fetch(resolveApiUrl(`/api/tts?${params.toString()}`), { signal: controller.signal })
-            : await fetch(`/api/tts?${params.toString()}`, { signal: controller.signal });
-          if (demoSessionIdRef.current !== sessionId) return;
-          if (res.ok && !isHtmlFallbackResponse(res)) {
-            const blob = await res.blob();
-            if (demoSessionIdRef.current !== sessionId) return;
-            const url = URL.createObjectURL(blob);
-            const audio = new Audio(url);
-            audio.playbackRate = selectedSpeed;
-            demoAudioRef.current = audio;
-            const cleanupAudio = () => {
-              URL.revokeObjectURL(url);
-              if (demoAudioRef.current === audio) {
-                demoAudioRef.current = null;
-              }
-            };
-            audio.onended = () => {
-              cleanupAudio();
-              advanceNext();
-            };
-            audio.onerror = () => {
-              cleanupAudio();
-              speakFallbackStep(idx, phrase, tlCode, advanceNext);
-            };
-            await audio.play();
-            return;
-          }
-        } catch {
-          if (demoSessionIdRef.current !== sessionId) return;
-        }
-      }
-
-      speakFallbackStep(idx, phrase, tlCode, advanceNext);
-    };
-
-    void speakStep(0);
+  const handleGoogleAuth = async () => {
+    if (googleBusy) return;
+    setGoogleBusy(true);
+    setAuthFeedback(null);
+    try {
+      const signedIn = await signInWithGooglePopup();
+      onNotify?.(
+        `Signed in as ${signedIn.displayName || signedIn.email || 'Reader'}. Cloud Sync ready.`,
+        'success'
+      );
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : 'Google sign-in could not complete.';
+      setAuthFeedback(message);
+    } finally {
+      setGoogleBusy(false);
+    }
   };
 
   const handleSignOut = async () => {
     if (logoutBusy) return;
     setLogoutBusy(true);
+    setAuthFeedback(null);
     try {
       await logoutUser();
       onNotify?.('Signed out cleanly. Switched to Guest mode.', 'info');
@@ -326,11 +244,11 @@ export const WelcomeView: React.FC<WelcomeViewProps> = ({
                 Bhasha Library
               </span>
               <span aria-hidden="true">·</span>
-              <span>Book &amp; PDF Reader</span>
+              <span>Multilingual Book Reader</span>
               <span aria-hidden="true">·</span>
-              <span>Audiobooks &amp; Translation</span>
+              <span>Natural-Voice Audiobooks</span>
               <span aria-hidden="true">·</span>
-              <span>Quran, Hadith &amp; World Books</span>
+              <span>Offline PWA</span>
             </div>
 
             <h1
@@ -345,10 +263,10 @@ export const WelcomeView: React.FC<WelcomeViewProps> = ({
             </h1>
 
             <p className="text-[15px] sm:text-base text-[#57534E] dark:text-[#B8B0A4] leading-[1.65] max-w-[62ch]">
-              Bhasha Library is a multilingual Book Reader, PDF Reader, Audiobook studio, and live
-              Translation platform. Search World Books or Buy Books in print, read the complete
-              30-Para Quran, explore verified Hadith &amp; Arabic Books libraries, and save editions
-              offline for study anywhere.
+              Bhasha Library is a dedicated multilingual reading and listening studio. Upload your
+              own PDFs and EPUBs or discover open global archives, read side-by-side with instant
+              translations in Hindi, Urdu, Arabic, and 25+ languages, and listen to every chapter
+              as a continuous natural-voice audiobook.
             </p>
           </div>
 
@@ -422,164 +340,67 @@ export const WelcomeView: React.FC<WelcomeViewProps> = ({
                 <div className="flex flex-wrap items-center gap-2.5">
                   <button
                     type="button"
-                    onClick={() => onNavigateTab('reader')}
+                    data-testid="welcome-signup-btn"
+                    onClick={() => openAuthModal('signup')}
                     className="min-h-[44px] px-5 py-2.5 rounded-lg bg-[#9A3412] hover:bg-[#7C2D12] text-[#FBF9F5] text-sm font-semibold inline-flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#9A3412]"
                   >
-                    <BookOpen className="w-4 h-4 shrink-0" aria-hidden="true" />
-                    <span>Open Book Reader</span>
+                    <UserPlus className="w-4 h-4 shrink-0" aria-hidden="true" />
+                    <span>Sign Up Free</span>
                   </button>
 
                   <button
                     type="button"
-                    onClick={() => onNavigateTab('world')}
-                    className="min-h-[44px] px-4 py-2.5 rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] hover:bg-[#F3EFE6] dark:hover:bg-[#201D1A] text-sm font-medium inline-flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer transition-colors duration-150"
+                    data-testid="welcome-login-btn"
+                    onClick={() => openAuthModal('signin')}
+                    className="min-h-[44px] px-5 py-2.5 rounded-lg border border-[#1C1917] dark:border-[#F5F2EB] bg-[#FBF9F5] dark:bg-[#161412] hover:bg-[#F3EFE6] dark:hover:bg-[#201D1A] text-[#1C1917] dark:text-[#F5F2EB] text-sm font-semibold inline-flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#9A3412]"
                   >
-                    <span>Search World Books</span>
+                    <LogIn className="w-4 h-4 shrink-0" aria-hidden="true" />
+                    <span>Login</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    data-testid="welcome-google-btn"
+                    disabled={googleBusy}
+                    onClick={() => void handleGoogleAuth()}
+                    className="min-h-[44px] px-4 py-2.5 rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6]/70 dark:bg-[#201D1A] hover:bg-[#EBE6DF] dark:hover:bg-[#2A2622] text-sm font-medium inline-flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50 transition-colors duration-150"
+                  >
+                    {googleBusy ? (
+                      <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+                    ) : (
+                      <ShieldCheck
+                        className="w-4 h-4 text-[#9A3412] dark:text-[#EA580C]"
+                        aria-hidden="true"
+                      />
+                    )}
+                    <span>{googleBusy ? 'Connecting…' : 'Continue with Google'}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => onNavigateTab('reader')}
+                    className="min-h-[44px] px-3.5 py-2.5 rounded-lg text-sm font-medium text-[#57534E] dark:text-[#B8B0A4] hover:text-[#1C1917] dark:hover:text-[#F5F2EB] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors duration-150"
+                  >
+                    <span>Explore as Guest</span>
                     <ArrowRight className="w-4 h-4 shrink-0" aria-hidden="true" />
                   </button>
                 </div>
 
+                {authFeedback && (
+                  <p
+                    role="alert"
+                    className="text-xs text-[#B91C1C] dark:text-[#FCA5A5] font-medium"
+                  >
+                    {authFeedback}
+                  </p>
+                )}
+
                 <p className="text-xs text-[#57534E] dark:text-[#B8B0A4]">
-                  Use <strong className="font-semibold text-[#1C1917] dark:text-[#F5F2EB]">Sign In</strong> in the header anytime to sync bookmarks, reading pages, voice profiles, and offline study libraries across devices.
+                  Free account syncs bookmarks, reading pages, voice profiles, and offline study
+                  libraries across web and mobile.
                 </p>
               </div>
             )}
-
-            {/* Resume Last Reading Card + Unified Quick Jump Bar */}
-            {resumeBook && onResumeBook && (
-              <div className="p-3.5 rounded-xl border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6]/55 dark:bg-[#201D1A] flex flex-wrap items-center justify-between gap-3">
-                <div className="min-w-0 flex-1">
-                  <p className="text-[11px] font-mono uppercase tracking-wide text-[#9A3412] dark:text-[#EA580C]">
-                    Continue Reading · {resumeBook.progressPct}%
-                  </p>
-                  <p className="font-serif text-sm font-semibold truncate">{resumeBook.title}</p>
-                  <p className="text-xs text-[#57534E] dark:text-[#B8B0A4] truncate">
-                    {resumeBook.author ? `${resumeBook.author} · ` : ''}
-                    {resumeBook.locationLabel}
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => onResumeBook(resumeBook.id)}
-                  className="min-h-[40px] px-4 py-2 rounded-lg bg-[#1C1917] hover:bg-[#292524] dark:bg-[#F5F2EB] dark:hover:bg-[#E5DEC9] text-[#FBF9F5] dark:text-[#161412] text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
-                >
-                  <Play className="w-3.5 h-3.5" aria-hidden="true" />
-                  <span>Resume Now</span>
-                </button>
-              </div>
-            )}
-
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                const q = quickQuery.trim();
-                if (!q) {
-                  onOpenCommandPalette?.();
-                  return;
-                }
-                if (onQuickSearchWorld) {
-                  onQuickSearchWorld(q);
-                } else {
-                  onNavigateTab('world');
-                }
-              }}
-              className="flex flex-col sm:flex-row gap-2 pt-1"
-            >
-              <div className="relative flex-1 min-w-0">
-                <Search
-                  className="w-4 h-4 text-[#78716C] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
-                  aria-hidden="true"
-                />
-                <input
-                  type="text"
-                  value={quickQuery}
-                  onChange={(e) => setQuickQuery(e.target.value)}
-                  aria-label="Search any book across World Books or Print Store"
-                  placeholder="Search any book, author, NCERT, ISBN, Surah, or Hadith…"
-                  className="w-full h-[44px] pl-9 pr-3 rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] text-sm placeholder:text-[#78716C] focus:outline-none focus:ring-2 focus:ring-[#9A3412]/30"
-                />
-              </div>
-              <div className="flex flex-wrap items-center gap-2 shrink-0">
-                <button
-                  type="submit"
-                  className="min-h-[44px] px-3.5 rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#201D1A] hover:bg-[#EBE6DF] dark:hover:bg-[#2A2622] text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
-                >
-                  <Globe2 className="w-3.5 h-3.5 text-[#9A3412] dark:text-[#EA580C]" aria-hidden="true" />
-                  <span>World Search</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    const q = quickQuery.trim();
-                    if (q && onQuickSearchStore) {
-                      onQuickSearchStore(q);
-                    } else {
-                      onNavigateTab('store');
-                    }
-                  }}
-                  className="min-h-[44px] px-3.5 rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] hover:bg-[#F3EFE6] dark:hover:bg-[#201D1A] text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
-                >
-                  <ShoppingBag className="w-3.5 h-3.5 text-[#1D4ED8] dark:text-[#93C5FD]" aria-hidden="true" />
-                  <span>Buy Print</span>
-                </button>
-                {onOpenCommandPalette && (
-                  <button
-                    type="button"
-                    onClick={onOpenCommandPalette}
-                    aria-label="Open quick feature switcher (Ctrl+K)"
-                    className="min-h-[44px] px-3 rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#161412] hover:bg-[#F3EFE6] dark:hover:bg-[#201D1A] text-xs font-mono whitespace-nowrap cursor-pointer"
-                  >
-                    Ctrl+K
-                  </button>
-                )}
-              </div>
-            </form>
-
-            {/* Quick Connected Utility Shortcuts */}
-            <div className="flex flex-wrap items-center gap-2 text-xs">
-              {onOpenConverter && (
-                <button
-                  type="button"
-                  onClick={onOpenConverter}
-                  className="min-h-[36px] px-3 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#1B1815] hover:bg-[#F3EFE6] dark:hover:bg-[#26221E] inline-flex items-center gap-1.5 cursor-pointer"
-                >
-                  <Languages className="w-3.5 h-3.5 text-[#9A3412] dark:text-[#EA580C]" aria-hidden="true" />
-                  <span>Text Converter</span>
-                </button>
-              )}
-              {onOpenVoiceTranslator && (
-                <button
-                  type="button"
-                  onClick={onOpenVoiceTranslator}
-                  className="min-h-[36px] px-3 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#1B1815] hover:bg-[#F3EFE6] dark:hover:bg-[#26221E] inline-flex items-center gap-1.5 cursor-pointer"
-                >
-                  <Mic className="w-3.5 h-3.5 text-[#9A3412] dark:text-[#EA580C]" aria-hidden="true" />
-                  <span>Live Voice Translator</span>
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => onNavigateTab('export')}
-                className="min-h-[36px] px-3 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#1B1815] hover:bg-[#F3EFE6] dark:hover:bg-[#26221E] inline-flex items-center gap-1.5 cursor-pointer"
-              >
-                <BookOpen className="w-3.5 h-3.5 text-[#9A3412] dark:text-[#EA580C]" aria-hidden="true" />
-                <span>Export Bilingual PDF</span>
-              </button>
-              {onToggleDarkMode && (
-                <button
-                  type="button"
-                  onClick={onToggleDarkMode}
-                  className="min-h-[36px] px-3 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#1B1815] hover:bg-[#F3EFE6] dark:hover:bg-[#26221E] inline-flex items-center gap-1.5 cursor-pointer"
-                >
-                  {darkMode ? (
-                    <Sun className="w-3.5 h-3.5 text-[#B45309]" aria-hidden="true" />
-                  ) : (
-                    <Moon className="w-3.5 h-3.5 text-[#57534E]" aria-hidden="true" />
-                  )}
-                  <span>{darkMode ? 'Warm Paper' : 'Dark Mode'}</span>
-                </button>
-              )}
-            </div>
           </div>
         </div>
 
@@ -934,21 +755,21 @@ export const WelcomeView: React.FC<WelcomeViewProps> = ({
           </article>
         </div>
 
-        {/* Row 2: World Books & Buy Books [col-span-5] + 30-Para Quran, Hadith, Arabic Books & Library [col-span-7] */}
+        {/* Row 2: Global Book Discovery [col-span-5] + 30-Para Quran & Offline Shelf [col-span-7] */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
           <article className="lg:col-span-5 rounded-xl border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#1B1815] p-5 sm:p-6 flex flex-col justify-between gap-4">
             <div className="space-y-2.5">
               <div className="flex items-center gap-2 text-xs text-[#9A3412] dark:text-[#EA580C] font-medium">
                 <Globe2 className="w-4 h-4 shrink-0" aria-hidden="true" />
-                <span>World Books · Buy Books Store</span>
+                <span>Worldwide Catalogs · Typo-Tolerant Search</span>
               </div>
               <h3 className="font-serif text-xl font-semibold text-[#1C1917] dark:text-[#F5F2EB]">
-                03. Global Books Discovery &amp; Buy Books
+                03. Global Books Discovery
               </h3>
               <p className="text-sm text-[#57534E] dark:text-[#B8B0A4] leading-relaxed">
                 Search legally accessible libraries across Open Library, Internet Archive,
-                Gutendex, NCERT textbooks, and academic repositories with instant PDF/EPUB import, or
-                compare print prices and Buy Books across Amazon, Flipkart, and direct UPI orders.
+                Gutendex, NCERT textbooks, and academic repositories with multi-volume detection and
+                instant PDF/EPUB import.
               </p>
             </div>
 
@@ -964,9 +785,9 @@ export const WelcomeView: React.FC<WelcomeViewProps> = ({
               <button
                 type="button"
                 onClick={() => onNavigateTab('store')}
-                className="min-h-[40px] px-4 py-2 rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] hover:bg-[#F3EFE6] dark:hover:bg-[#201D1A] text-xs font-semibold whitespace-nowrap cursor-pointer transition-colors"
+                className="min-h-[40px] px-4 py-2 rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] hover:bg-[#F3EFE6] dark:hover:bg-[#201D1A] text-xs font-medium whitespace-nowrap cursor-pointer transition-colors"
               >
-                Buy Books Store
+                Browse Print Store
               </button>
             </div>
           </article>
@@ -975,26 +796,23 @@ export const WelcomeView: React.FC<WelcomeViewProps> = ({
             <div className="space-y-2.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h3 className="font-serif text-xl font-semibold text-[#1C1917] dark:text-[#F5F2EB]">
-                  04. 30-Para Quran Mushaf, Hadith &amp; Arabic Books
+                  04. 30-Para Quran Mushaf &amp; Offline Personal Library
                 </h3>
                 <span className="text-xs text-[#57534E] dark:text-[#B8B0A4]">
-                  Step-by-Step Paras · Sahih Hadith · Arabic Library
+                  Step-by-Step Paras · Authentic Audio
                 </span>
               </div>
               <p className="text-sm text-[#57534E] dark:text-[#B8B0A4] leading-relaxed">
                 Read the complete 30-Para Quran in book format with authentic Qari recitation kept
-                distinct from translation voices, browse Sahih Bukhari &amp; Muslim in Hadith
-                Collections, read classical Arabic Books, and save editions offline in your
-                Personal Library.
+                distinct from translation voices, Hadith collections, and instant translation
+                toggles. Save any book locally in IndexedDB for flight-ready offline study.
               </p>
             </div>
 
             <div className="flex flex-wrap items-center gap-2.5 pt-2">
               <button
                 type="button"
-                onClick={() =>
-                  onOpenQuranSection ? onOpenQuranSection('reader') : onNavigateTab('quran')
-                }
+                onClick={() => onNavigateTab('quran')}
                 className="min-h-[40px] px-4 py-2 rounded-lg bg-[#1C1917] hover:bg-[#292524] dark:bg-[#F5F2EB] dark:hover:bg-[#E5DEC9] text-[#FBF9F5] dark:text-[#161412] text-xs font-semibold inline-flex items-center gap-2 whitespace-nowrap cursor-pointer transition-colors"
               >
                 <span>Open 30-Para Quran</span>
@@ -1002,33 +820,15 @@ export const WelcomeView: React.FC<WelcomeViewProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() =>
-                  onOpenQuranSection ? onOpenQuranSection('hadith') : onNavigateTab('quran')
-                }
-                className="min-h-[40px] px-3.5 py-2 rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] hover:bg-[#F3EFE6] dark:hover:bg-[#201D1A] text-xs font-medium whitespace-nowrap cursor-pointer transition-colors"
-              >
-                Hadith Library
-              </button>
-              <button
-                type="button"
-                onClick={() =>
-                  onOpenQuranSection ? onOpenQuranSection('books') : onNavigateTab('quran')
-                }
-                className="min-h-[40px] px-3.5 py-2 rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] hover:bg-[#F3EFE6] dark:hover:bg-[#201D1A] text-xs font-medium whitespace-nowrap cursor-pointer transition-colors"
-              >
-                Arabic Books
-              </button>
-              <button
-                type="button"
                 onClick={() => onNavigateTab('library')}
-                className="min-h-[40px] px-3.5 py-2 rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] hover:bg-[#F3EFE6] dark:hover:bg-[#201D1A] text-xs font-medium whitespace-nowrap cursor-pointer transition-colors"
+                className="min-h-[40px] px-4 py-2 rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] hover:bg-[#F3EFE6] dark:hover:bg-[#201D1A] text-xs font-medium whitespace-nowrap cursor-pointer transition-colors"
               >
                 Open Personal Library
               </button>
               <button
                 type="button"
                 onClick={() => onNavigateTab('export')}
-                className="min-h-[40px] px-3.5 py-2 rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] hover:bg-[#F3EFE6] dark:hover:bg-[#201D1A] text-xs font-medium whitespace-nowrap cursor-pointer transition-colors"
+                className="min-h-[40px] px-4 py-2 rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] hover:bg-[#F3EFE6] dark:hover:bg-[#201D1A] text-xs font-medium whitespace-nowrap cursor-pointer transition-colors"
               >
                 Export Bilingual PDF
               </button>
@@ -1049,12 +849,12 @@ export const WelcomeView: React.FC<WelcomeViewProps> = ({
           >
             {isAuthenticated
               ? 'Your reading progress and voice preferences are ready'
-              : 'Read offline and sync books across every device'}
+              : 'Create a free account to sync books across every device'}
           </h2>
           <p className="text-sm text-[#57534E] dark:text-[#B8B0A4] leading-relaxed">
             {isAuthenticated
               ? `Signed in as ${user?.email || firstName}. Jump straight back into your library, resume your last audiobook page, or manage cloud sync.`
-              : 'Start reading right away, or use Sign In in the top header to back up your bookmarks, saved translations, uploaded books, and Natural Voice preferences.'}
+              : 'Sign up in seconds with Email or Google to back up your bookmarks, saved translations, uploaded books, and Natural Voice preferences.'}
           </p>
         </div>
 
@@ -1081,11 +881,21 @@ export const WelcomeView: React.FC<WelcomeViewProps> = ({
             <>
               <button
                 type="button"
-                onClick={() => onNavigateTab('library')}
+                data-testid="welcome-footer-signup-btn"
+                onClick={() => openAuthModal('signup')}
                 className="min-h-[44px] px-5 py-2.5 rounded-lg bg-[#9A3412] hover:bg-[#7C2D12] text-[#FBF9F5] text-sm font-semibold inline-flex items-center gap-2 whitespace-nowrap cursor-pointer"
               >
-                <span>Explore Library</span>
-                <ArrowRight className="w-4 h-4" aria-hidden="true" />
+                <UserPlus className="w-4 h-4" aria-hidden="true" />
+                <span>Sign Up Free</span>
+              </button>
+              <button
+                type="button"
+                data-testid="welcome-footer-login-btn"
+                onClick={() => openAuthModal('signin')}
+                className="min-h-[44px] px-5 py-2.5 rounded-lg border border-[#1C1917] dark:border-[#F5F2EB] bg-[#FBF9F5] dark:bg-[#161412] text-sm font-semibold inline-flex items-center gap-2 whitespace-nowrap cursor-pointer"
+              >
+                <LogIn className="w-4 h-4" aria-hidden="true" />
+                <span>Login</span>
               </button>
               {!isProUser && (
                 <button
@@ -1129,13 +939,6 @@ export const WelcomeView: React.FC<WelcomeViewProps> = ({
           </button>
           <button
             type="button"
-            onClick={() => onNavigateTab('store')}
-            className="hover:text-[#1C1917] dark:hover:text-[#F5F2EB] hover:underline cursor-pointer"
-          >
-            Buy Books
-          </button>
-          <button
-            type="button"
             onClick={() => onNavigateTab('quran')}
             className="hover:text-[#1C1917] dark:hover:text-[#F5F2EB] hover:underline cursor-pointer"
           >
@@ -1147,6 +950,13 @@ export const WelcomeView: React.FC<WelcomeViewProps> = ({
             className="hover:text-[#1C1917] dark:hover:text-[#F5F2EB] hover:underline cursor-pointer"
           >
             Library
+          </button>
+          <button
+            type="button"
+            onClick={() => openAuthModal(isAuthenticated ? 'signin' : 'signup')}
+            className="hover:text-[#1C1917] dark:hover:text-[#F5F2EB] hover:underline cursor-pointer"
+          >
+            {isAuthenticated ? 'Account' : 'Sign Up'}
           </button>
         </nav>
       </footer>

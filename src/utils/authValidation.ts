@@ -118,16 +118,13 @@ export function mapFirebaseAuthError(err: unknown): string {
     return 'Too many attempts. Please wait a minute before trying again.';
   }
   if (combined.includes('auth/network-request-failed')) {
-    return 'Network error while reaching authentication. Check your connection, open in a browser tab, or use Email & Password sign-in.';
+    return 'Network error while reaching authentication. Check your connection and retry.';
   }
   if (combined.includes('auth/popup-closed-by-user')) {
     return 'Google sign-in popup was closed before finishing.';
   }
   if (combined.includes('auth/popup-blocked')) {
     return 'Popup was blocked by your browser. Allow popups or use Email sign-in.';
-  }
-  if (combined.includes('origin_mismatch')) {
-    return 'Google OAuth origin mismatch (Error 400): register this app origin and Firebase authDomain in Google Cloud Console OAuth 2.0 Client settings.';
   }
   if (combined.includes('auth/unauthorized-domain')) {
     return 'This domain is not authorized in Firebase Authentication settings.';

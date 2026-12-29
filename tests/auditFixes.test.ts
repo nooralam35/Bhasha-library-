@@ -2,97 +2,129 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fetchWithSafeRedirects } from '../server/safeFetch';
+import { shouldApplyIslamicHindiLexicon } from '../server/translationGuards';
 
-test('firebaseSync sets createdAt on new library docs and omits immutable fields on update', () => {
-  const syncSrc = fs.readFileSync(
-    path.join(process.cwd(), 'src/services/firebaseSync.ts'),
-    'utf8'
-  );
+test('fetchWithSafeRedirects validates every redirect hop and blocks SSRF targets', async () => {
+  const originalFetch = globalThis.fetch;
+  const validator = async (rawUrl: string): Promise<URL> => {
+    const parsed = new URL(rawUrl);
+    if (
+      parsed.hostname === '127.0.0.1' ||
+      parsed.hostname === 'localhost' ||
+      parsed.hostname === '169.254.169.254'
+    ) {
+      throw new Error(`Blocked private host: ${parsed.hostname}`);
+    }
+    return parsed;
+  };
 
-  // syncLibraryBookToCloud checks getDoc, sets createdAt on create, updates without id/ownerId
-  assert.ok(syncSrc.includes('async function syncLibraryBookToCloud'));
-  assert.ok(syncSrc.includes('const { id: _id, ownerId: _ownerId, ...updatable } = baseData;'));
-  assert.ok(syncSrc.includes('createdAt: serverTimestamp(),'));
+  try {
+    // 1. Blocks 302 redirect to loopback/cloud metadata BEFORE following
+    const fetchedUrls: string[] = [];
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      fetchedUrls.push(url);
+      if (url === 'https://public.example.org/book') {
+        return new Response(null, {
+          status: 302,
+          headers: { Location: 'http://169.254.169.254/latest/meta-data/' },
+        });
+      }
+      return new Response('SECRET', { status: 200 });
+    }) as typeof fetch;
 
-  // syncReadingProgressToCloud checks getDoc and updates without bookId/ownerId
-  assert.ok(syncSrc.includes('const { bookId: _bookId, ownerId: _ownerId, ...updatable } = docData;'));
+    await assert.rejects(
+      fetchWithSafeRedirects('https://public.example.org/book', {}, { validateUrl: validator }),
+      /Blocked private host: 169\.254\.169\.254/
+    );
+    assert.deepEqual(fetchedUrls, ['https://public.example.org/book']);
 
-  // Complete Auth / profile helpers exported cleanly
-  for (const sym of [
-    'refreshCurrentUser',
-    'updateUserDisplayName',
-    'inspectPasswordResetCode',
-    'completePasswordResetWithCode',
-    'applyEmailVerificationCode',
-  ]) {
-    assert.ok(syncSrc.includes(`export async function ${sym}`), `Missing ${sym} in firebaseSync.ts`);
+    // 2. Follows safe multi-hop redirects and strips Authorization across origins
+    const seenHeaders: Array<{ url: string; auth: string | null }> = [];
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const headers = new Headers(init?.headers);
+      seenHeaders.push({ url, auth: headers.get('authorization') });
+      if (url === 'https://origin-a.example.org/start') {
+        return new Response(null, {
+          status: 302,
+          headers: { Location: 'https://origin-b.example.org/final.pdf' },
+        });
+      }
+      return new Response('OK', { status: 200 });
+    }) as typeof fetch;
+
+    const okRes = await fetchWithSafeRedirects(
+      'https://origin-a.example.org/start',
+      { headers: { Authorization: 'Bearer secret-token' } },
+      { validateUrl: validator }
+    );
+    assert.equal(okRes.finalUrl, 'https://origin-b.example.org/final.pdf');
+    assert.equal(await okRes.response.text(), 'OK');
+    assert.equal(seenHeaders[0].auth, 'Bearer secret-token');
+    assert.equal(seenHeaders[1].auth, null);
+
+    // 3. Rejects excessive redirect loops
+    globalThis.fetch = (async () =>
+      new Response(null, {
+        status: 302,
+        headers: { Location: 'https://loop.example.org/next' },
+      })) as typeof fetch;
+
+    await assert.rejects(
+      fetchWithSafeRedirects(
+        'https://loop.example.org/start',
+        {},
+        { validateUrl: validator, maxRedirects: 2 }
+      ),
+      /Exceeded maximum redirect limit/
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
   }
 });
 
-test('AuthContext and AuthModal support email verification refresh, profile updates, and in-app password reset confirmation', () => {
-  const authCtxSrc = fs.readFileSync(
-    path.join(process.cwd(), 'src/contexts/AuthContext.tsx'),
-    'utf8'
+test('shouldApplyIslamicHindiLexicon applies only to Arabic/Urdu/Persian or Islamic source text', () => {
+  assert.equal(shouldApplyIslamicHindiLexicon('en', 'Hello world'), false);
+  assert.equal(
+    shouldApplyIslamicHindiLexicon('en', 'Welcome to the science and literature library.'),
+    false
   );
-  const authModalSrc = fs.readFileSync(
-    path.join(process.cwd(), 'src/components/AuthModal.tsx'),
-    'utf8'
+  assert.equal(shouldApplyIslamicHindiLexicon('hi', 'नमस्ते दुनिया'), false);
+
+  assert.equal(shouldApplyIslamicHindiLexicon('ar', 'مرحبا'), true);
+  assert.equal(shouldApplyIslamicHindiLexicon('ur', 'کتاب'), true);
+  assert.equal(shouldApplyIslamicHindiLexicon('fa', 'سلام'), true);
+  assert.equal(shouldApplyIslamicHindiLexicon('auto', 'بسم الله الرحمن الرحيم'), true);
+  assert.equal(
+    shouldApplyIslamicHindiLexicon('en', 'Explanation of Surah Al-Fatiha and Salah'),
+    true
   );
-
-  assert.ok(authCtxSrc.includes("'confirm-reset'"));
-  assert.ok(authCtxSrc.includes('applyEmailVerificationCode'));
-  assert.ok(authCtxSrc.includes('inspectPasswordResetCode'));
-  assert.ok(authCtxSrc.includes('clearPendingResetAction'));
-  assert.ok(authCtxSrc.includes('refreshUserSession'));
-  assert.ok(authCtxSrc.includes('updateProfileName'));
-
-  assert.ok(authModalSrc.includes('Reader Profile Name'));
-  assert.ok(authModalSrc.includes('Refresh Status'));
-  assert.ok(authModalSrc.includes('confirmPasswordResetCode'));
-  assert.ok(authModalSrc.includes('Update Password'));
 });
 
-test('ProSubscriptionModal has zero simulation or test-mode labels and wires real verification', () => {
-  const proSrc = fs.readFileSync(
-    path.join(process.cwd(), 'src/components/ProSubscriptionModal.tsx'),
-    'utf8'
+test('ReaderView keeps all React hooks unconditionally before early returns and uses unique PDF page keys', () => {
+  const readerSource = fs.readFileSync(
+    path.join(process.cwd(), 'src/components/ReaderView.tsx'),
+    'utf-8'
   );
+  const earlyReturnIdx = readerSource.indexOf("if ((!book || !chapter) && subTab !== 'converter')");
+  assert.ok(earlyReturnIdx > 0, 'Expected ReaderView early return guard');
 
-  assert.equal(proSrc.includes('Revert to Free (Test)'), false);
-  assert.equal(proSrc.includes('Simulate Razorpay Checkout Hook'), false);
-  assert.equal(proSrc.includes('Payment Hook'), false);
-  assert.ok(proSrc.includes('Switch to Free Plan'));
-  assert.ok(proSrc.includes('UPI &amp; Verified Pro Checkout'));
-  assert.ok(proSrc.includes('verifySubscriptionOnServer'));
+  const afterEarlyReturn = readerSource.slice(earlyReturnIdx);
+  assert.equal(
+    /\b(?:useState|useEffect|useMemo|useCallback|useRef|useContext)\s*\(/.test(afterEarlyReturn),
+    false,
+    'Found React hook invocation after an early return inside ReaderView'
+  );
+  assert.ok(
+    readerSource.includes('key={`${book.id}-${pgNum}`}'),
+    'Expected unique key per visible PDF page'
+  );
 });
 
-test('WelcomeView showcases and wires Book Reader, PDF Reader, Audiobook, Translation, Quran, Hadith, Arabic Books, World Books, and Buy Books', () => {
-  const welcomeSrc = fs.readFileSync(
-    path.join(process.cwd(), 'src/components/WelcomeView.tsx'),
-    'utf8'
-  );
-  const appSrc = fs.readFileSync(path.join(process.cwd(), 'src/App.tsx'), 'utf8');
-  const quranSrc = fs.readFileSync(
-    path.join(process.cwd(), 'src/components/QuranView.tsx'),
-    'utf8'
-  );
-
-  for (const label of [
-    'Book &amp; PDF Reader',
-    'Audiobooks',
-    'Translation',
-    'World Books',
-    'Buy Books Store',
-    '30-Para Quran',
-    'Hadith Library',
-    'Arabic Books',
-    'fetch(`/api/tts?',
-  ]) {
-    assert.ok(welcomeSrc.includes(label), `WelcomeView missing "${label}"`);
-  }
-
-  assert.ok(quranSrc.includes('initialWorkspaceTab'));
-  assert.ok(quranSrc.includes('onConsumeInitialWorkspaceTab'));
-  assert.ok(appSrc.includes('onOpenQuranSection'));
-  assert.ok(appSrc.includes('initialWorkspaceTab={quranInitialWorkspaceTab}'));
+test('firebase client connection check does not probe rules-denied /test/connection path', () => {
+  const fbSource = fs.readFileSync(path.join(process.cwd(), 'src/firebase.ts'), 'utf-8');
+  assert.equal(fbSource.includes("doc(db, 'test', 'connection')"), false);
+  assert.ok(fbSource.includes("doc(db, 'books_catalog', '_healthcheck')"));
 });

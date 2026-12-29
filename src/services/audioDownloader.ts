@@ -6,7 +6,6 @@ import {
 } from './audiobookEngine';
 import { DEFAULT_VOICE_PERSONAS, resolveVoiceProfileBinding } from './customizationStore';
 import { triggerBlobDownload } from '../utils/sandboxDownload';
-import { resolveApiUrl } from './platformConfig';
 import type { NeuralVoiceModel, StudioTone, StudioVoiceCategory } from '../types';
 
 export interface AudioDownloadVoiceOptions {
@@ -144,7 +143,7 @@ async function fetchTtsChunkWithRetry(
         : setTimeout(() => controller.abort(), 26000);
 
     try {
-      const res = await fetch(resolveApiUrl('/api/tts'), {
+      const res = await fetch('/api/tts', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         signal: controller.signal,
@@ -164,7 +163,7 @@ async function fetchTtsChunkWithRetry(
       });
       if (!res.ok) {
         if (engineLock === 'gemini' && (res.status === 502 || res.status === 503 || res.status === 429)) {
-          const fbRes = await fetch(resolveApiUrl('/api/tts'), {
+          const fbRes = await fetch('/api/tts', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             signal: controller.signal,

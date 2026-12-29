@@ -1,5 +1,4 @@
 import { getCachedFontTtf, saveCachedFontTtf } from './db';
-import { resolveApiUrl } from './platformConfig';
 
 export type SupportedFontFamily =
   | 'Noto Sans'
@@ -86,10 +85,14 @@ async function registerBrowserFontFace(
 }
 
 function buildFontEndpointUrl(family: SupportedFontFamily, weight: 400 | 700): string | null {
-  if (typeof globalThis !== 'undefined' && globalThis.location?.origin !== 'null') {
-    return resolveApiUrl(
-      `/api/font-ttf?family=${encodeURIComponent(family)}&weight=${weight}`
-    );
+  if (
+    typeof globalThis !== 'undefined' &&
+    globalThis.location?.origin &&
+    globalThis.location.origin !== 'null'
+  ) {
+    return `${globalThis.location.origin}/api/font-ttf?family=${encodeURIComponent(
+      family
+    )}&weight=${weight}`;
   }
   return null;
 }

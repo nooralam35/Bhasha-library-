@@ -13,7 +13,6 @@ interface TopNavProps {
   isProUser?: boolean;
   onOpenProModal?: () => void;
   authUser?: User | null;
-  profileRevision?: number;
   onOpenAuthModal?: () => void;
   canResume?: boolean;
   resumeTitle?: string;
@@ -100,7 +99,6 @@ export const TopNav: React.FC<TopNavProps> = ({
   isProUser = false,
   onOpenProModal,
   authUser = null,
-  profileRevision: _profileRevision = 0,
   onOpenAuthModal,
 }) => {
   const fileInputRef = useRef<HTMLInputElement>(null);

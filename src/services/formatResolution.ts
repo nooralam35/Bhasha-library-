@@ -1,5 +1,4 @@
 import type { WorldBookFormats, WorldBookResult } from '../types';
-import { isHtmlFallbackResponse, resolveApiUrl } from './platformConfig';
 
 export interface ResolvedWorldFormats extends WorldBookFormats {
   iaIdentifier?: string;
@@ -81,10 +80,10 @@ export async function resolveVerifiedFormatsDetailed(
         );
 
         try {
-          const res = await fetch(resolveApiUrl(`/api/resolve-book-formats?${params.toString()}`), {
+          const res = await fetch(`/api/resolve-book-formats?${params.toString()}`, {
             signal: controller.signal,
           });
-          if (res.ok && !isHtmlFallbackResponse(res)) {
+          if (res.ok) {
             const resolved = (await res.json()) as ResolvedWorldFormats;
             const merged: ResolvedWorldFormats = {
               epub: resolved.epub || itemEpub,

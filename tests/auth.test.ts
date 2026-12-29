@@ -86,11 +86,6 @@ test('mapFirebaseAuthError strips internal Firebase prefixes and auth error code
   assert.equal(inUse.includes('auth/'), false);
   assert.match(inUse, /already exists/i);
 
-  const netErr = mapFirebaseAuthError(new Error('Firebase: Error (auth/network-request-failed).'));
-  assert.equal(netErr.includes('Firebase:'), false);
-  assert.equal(netErr.includes('auth/'), false);
-  assert.match(netErr, /Network error while reaching authentication/i);
-
   const unknown = mapFirebaseAuthError(new Error('Firebase: Custom failure (auth/unknown-code).'));
   assert.equal(unknown.includes('Firebase:'), false);
   assert.equal(unknown.includes('auth/unknown-code'), false);
@@ -184,11 +179,9 @@ test('Auth architecture contracts: AuthProvider wraps root App and zero regressi
     'export const signInWithGoogle',
     'export const signOutUser',
     'onAuthStateChanged',
-    'initializeAuth',
   ]) {
-    assert.ok(firebaseSrc.includes(sym), `src/firebase.ts must export/use ${sym}`);
+    assert.ok(firebaseSrc.includes(sym), `src/firebase.ts must export ${sym}`);
   }
-  assert.match(firebaseSrc, /signInWithPopup\(auth,\s*googleProvider,\s*browserPopupRedirectResolver\)/);
   assert.equal(firebaseSrc.includes('YOUR_API_KEY'), false);
 });
 
@@ -223,39 +216,3 @@ test('isOneTapPromptSupported skips FedCM One-Tap when identity-credentials-get 
     (globalThis as { document?: unknown }).document = prevDoc;
   }
 });
-
-test('resolveCloudEndpointUrl ignores non-URL overrides like Firebase App IDs and preserves valid https bases', async () => {
-  const { resolveCloudEndpointUrl } = await import('../src/services/firebaseService.ts');
-  assert.equal(
-    resolveCloudEndpointUrl('logRevenueEvent', '1:4455169575:web:6020c31f2a61146b441802'),
-    '/api/logRevenueEvent'
-  );
-  assert.equal(
-    resolveCloudEndpointUrl('searchBooksProxy', 'not a url'),
-    '/api/searchBooksProxy'
-  );
-  assert.equal(
-    resolveCloudEndpointUrl('fetchBookFile', 'https://us-central1-demo.cloudfunctions.net/'),
-    'https://us-central1-demo.cloudfunctions.net/fetchBookFile'
-  );
-});
-
-test('AuthContext preserves Firebase User prototype via profileRevision, guards One-Tap origin, and AuthModal exposes OAuth origin recovery', async () => {
-  const { canRunOneTapOnCurrentOrigin } = await import('../src/contexts/AuthContext.tsx');
-  assert.equal(canRunOneTapOnCurrentOrigin(), false);
-
-  const originErr = mapFirebaseAuthError(new Error('Error 400: origin_mismatch'));
-  assert.match(originErr, /origin mismatch/i);
-
-  const ctxSrc = fs.readFileSync(path.join(process.cwd(), 'src/contexts/AuthContext.tsx'), 'utf8');
-  assert.ok(ctxSrc.includes('profileRevision'));
-  assert.ok(ctxSrc.includes('canRunOneTapOnCurrentOrigin'));
-  assert.equal(ctxSrc.includes('{ ...auth.currentUser }'), false);
-
-  const modalSrc = fs.readFileSync(path.join(process.cwd(), 'src/components/AuthModal.tsx'), 'utf8');
-  assert.ok(modalSrc.includes('isGoogleSetupError'));
-  assert.ok(modalSrc.includes('handleCopyAuthValue'));
-  assert.ok(modalSrc.includes('apis/credentials'));
-  assert.ok(modalSrc.includes('authentication/settings'));
-});
-

@@ -81,15 +81,6 @@ import {
 import { createHttpCompressionMiddleware } from './server/httpCompression.ts';
 import { fetchWithSafeRedirects } from './server/safeFetch.ts';
 import { shouldApplyIslamicHindiLexicon } from './server/translationGuards.ts';
-import {
-  buildCloudflareWorkflowSendEventUrl,
-  isValidSafeIdentifier,
-  resolveCloudflareWorkflowConfig,
-  validateAndNormalizeStoreBookWebhookPayload,
-  verifyWorkflowHmacSignature,
-  type NormalizedStoreBookWebhookRecord,
-} from './server/workflowSecurity.ts';
-import { isCorsOriginAllowed } from './src/services/platformConfig.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -158,9 +149,6 @@ const serverRevenueEvents: Array<{
   plan?: string;
   recordedAt: number;
 }> = [];
-
-const MAX_PENDING_WORKFLOW_BOOKS = 200;
-const pendingPublishedWorkflowBooks = new Map<string, NormalizedStoreBookWebhookRecord>();
 
 function isPrivateIpAddress(ip: string): boolean {
   if (net.isIPv4(ip)) {
@@ -377,44 +365,15 @@ function resolveListenConfig() {
 
 async function createServer() {
   const app = express();
-  app.set('trust proxy', 1);
-  app.use((req, res, next) => {
+  app.use((_req, res, next) => {
     res.setHeader(
       'Permissions-Policy',
       'microphone=(self), autoplay=(self), identity-credentials-get=(self "https://accounts.google.com")'
     );
-    const reqOrigin = typeof req.headers.origin === 'string' ? req.headers.origin : '';
-    const corsAllowlist = process.env.CORS_ORIGIN || process.env.ALLOWED_ORIGINS || '';
-    if (reqOrigin && isCorsOriginAllowed(reqOrigin, corsAllowlist)) {
-      res.setHeader('Access-Control-Allow-Origin', reqOrigin);
-      res.setHeader('Vary', 'Origin');
-    } else if (!corsAllowlist) {
-      res.setHeader('Access-Control-Allow-Origin', '*');
-    }
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
-    res.setHeader(
-      'Access-Control-Allow-Headers',
-      'Content-Type, Authorization, X-Cloudflare-Signature, Range'
-    );
-    res.setHeader(
-      'Access-Control-Expose-Headers',
-      'X-TTS-Engine, X-TTS-Model, X-BhashaBook-OCR-Cache, Content-Range, Accept-Ranges'
-    );
-    if (req.method === 'OPTIONS') {
-      res.status(204).end();
-      return;
-    }
     next();
   });
   app.use(createHttpCompressionMiddleware(1024));
-  app.use(
-    express.json({
-      limit: '16mb',
-      verify: (req, _res, buf) => {
-        (req as express.Request & { rawBody?: Buffer }).rawBody = buf;
-      },
-    })
-  );
+  app.use(express.json({ limit: '16mb' }));
   const { PORT, HOST, isProd } = resolveListenConfig();
 
   let cachedGeminiKey = '';
@@ -516,20 +475,7 @@ async function createServer() {
   }
 
   app.get('/api/health', (_req, res) => {
-    res.setHeader('Cache-Control', 'no-store');
-    res.json({
-      ok: true,
-      runtime: 'node-express',
-      port: PORT,
-      mode: isProd ? 'production' : 'development',
-      capabilities: {
-        ai: Boolean((process.env.GEMINI_API_KEY || '').trim()),
-        cloudflareWorkflows: Boolean(
-          (process.env.ACCOUNT_ID || '').trim() && (process.env.API_TOKEN || '').trim()
-        ),
-        razorpay: Boolean((process.env.RAZORPAY_KEY_SECRET || '').trim()),
-      },
-    });
+    res.json({ ok: true, port: PORT });
   });
 
   /**
@@ -686,218 +632,6 @@ async function createServer() {
       byType,
       events: serverRevenueEvents.slice(0, 100),
     });
-  });
-
-  /**
-   * Admin Book Workflow Approval endpoint (/api/admin/books/:instanceId/approve).
-   * Verifies Firebase ID token (works on Starter Tier without IAM), enforces verified admin email,
-   * and triggers Cloudflare Workflows sendEvent API (`type: 'book-approval'`).
-   */
-  app.post('/api/admin/books/:instanceId/approve', async (req, res) => {
-    const tokenInfo = await verifyFirebaseBearerToken(
-      typeof req.headers.authorization === 'string' ? req.headers.authorization : undefined
-    );
-    if (!tokenInfo.present || tokenInfo.error || !tokenInfo.uid) {
-      res.status(401).json({
-        ok: false,
-        error: tokenInfo.error || 'Admin Bearer token is required.',
-      });
-      return;
-    }
-
-    const isAdmin =
-      tokenInfo.emailVerified &&
-      tokenInfo.email?.toLowerCase() === ADMIN_PRIMARY_EMAIL.toLowerCase();
-    if (!isAdmin) {
-      res.status(403).json({
-        ok: false,
-        error: 'Verified administrator access is required to approve book workflows.',
-      });
-      return;
-    }
-
-    const instanceId = typeof req.params.instanceId === 'string' ? req.params.instanceId.trim() : '';
-    if (!isValidSafeIdentifier(instanceId)) {
-      res.status(400).json({ ok: false, error: 'Invalid workflow instanceId parameter.' });
-      return;
-    }
-
-    const { accountId, apiToken, workflowName } = resolveCloudflareWorkflowConfig(process.env);
-
-    if (!accountId || !apiToken) {
-      res.status(503).json({
-        ok: false,
-        error:
-          'Cloudflare Workflows API credentials (ACCOUNT_ID / API_TOKEN) are not configured on the server.',
-      });
-      return;
-    }
-
-    let sendEventUrl: string;
-    try {
-      sendEventUrl = buildCloudflareWorkflowSendEventUrl({
-        accountId,
-        workflowName,
-        instanceId,
-        eventType: 'book-approval',
-      });
-    } catch {
-      res.status(400).json({ ok: false, error: 'Invalid Cloudflare workflow identifier.' });
-      return;
-    }
-
-    const approved = req.body?.approved !== false;
-    const editedDescription =
-      typeof req.body?.editedDescription === 'string'
-        ? req.body.editedDescription.trim().slice(0, 1800)
-        : undefined;
-    const notes =
-      typeof req.body?.notes === 'string' ? req.body.notes.trim().slice(0, 500) : undefined;
-
-    try {
-      const cfRes = await fetch(sendEventUrl, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${apiToken}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          approved,
-          reviewerEmail: tokenInfo.email,
-          editedDescription,
-          notes,
-        }),
-      });
-      const cfPayload = (await cfRes.json().catch(() => ({}))) as {
-        success?: boolean;
-        errors?: Array<{ message?: string }>;
-        result?: unknown;
-      };
-      if (!cfRes.ok || cfPayload.success === false) {
-        const cfMsg =
-          cfPayload.errors?.[0]?.message || `Cloudflare sendEvent failed (${cfRes.status}).`;
-        res.status(cfRes.status >= 400 ? cfRes.status : 502).json({
-          ok: false,
-          error: cfMsg,
-        });
-        return;
-      }
-
-      res.json({
-        ok: true,
-        instanceId,
-        approved,
-        reviewerEmail: tokenInfo.email,
-        cloudflareResult: cfPayload.result ?? null,
-      });
-    } catch {
-      res.status(502).json({
-        ok: false,
-        error: 'Failed to reach Cloudflare Workflows sendEvent API.',
-      });
-    }
-  });
-
-  /**
-   * Cloudflare Workflow Publish Webhook (/api/workflows/publish-book).
-   * Verifies constant-time HMAC-SHA256 signature (`x-workflow-signature`), validates payload bounds,
-   * and stages approved catalog records for client-side Firebase SDK persistence (`/books_catalog/{bookId}`).
-   */
-  app.post('/api/workflows/publish-book', (req, res) => {
-    const rawBody =
-      (req as express.Request & { rawBody?: Buffer }).rawBody ??
-      Buffer.from(JSON.stringify(req.body ?? {}), 'utf8');
-
-    const { webhookSecret } = resolveCloudflareWorkflowConfig(process.env);
-    const sigHeaderRaw =
-      req.headers['x-workflow-signature'] ??
-      req.headers['x-signature'] ??
-      req.headers['x-hub-signature-256'];
-
-    const sigCheck = verifyWorkflowHmacSignature({
-      rawBody,
-      signatureHeader: typeof sigHeaderRaw === 'string' ? sigHeaderRaw : undefined,
-      timestampHeader:
-        typeof req.headers['x-workflow-timestamp'] === 'string'
-          ? req.headers['x-workflow-timestamp']
-          : undefined,
-      secret: webhookSecret,
-    });
-
-    if (!sigCheck.valid) {
-      res.status(sigCheck.status).json({ ok: false, error: sigCheck.error });
-      return;
-    }
-
-    const parsed = validateAndNormalizeStoreBookWebhookPayload(req.body);
-    if (!parsed.ok) {
-      res.status(400).json({ ok: false, error: parsed.error });
-      return;
-    }
-
-    if (pendingPublishedWorkflowBooks.size >= MAX_PENDING_WORKFLOW_BOOKS) {
-      const oldestKey = pendingPublishedWorkflowBooks.keys().next().value;
-      if (oldestKey) pendingPublishedWorkflowBooks.delete(oldestKey);
-    }
-    pendingPublishedWorkflowBooks.set(parsed.book.id, parsed.book);
-
-    res.status(202).json({
-      ok: true,
-      bookId: parsed.book.id,
-      status: 'verified_pending_client_sync',
-      book: parsed.book,
-    });
-  });
-
-  /**
-   * Admin Client SDK Sync Helpers: retrieve HMAC-verified workflow books & acknowledge after Firestore write.
-   */
-  app.get('/api/admin/books/pending-publish', async (req, res) => {
-    const tokenInfo = await verifyFirebaseBearerToken(
-      typeof req.headers.authorization === 'string' ? req.headers.authorization : undefined
-    );
-    if (!tokenInfo.present || tokenInfo.error || !tokenInfo.uid) {
-      res.status(401).json({ ok: false, error: tokenInfo.error || 'Bearer token required.' });
-      return;
-    }
-    const isAdmin =
-      tokenInfo.emailVerified &&
-      tokenInfo.email?.toLowerCase() === ADMIN_PRIMARY_EMAIL.toLowerCase();
-    if (!isAdmin) {
-      res.status(403).json({ ok: false, error: 'Admin privileges required.' });
-      return;
-    }
-
-    res.json({
-      ok: true,
-      books: Array.from(pendingPublishedWorkflowBooks.values()),
-    });
-  });
-
-  app.post('/api/admin/books/:bookId/ack-published', async (req, res) => {
-    const tokenInfo = await verifyFirebaseBearerToken(
-      typeof req.headers.authorization === 'string' ? req.headers.authorization : undefined
-    );
-    if (!tokenInfo.present || tokenInfo.error || !tokenInfo.uid) {
-      res.status(401).json({ ok: false, error: tokenInfo.error || 'Bearer token required.' });
-      return;
-    }
-    const isAdmin =
-      tokenInfo.emailVerified &&
-      tokenInfo.email?.toLowerCase() === ADMIN_PRIMARY_EMAIL.toLowerCase();
-    if (!isAdmin) {
-      res.status(403).json({ ok: false, error: 'Admin privileges required.' });
-      return;
-    }
-
-    const bookId = typeof req.params.bookId === 'string' ? req.params.bookId.trim() : '';
-    if (!isValidSafeIdentifier(bookId)) {
-      res.status(400).json({ ok: false, error: 'Invalid bookId parameter.' });
-      return;
-    }
-
-    const removed = pendingPublishedWorkflowBooks.delete(bookId);
-    res.json({ ok: true, bookId, acknowledged: removed });
   });
 
   async function smartQuerySpellCorrectServer(

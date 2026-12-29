@@ -8,7 +8,6 @@ import { CustomizeManagerModal } from './components/CustomizeManagerModal';
 import { DrawerPanel } from './components/DrawerPanel';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { ExportPdfView } from './components/ExportPdfView';
-import { GlobalCommandPalette } from './components/GlobalCommandPalette';
 import { LibraryView } from './components/LibraryView';
 import { NeuralVoiceStudioModal } from './components/NeuralVoiceStudioModal';
 import { OfflineIndicator } from './components/PWAInstallButton';
@@ -312,7 +311,6 @@ export default function App() {
   const [proModalOpen, setProModalOpen] = useState<boolean>(false);
   const {
     user: authUser,
-    profileRevision,
     authReady,
     authModalOpen,
     openAuthModal,
@@ -328,11 +326,6 @@ export default function App() {
     loadAdBannerDismissed()
   );
   const [storeInitialQuery, setStoreInitialQuery] = useState<string>('');
-  const [worldInitialQuery, setWorldInitialQuery] = useState<string>('');
-  const [commandPaletteOpen, setCommandPaletteOpen] = useState<boolean>(false);
-  const [quranInitialWorkspaceTab, setQuranInitialWorkspaceTab] = useState<
-    'reader' | 'tafsir' | 'hadith' | 'books' | 'study_hub' | null
-  >(null);
   const [ambientSettings, setAmbientSettings] = useState<AmbientSoundSettings>(() => {
     if (typeof window === 'undefined') return { ...DEFAULT_AMBIENT_SETTINGS };
     try {
@@ -657,25 +650,6 @@ export default function App() {
     },
     [dismissToast]
   );
-
-  useEffect(() => {
-    if (typeof window === 'undefined') return;
-    const handleGlobalKeyDown = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
-        e.preventDefault();
-        setCommandPaletteOpen((prev) => !prev);
-      }
-    };
-    const handleSwUpdate = () => {
-      showNotice('A newer app update is cached and will activate automatically on reload.', 'info');
-    };
-    window.addEventListener('keydown', handleGlobalKeyDown);
-    window.addEventListener('bhasha-sw-update', handleSwUpdate);
-    return () => {
-      window.removeEventListener('keydown', handleGlobalKeyDown);
-      window.removeEventListener('bhasha-sw-update', handleSwUpdate);
-    };
-  }, [showNotice]);
 
   // Load browser speech synthesis voices dynamically
   useEffect(() => {
@@ -3900,30 +3874,6 @@ export default function App() {
     [activeBook, books, progressMap]
   );
 
-  const welcomeResumeSummary = useMemo(() => {
-    if (!resumeBook) return null;
-    const prog = progressMap[resumeBook.id];
-    const chapCount = Math.max(1, resumeBook.chapters?.length || 1);
-    const totalPages = Math.max(0, resumeBook.totalPages || 0);
-    const chapIdx = prog ? Math.min(prog.chapterIndex, chapCount - 1) : 0;
-    const curPage = prog?.pageNumber || 1;
-    const progressPct =
-      totalPages > 1
-        ? Math.min(100, Math.max(2, Math.round((curPage / totalPages) * 100)))
-        : Math.min(100, Math.max(2, Math.round(((chapIdx + 1) / chapCount) * 100)));
-    const locationLabel =
-      totalPages > 1
-        ? `Page ${curPage} of ${totalPages} · ${targetLangName}`
-        : `Chapter ${chapIdx + 1} of ${chapCount} · ${targetLangName}`;
-    return {
-      id: resumeBook.id,
-      title: resumeBook.title,
-      author: resumeBook.author,
-      locationLabel,
-      progressPct,
-    };
-  }, [resumeBook, progressMap, targetLangName]);
-
   const isResumeTranslating = Boolean(
     lastReadingSubTab === 'translated' ||
       isDualPane ||
@@ -3989,7 +3939,6 @@ export default function App() {
           setProModalOpen(true);
         }}
         authUser={authUser}
-        profileRevision={profileRevision}
         onOpenAuthModal={() => openAuthModal('signin')}
         canResume={Boolean(resumeBook)}
         resumeTitle={resumeBook?.title}
@@ -4029,48 +3978,12 @@ export default function App() {
                 booksCount={books.length}
                 isProUser={proState.isProUser}
                 onNavigateTab={setActiveTab}
-                onOpenQuranSection={(subTab) => {
-                  setQuranInitialWorkspaceTab(subTab);
-                  setActiveTab('quran');
-                }}
                 onTriggerUpload={() => welcomeUploadInputRef.current?.click()}
                 onOpenProModal={() => {
                   trackRevenueEvent({ type: 'upgrade_click', source: 'welcome_page' });
                   setProModalOpen(true);
                 }}
                 onNotify={showNotice}
-                resumeBook={welcomeResumeSummary}
-                onResumeBook={(bookId) => handleResumeBook(bookId)}
-                onQuickSearchWorld={(q) => {
-                  setWorldInitialQuery(q);
-                  setActiveTab('world');
-                }}
-                onQuickSearchStore={(q) => {
-                  setStoreInitialQuery(q);
-                  setActiveTab('store');
-                }}
-                onOpenCommandPalette={() => setCommandPaletteOpen(true)}
-                onOpenConverter={() => {
-                  setActiveTab('reader');
-                  setReaderSubTab('converter');
-                }}
-                onOpenVoiceTranslator={() => {
-                  unlockAudioPlayback();
-                  cancelContinuationRef.current?.();
-                  engineRef.current?.pause();
-                  setVoiceTranslatorOpen(true);
-                }}
-                darkMode={darkMode}
-                onToggleDarkMode={() => {
-                  setDarkMode((d) => {
-                    const next = !d;
-                    showNotice(
-                      next ? 'Dark theme enabled.' : 'Warm paper theme enabled.',
-                      'info'
-                    );
-                    return next;
-                  });
-                }}
               />
             </ErrorBoundary>
           )}
@@ -4108,8 +4021,6 @@ export default function App() {
                   setStoreInitialQuery(q);
                   setActiveTab('store');
                 }}
-                initialQuery={worldInitialQuery}
-                onConsumeInitialQuery={() => setWorldInitialQuery('')}
               />
             </ErrorBoundary>
           )}
@@ -4321,8 +4232,6 @@ export default function App() {
                 }
                 onWordLookup={handleWordLookup}
                 isActive={activeTab === 'quran'}
-                initialWorkspaceTab={quranInitialWorkspaceTab}
-                onConsumeInitialWorkspaceTab={() => setQuranInitialWorkspaceTab(null)}
               />
             </ErrorBoundary>
           )}
@@ -4334,10 +4243,6 @@ export default function App() {
                 authUser={authUser}
                 initialSearchQuery={storeInitialQuery}
                 onConsumeInitialQuery={() => setStoreInitialQuery('')}
-                onOpenWorldWithBook={(q) => {
-                  setWorldInitialQuery(q);
-                  setActiveTab('world');
-                }}
                 onOpenProModal={() => setProModalOpen(true)}
                 onNotify={showNotice}
               />
@@ -4784,7 +4689,6 @@ export default function App() {
       <AuthModal
         open={authModalOpen}
         user={authUser}
-        profileRevision={profileRevision}
         proState={proState}
         isSyncing={isCloudSyncing}
         lastSyncedAt={lastCloudSyncAt}
@@ -4796,50 +4700,6 @@ export default function App() {
           }
         }}
         onNotify={showNotice}
-      />
-
-      <GlobalCommandPalette
-        open={commandPaletteOpen}
-        onClose={() => setCommandPaletteOpen(false)}
-        books={books}
-        darkMode={darkMode}
-        isProUser={proState.isProUser}
-        isSignedIn={Boolean(authUser)}
-        onSelectTab={setActiveTab}
-        onOpenQuranSection={(subTab) => {
-          setQuranInitialWorkspaceTab(subTab);
-          setActiveTab('quran');
-        }}
-        onOpenConverter={() => {
-          setActiveTab('reader');
-          setReaderSubTab('converter');
-        }}
-        onOpenBook={(bookId) => handleOpenBook(bookId, 'reader')}
-        onSearchWorldBooks={(q) => {
-          setWorldInitialQuery(q);
-          setActiveTab('world');
-        }}
-        onSearchStoreBooks={(q) => {
-          setStoreInitialQuery(q);
-          setActiveTab('store');
-        }}
-        onTriggerUpload={() => welcomeUploadInputRef.current?.click()}
-        onOpenVoiceTranslator={() => {
-          unlockAudioPlayback();
-          cancelContinuationRef.current?.();
-          engineRef.current?.pause();
-          setVoiceTranslatorOpen(true);
-        }}
-        onOpenVoiceStudio={() => setVoiceStudioOpen(true)}
-        onToggleDarkMode={() => {
-          setDarkMode((d) => {
-            const next = !d;
-            showNotice(next ? 'Dark theme enabled.' : 'Warm paper theme enabled.', 'info');
-            return next;
-          });
-        }}
-        onOpenAuthModal={() => openAuthModal('signin')}
-        onOpenProModal={() => setProModalOpen(true)}
       />
 
       <ToastViewport toasts={toasts} onDismiss={dismissToast} />

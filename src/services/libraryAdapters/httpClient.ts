@@ -6,7 +6,6 @@ import {
   extractEditionLabel,
   resolveBookAccessInfo,
 } from '../searchRelevance.ts';
-import { isHtmlFallbackResponse, resolveApiUrl } from '../platformConfig.ts';
 
 const USER_AGENT = 'BhashaBook/2.0 (+global-open-library)';
 
@@ -37,18 +36,8 @@ function isThirdPartyCorsProxy(url: string): boolean {
   return url.includes('api.allorigins.win/') || url.includes('corsproxy.io/');
 }
 
-function isLocalProxyCandidateUrl(url: string): boolean {
-  if (!url) return false;
-  if (url.startsWith('/api/proxy-book')) return true;
-  try {
-    return new URL(url, 'http://localhost').pathname.startsWith('/api/proxy-book');
-  } catch {
-    return false;
-  }
-}
-
 function isProxyUrl(url: string): boolean {
-  return isLocalProxyCandidateUrl(url) || isThirdPartyCorsProxy(url);
+  return url.startsWith('/api/proxy-book') || isThirdPartyCorsProxy(url);
 }
 
 function clampTimeoutMs(timeoutMs?: number, maxTimeoutMs = DEFAULT_HTTP_TIMEOUT_MS): number {
@@ -94,7 +83,7 @@ export function buildCorsProxyUrls(
   const encoded = encodeURIComponent(url);
   if (options?.expectPdf && options?.includeLocalProxy) {
     const params = new URLSearchParams({ url, expect: 'pdf' });
-    return [resolveApiUrl(`/api/proxy-book?${params.toString()}`)];
+    return [`/api/proxy-book?${params.toString()}`];
   }
   const chain = [
     `https://api.allorigins.win/raw?url=${encoded}`,
@@ -103,7 +92,7 @@ export function buildCorsProxyUrls(
   if (options?.includeLocalProxy) {
     const params = new URLSearchParams({ url });
     if (options.expectPdf) params.set('expect', 'pdf');
-    chain.push(resolveApiUrl(`/api/proxy-book?${params.toString()}`));
+    chain.push(`/api/proxy-book?${params.toString()}`);
   }
   return chain;
 }
@@ -294,8 +283,8 @@ export async function fetchResponseWithCorsFallback(
       includeLocalProxy: includeLocalProxy && isBrowserRuntime(),
     });
     if (preferLocalProxyFirst && includeLocalProxy && isBrowserRuntime()) {
-      const localProxy = proxyList.find((u) => isLocalProxyCandidateUrl(u));
-      const otherProxies = proxyList.filter((u) => !isLocalProxyCandidateUrl(u));
+      const localProxy = proxyList.find((u) => u.startsWith('/api/proxy-book'));
+      const otherProxies = proxyList.filter((u) => !u.startsWith('/api/proxy-book'));
       if (localProxy) candidates.push(localProxy);
       candidates.push(url, ...otherProxies);
     } else {
@@ -348,8 +337,8 @@ export async function fetchResponseWithCorsFallback(
         throw new Error('Expected JSON payload but received HTML page');
       }
       if (
-        isLocalProxyCandidateUrl(candidateUrl) &&
-        isHtmlFallbackResponse(res) &&
+        candidateUrl.startsWith('/api/proxy-book') &&
+        ctype.includes('text/html') &&
         typeof res.clone === 'function'
       ) {
         const preview = await res.clone().text().catch(() => '');
@@ -359,7 +348,7 @@ export async function fetchResponseWithCorsFallback(
       }
       return res;
     } catch (err) {
-      if (isLocalProxyCandidateUrl(candidateUrl)) {
+      if (candidateUrl.startsWith('/api/proxy-book')) {
         lastLocalProxyError = err;
       } else if (isThirdPartyCorsProxy(candidateUrl)) {
         lastFallbackError = err;
@@ -415,8 +404,8 @@ export async function fetchVerifiedPdfWithCorsFallback(
       includeLocalProxy: includeLocalProxy && isBrowserRuntime(),
     });
     if (preferLocalProxyFirst && includeLocalProxy && isBrowserRuntime()) {
-      const localProxy = proxyList.find((u) => isLocalProxyCandidateUrl(u));
-      const otherProxies = proxyList.filter((u) => !isLocalProxyCandidateUrl(u));
+      const localProxy = proxyList.find((u) => u.startsWith('/api/proxy-book'));
+      const otherProxies = proxyList.filter((u) => !u.startsWith('/api/proxy-book'));
       if (localProxy) candidates.push(localProxy);
       candidates.push(url, ...otherProxies);
     } else {
@@ -470,7 +459,7 @@ export async function fetchVerifiedPdfWithCorsFallback(
       }
       return { arrayBuffer: buffer, resolvedUrl: candidateUrl };
     } catch (err) {
-      if (isLocalProxyCandidateUrl(candidateUrl)) {
+      if (candidateUrl.startsWith('/api/proxy-book')) {
         lastLocalProxyError = err;
       } else if (isThirdPartyCorsProxy(candidateUrl)) {
         lastFallbackError = err;
@@ -916,7 +905,7 @@ async function runCorsAttemptWithBackoff<T>(
         externalSignal?.aborted ||
         attempt >= maxAttempts ||
         isPermanentClientHttpError(err) ||
-        isLocalProxyCandidateUrl(url)
+        url.startsWith('/api/proxy-book')
       ) {
         throw err;
       }
@@ -976,7 +965,7 @@ export async function fetchTextWithCorsFallback(
         );
         return text;
       } catch (proxyErr) {
-        if (isLocalProxyCandidateUrl(proxyUrl)) {
+        if (proxyUrl.startsWith('/api/proxy-book')) {
           lastLocalProxyError = proxyErr;
         }
       }
@@ -1034,7 +1023,7 @@ export async function fetchJsonWithCorsFallback<T>(
         );
         return parsed;
       } catch (proxyErr) {
-        if (isLocalProxyCandidateUrl(proxyUrl)) {
+        if (proxyUrl.startsWith('/api/proxy-book')) {
           lastLocalProxyError = proxyErr;
         }
       }

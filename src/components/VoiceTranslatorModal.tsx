@@ -26,7 +26,6 @@ import {
   stopPhraseAudio,
   unlockAudioPlayback,
 } from '../services/audiobookEngine';
-import { isHtmlFallbackResponse, resolveApiUrl } from '../services/platformConfig';
 import {
   acquireMicrophoneStream,
   describeMicrophoneAccessError,
@@ -483,7 +482,7 @@ export const VoiceTranslatorModal: React.FC<VoiceTranslatorModalProps> = ({
     setMicPermissionBlocked(false);
     try {
       const audioBase64 = await blobToBase64(blob);
-      const res = await fetch(resolveApiUrl('/api/transcribe-audio'), {
+      const res = await fetch('/api/transcribe-audio', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -492,11 +491,6 @@ export const VoiceTranslatorModal: React.FC<VoiceTranslatorModalProps> = ({
           langHint: sourceLang,
         }),
       });
-      if (isHtmlFallbackResponse(res)) {
-        throw new Error(
-          'Audio recording transcription requires a connected Node backend or live browser Web Speech recognition.'
-        );
-      }
       const data = (await res.json().catch(() => ({}))) as {
         text?: string;
         empty?: boolean;

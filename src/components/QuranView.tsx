@@ -30,12 +30,7 @@ import {
   ALL_114_SURAHS,
   ALL_30_JUZ,
   ALL_7_MANZILS,
-  clampMushafPage,
-  getJuzForMushafPage,
-  getOpenBookPagePair,
   OFFLINE_STARTER_SURAHS,
-  TOTAL_MUSHAF_PAGES,
-  type MushafPageLine,
   type QuranAyahRecord,
 } from '../data/quranMetadata';
 import { findWorldLanguage } from '../data/languages';
@@ -55,12 +50,9 @@ import {
 import {
   downloadAll30ParasSequential,
   fetchJuzVerses,
-  fetchMushafPageBundle,
-  fetchSunniEditionForScope,
   fetchSurahFull,
   fetchVerseTafsirAndWords,
   parseQuranSearchQuery,
-  prefetchAdjacentMushafPages,
   searchQuranOnline,
   type QuranSearchHit,
   type QuranVerseTafsirData,
@@ -75,9 +67,6 @@ import { QuranAudioBar } from './quran/QuranAudioBar';
 import { QuranMushafBookView } from './quran/QuranMushafBookView';
 import { QuranStudyHubView } from './quran/QuranStudyHubView';
 
-export type QuranWorkspaceTab = 'reader' | 'tafsir' | 'hadith' | 'books' | 'study_hub';
-type BrowseByMode = 'surah' | 'juz' | 'manzil' | 'ruku' | 'page';
-
 interface QuranViewProps {
   targetLang: string;
   translationMode: TranslationMode;
@@ -86,9 +75,10 @@ interface QuranViewProps {
   onListenTranslated: (sentences: string[], langCode: string, title: string) => void;
   onWordLookup: (word: string, contextSentence: string, x: number, y: number, srcLang: string) => void;
   isActive?: boolean;
-  initialWorkspaceTab?: QuranWorkspaceTab | null;
-  onConsumeInitialWorkspaceTab?: () => void;
 }
+
+type QuranWorkspaceTab = 'reader' | 'tafsir' | 'hadith' | 'books' | 'study_hub';
+type BrowseByMode = 'surah' | 'juz' | 'manzil' | 'ruku';
 
 const HIGHLIGHT_STYLES: Record<HighlightColor, string> = {
   amber: 'bg-[#FEF3C7]/75 dark:bg-[#451A03]/45 border-[#D97706]/50',
@@ -104,23 +94,13 @@ export const QuranView: React.FC<QuranViewProps> = ({
   onListenTranslated,
   onWordLookup,
   isActive = true,
-  initialWorkspaceTab = null,
-  onConsumeInitialWorkspaceTab,
 }) => {
-  const [workspaceTab, setWorkspaceTab] = useState<QuranWorkspaceTab>(
-    initialWorkspaceTab || 'reader'
-  );
-  const [browseBy, setBrowseBy] = useState<BrowseByMode>('page');
+  const [workspaceTab, setWorkspaceTab] = useState<QuranWorkspaceTab>('reader');
+  const [browseBy, setBrowseBy] = useState<BrowseByMode>('juz');
   const [selectedSurah, setSelectedSurah] = useState<number>(() => loadSessionPrefs().quranSelectedSurah);
   const [selectedJuz, setSelectedJuz] = useState<number>(1);
   const [selectedManzil, setSelectedManzil] = useState<number>(1);
-  const [selectedPage, setSelectedPage] = useState<number>(
-    () => clampMushafPage(loadSessionPrefs().quranSelectedPage || 1)
-  );
   const [selectedRukuFilter, setSelectedRukuFilter] = useState<number>(0); // 0 = all rukus in current view
-  const [lines15ByPage, setLines15ByPage] = useState<Record<number, MushafPageLine[]>>({});
-  const [companionPageAyahs, setCompanionPageAyahs] = useState<QuranAyahRecord[]>([]);
-  const [pendingSheetEdge, setPendingSheetEdge] = useState<'first' | 'last' | null>(null);
 
   const [ayahs, setAyahs] = useState<QuranAyahRecord[]>(
     () => OFFLINE_STARTER_SURAHS[loadSessionPrefs().quranSelectedSurah] || OFFLINE_STARTER_SURAHS[1]
@@ -182,17 +162,10 @@ export const QuranView: React.FC<QuranViewProps> = ({
     [selectedSurah]
   );
 
-  // Consume external sub-workspace deep-links (e.g. from WelcomePage -> Hadith / Arabic Books)
+  // Persist selected Surah into existing session prefs cleanly
   useEffect(() => {
-    if (!initialWorkspaceTab) return;
-    setWorkspaceTab(initialWorkspaceTab);
-    onConsumeInitialWorkspaceTab?.();
-  }, [initialWorkspaceTab, onConsumeInitialWorkspaceTab]);
-
-  // Persist selected Surah & Mushaf Page into existing session prefs cleanly
-  useEffect(() => {
-    saveSessionPrefs({ quranSelectedSurah: selectedSurah, quranSelectedPage: selectedPage });
-  }, [selectedSurah, selectedPage]);
+    saveSessionPrefs({ quranSelectedSurah: selectedSurah });
+  }, [selectedSurah]);
 
   // Persist Student State cleanly whenever updated
   useEffect(() => {
@@ -249,7 +222,7 @@ export const QuranView: React.FC<QuranViewProps> = ({
     setVoiceListening(false);
   }, [isActive]);
 
-  // Load Quran text based on browse mode (Full Page 1..604, Juz 1..30, or Surah 1..114)
+  // Load Quran text based on browse mode (Surah OR Juz)
   useEffect(() => {
     if (!isActive) return;
     surahDetailAbortRef.current?.abort();
@@ -258,28 +231,7 @@ export const QuranView: React.FC<QuranViewProps> = ({
     setLoadingSurah(true);
     setError(null);
 
-    if (browseBy === 'page') {
-      fetchMushafPageBundle(selectedPage, { signal: controller.signal })
-        .then((bundle) => {
-          if (controller.signal.aborted) return;
-          setAyahs(bundle.ayahs);
-          setLines15ByPage((prev) => ({
-            ...prev,
-            [bundle.pageNumber]: bundle.lines15,
-          }));
-          setFromOfflineCache(bundle.fromOffline);
-          setSelectedRukuFilter(0);
-          setActiveAyahIndex(0);
-          prefetchAdjacentMushafPages(bundle.pageNumber);
-        })
-        .catch((err) => {
-          if (controller.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) return;
-          setError(`Unable to load Mushaf Page ${selectedPage}. Check internet connection or download Paras for offline use.`);
-        })
-        .finally(() => {
-          if (!controller.signal.aborted) setLoadingSurah(false);
-        });
-    } else if (browseBy === 'juz') {
+    if (browseBy === 'juz') {
       fetchJuzVerses(selectedJuz, controller.signal)
         .then((list) => {
           if (controller.signal.aborted) return;
@@ -320,53 +272,7 @@ export const QuranView: React.FC<QuranViewProps> = ({
     }
 
     return () => controller.abort();
-  }, [browseBy, selectedSurah, selectedJuz, selectedPage, retryNonce, isActive, pendingScrollAyah]);
-
-  // Ensure active visible Mushaf page has authentic 15-line Sunni Indo-Pak word matrix even in Para/Surah views
-  const handleActiveMushafPageChange = useCallback(
-    (pageNum: number) => {
-      if (!isActive || prefs.arabicScript !== 'indopak' || lines15ByPage[pageNum]) return;
-      void fetchMushafPageBundle(pageNum)
-        .then((bundle) => {
-          if (bundle.lines15.length > 0) {
-            setLines15ByPage((prev) =>
-              prev[bundle.pageNumber] ? prev : { ...prev, [bundle.pageNumber]: bundle.lines15 }
-            );
-          }
-          prefetchAdjacentMushafPages(pageNum);
-        })
-        .catch(() => {});
-    },
-    [isActive, prefs.arabicScript, lines15ByPage]
-  );
-
-  // Load companion facing page automatically when Open 2-Page Book Spread is enabled
-  useEffect(() => {
-    if (!isActive || browseBy !== 'page' || (prefs.bookSpreadMode || 'single') !== 'double') {
-      setCompanionPageAyahs([]);
-      return;
-    }
-    const pair = getOpenBookPagePair(selectedPage);
-    const companionNum = pair.rightPage === selectedPage ? pair.leftPage : pair.rightPage;
-    if (!companionNum || companionNum === selectedPage) {
-      setCompanionPageAyahs([]);
-      return;
-    }
-    const ctrl = new AbortController();
-    fetchMushafPageBundle(companionNum, { signal: ctrl.signal })
-      .then((bundle) => {
-        if (ctrl.signal.aborted) return;
-        setCompanionPageAyahs(bundle.ayahs);
-        setLines15ByPage((prev) => ({
-          ...prev,
-          [bundle.pageNumber]: bundle.lines15,
-        }));
-      })
-      .catch(() => {
-        if (!ctrl.signal.aborted) setCompanionPageAyahs([]);
-      });
-    return () => ctrl.abort();
-  }, [isActive, browseBy, selectedPage, prefs.bookSpreadMode]);
+  }, [browseBy, selectedSurah, selectedJuz, retryNonce, isActive, pendingScrollAyah]);
 
   // Smoothly scroll to jumped Ayah once loaded
   useEffect(() => {
@@ -379,95 +285,20 @@ export const QuranView: React.FC<QuranViewProps> = ({
     }
   }, [loadingSurah, ayahs, pendingScrollAyah]);
 
-  // Determine effective language code for TTS & display
+  // Determine effective translation edition when Translation ON
   const effectiveLangCode = useMemo(() => {
-    if (prefs.translationEdition === 'ur_kanzuliman' || prefs.translationEdition === 'ur_qadri' || prefs.translationEdition === 'ur') {
-      return 'ur';
-    }
-    if (prefs.translationEdition === 'en_ahmedraza' || prefs.translationEdition === 'en') {
-      return 'en';
-    }
     if (prefs.translationEdition === 'hi') return 'hi';
+    if (prefs.translationEdition === 'en') return 'en';
+    if (prefs.translationEdition === 'ur') return 'ur';
     return targetLang;
   }, [prefs.translationEdition, targetLang]);
 
-  // Load verified Sunni editions (Kanzul Iman / Irfan-ul-Quran / Sahih Intl / Jalandhry) OR machine-translate custom languages
+  // Translate verses directly when target language needs runtime alignment beyond built-in verified editions (ar/en/hi/ur)
   useEffect(() => {
     abortTransRef.current?.abort();
     if (!isActive || !prefs.showTranslation || ayahs.length === 0) {
       setTranslating(false);
       return;
-    }
-
-    const edChoice = prefs.translationEdition;
-
-    if (edChoice === 'ur_kanzuliman') {
-      if (ayahs.every((a) => Boolean(a.urduKanzulIman))) {
-        setCustomTranslatedAyahs(ayahs.map((a) => a.urduKanzulIman || ''));
-        setTranslating(false);
-        return;
-      }
-      const ctrl = new AbortController();
-      abortTransRef.current = ctrl;
-      setTranslating(true);
-      const scopeType = browseBy === 'page' ? 'page' : browseBy === 'juz' ? 'juz' : 'surah';
-      const scopeId = browseBy === 'page' ? selectedPage : browseBy === 'juz' ? selectedJuz : selectedSurah;
-      fetchSunniEditionForScope(scopeType, scopeId, 'ur.kanzuliman', ctrl.signal)
-        .then((map) => {
-          if (ctrl.signal.aborted) return;
-          setCustomTranslatedAyahs(ayahs.map((a) => map[`${a.surahNumber}:${a.numberInSurah}`] || a.urdu || ''));
-        })
-        .catch(() => {})
-        .finally(() => {
-          if (!ctrl.signal.aborted) setTranslating(false);
-        });
-      return () => ctrl.abort();
-    }
-
-    if (edChoice === 'en_ahmedraza') {
-      if (ayahs.every((a) => Boolean(a.englishAhmedRaza))) {
-        setCustomTranslatedAyahs(ayahs.map((a) => a.englishAhmedRaza || ''));
-        setTranslating(false);
-        return;
-      }
-      const ctrl = new AbortController();
-      abortTransRef.current = ctrl;
-      setTranslating(true);
-      const scopeType = browseBy === 'page' ? 'page' : browseBy === 'juz' ? 'juz' : 'surah';
-      const scopeId = browseBy === 'page' ? selectedPage : browseBy === 'juz' ? selectedJuz : selectedSurah;
-      fetchSunniEditionForScope(scopeType, scopeId, 'en.ahmedraza', ctrl.signal)
-        .then((map) => {
-          if (ctrl.signal.aborted) return;
-          setCustomTranslatedAyahs(ayahs.map((a) => map[`${a.surahNumber}:${a.numberInSurah}`] || a.english || ''));
-        })
-        .catch(() => {})
-        .finally(() => {
-          if (!ctrl.signal.aborted) setTranslating(false);
-        });
-      return () => ctrl.abort();
-    }
-
-    if (edChoice === 'ur_qadri') {
-      if (ayahs.every((a) => Boolean(a.urduQadri))) {
-        setCustomTranslatedAyahs(ayahs.map((a) => a.urduQadri || ''));
-        setTranslating(false);
-        return;
-      }
-      const ctrl = new AbortController();
-      abortTransRef.current = ctrl;
-      setTranslating(true);
-      const scopeType = browseBy === 'page' ? 'page' : browseBy === 'juz' ? 'juz' : 'surah';
-      const scopeId = browseBy === 'page' ? selectedPage : browseBy === 'juz' ? selectedJuz : selectedSurah;
-      fetchSunniEditionForScope(scopeType, scopeId, 'ur.qadri', ctrl.signal)
-        .then((map) => {
-          if (ctrl.signal.aborted) return;
-          setCustomTranslatedAyahs(ayahs.map((a) => map[`${a.surahNumber}:${a.numberInSurah}`] || a.urdu || ''));
-        })
-        .catch(() => {})
-        .finally(() => {
-          if (!ctrl.signal.aborted) setTranslating(false);
-        });
-      return () => ctrl.abort();
     }
 
     if (effectiveLangCode === 'ar') {
@@ -528,7 +359,7 @@ export const QuranView: React.FC<QuranViewProps> = ({
       });
 
     return () => ctrl.abort();
-  }, [ayahs, browseBy, selectedPage, selectedJuz, selectedSurah, prefs.translationEdition, effectiveLangCode, translationMode, keepTechTerms, prefs.showTranslation, isActive]);
+  }, [ayahs, effectiveLangCode, translationMode, keepTechTerms, prefs.showTranslation, isActive]);
 
   // Unique Rukus present in the loaded verse block
   const availableRukus = useMemo(() => {
@@ -555,13 +386,7 @@ export const QuranView: React.FC<QuranViewProps> = ({
     setSearchingQuran(true);
     try {
       const ed =
-        prefs.translationEdition === 'ur_kanzuliman'
-          ? 'ur.kanzuliman'
-          : prefs.translationEdition === 'en_ahmedraza'
-          ? 'en.ahmedraza'
-          : prefs.translationEdition === 'ur_qadri'
-          ? 'ur.qadri'
-          : effectiveLangCode === 'hi'
+        effectiveLangCode === 'hi'
           ? 'hi.hindi'
           : effectiveLangCode === 'ur'
           ? 'ur.jalandhry'
@@ -798,25 +623,18 @@ export const QuranView: React.FC<QuranViewProps> = ({
 
   return (
     <section
-      className={`max-w-[1280px] mx-auto px-3 sm:px-6 py-3.5 sm:py-4 space-y-3.5 transition-colors ${
+      className={`max-w-[1280px] mx-auto px-3 sm:px-6 py-5 sm:py-6 space-y-5 transition-colors ${
         readerSepiaCalm ? 'bg-[#F5EFE2] dark:bg-[#191613] rounded-2xl' : ''
       }`}
     >
       {/* Editorial Top Masthead: Title + Goal + Continue Listening */}
-      <div className="pb-3 border-b border-[#E5DEC9] dark:border-[#2E2924] flex flex-col lg:flex-row lg:items-end justify-between gap-3">
-        <div className="space-y-0.5">
-          <p className="text-[10px] uppercase tracking-[0.14em] text-[#57534E] dark:text-[#B8B0A4]">
+      <div className="pb-4 border-b border-[#E5DEC9] dark:border-[#2E2924] flex flex-col lg:flex-row lg:items-end justify-between gap-4">
+        <div className="space-y-1">
+          <p className="text-[11px] uppercase tracking-[0.14em] text-[#57534E] dark:text-[#B8B0A4]">
             Al-Quran, Hadith & Classical Arabic Study Platform
           </p>
-          <h1 className="font-serif text-xl sm:text-2xl font-semibold text-[#1C1917] dark:text-[#F5F2EB] leading-tight">
-            {browseBy === 'page' ? (
-              <>
-                Sunni Quran Mushaf · Page {selectedPage} / {TOTAL_MUSHAF_PAGES} ·{' '}
-                <span className="font-['Noto_Naskh_Arabic','Source_Serif_4',serif]">
-                  {getJuzForMushafPage(selectedPage).nameArabic}
-                </span>
-              </>
-            ) : browseBy === 'juz' ? (
+          <h1 className="font-serif text-2xl sm:text-3xl font-semibold text-[#1C1917] dark:text-[#F5F2EB] leading-tight">
+            {browseBy === 'juz' ? (
               <>
                 Para / Juz {selectedJuz} ·{' '}
                 <span className="font-['Noto_Naskh_Arabic','Source_Serif_4',serif]">
@@ -833,9 +651,7 @@ export const QuranView: React.FC<QuranViewProps> = ({
             )}
           </h1>
           <p className="text-xs text-[#57534E] dark:text-[#B8B0A4]">
-            {browseBy === 'page'
-              ? `15-Line Sunni Mushaf Page ${selectedPage} · Para ${getJuzForMushafPage(selectedPage).number} (${getJuzForMushafPage(selectedPage).nameEnglish})`
-              : browseBy === 'juz'
+            {browseBy === 'juz'
               ? `${ALL_30_JUZ[selectedJuz - 1]?.nameEnglish} · Surahs ${ALL_30_JUZ[selectedJuz - 1]?.startSurah}:${ALL_30_JUZ[selectedJuz - 1]?.startAyah} – ${ALL_30_JUZ[selectedJuz - 1]?.endSurah}:${ALL_30_JUZ[selectedJuz - 1]?.endAyah}`
               : `${currentSurahMeta.englishNameTranslation} · ${currentSurahMeta.numberOfAyahs} Ayahs · ${currentSurahMeta.revelationType}`}
             {activeAyah ? ` · Para ${activeAyah.juz} · Manzil ${activeAyah.manzil} · Ruku ${activeAyah.ruku}` : ''}
@@ -920,9 +736,7 @@ export const QuranView: React.FC<QuranViewProps> = ({
         <QuranAudioBar
           surahNumber={selectedSurah}
           surahTitle={
-            browseBy === 'page'
-              ? `Page ${selectedPage} · ${activeAyah?.surahEnglishName || 'Quran'}`
-              : browseBy === 'juz'
+            browseBy === 'juz'
               ? `Para ${selectedJuz} · ${activeAyah?.surahEnglishName || 'Quran'}`
               : currentSurahMeta.englishName
           }
@@ -947,9 +761,9 @@ export const QuranView: React.FC<QuranViewProps> = ({
 
       {/* ---------------- WORKSPACE 1: QURAN READER ---------------- */}
       {workspaceTab === 'reader' && (
-        <div className="space-y-3">
+        <div className="space-y-4">
           {/* Streamlined Unified Search, Browse, Book Mode & Translation Bar */}
-          <div className="rounded-xl border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] px-3.5 py-2.5 space-y-2.5">
+          <div className="rounded-xl border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] px-4 py-3.5 space-y-3">
             <form onSubmit={handleExecuteSearch} className="flex flex-col sm:flex-row gap-2">
               <div className="relative flex-1">
                 <Search className="w-4 h-4 text-[#57534E] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -1080,10 +894,9 @@ export const QuranView: React.FC<QuranViewProps> = ({
             {/* Clean Navigation Strip: Browse Mode + Chapter Picker + Book/Study View + Translation Toggle */}
             <div className="pt-2.5 border-t border-[#E5DEC9] dark:border-[#2E2924] flex flex-wrap items-center justify-between gap-2.5">
               <div className="flex flex-wrap items-center gap-2">
-                <div className="inline-flex flex-wrap rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6]/70 dark:bg-[#161412] p-0.5 shrink-0">
+                <div className="inline-flex rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6]/70 dark:bg-[#161412] p-0.5 shrink-0">
                   {(
                     [
-                      { id: 'page', label: 'Page 1–604 (Sunni Full)' },
                       { id: 'juz', label: '30 Paras (Full Book)' },
                       { id: 'surah', label: '114 Surahs' },
                       { id: 'manzil', label: '7 Manzils' },
@@ -1103,25 +916,6 @@ export const QuranView: React.FC<QuranViewProps> = ({
                     </button>
                   ))}
                 </div>
-
-                {browseBy === 'page' && (
-                  <select
-                    aria-label="Select Mushaf Page"
-                    value={selectedPage}
-                    onChange={(e) => setSelectedPage(clampMushafPage(Number(e.target.value)))}
-                    className="h-[36px] max-w-[230px] px-3 rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6]/70 dark:bg-[#161412] text-xs font-medium text-[#1C1917] dark:text-[#F5F2EB] cursor-pointer"
-                  >
-                    {Array.from({ length: TOTAL_MUSHAF_PAGES }, (_, idx) => {
-                      const pNum = idx + 1;
-                      const jMeta = getJuzForMushafPage(pNum);
-                      return (
-                        <option key={pNum} value={pNum}>
-                          Page {pNum} / {TOTAL_MUSHAF_PAGES} (Para {jMeta.number})
-                        </option>
-                      );
-                    })}
-                  </select>
-                )}
 
                 {browseBy === 'surah' && (
                   <select
@@ -1253,15 +1047,12 @@ export const QuranView: React.FC<QuranViewProps> = ({
                         translationEdition: e.target.value as QuranTranslationEditionChoice,
                       })
                     }
-                    className="h-[36px] max-w-[245px] px-2.5 rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6]/70 dark:bg-[#161412] text-xs font-medium text-[#1C1917] dark:text-[#F5F2EB] cursor-pointer"
+                    className="h-[36px] px-2.5 rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6]/70 dark:bg-[#161412] text-xs font-medium text-[#1C1917] dark:text-[#F5F2EB] cursor-pointer"
                   >
-                    <option value="ur_kanzuliman">Urdu · Kanzul Iman (Ahmad Raza Khan)</option>
-                    <option value="en_ahmedraza">English · Kanzul Iman (Ahmad Raza Khan)</option>
-                    <option value="ur_qadri">Urdu · Irfan-ul-Quran (Tahir-ul-Qadri)</option>
-                    <option value="hi">Hindi (Verified Quran)</option>
+                    <option value="app">App Lang ({targetMeta.shortLabel})</option>
+                    <option value="hi">Hindi (Verified)</option>
                     <option value="en">English (Sahih Intl.)</option>
                     <option value="ur">Urdu (Jalandhry)</option>
-                    <option value="app">App Lang ({targetMeta.shortLabel})</option>
                   </select>
                 )}
 
@@ -1453,18 +1244,10 @@ export const QuranView: React.FC<QuranViewProps> = ({
               browseBy={browseBy}
               selectedSurah={selectedSurah}
               selectedJuz={selectedJuz}
-              selectedPage={selectedPage}
               ayahs={visibleAyahs}
-              companionPageAyahs={companionPageAyahs}
-              lines15ByPage={lines15ByPage}
               translatedAyahs={customTranslatedAyahs}
               showTranslation={prefs.showTranslation}
               translating={translating}
-              translationEdition={prefs.translationEdition}
-              mushafVisualStyle={prefs.mushafVisualStyle || 'scan_color'}
-              arabicScript={prefs.arabicScript || 'indopak'}
-              bookSpreadMode={prefs.bookSpreadMode || 'single'}
-              translationLayout={prefs.translationLayout || 'below'}
               effectiveLangCode={effectiveLangCode}
               effectiveLangShortLabel={effectiveLangMeta.shortLabel}
               isRtlTranslation={Boolean(effectiveLangMeta.rtl)}
@@ -1476,13 +1259,6 @@ export const QuranView: React.FC<QuranViewProps> = ({
               notes={studentState.notes}
               bookmarkedIds={new Set(studentState.bookmarks.map((b) => b.id))}
               savedJuzSet={savedJuzSet}
-              pendingSheetEdge={pendingSheetEdge}
-              onConsumePendingSheetEdge={() => setPendingSheetEdge(null)}
-              onChangeMushafVisualStyle={(mushafVisualStyle) => updatePrefs({ mushafVisualStyle })}
-              onChangeArabicScript={(script) => updatePrefs({ arabicScript: script })}
-              onChangeBookSpreadMode={(spread) => updatePrefs({ bookSpreadMode: spread })}
-              onChangeTranslationLayout={(layout) => updatePrefs({ translationLayout: layout })}
-              onActiveMushafPageChange={handleActiveMushafPageChange}
               onSelectAyah={(idx) => setActiveAyahIndex(idx)}
               onPlayQariAyah={(idx) => {
                 setActiveAyahIndex(idx);
@@ -1514,18 +1290,13 @@ export const QuranView: React.FC<QuranViewProps> = ({
                 setNoteDraft(studentState.notes[vk]?.note || '');
                 updatePrefs({ bookViewMode: 'cards' });
               }}
-              onSelectJuzStep={(jNum, edge) => {
+              onSelectJuzStep={(jNum) => {
                 setBrowseBy('juz');
                 setSelectedJuz(jNum);
-                setPendingSheetEdge(edge || 'first');
               }}
               onSelectSurahStep={(sNum) => {
                 setBrowseBy('surah');
                 setSelectedSurah(sNum);
-              }}
-              onSelectPageStep={(pNum) => {
-                setBrowseBy('page');
-                setSelectedPage(clampMushafPage(pNum));
               }}
               onWordLookup={onWordLookup}
               onDownloadAll30Paras={() => void handleDownloadAll30Paras()}
@@ -1545,14 +1316,13 @@ export const QuranView: React.FC<QuranViewProps> = ({
                 const tafsirData = tafsirByKey[verseKey];
 
                 const resolvedTrans =
-                  customTranslatedAyahs[idx] ||
-                  (prefs.translationEdition === 'ur_kanzuliman' && ayah.urduKanzulIman) ||
-                  (prefs.translationEdition === 'en_ahmedraza' && ayah.englishAhmedRaza) ||
-                  (prefs.translationEdition === 'ur_qadri' && ayah.urduQadri) ||
-                  (effectiveLangCode === 'hi' && translationMode === 'free' ? ayah.hindi : '') ||
-                  (effectiveLangCode === 'ur' && translationMode === 'free' ? ayah.urdu : '') ||
-                  (effectiveLangCode === 'en' && translationMode === 'free' ? ayah.english : '') ||
-                  ayah.english;
+                  effectiveLangCode === 'hi' && translationMode === 'free' && ayah.hindi
+                    ? ayah.hindi
+                    : effectiveLangCode === 'ur' && translationMode === 'free' && ayah.urdu
+                    ? ayah.urdu
+                    : effectiveLangCode === 'en' && translationMode === 'free' && ayah.english
+                    ? ayah.english
+                    : customTranslatedAyahs[idx] || ayah.english;
 
                 return (
                   <article
@@ -1720,11 +1490,9 @@ export const QuranView: React.FC<QuranViewProps> = ({
                           onWordLookup(sel, ayah.arabic, e.clientX, e.clientY, 'ar');
                         }
                       }}
-                      className="font-['Noto_Naskh_Arabic','Amiri','Source_Serif_4',Georgia,serif] text-[#1C1917] dark:text-[#F5F2EB] text-right select-text"
+                      className="font-['Noto_Naskh_Arabic','Source_Serif_4',Georgia,serif] text-[#1C1917] dark:text-[#F5F2EB] text-right select-text"
                     >
-                      {(prefs.arabicScript || 'indopak') === 'indopak' && ayah.arabicIndoPak
-                        ? ayah.arabicIndoPak
-                        : ayah.arabic}
+                      {ayah.arabic}
                     </p>
 
                     {/* Optional Pronunciation Guide */}
@@ -1737,7 +1505,7 @@ export const QuranView: React.FC<QuranViewProps> = ({
                     {/* Translation Block (Instant ON/OFF Toggle) */}
                     {prefs.showTranslation && (
                       <p
-                        dir={effectiveLangMeta.rtl || effectiveLangCode === 'ur' ? 'rtl' : 'ltr'}
+                        dir={effectiveLangMeta.rtl ? 'rtl' : 'ltr'}
                         onMouseUp={(e) => {
                           const sel = window.getSelection()?.toString().trim() || '';
                           if (sel.length >= 2 && sel.length <= 60) {
@@ -1752,7 +1520,7 @@ export const QuranView: React.FC<QuranViewProps> = ({
                         }}
                         className="font-serif text-[15px] leading-relaxed text-[#44403C] dark:text-[#D6CEBE] pt-2.5 border-t border-[#EBE6DF] dark:border-[#2E2924]"
                       >
-                        {resolvedTrans || (translating ? 'Loading verified translation…' : '—')}
+                        {resolvedTrans || (translating ? 'Translating directly from Arabic…' : '—')}
                       </p>
                     )}
 
@@ -1837,20 +1605,6 @@ export const QuranView: React.FC<QuranViewProps> = ({
                               </div>
                             )}
 
-                            {tafsirData.tafsirArabicJalalayn && (
-                              <div className="space-y-1 pt-2 border-t border-[#D6CEBE] dark:border-[#3A342E]">
-                                <p className="text-[11px] font-medium text-[#9A3412] dark:text-[#FDBA74]">
-                                  تفسير الجلالين (Tafsir al-Jalalayn · Classical Sunni)
-                                </p>
-                                <p
-                                  dir="rtl"
-                                  className="font-['Noto_Naskh_Arabic','Source_Serif_4',Georgia,serif] text-sm leading-relaxed text-[#1C1917] dark:text-[#F5F2EB] text-right"
-                                >
-                                  {tafsirData.tafsirArabicJalalayn}
-                                </p>
-                              </div>
-                            )}
-
                             {tafsirData.tafsirArabicMuyassar && (
                               <div className="space-y-1 pt-2 border-t border-[#D6CEBE] dark:border-[#3A342E]">
                                 <p className="text-[11px] font-medium text-[#9A3412] dark:text-[#FDBA74]">
@@ -1887,29 +1641,8 @@ export const QuranView: React.FC<QuranViewProps> = ({
                 );
               })}
 
-              {/* Bottom Prev / Next Page, Para or Surah Navigation */}
-              {browseBy === 'page' ? (
-                <div className="flex items-center justify-between gap-2 pt-2">
-                  <button
-                    type="button"
-                    disabled={selectedPage <= 1}
-                    onClick={() => setSelectedPage((p) => clampMushafPage(p - 1))}
-                    className="h-[38px] px-3.5 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] disabled:opacity-40 text-xs font-medium text-[#1C1917] dark:text-[#F5F2EB] flex items-center gap-1 cursor-pointer"
-                  >
-                    <ChevronLeft className="w-4 h-4" />
-                    Prev Page
-                  </button>
-                  <button
-                    type="button"
-                    disabled={selectedPage >= TOTAL_MUSHAF_PAGES}
-                    onClick={() => setSelectedPage((p) => clampMushafPage(p + 1))}
-                    className="h-[38px] px-3.5 rounded-md bg-[#9A3412] hover:bg-[#7C2D12] disabled:opacity-40 text-xs font-medium text-[#FBF9F5] flex items-center gap-1 cursor-pointer"
-                  >
-                    Next Page ({Math.min(TOTAL_MUSHAF_PAGES, selectedPage + 1)}/{TOTAL_MUSHAF_PAGES})
-                    <ChevronRight className="w-4 h-4" />
-                  </button>
-                </div>
-              ) : browseBy === 'juz' ? (
+              {/* Bottom Prev / Next Para or Surah Navigation */}
+              {browseBy === 'juz' ? (
                 <div className="flex items-center justify-between gap-2 pt-2">
                   <button
                     type="button"
@@ -2039,17 +1772,6 @@ export const QuranView: React.FC<QuranViewProps> = ({
                           </div>
                         ))}
                       </div>
-                    </div>
-                  )}
-
-                  {activeTafsirData.tafsirArabicJalalayn && (
-                    <div className="p-4 rounded-md border border-[#B45309]/40 bg-[#F3EFE6] dark:bg-[#161412] space-y-1.5">
-                      <h3 className="text-xs font-semibold text-[#9A3412] dark:text-[#FDBA74]">
-                        تفسير الجلالين (Tafsir al-Jalalayn · Classical Sunni Commentary)
-                      </h3>
-                      <p dir="rtl" className="font-['Noto_Naskh_Arabic','Source_Serif_4',Georgia,serif] text-base leading-relaxed text-right">
-                        {activeTafsirData.tafsirArabicJalalayn}
-                      </p>
                     </div>
                   )}
 

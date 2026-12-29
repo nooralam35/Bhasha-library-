@@ -110,7 +110,6 @@ export interface SessionPreferences {
   voiceTranslatorAutoSpeak: boolean;
 
   quranSelectedSurah: number;
-  quranSelectedPage: number;
 }
 
 export const DEFAULT_SESSION_PREFERENCES: SessionPreferences = {
@@ -173,7 +172,6 @@ export const DEFAULT_SESSION_PREFERENCES: SessionPreferences = {
   voiceTranslatorAutoSpeak: true,
 
   quranSelectedSurah: 1,
-  quranSelectedPage: 1,
 };
 
 const VALID_APP_TABS: readonly AppTab[] = ['welcome', 'world', 'reader', 'library', 'store', 'export', 'quran'];
@@ -415,20 +413,6 @@ export function sanitizeSessionPreferences(
             1,
             114,
             DEFAULT_SESSION_PREFERENCES.quranSelectedSurah
-          )
-        )
-      )
-    ),
-    quranSelectedPage: Math.max(
-      1,
-      Math.min(
-        604,
-        Math.floor(
-          clampNumber(
-            raw.quranSelectedPage,
-            1,
-            604,
-            DEFAULT_SESSION_PREFERENCES.quranSelectedPage
           )
         )
       )

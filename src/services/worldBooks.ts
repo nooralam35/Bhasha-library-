@@ -7,7 +7,6 @@ import {
   triggerProxyUrlDownload,
 } from '../utils/sandboxDownload';
 import { generateTypographicCoverSvg, imageBlobToCroppedWebp } from './coverCropper';
-import { isHtmlFallbackResponse, resolveApiUrl } from './platformConfig';
 import { getOptimizationPolicy } from './resourceOptimizer';
 import {
   detectTextLanguage,
@@ -267,14 +266,12 @@ export async function fetchBookTitleSuggestions(
 
   try {
     const res = await fetch(
-      resolveApiUrl(
-        `/api/world-suggest?q=${encodeURIComponent(trimmed)}&category=${encodeURIComponent(
-          category
-        )}&lang=${encodeURIComponent(normLang)}`
-      ),
+      `/api/world-suggest?q=${encodeURIComponent(trimmed)}&category=${encodeURIComponent(
+        category
+      )}&lang=${encodeURIComponent(normLang)}`,
       { signal }
     );
-    if (res.ok && !isHtmlFallbackResponse(res)) {
+    if (res.ok) {
       const data = (await res.json()) as { suggestions?: BookTitleSuggestion[] };
       if (Array.isArray(data.suggestions)) {
         if (data.suggestions.length > 0) {
@@ -336,14 +333,12 @@ export async function fetchGlobalWebBookScans(
   if (cleanQ.length < 2) return [];
   try {
     const res = await fetch(
-      resolveApiUrl(
-        `/api/global-web-search?q=${encodeURIComponent(cleanQ)}&lang=${encodeURIComponent(
-          (lang || 'all').trim().toLowerCase() || 'all'
-        )}`
-      ),
+      `/api/global-web-search?q=${encodeURIComponent(cleanQ)}&lang=${encodeURIComponent(
+        (lang || 'all').trim().toLowerCase() || 'all'
+      )}`,
       { signal }
     );
-    if (!res.ok || isHtmlFallbackResponse(res)) return [];
+    if (!res.ok) return [];
     const data = (await res.json()) as { results?: WorldBookResult[] };
     return Array.isArray(data.results) ? filterVerifiedWorkingResults(data.results, 'All Books') : [];
   } catch (err) {
@@ -385,13 +380,13 @@ export async function resolveSuggestionBook(
   }
 
   try {
-    const res = await fetch(resolveApiUrl('/api/resolve-suggestion-book'), {
+    const res = await fetch('/api/resolve-suggestion-book', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ ...suggestion, category, lang }),
       signal,
     });
-    if (!res.ok || isHtmlFallbackResponse(res)) return null;
+    if (!res.ok) return null;
     const data = (await res.json()) as { book?: WorldBookResult | null };
     return data.book ? normalizeAndValidateWorldBook(data.book, category) : null;
   } catch (err) {
@@ -425,17 +420,12 @@ export async function searchBooksByCoverImage(
   lang = 'all',
   signal?: AbortSignal
 ): Promise<CoverSearchResponse> {
-  const res = await fetch(resolveApiUrl('/api/search-by-cover'), {
+  const res = await fetch('/api/search-by-cover', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ imageBase64, mimeType, lang }),
     signal,
   });
-  if (isHtmlFallbackResponse(res)) {
-    throw new Error(
-      'AI cover scanning requires a connected Node backend. Please search by book title, author, or ISBN.'
-    );
-  }
   const payload = (await res.json().catch(() => ({}))) as Partial<CoverSearchResponse> & {
     error?: string;
   };
@@ -989,7 +979,7 @@ export async function searchWorldBooks(
       params.set('stream', '1');
     }
 
-    const res = await fetch(resolveApiUrl(`/api/world-search?${params.toString()}`), {
+    const res = await fetch(`/api/world-search?${params.toString()}`, {
       signal: timedController.signal,
     });
     const contentType = (res.headers.get('content-type') || '').toLowerCase();
@@ -1296,7 +1286,7 @@ export async function retryFailedWorldBookSources(options: {
       sources: targetIds.join(','),
     });
     if (isStrictGenre) params.set('strictCategory', '1');
-    const res = await fetch(resolveApiUrl(`/api/world-search?${params.toString()}`), {
+    const res = await fetch(`/api/world-search?${params.toString()}`, {
       signal: retryController.signal,
     });
     const ctype = (res.headers.get('content-type') || '').toLowerCase();
@@ -1905,8 +1895,8 @@ export async function loadPdfQuickPreviewViaRange(
   }
 
   const proxiedUrl = pdfUrl.startsWith('/api/')
-    ? resolveApiUrl(pdfUrl)
-    : resolveApiUrl(`/api/proxy-book?url=${encodeURIComponent(pdfUrl)}&expect=pdf`);
+    ? pdfUrl
+    : `/api/proxy-book?url=${encodeURIComponent(pdfUrl)}&expect=pdf`;
 
   const timeoutCtrl = new AbortController();
   const timer = setTimeout(() => timeoutCtrl.abort(), 14000);
@@ -2067,8 +2057,8 @@ export async function fetchQuickViewPreview(
     if (item.authorDetails) params.set('authorDetails', item.authorDetails.slice(0, 400));
     if (item.publisher) params.set('publisher', item.publisher);
 
-    const res = await fetch(resolveApiUrl(`/api/quick-preview?${params.toString()}`), { signal });
-    if (res.ok && !isHtmlFallbackResponse(res)) {
+    const res = await fetch(`/api/quick-preview?${params.toString()}`, { signal });
+    if (res.ok) {
       data = (await res.json()) as QuickViewPreviewData;
     }
   } catch (err) {
@@ -2328,7 +2318,7 @@ export async function loadScanCopyForWorldBook(
             return `https://api.allorigins.win/raw?url=${encodeURIComponent(u)}`;
           }
           if (resolvedScanPrefix === 'direct') return u;
-          return resolveApiUrl(`/api/proxy-book?url=${encodeURIComponent(u)}`);
+          return `/api/proxy-book?url=${encodeURIComponent(u)}`;
         });
         const payload: ScanCopyPayload = {
           bookId: item.id,
@@ -2811,8 +2801,8 @@ export async function importDirectPrintFromUrl(
   if (!/\.pdf(\?|$)/i.test(url)) {
     onProgress?.('Checking website for original PDF…', 6);
     try {
-      const discRes = await fetch(resolveApiUrl(`/api/discover-pdf?url=${encodeURIComponent(url)}`));
-      if (discRes.ok && !isHtmlFallbackResponse(discRes)) {
+      const discRes = await fetch(`/api/discover-pdf?url=${encodeURIComponent(url)}`);
+      if (discRes.ok) {
         const disc = (await discRes.json()) as { pdf?: string };
         if (disc.pdf) targetUrl = disc.pdf;
       }
@@ -3074,8 +3064,8 @@ export async function importBookFromDirectUrl(
   let targetUrl = url;
   if (!/\.(pdf|epub|txt)(\?|$)/i.test(url)) {
     try {
-      const discRes = await fetch(resolveApiUrl(`/api/discover-pdf?url=${encodeURIComponent(url)}`));
-      if (discRes.ok && !isHtmlFallbackResponse(discRes)) {
+      const discRes = await fetch(`/api/discover-pdf?url=${encodeURIComponent(url)}`);
+      if (discRes.ok) {
         const disc = (await discRes.json()) as { pdf?: string };
         if (disc.pdf) targetUrl = disc.pdf;
       }

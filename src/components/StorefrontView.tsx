@@ -49,7 +49,6 @@ import {
   deleteCloudStoreBook,
   isAdminUser,
   loadCloudStoreCatalog,
-  syncWorkflowPendingBooksToFirestore,
   upsertCloudStoreBook,
 } from '../services/firebaseSync';
 import type { StoreBook, StoreCategory } from '../types';
@@ -66,7 +65,6 @@ interface StorefrontViewProps {
   authUser?: User | null;
   initialSearchQuery?: string;
   onConsumeInitialQuery?: () => void;
-  onOpenWorldWithBook?: (query: string) => void;
   onOpenProModal: () => void;
   onNotify?: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }
@@ -95,7 +93,6 @@ export const StorefrontView: React.FC<StorefrontViewProps> = ({
   authUser = null,
   initialSearchQuery,
   onConsumeInitialQuery,
-  onOpenWorldWithBook,
   onOpenProModal,
   onNotify,
 }) => {
@@ -140,31 +137,23 @@ export const StorefrontView: React.FC<StorefrontViewProps> = ({
   useEffect(() => {
     if (typeof window === 'undefined' || resourcePolicy.isOffline) return;
     let active = true;
-    const syncAndLoad = async () => {
-      let syncedWorkflowBooks: StoreBook[] = [];
-      if (isAdminUser(authUser)) {
-        try {
-          syncedWorkflowBooks = await syncWorkflowPendingBooksToFirestore(authUser);
-        } catch {
-          // Ignore network errors cleanly
-        }
-      }
-      const cloudBooks = await loadCloudStoreCatalog().catch(() => []);
-      if (!active) return;
-      if (cloudBooks.length === 0 && syncedWorkflowBooks.length === 0) return;
-      setBooks((prev) => {
-        const merged = new Map<string, StoreBook>();
-        for (const b of prev) merged.set(b.id, b);
-        for (const cb of cloudBooks) merged.set(cb.id, cb);
-        for (const sb of syncedWorkflowBooks) merged.set(sb.id, sb);
-        return saveStoreBooks(Array.from(merged.values()));
+    void loadCloudStoreCatalog()
+      .then((cloudBooks) => {
+        if (!active || cloudBooks.length === 0) return;
+        setBooks((prev) => {
+          const merged = new Map<string, StoreBook>();
+          for (const b of prev) merged.set(b.id, b);
+          for (const cb of cloudBooks) merged.set(cb.id, cb);
+          return saveStoreBooks(Array.from(merged.values()));
+        });
+      })
+      .catch(() => {
+        // Offline or public catalog empty; keep local catalog
       });
-    };
-    void syncAndLoad();
     return () => {
       active = false;
     };
-  }, [authUser, resourcePolicy.isOffline]);
+  }, [authUser?.uid, resourcePolicy.isOffline]);
 
   const analyticsSummary = useMemo(
     () => getRevenueAnalyticsSummary(),
@@ -489,18 +478,8 @@ export const StorefrontView: React.FC<StorefrontViewProps> = ({
             No store listings matched your filter
           </p>
           <p className="text-xs text-[#57534E] dark:text-[#B8B0A4]">
-            Clear your search, add a custom book listing inside Manage Store, or check digital editions in World Books.
+            Clear your search or add a custom book listing inside Manage Store.
           </p>
-          {onOpenWorldWithBook && searchQuery.trim() && (
-            <button
-              type="button"
-              onClick={() => onOpenWorldWithBook(searchQuery.trim())}
-              className="mt-2 h-[36px] px-4 rounded-md bg-[#1C1917] dark:bg-[#F5F2EB] text-[#FBF9F5] dark:text-[#161412] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
-            >
-              <Search className="w-3.5 h-3.5" />
-              Search “{searchQuery.trim()}” in Free World Books
-            </button>
-          )}
         </div>
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6 sm:gap-7">
@@ -769,29 +748,13 @@ export const StorefrontView: React.FC<StorefrontViewProps> = ({
                   <ShoppingBag className="w-3.5 h-3.5" />
                   Buy Direct via UPI / WhatsApp (₹{selectedBook.price})
                 </button>
-                <div className="flex flex-wrap items-center gap-2">
-                  {onOpenWorldWithBook && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const title = selectedBook.title;
-                        setSelectedBook(null);
-                        onOpenWorldWithBook(title);
-                      }}
-                      className="h-[38px] px-3.5 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2622] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
-                    >
-                      <Search className="w-3.5 h-3.5 text-[#9A3412]" />
-                      Find Free / Digital Copy
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => setSelectedBook(null)}
-                    className="h-[38px] px-4 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] text-xs font-medium cursor-pointer"
-                  >
-                    Close
-                  </button>
-                </div>
+                <button
+                  type="button"
+                  onClick={() => setSelectedBook(null)}
+                  className="h-[38px] px-4 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] text-xs font-medium cursor-pointer"
+                >
+                  Close
+                </button>
               </div>
 
               <AdSlot
@@ -1602,24 +1565,6 @@ export const StorefrontView: React.FC<StorefrontViewProps> = ({
                           value={affiliateCfg.adSenseClientId}
                           onChange={(e) =>
                             setAffiliateCfg((c) => ({ ...c, adSenseClientId: e.target.value }))
-                          }
-                          className="w-full h-[34px] px-2.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] font-mono"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-[11px] font-medium mb-1">
-                          AdSense Display Slot ID (Numeric, optional)
-                        </label>
-                        <input
-                          type="text"
-                          inputMode="numeric"
-                          placeholder="e.g. 1234567890"
-                          value={affiliateCfg.adSenseSlotId}
-                          onChange={(e) =>
-                            setAffiliateCfg((c) => ({
-                              ...c,
-                              adSenseSlotId: e.target.value.replace(/[^\d]/g, '').slice(0, 16),
-                            }))
                           }
                           className="w-full h-[34px] px-2.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] font-mono"
                         />

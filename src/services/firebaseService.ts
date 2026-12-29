@@ -10,12 +10,9 @@ import {
 } from '../firebase';
 import {
   ADMIN_PRIMARY_EMAIL,
-  applyEmailVerificationCode,
-  completePasswordResetWithCode,
   deleteCloudStoreBook,
   ensureAndLoadUserProfile,
   initAuthPersistence,
-  inspectPasswordResetCode,
   isAdminUser,
   isUserVerifiedForCloudSync,
   loadCloudLibraryBooks,
@@ -23,7 +20,6 @@ import {
   loadCloudStoreCatalog,
   loadCloudTranslations,
   logAnalyticsEventToCloud,
-  refreshCurrentUser,
   registerWithEmailPassword,
   resendVerificationForCurrentUser,
   sendPasswordResetEmailForUser,
@@ -36,7 +32,6 @@ import {
   syncTranslationToCloud,
   syncVerifiedProSubscriptionToCloud,
   toSafeFirestoreDocId,
-  updateUserDisplayName,
   upsertCloudStoreBook,
   type CloudLibraryBookMeta,
   type CloudProgressPayload,
@@ -44,7 +39,6 @@ import {
 } from './firebaseSync';
 import type { User } from 'firebase/auth';
 import type { ProPlanTier, RevenueAnalyticsEvent } from '../types';
-import { resolveApiUrl } from './platformConfig';
 
 export const DEFAULT_CLOUD_TIMEOUT_MS = 6000;
 export const MAX_SEARCH_QUERY_LENGTH = 240;
@@ -345,24 +339,13 @@ export async function fetchWithTimeout(
 
 // ── Endpoint Resolver & Abortable Backend Calls ─────────────────────────────
 
-export function resolveCloudEndpointUrl(
-  functionName: 'searchBooksProxy' | 'fetchBookFile' | 'verifySubscription' | 'logRevenueEvent',
-  overrideBaseUrl?: string
-): string {
+function resolveCloudEndpointUrl(functionName: 'searchBooksProxy' | 'fetchBookFile' | 'verifySubscription' | 'logRevenueEvent'): string {
   const env = (import.meta as unknown as { env?: Record<string, string | undefined> }).env;
-  const customBase = (overrideBaseUrl ?? env?.VITE_FIREBASE_FUNCTIONS_URL ?? '').trim().replace(/\/+$/, '');
-  if (customBase && /^https?:\/\//i.test(customBase)) {
-    try {
-      const parsed = new URL(customBase);
-      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
-        const cleanPath = parsed.pathname.replace(/\/+$/, '');
-        return `${parsed.origin}${cleanPath}/${functionName}`;
-      }
-    } catch {
-      // Ignore malformed custom base URL and fall back to same-origin Express /api/*
-    }
+  const customBase = (env?.VITE_FIREBASE_FUNCTIONS_URL || '').trim().replace(/\/+$/, '');
+  if (customBase) {
+    return `${customBase}/${functionName}`;
   }
-  return resolveApiUrl(`/api/${functionName}`);
+  return `/api/${functionName}`;
 }
 
 export function createAbortableBookSearch() {
@@ -604,12 +587,9 @@ export {
   onAuthStateChanged,
   OperationType,
   ADMIN_PRIMARY_EMAIL,
-  applyEmailVerificationCode,
-  completePasswordResetWithCode,
   deleteCloudStoreBook,
   ensureAndLoadUserProfile,
   initAuthPersistence,
-  inspectPasswordResetCode,
   isAdminUser,
   isUserVerifiedForCloudSync,
   loadCloudLibraryBooks,
@@ -617,7 +597,6 @@ export {
   loadCloudStoreCatalog,
   loadCloudTranslations,
   logAnalyticsEventToCloud,
-  refreshCurrentUser,
   registerWithEmailPassword,
   resendVerificationForCurrentUser,
   sendPasswordResetEmailForUser,
@@ -632,7 +611,6 @@ export {
   syncTranslationToCloud,
   syncVerifiedProSubscriptionToCloud,
   toSafeFirestoreDocId,
-  updateUserDisplayName,
   upsertCloudStoreBook,
   type CloudLibraryBookMeta,
   type CloudProgressPayload,

@@ -55,19 +55,6 @@ export interface QuranWordGloss {
   translation: string;
 }
 
-export interface MushafLineWordSpan {
-  verseKey: string;
-  surahNumber: number;
-  numberInSurah: number;
-  text: string;
-  isEndMark: boolean;
-}
-
-export interface MushafPageLine {
-  lineNumber: number; // 1..15 in 15-line Sunni Indo-Pak Mushaf
-  spans: MushafLineWordSpan[];
-}
-
 export interface QuranAyahRecord {
   number: number; // Global 1..6236
   surahNumber: number;
@@ -80,13 +67,9 @@ export interface QuranAyahRecord {
   ruku: number;
   hizbQuarter: number;
   arabic: string;
-  arabicIndoPak?: string;
   english: string;
-  englishAhmedRaza?: string;
   hindi?: string;
   urdu?: string;
-  urduKanzulIman?: string;
-  urduQadri?: string;
   transliteration?: string;
   muyassarArabic?: string;
 }
@@ -267,53 +250,8 @@ export function toArabicIndicDigits(value: number): string {
     .join('');
 }
 
-export function clampMushafPage(pageNumber: number): number {
-  if (!Number.isFinite(pageNumber)) return 1;
-  return Math.max(1, Math.min(TOTAL_MUSHAF_PAGES, Math.round(pageNumber)));
-}
-
-export function getJuzForMushafPage(pageNumber: number): JuzMeta {
-  const safe = clampMushafPage(pageNumber);
-  return (
-    ALL_30_JUZ.find((j) => safe >= j.startPage && safe <= j.endPage) ||
-    ALL_30_JUZ[0]
-  );
-}
-
-export function getOpenBookPagePair(pageNumber: number): { rightPage: number; leftPage: number | null } {
-  const safe = clampMushafPage(pageNumber);
-  const rightPage = safe % 2 === 1 ? safe : safe - 1;
-  const leftPage = rightPage + 1 <= TOTAL_MUSHAF_PAGES ? rightPage + 1 : null;
-  return { rightPage, leftPage };
-}
-
-export type QuranMushafVisualStyle = 'scan_color' | 'scan_ink' | 'script';
-
-/**
- * Verified 604-page physical Mushaf scan image CDNs with automatic multi-host fallback.
- * Page numbering matches standard 604-page Medina/Sunni layout (001..604).
- */
-export function getMushafScanImageCandidates(
-  pageNumber: number,
-  style: Exclude<QuranMushafVisualStyle, 'script'> = 'scan_color'
-): string[] {
-  const safe = clampMushafPage(pageNumber);
-  const pad3 = String(safe).padStart(3, '0');
-  if (style === 'scan_ink') {
-    return [
-      `https://android.quran.com/data/width_1280/page${pad3}.png`,
-      `https://android.quran.com/data/width_1024/page${pad3}.png`,
-    ];
-  }
-  return [
-    `https://raw.githubusercontent.com/GovarJabbar/Quran-PNG/master/${pad3}.png`,
-    `https://android.quran.com/data/width_1280/page${pad3}.png`,
-    `https://android.quran.com/data/width_1024/page${pad3}.png`,
-  ];
-}
-
 const BISMILLAH_PREFIX_RE =
-  /^\s*(?:بِسْمِ\s+ٱللَّهِ\s+ٱلرَّحْمَٰنِ\s+ٱلرَّحِيمِ|بِسۡمِ\s+اللهِ\s+الرَّحۡمٰنِ\s+الرَّحِيۡمِ)\s*/;
+  /^\s*بِسْمِ\s+ٱللَّهِ\s+ٱلرَّحْمَٰنِ\s+ٱلرَّحِيمِ\s*/;
 
 export function stripLeadingBismillahForMushaf(
   arabicText: string,

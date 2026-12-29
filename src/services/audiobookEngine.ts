@@ -12,7 +12,6 @@ import {
   setBackgroundAudioKeepAlive,
 } from './mediaSessionManager';
 import { getOptimizationPolicy, subscribeOptimizer } from './resourceOptimizer';
-import { isHtmlFallbackResponse, resolveApiUrl } from './platformConfig';
 import {
   computeEffectiveSpeechRate,
   detectAutoToneCue,
@@ -305,7 +304,7 @@ async function fetchNeuralAudioAsset(
     pitchSt: pitchStParam,
   });
 
-  const urlStr = resolveApiUrl(`/api/tts?${params.toString()}`);
+  const urlStr = `/api/tts?${params.toString()}`;
   const runFetch = (async (): Promise<CachedAudioAsset> => {
     let lastErr: unknown = null;
     for (let attempt = 0; attempt < 3; attempt++) {
@@ -316,7 +315,7 @@ async function fetchNeuralAudioAsset(
         // Use undefined signal on shared in-flight work if caller doesn't abort all consumers;
         // if caller passed signal and no other consumer shares, respect abort via promise race above.
         const res = await fetchWithTimeout(urlStr, 28000, signal);
-        if (!res.ok || isHtmlFallbackResponse(res)) {
+        if (!res.ok) {
           if (engineLockKey === 'gemini' && (res.status === 502 || res.status === 503 || res.status === 429)) {
             throw new GeminiStreamUnavailableError(`Gemini TTS unavailable (${res.status})`);
           }
@@ -324,7 +323,7 @@ async function fetchNeuralAudioAsset(
             await new Promise((r) => setTimeout(r, 350 * (attempt + 1)));
             continue;
           }
-          throw new Error(isHtmlFallbackResponse(res) ? 'Neural TTS backend unavailable in static mode' : `Neural TTS HTTP ${res.status}`);
+          throw new Error(`Neural TTS HTTP ${res.status}`);
         }
         const bytes = await res.arrayBuffer();
         if (bytes.byteLength < 64) {

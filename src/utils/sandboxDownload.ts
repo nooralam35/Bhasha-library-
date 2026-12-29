@@ -1,5 +1,3 @@
-import { isHtmlFallbackResponse, resolveApiUrl } from '../services/platformConfig';
-
 export function sanitizeDownloadFilename(filename: string): string {
   const cleaned = (filename || 'download')
     .replace(/[<>:"/\\|?*\u0000-\u001f]+/g, '-')
@@ -74,7 +72,7 @@ export async function fetchAndDownloadBlob(
     mimeFallback?: string;
   }
 ): Promise<Blob> {
-  const proxyUrl = `${resolveApiUrl(options?.proxyEndpoint || '/api/proxy-book')}?url=${encodeURIComponent(url)}`;
+  const proxyUrl = `${options?.proxyEndpoint || '/api/proxy-book'}?url=${encodeURIComponent(url)}`;
   let response: Response | null = null;
 
   try {
@@ -88,7 +86,7 @@ export async function fetchAndDownloadBlob(
 
   if (!response) {
     const proxied = await fetch(proxyUrl, { signal: options?.signal });
-    if (!proxied.ok || isHtmlFallbackResponse(proxied)) {
+    if (!proxied.ok) {
       throw new Error(`Unable to fetch download (${proxied.status})`);
     }
     response = proxied;
@@ -129,7 +127,7 @@ export function triggerProxyUrlDownload(
   }
 
   const anchor = document.createElement('a');
-  anchor.href = `${resolveApiUrl(options?.proxyEndpoint || '/api/proxy-book')}?${params.toString()}`;
+  anchor.href = `${options?.proxyEndpoint || '/api/proxy-book'}?${params.toString()}`;
   anchor.download = safeName;
   anchor.rel = 'noopener noreferrer';
   anchor.style.display = 'none';

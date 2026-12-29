@@ -39,13 +39,9 @@ test('sessionStateStore defaults first-time visitors to welcome and persists tab
   assert.equal(loadSessionPrefs(storage).activeTab, 'store');
 });
 
-test('WelcomeView clearly states purpose, showcases Book Reader and Audiobooks, and relies solely on header Sign In', () => {
+test('WelcomeView clearly states purpose, showcases Book Reader and Audiobooks, and wires Login/Sign-Up auth handlers', () => {
   const welcomeSrc = fs.readFileSync(
     path.join(process.cwd(), 'src/components/WelcomeView.tsx'),
-    'utf8'
-  );
-  const topNavSrc = fs.readFileSync(
-    path.join(process.cwd(), 'src/components/TopNav.tsx'),
     'utf8'
   );
 
@@ -56,18 +52,12 @@ test('WelcomeView clearly states purpose, showcases Book Reader and Audiobooks, 
   assert.ok(welcomeSrc.includes('03. Global Books Discovery'));
   assert.ok(welcomeSrc.includes('04. 30-Para Quran Mushaf'));
 
-  // Auth relies solely on TopNav header Sign In; landing page omits Sign Up Free / Login / Google buttons
+  // Functional Firebase Auth wiring via AuthContext
   assert.ok(welcomeSrc.includes("from '../contexts/AuthContext'"));
-  assert.equal(welcomeSrc.includes('welcome-signup-btn'), false);
-  assert.equal(welcomeSrc.includes('welcome-footer-signup-btn'), false);
-  assert.equal(welcomeSrc.includes('welcome-google-btn'), false);
-  assert.equal(welcomeSrc.includes('welcome-login-btn'), false);
-  assert.equal(welcomeSrc.includes('welcome-footer-login-btn'), false);
-  assert.equal(welcomeSrc.includes('Sign Up Free'), false);
-  assert.equal(welcomeSrc.includes('Continue with Google'), false);
+  assert.ok(welcomeSrc.includes("openAuthModal('signup')"));
+  assert.ok(welcomeSrc.includes("openAuthModal('signin')"));
+  assert.ok(welcomeSrc.includes('signInWithGooglePopup'));
   assert.ok(welcomeSrc.includes('logoutUser'));
-  assert.ok(topNavSrc.includes('Sign In'));
-  assert.ok(topNavSrc.includes('onOpenAuthModal'));
 
   // Interactive Book Reader & Audiobook previews wired with real handlers
   assert.ok(welcomeSrc.includes('READER_MODES'));
