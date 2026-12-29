@@ -1,6 +1,7 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "bhasha-library",
+  "account_id": "a8e2c02cae9241f215dce6b24d2e6aeb",
   "main": "cloudflare/worker.ts",
   "compatibility_date": "2025-12-01",
   "compatibility_flags": ["nodejs_compat"],

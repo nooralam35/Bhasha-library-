@@ -108,6 +108,7 @@ test('platformConfig resolves relative paths locally/on Workers and points stati
 test('All deployment targets stay synced to cloudflare/worker.ts and bhasha-library.bhashalibrary.workers.dev', () => {
   const wrangler = readRootFile('wrangler.jsonc');
   assert.match(wrangler, /"name"\s*:\s*"bhasha-library"/);
+  assert.match(wrangler, /"account_id"\s*:\s*"a8e2c02cae9241f215dce6b24d2e6aeb"/);
   assert.match(wrangler, /"main"\s*:\s*"cloudflare\/worker\.ts"/);
   assert.match(wrangler, /"run_worker_first"[\s\S]*"\/api\/\*"/);
 
