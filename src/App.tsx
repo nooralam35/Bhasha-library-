@@ -25,7 +25,6 @@ import { StorefrontView } from './components/StorefrontView';
 import { TopNav } from './components/TopNav';
 import { ToastViewport, type ToastItem, type ToastTone } from './components/ToastViewport';
 import { VoiceTranslatorModal } from './components/VoiceTranslatorModal';
-import { WelcomeView } from './components/WelcomeView';
 import { WordPopover } from './components/WordPopover';
 import { WorldBooksView, type WorldBookActionMode } from './components/WorldBooksView';
 import { findWorldLanguage } from './data/languages';
@@ -90,7 +89,7 @@ import {
   ensureBookHasOriginalPdf,
   parseUploadedFile,
 } from './services/parsers';
-import { isLegacySyntheticBookPdf, isSyntheticBookPdf } from './services/pdfExporter';
+import { isLegacySyntheticBookPdf } from './services/pdfExporter';
 import {
   extractPdfSinglePageParagraphs,
   scheduleAdjacentPdfPrefetch,
@@ -198,7 +197,6 @@ export default function App() {
   );
   const userModifiedVoicePrefsRef = useRef<boolean>(false);
   const hasHydratedDbRef = useRef(false);
-  const welcomeUploadInputRef = useRef<HTMLInputElement>(null);
 
   const [activeTab, setActiveTab] = useState<AppTab>(initialSessionPrefs.activeTab);
   const [readerSubTab, setReaderSubTab] = useState<ReaderSubTab>(
@@ -643,11 +641,9 @@ export default function App() {
         return next;
       });
 
-      const defaultDuration =
-        options?.actionLabel || resolvedTone === 'error' ? 8500 : 3800;
       const timerId = window.setTimeout(() => {
         dismissToast(id);
-      }, options?.durationMs ?? defaultDuration);
+      }, options?.durationMs ?? (options?.actionLabel ? 7500 : 3800));
       toastTimersRef.current.set(id, timerId);
     },
     [dismissToast]
@@ -2622,22 +2618,9 @@ export default function App() {
         return true;
       });
 
-      const hasOriginalPdfOrIa = Boolean(effectivePdfUrl || item.iaIdentifier);
       for (const cand of candidates) {
         if (cand.rawPdfBlob && isDirectPrintPlaceholderBook(cand) && (await isLegacySyntheticBookPdf(cand.rawPdfBlob))) {
           continue;
-        }
-        // Reject previously cached synthesized OCR/TXT PDFs whenever a real original PDF or Archive scan exists
-        if (hasOriginalPdfOrIa && requireExactPdfSource) {
-          if (cand.pageCountSource === 'pdf-synthesizer') {
-            continue;
-          }
-          if (cand.format !== 'pdf' && !cand.directPrintNoOcr) {
-            continue;
-          }
-          if (cand.rawPdfBlob && (await isSyntheticBookPdf(cand.rawPdfBlob))) {
-            continue;
-          }
         }
         return cand;
       }
@@ -2709,21 +2692,11 @@ export default function App() {
       setImportingActionMode(mode);
       setImportProgress({ stage: `Opening ${item.title}…`, percent: 8 });
       try {
-        const hasOriginalPdfOrIa = Boolean(
-          item.formats?.pdf || item.normalized?.pdfUrl || item.iaIdentifier
-        );
         let parsedBook = await findValidCachedBookForWorldItem(item, true);
         if (!parsedBook) {
-          parsedBook = await importWorldBook(
-            item,
-            category,
-            (stage, percent) => {
-              setImportProgress({ stage, percent });
-            },
-            mode === 'read' && hasOriginalPdfOrIa
-              ? { requireOriginalPdfOrScan: true }
-              : undefined
-          );
+          parsedBook = await importWorldBook(item, category, (stage, percent) => {
+            setImportProgress({ stage, percent });
+          });
           await saveBook(parsedBook);
           syncBookToCloudIfSignedIn(parsedBook);
           setBooks((prev) => [parsedBook!, ...prev]);
@@ -2907,14 +2880,7 @@ export default function App() {
           showNotice(`Opened “${parsedBook.title}” in Original PDF (${pageNote}).`);
         }
       } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Unable to open this edition.';
-        showNotice(msg, 'error', {
-          actionLabel: 'Retry',
-          onAction: () => {
-            void handleImportWorldBook(item, category, mode);
-          },
-          durationMs: 9500,
-        });
+        showNotice(err instanceof Error ? err.message : 'Unable to open this edition.');
       } finally {
         worldActionLockRef.current = false;
         setImportingWorldId(null);
@@ -3981,45 +3947,8 @@ export default function App() {
 
       <OfflineIndicator cachedSegmentsCount={cachedAudioClipsCount} />
 
-      <input
-        ref={welcomeUploadInputRef}
-        type="file"
-        accept=".pdf,.epub,.txt,application/pdf,application/epub+zip,text/plain"
-        multiple
-        className="hidden"
-        onChange={(e) => {
-          const files = e.target.files;
-          if (files && files.length > 0) {
-            void handleImportFiles(files);
-            e.target.value = '';
-          }
-        }}
-      />
-
       <main className="flex-1 min-h-0 overflow-y-auto bb-main-scroll w-full">
-        <div
-          className={
-            activeTab === 'welcome'
-              ? 'max-w-[1160px] mx-auto w-full min-h-full pb-12'
-              : 'max-w-[1040px] mx-auto w-full min-h-full pb-24 sm:pb-20'
-          }
-        >
-          {activeTab === 'welcome' && (
-            <ErrorBoundary key="welcome" scope="Welcome">
-              <WelcomeView
-                booksCount={books.length}
-                isProUser={proState.isProUser}
-                onNavigateTab={setActiveTab}
-                onTriggerUpload={() => welcomeUploadInputRef.current?.click()}
-                onOpenProModal={() => {
-                  trackRevenueEvent({ type: 'upgrade_click', source: 'welcome_page' });
-                  setProModalOpen(true);
-                }}
-                onNotify={showNotice}
-              />
-            </ErrorBoundary>
-          )}
-
+        <div className="max-w-[1040px] mx-auto w-full min-h-full pb-24 sm:pb-20">
           {activeTab === 'world' && (
             <ErrorBoundary key="world" scope="World Books">
               <WorldBooksView
@@ -4283,20 +4212,17 @@ export default function App() {
         </div>
       </main>
 
-      {activeTab !== 'welcome' && (
-        <ProAdBanner
-          isProUser={proState.isProUser}
-          dismissed={adBannerDismissed}
-          onDismiss={() => {
-            setAdBannerDismissed(true);
-            setAdBannerDismissedState(true);
-          }}
-          onUpgradeClick={() => setProModalOpen(true)}
-          onOpenStore={() => setActiveTab('store')}
-        />
-      )}
+      <ProAdBanner
+        isProUser={proState.isProUser}
+        dismissed={adBannerDismissed}
+        onDismiss={() => {
+          setAdBannerDismissed(true);
+          setAdBannerDismissedState(true);
+        }}
+        onUpgradeClick={() => setProModalOpen(true)}
+        onOpenStore={() => setActiveTab('store')}
+      />
 
-      {(activeTab !== 'welcome' || isPlaying) && (
       <ErrorBoundary
         scope="Natural Voice Player"
         compact
@@ -4434,7 +4360,6 @@ export default function App() {
           onOpenCustomize={() => setCustomizeOpen(true)}
         />
       </ErrorBoundary>
-      )}
 
       <ErrorBoundary
         scope="Reader Navigation Drawer"

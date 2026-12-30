@@ -79,8 +79,6 @@ import {
   type RemoteMetadataResult,
 } from './server/pdfMetadata.ts';
 import { createHttpCompressionMiddleware } from './server/httpCompression.ts';
-import { fetchWithSafeRedirects } from './server/safeFetch.ts';
-import { shouldApplyIslamicHindiLexicon } from './server/translationGuards.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -222,8 +220,6 @@ interface IaInspectResult {
   epub?: string;
   txt?: string;
   pdf?: string;
-  mirrorPdfs?: string[];
-  workableMirrors?: Array<{ server: string; dir: string }>;
   coverUrl?: string;
   scanPageUrls?: string[];
   isPartialVolume?: boolean;
@@ -1371,12 +1367,6 @@ async function createServer() {
     const pending = (async () => {
       try {
         const meta = await fetchJsonWithTimeout<{
-          d1?: string;
-          d2?: string;
-          dir?: string;
-          alternate_locations?: {
-            workable?: Array<{ server?: string; dir?: string }>;
-          };
           metadata?: {
             title?: string | string[];
             volume?: string | string[];
@@ -1456,7 +1446,7 @@ async function createServer() {
           };
 
           matches.sort((a, b) => scorePdf(b) - scorePdf(a) || (a.name.length || 0) - (b.name.length || 0));
-          return matches[0].name;
+          return `${base}/${encodeURIComponent(matches[0].name).replace(/%2F/g, '/')}`;
         };
 
         const epub = restricted
@@ -1468,38 +1458,7 @@ async function createServer() {
               (n, fmt) =>
                 (n.endsWith('.txt') && !n.includes('_meta')) || fmt.includes('djvutxt') || fmt === 'text'
             );
-        const bestPdfName = restricted ? undefined : pickBestPdf();
-        const encodedPdfName = bestPdfName
-          ? encodeURIComponent(bestPdfName).replace(/%2F/g, '/')
-          : undefined;
-        const pdf = encodedPdfName ? `${base}/${encodedPdfName}` : undefined;
-        const workableMirrors: Array<{ server: string; dir: string }> = [];
-        for (const alt of meta.alternate_locations?.workable || []) {
-          if (alt.server && alt.dir) {
-            const dirClean = `/${alt.dir.replace(/^\/+|\/+$/g, '')}`;
-            if (!workableMirrors.some((m) => m.server === alt.server && m.dir === dirClean)) {
-              workableMirrors.push({ server: alt.server, dir: dirClean });
-            }
-          }
-        }
-        if (meta.d1 && meta.dir) {
-          const dirClean = `/${meta.dir.replace(/^\/+|\/+$/g, '')}`;
-          if (!workableMirrors.some((m) => m.server === meta.d1 && m.dir === dirClean)) {
-            workableMirrors.push({ server: meta.d1, dir: dirClean });
-          }
-        }
-        workableMirrors.sort((a, b) => {
-          const aDn = /^dn/i.test(a.server) ? 0 : 1;
-          const bDn = /^dn/i.test(b.server) ? 0 : 1;
-          return aDn - bDn;
-        });
-        const mirrorPdfs: string[] = [];
-        if (encodedPdfName) {
-          for (const m of workableMirrors) {
-            const candidate = `https://${m.server}${m.dir}/${encodedPdfName}`;
-            if (!mirrorPdfs.includes(candidate)) mirrorPdfs.push(candidate);
-          }
-        }
+        const pdf = restricted ? undefined : pickBestPdf();
 
         const metaAny = meta.metadata as Record<string, unknown> | undefined;
         const rawImgCount = Number(
@@ -1543,8 +1502,6 @@ async function createServer() {
           epub,
           txt,
           pdf,
-          mirrorPdfs: mirrorPdfs.length > 0 ? mirrorPdfs : undefined,
-          workableMirrors: workableMirrors.length > 0 ? workableMirrors : undefined,
           coverUrl: `https://archive.org/services/img/${encodeURIComponent(id)}`,
           scanPageUrls,
           isPartialVolume: volMeta.isPartial || undefined,
@@ -1568,33 +1525,29 @@ async function createServer() {
 
   async function verifyRemotePdfCandidate(rawUrl: string): Promise<boolean> {
     try {
-      const { response: res } = await fetchWithSafeRedirects(
-        rawUrl,
-        {
+      const parsed = await assertSafePublicUrl(rawUrl);
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 3200);
+      try {
+        const res = await fetch(parsed.toString(), {
+          signal: controller.signal,
+          redirect: 'follow',
           headers: {
             'User-Agent': 'BhashaBook/2.0 (+global-open-library)',
             Range: 'bytes=0-63',
           },
-        },
-        { validateUrl: assertSafePublicUrl, timeoutMs: 3200 }
-      );
-      if (!res.ok && res.status !== 206) {
-        await res.body?.cancel().catch(() => {});
-        return false;
+        });
+        if (!res.ok && res.status !== 206) return false;
+        const ct = (res.headers.get('content-type') || '').toLowerCase();
+        if (ct.includes('text/html')) return false;
+        if (ct.includes('application/pdf')) return true;
+        const buf = new Uint8Array(await res.arrayBuffer());
+        if (buf.byteLength < 5) return false;
+        const head = new TextDecoder('latin1').decode(buf.slice(0, 16));
+        return head.includes('%PDF-');
+      } finally {
+        clearTimeout(timer);
       }
-      const ct = (res.headers.get('content-type') || '').toLowerCase();
-      if (ct.includes('text/html')) {
-        await res.body?.cancel().catch(() => {});
-        return false;
-      }
-      if (ct.includes('application/pdf')) {
-        await res.body?.cancel().catch(() => {});
-        return true;
-      }
-      const buf = new Uint8Array(await res.arrayBuffer());
-      if (buf.byteLength < 5) return false;
-      const head = new TextDecoder('latin1').decode(buf.slice(0, 16));
-      return head.includes('%PDF-');
     } catch {
       return false;
     }
@@ -1668,13 +1621,10 @@ async function createServer() {
     }
 
     const arxivMatch = parsed.hostname.includes('arxiv.org')
-      ? parsed.pathname.match(/\/abs\/([^?#]+)/)
+      ? parsed.pathname.match(/\/abs\/([^/?#]+)/)
       : null;
     if (arxivMatch?.[1]) {
-      const cleanArxivId = arxivMatch[1].replace(/\/+$/, '');
-      if (cleanArxivId) {
-        return { pdf: `https://arxiv.org/pdf/${cleanArxivId}.pdf` };
-      }
+      return { pdf: `https://arxiv.org/pdf/${arxivMatch[1]}.pdf` };
     }
 
     if (parsed.hostname.includes('openlibrary.org') && /^\/(works|books)\//.test(parsed.pathname)) {
@@ -1719,30 +1669,23 @@ async function createServer() {
       }
     }
 
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 4200);
     try {
-      const { response: upstream, finalUrl } = await fetchWithSafeRedirects(
-        href,
-        {
-          headers: { 'User-Agent': 'BhashaBook/2.0 (+global-open-library)' },
-        },
-        { validateUrl: assertSafePublicUrl, timeoutMs: 4200 }
-      );
-      if (!upstream.ok) {
-        await upstream.body?.cancel().catch(() => {});
-        return {};
-      }
+      const upstream = await fetch(href, {
+        signal: controller.signal,
+        redirect: 'follow',
+        headers: { 'User-Agent': 'BhashaBook/2.0 (+global-open-library)' },
+      });
+      if (!upstream.ok) return {};
       const ct = (upstream.headers.get('content-type') || '').toLowerCase();
       if (ct.includes('pdf')) {
-        await upstream.body?.cancel().catch(() => {});
-        return { pdf: finalUrl || href };
+        return { pdf: upstream.url || href };
       }
-      if (!ct.includes('html')) {
-        await upstream.body?.cancel().catch(() => {});
-        return {};
-      }
+      if (!ct.includes('html')) return {};
 
       const html = (await upstream.text()).slice(0, 450_000);
-      const baseUri = finalUrl || href;
+      const baseUri = upstream.url || href;
       const titleMatch = html.match(/<title[^>]*>([^<]{2,180})<\/title>/i);
       const pageTitle = titleMatch?.[1] ? cleanWhitespace(titleMatch[1].replace(/\s*[-|–].*$/, '')) : undefined;
 
@@ -1793,8 +1736,8 @@ async function createServer() {
           if (resolved) return { epub: resolved, title: pageTitle };
         }
       }
-    } catch {
-      // Non-fatal webpage inspection error
+    } finally {
+      clearTimeout(timer);
     }
 
     return {};
@@ -2906,13 +2849,6 @@ async function createServer() {
           let coverUrl: string | undefined;
           let iaIdentifier = ia || undefined;
           let scanPageUrls: string[] | undefined;
-          const alternatePdfs: string[] = [];
-          const pushAlternatePdf = (candidateUrl?: string) => {
-            if (!candidateUrl || candidateUrl === pdf) return;
-            if (!alternatePdfs.includes(candidateUrl)) {
-              alternatePdfs.push(candidateUrl);
-            }
-          };
 
           // 1. Direct Internet Archive inspection (cached & coalesced)
           let directWasWeakOrPartial = false;
@@ -2927,9 +2863,6 @@ async function createServer() {
               txt = direct.txt;
               coverUrl = direct.coverUrl;
               scanPageUrls = direct.scanPageUrls;
-              for (const mirrorPdf of direct.mirrorPdfs || []) {
-                pushAlternatePdf(mirrorPdf);
-              }
               directWasWeakOrPartial = requestedSpecificVolume
                 ? false
                 : Boolean(
@@ -2942,14 +2875,10 @@ async function createServer() {
             }
           }
 
-          // Fast mode short-circuit: any verified complete readable edition (PDF/EPUB/TXT) is immediately ready.
-          // In full resolution mode (!fastMode), also collect healthy sibling Archive editions into alternatePdfs
-          // so a slow/500 Archive node can fail over immediately to a working copy.
+          // Fast mode short-circuit: any verified complete readable edition (PDF/EPUB/TXT) is immediately ready
           const hasFastReadable = Boolean(pdf || epub || txt);
-          const needsPrimaryRecovery =
+          const needsFallbackSearch =
             (!pdf || directWasWeakOrPartial) && (!fastMode || !hasFastReadable || directWasWeakOrPartial);
-          const needsSiblingMirrors = !fastMode && Boolean(title);
-          const needsFallbackSearch = needsPrimaryRecovery || needsSiblingMirrors;
 
           if (needsFallbackSearch) {
             const fallbackTasks: Array<Promise<void>> = [];
@@ -2962,7 +2891,7 @@ async function createServer() {
               previewUrl.includes(encodeURIComponent(ia))
             );
 
-            if (needsPrimaryRecovery && previewUrl && !previewIsSameIa) {
+            if (previewUrl && !previewIsSameIa) {
               fallbackTasks.push(
                 (async () => {
                   try {
@@ -2989,29 +2918,7 @@ async function createServer() {
             }
 
             if (title) {
-              let cleanTitle = title
-                .split(/[:(\[]/)[0]
-                .replace(/["']/g, '')
-                .replace(/[-_]+/g, ' ')
-                .replace(/\s+/g, ' ')
-                .trim();
-              const authorTokens = author
-                .replace(/Open Library Author|Google Books Open|Public Domain Author|Internet Archive/gi, '')
-                .toLowerCase()
-                .split(/[^a-z0-9\u0900-\u097f]+/)
-                .filter((w) => w.length > 2);
-              if (authorTokens.length > 0) {
-                const titleWords = cleanTitle.split(/\s+/);
-                while (titleWords.length > 2) {
-                  const lastWord = titleWords[titleWords.length - 1].toLowerCase();
-                  if (authorTokens.includes(lastWord) || lastWord === 'by') {
-                    titleWords.pop();
-                  } else {
-                    break;
-                  }
-                }
-                cleanTitle = titleWords.join(' ').trim();
-              }
+              const cleanTitle = title.split(/[:(\[]/)[0].replace(/["']/g, '').trim();
               const authorWord =
                 author
                   .replace(/Open Library Author|Google Books Open|Public Domain Author|Internet Archive/gi, '')
@@ -3154,24 +3061,13 @@ async function createServer() {
                             isWeakExternalPdfUrl(pdf) ||
                             (directWasWeakOrPartial && !bestReplacement.info.isPartialVolume);
                           if (shouldUpgradeExisting) {
-                            const prevPdf = pdf;
                             pdf = bestReplacement.info.pdf;
-                            if (prevPdf && prevPdf !== pdf) pushAlternatePdf(prevPdf);
                             epub = bestReplacement.info.epub || epub;
                             txt = bestReplacement.info.txt || txt;
                             coverUrl = bestReplacement.info.coverUrl || coverUrl;
                             scanPageUrls = bestReplacement.info.scanPageUrls || scanPageUrls;
                             iaIdentifier = bestReplacement.id;
                             directWasWeakOrPartial = Boolean(bestReplacement.info.isPartialVolume);
-                          }
-                        }
-                        for (const resItem of inspectedAll) {
-                          if (
-                            resItem.status === 'fulfilled' &&
-                            resItem.value.pdf &&
-                            !isWeakExternalPdfUrl(resItem.value.pdf)
-                          ) {
-                            pushAlternatePdf(resItem.value.pdf);
                           }
                         }
                       }
@@ -3181,38 +3077,36 @@ async function createServer() {
                   })()
                 );
 
-                if (needsPrimaryRecovery) {
-                  fallbackTasks.push(
-                    (async () => {
-                      try {
-                        const gutenRes = await searchGutendex(
-                          {
-                            query: searchStr,
-                            category: 'All Books',
-                            categoryTerm: '',
-                            categoryKeywords: [],
-                          },
-                          2400
-                        );
-                        if (gutenRes.length > 0) {
-                          const topG = gutenRes[0];
-                          pdf = pdf || topG.formats.pdf;
-                          epub = epub || topG.formats.epub;
-                          txt = txt || topG.formats.txt;
-                          coverUrl = coverUrl || topG.coverUrl;
-                        }
-                      } catch {
-                        // Non-fatal Gutendex timeout
+                fallbackTasks.push(
+                  (async () => {
+                    try {
+                      const gutenRes = await searchGutendex(
+                        {
+                          query: searchStr,
+                          category: 'All Books',
+                          categoryTerm: '',
+                          categoryKeywords: [],
+                        },
+                        2400
+                      );
+                      if (gutenRes.length > 0) {
+                        const topG = gutenRes[0];
+                        pdf = pdf || topG.formats.pdf;
+                        epub = epub || topG.formats.epub;
+                        txt = txt || topG.formats.txt;
+                        coverUrl = coverUrl || topG.coverUrl;
                       }
-                    })()
-                  );
-                }
+                    } catch {
+                      // Non-fatal Gutendex timeout
+                    }
+                  })()
+                );
               }
             }
 
             if (fallbackTasks.length > 0) {
-              // Run fallback webpage, IA search, and Gutendex lookups concurrently within client timeout budget
-              const fallbackCeilingMs = !needsPrimaryRecovery ? 2600 : fastMode ? 3000 : 4200;
+              // Run fallback webpage, IA search, and Gutendex lookups concurrently
+              const fallbackCeilingMs = fastMode ? 3200 : 5000;
               await Promise.race([
                 Promise.allSettled(fallbackTasks),
                 new Promise<void>((resolve) => setTimeout(resolve, fallbackCeilingMs)),
@@ -3227,7 +3121,6 @@ async function createServer() {
             iaIdentifier,
             coverUrl,
             scanPageUrls,
-            ...(alternatePdfs.length > 0 ? { alternatePdfs } : {}),
           };
           if (pdf || epub || txt || (scanPageUrls && scanPageUrls.length > 0)) {
             setCached(resolveFormatCache, cacheKey, result);
@@ -3265,27 +3158,19 @@ async function createServer() {
       .trim();
 
   async function fetchInitialTextSnippet(rawUrl: string, maxBytes = 24000): Promise<string> {
+    const parsed = await assertSafePublicUrl(rawUrl);
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 5200);
     try {
-      const { response: upstream } = await fetchWithSafeRedirects(
-        rawUrl,
-        {
-          headers: {
-            'User-Agent': 'BhashaBook/2.0 (+global-open-library)',
-            Range: `bytes=0-${maxBytes - 1}`,
-          },
+      const upstream = await fetch(parsed.toString(), {
+        signal: controller.signal,
+        redirect: 'follow',
+        headers: {
+          'User-Agent': 'BhashaBook/2.0 (+global-open-library)',
+          Range: `bytes=0-${maxBytes - 1}`,
         },
-        {
-          validateUrl: assertSafePublicUrl,
-          timeoutMs: 5200,
-          signal: controller.signal,
-        }
-      );
-      if (!upstream.ok && upstream.status !== 206) {
-        await upstream.body?.cancel().catch(() => {});
-        return '';
-      }
+      });
+      if (!upstream.ok && upstream.status !== 206) return '';
       if (!upstream.body) {
         return (await upstream.text()).slice(0, maxBytes);
       }
@@ -3853,17 +3738,18 @@ async function createServer() {
                 if (!hasPageImages) {
                   const probeUrl = `https://archive.org/download/${encodeURIComponent(resolvedIa)}/page/n0_w600.jpg`;
                   try {
-                    const { response: probeRes } = await fetchWithSafeRedirects(
-                      probeUrl,
-                      {
-                        method: 'GET',
-                        headers: {
-                          'User-Agent': 'BhashaBook/2.0 (+global-open-library)',
-                          Range: 'bytes=0-63',
-                        },
+                    const pCtrl = new AbortController();
+                    const pTimer = setTimeout(() => pCtrl.abort(), 4200);
+                    const probeRes = await fetch(probeUrl, {
+                      method: 'GET',
+                      redirect: 'follow',
+                      signal: pCtrl.signal,
+                      headers: {
+                        'User-Agent': 'BhashaBook/2.0 (+global-open-library)',
+                        Range: 'bytes=0-63',
                       },
-                      { validateUrl: assertSafePublicUrl, timeoutMs: 4200 }
-                    );
+                    });
+                    clearTimeout(pTimer);
                     if (
                       (probeRes.ok || probeRes.status === 206) &&
                       (probeRes.headers.get('content-type') || '').startsWith('image/')
@@ -4065,26 +3951,22 @@ async function createServer() {
       candidateUrl: string,
       timeoutMs = 5000
     ): Promise<{ buffer: Buffer; contentType: string } | null> => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
       try {
-        const { response: upstream } = await fetchWithSafeRedirects(
-          candidateUrl,
-          {
-            headers: {
-              'User-Agent': 'BhashaBook/2.0 (+book-cover)',
-              Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
-            },
+        await assertSafePublicUrl(candidateUrl);
+        const upstream = await fetch(candidateUrl, {
+          signal: controller.signal,
+          redirect: 'follow',
+          headers: {
+            'User-Agent': 'BhashaBook/2.0 (+book-cover)',
+            Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
           },
-          { validateUrl: assertSafePublicUrl, timeoutMs }
-        );
-        if (!upstream.ok || upstream.status === 204) {
-          await upstream.body?.cancel().catch(() => {});
-          return null;
-        }
+        });
+        if (!upstream.ok || upstream.status === 204) return null;
+        await assertSafePublicUrl(upstream.url);
         const contentType = (upstream.headers.get('content-type') || '').toLowerCase();
-        if (!contentType.startsWith('image/')) {
-          await upstream.body?.cancel().catch(() => {});
-          return null;
-        }
+        if (!contentType.startsWith('image/')) return null;
 
         const arrayBuf = await upstream.arrayBuffer();
         if (arrayBuf.byteLength < 800 || arrayBuf.byteLength > 8 * 1024 * 1024) {
@@ -4094,6 +3976,8 @@ async function createServer() {
         return { buffer: Buffer.from(arrayBuf), contentType };
       } catch {
         return null;
+      } finally {
+        clearTimeout(timer);
       }
     };
 
@@ -4322,9 +4206,7 @@ async function createServer() {
                 if (!res.headersSent) res.status(502).end();
                 else res.destroy();
               });
-              res.on('close', () => {
-                if (!res.writableEnded) sliceStream.destroy();
-              });
+              req.on('close', () => sliceStream.destroy());
               sliceStream.pipe(res);
               return;
             }
@@ -4336,9 +4218,7 @@ async function createServer() {
             if (!res.headersSent) res.status(502).end();
             else res.destroy();
           });
-          res.on('close', () => {
-            if (!res.writableEnded) readStream.destroy();
-          });
+          req.on('close', () => readStream.destroy());
           readStream.pipe(res);
           return;
         }
@@ -4349,20 +4229,13 @@ async function createServer() {
 
     const controller = new AbortController();
     let idleTimeout: ReturnType<typeof setTimeout> | null = null;
-    const clearIdleTimeout = () => {
-      if (idleTimeout) {
-        clearTimeout(idleTimeout);
-        idleTimeout = null;
-      }
-    };
     const armIdleTimeout = (ms = 90000) => {
-      clearIdleTimeout();
+      if (idleTimeout) clearTimeout(idleTimeout);
       idleTimeout = setTimeout(() => controller.abort(), ms);
     };
     armIdleTimeout(45000);
 
-    res.on('close', () => {
-      clearIdleTimeout();
+    req.on('close', () => {
       if (!res.writableEnded) controller.abort();
     });
 
@@ -4397,75 +4270,13 @@ async function createServer() {
         upstreamHeaders.Range = validRangeHeader;
       }
 
-      let upstream!: Response;
-      let resolvedUpstreamUrl = parsed.toString();
-      const upstreamUrls: string[] = [];
-      const iaDownloadMatch =
-        parsed.hostname === 'archive.org'
-          ? parsed.pathname.match(/^\/download\/([a-zA-Z0-9._-]+)\/(.+)$/)
-          : null;
-      const isStaticIaFile = Boolean(iaDownloadMatch && !/^page\/n\d+/i.test(iaDownloadMatch[2]));
-      if (iaDownloadMatch && isStaticIaFile) {
-        const iaInfo =
-          getCached<IaInspectResult>(iaItemCache, iaDownloadMatch[1]) ||
-          (await inspectInternetArchiveItem(iaDownloadMatch[1]).catch(() => undefined));
-        const dnMirrors: string[] = [];
-        const otherMirrors: string[] = [];
-        for (const m of iaInfo?.workableMirrors || []) {
-          const mirrorUrl = `https://${m.server}${m.dir}/${iaDownloadMatch[2]}`;
-          if (/^dn/i.test(m.server)) {
-            if (!dnMirrors.includes(mirrorUrl)) dnMirrors.push(mirrorUrl);
-          } else if (!otherMirrors.includes(mirrorUrl)) {
-            otherMirrors.push(mirrorUrl);
-          }
-        }
-        // Try fast workable dn* mirrors first (up to 20x faster), then canonical archive.org, then other mirrors
-        for (const u of [...dnMirrors, parsed.toString(), ...otherMirrors]) {
-          if (!upstreamUrls.includes(u)) upstreamUrls.push(u);
-        }
-      } else {
-        upstreamUrls.push(parsed.toString());
-      }
-
-      const maxAttempts = upstreamUrls.length > 1 ? Math.min(4, upstreamUrls.length) : 2;
-      for (let proxyAttempt = 0; proxyAttempt < maxAttempts; proxyAttempt++) {
-        const targetUpstream =
-          upstreamUrls[Math.min(proxyAttempt, upstreamUrls.length - 1)] || parsed.toString();
-        const hasNextMirror = proxyAttempt + 1 < upstreamUrls.length;
-        try {
-          const fetchedInitial = await fetchWithSafeRedirects(
-            targetUpstream,
-            { headers: upstreamHeaders },
-            {
-              validateUrl: assertSafePublicUrl,
-              timeoutMs: hasNextMirror ? 7000 : 12000,
-              signal: controller.signal,
-            }
-          );
-          const status = fetchedInitial.response.status;
-          if (
-            proxyAttempt + 1 < maxAttempts &&
-            (status === 500 ||
-              status === 502 ||
-              status === 503 ||
-              status === 504 ||
-              (hasNextMirror && (status === 403 || status === 404)))
-          ) {
-            await fetchedInitial.response.body?.cancel().catch(() => {});
-            await new Promise((r) => setTimeout(r, 200 * (proxyAttempt + 1)));
-            continue;
-          }
-          upstream = fetchedInitial.response;
-          resolvedUpstreamUrl = fetchedInitial.finalUrl;
-          break;
-        } catch (attemptErr) {
-          if (proxyAttempt + 1 >= maxAttempts || controller.signal.aborted) throw attemptErr;
-          await new Promise((r) => setTimeout(r, 200 * (proxyAttempt + 1)));
-        }
-      }
+      let upstream = await fetch(parsed.toString(), {
+        signal: controller.signal,
+        redirect: 'follow',
+        headers: upstreamHeaders,
+      });
 
       if (!upstream.ok || upstream.status === 204) {
-        await upstream.body?.cancel().catch(() => {});
         const msg =
           upstream.status === 401
             ? 'Source requires authorization (HTTP 401) — this edition may be borrow-only or restricted.'
@@ -4480,6 +4291,8 @@ async function createServer() {
         return;
       }
 
+      await assertSafePublicUrl(upstream.url);
+
       // Standard Ebooks serves an XHTML redirect page with a short-lived ?download-token=... before the EPUB ZIP
       const initialCt = (upstream.headers.get('content-type') || '').toLowerCase();
       if (
@@ -4492,25 +4305,20 @@ async function createServer() {
           interstitial.match(/http-equiv=["']refresh["'][^>]+content=["'][^"']*url=([^"'\s>]+)/i) ||
           interstitial.match(/href=["']([^"']+\?download-token=[^"']+)["']/i);
         if (tokenMatch?.[1]) {
-          const tokenUrl = new URL(tokenMatch[1], resolvedUpstreamUrl || parsed.toString()).toString();
-          const fetchedToken = await fetchWithSafeRedirects(
-            tokenUrl,
-            { headers: upstreamHeaders },
-            {
-              validateUrl: assertSafePublicUrl,
-              timeoutMs: 0,
-              signal: controller.signal,
-            }
-          );
-          upstream = fetchedToken.response;
-          resolvedUpstreamUrl = fetchedToken.finalUrl;
+          const tokenUrl = new URL(tokenMatch[1], upstream.url || parsed.toString()).toString();
+          await assertSafePublicUrl(tokenUrl);
+          upstream = await fetch(tokenUrl, {
+            signal: controller.signal,
+            redirect: 'follow',
+            headers: upstreamHeaders,
+          });
           if (!upstream.ok || upstream.status === 204) {
-            await upstream.body?.cancel().catch(() => {});
             res.status(upstream.status === 204 ? 502 : upstream.status).json({
               error: `Upstream HTTP ${upstream.status}`,
             });
             return;
           }
+          await assertSafePublicUrl(upstream.url);
         }
       }
 
@@ -4580,7 +4388,7 @@ async function createServer() {
       };
 
       nodeStream.on('data', (chunk: Buffer) => {
-        armIdleTimeout(20000);
+        armIdleTimeout(90000);
         if (!headersWritten) {
           if (expectPdf && !isOffsetRange) {
             const head = chunk.subarray(0, 256).toString('latin1').trimStart();
@@ -4611,7 +4419,6 @@ async function createServer() {
       });
 
       nodeStream.on('end', () => {
-        clearIdleTimeout();
         if (!headersWritten && bytesSent === 0) {
           cleanupTempFile();
           res.status(502).json({ error: 'Upstream returned 0 bytes.' });
@@ -4653,7 +4460,6 @@ async function createServer() {
       });
 
       nodeStream.on('error', () => {
-        clearIdleTimeout();
         cleanupTempFile();
         if (!headersWritten && !res.headersSent) {
           res.status(502).json({ error: 'Stream interrupted while fetching file.' });
@@ -4661,17 +4467,14 @@ async function createServer() {
           res.destroy();
         }
       });
-
-      nodeStream.on('close', () => {
-        clearIdleTimeout();
-      });
     } catch (err) {
-      clearIdleTimeout();
       cleanupTempFile();
       const message = err instanceof Error ? err.message : 'Proxy fetch failed';
       if (!res.headersSent) {
         res.status(502).json({ error: message });
       }
+    } finally {
+      if (idleTimeout) clearTimeout(idleTimeout);
     }
   });
 
@@ -4811,7 +4614,8 @@ async function createServer() {
     tlCode: string,
     sourceText = ''
   ): string => {
-    if (tlCode !== 'hi' || !shouldApplyIslamicHindiLexicon(slCode, sourceText)) return text;
+    const isArabicSource = slCode === 'ar' || /[\u0600-\u06FF]/.test(sourceText);
+    if (!isArabicSource || tlCode !== 'hi') return text;
     return text
       .replace(/ﷺ/g, ' सल्लल्लाहु अलैहि वसल्लम')
       .replace(/हमारे भगवान/g, 'हमारे रब')
@@ -5074,8 +4878,6 @@ async function createServer() {
           const ai = getServerGeminiClient();
           if (ai) {
             const isHindiTarget = tl === 'hi';
-            const applyIslamicLexicon = isHindiTarget && shouldApplyIslamicHindiLexicon(sl, q);
-            const islamicLexiconClause = applyIslamicLexicon ? ` ${ISLAMIC_HINDI_LEXICON_RULE}` : '';
             const isStrictLiteral = mode === 'literal';
             const targetDesc = resolveServerTargetLabel(tl);
             const simpleRule = effectiveSimple
@@ -5101,7 +4903,7 @@ async function createServer() {
                   `Render or rewrite the passage into ${targetDesc} in the exact same style, cadence, and emotional register so it reads and flows like the original book.`,
                   'CRITICAL FIDELITY RULE: Maintain the author’s voice, metaphors, psychological nuance, and intellectual or poetic weight completely — NEVER change, omit, condense, or simplify the meaning.',
                   isHindiTarget
-                    ? `Write in refined, evocative standard Hindi Devanagari script that mirrors the author's exact cadence and emotional depth.${islamicLexiconClause}`
+                    ? `Write in refined, evocative standard Hindi Devanagari script that mirrors the author's exact cadence and emotional depth. ${ISLAMIC_HINDI_LEXICON_RULE}`
                     : tl === 'ks'
                     ? `Write strictly in standard Kashmiri Perso-Arabic script (${targetDesc}) honoring the original literary cadence and depth.`
                     : `Write strictly in the native script of ${targetDesc}, preserving the author's exact voice and book-like prose flow.`,
@@ -5115,7 +4917,7 @@ async function createServer() {
               ? [
                   `Detect the source language internally backstage, ignore any contextual interpretation or paraphrasing, and provide a strictly literal, word-for-word translation of the source text into ${targetDesc}.`,
                   isHindiTarget
-                    ? `Output the Hindi translation directly in Devanagari script without any Roman transliteration. Preserve word order and literal meanings closely.${islamicLexiconClause}`
+                    ? `Output the Hindi translation directly in Devanagari script without any Roman transliteration. Preserve word order and literal meanings closely. ${ISLAMIC_HINDI_LEXICON_RULE}`
                     : `Output directly in the native script of ${targetDesc}.`,
                   'Translate directly from any source language without pivoting through another language.',
                   simpleRule,
@@ -5128,7 +4930,7 @@ async function createServer() {
               : [
                   `Detect the source language internally backstage and translate the source text directly into clear, accurate, natural ${targetDesc} without pivoting through another language.`,
                   isHindiTarget
-                    ? `Translate into fluent, idiomatic, grammatically accurate standard Hindi in Devanagari script — convey idioms, cultural/historical references, and subordinate clauses naturally without stilted word-for-word English calques.${islamicLexiconClause}`
+                    ? `Translate into fluent, idiomatic, grammatically accurate standard Hindi in Devanagari script — convey idioms, cultural/historical references, and subordinate clauses naturally without stilted word-for-word English calques. ${ISLAMIC_HINDI_LEXICON_RULE}`
                     : tl === 'ks'
                     ? `Write strictly in standard Kashmiri Perso-Arabic script (${targetDesc}) using natural everyday Kashmiri words — never output Gurmukhi, Punjabi, or Devanagari characters.`
                     : `Write strictly in the standard script and natural everyday phrasing of ${targetDesc}.`,
@@ -5512,7 +5314,7 @@ async function createServer() {
           '- Never reduce complex literary syntax into flat or simplified modern summary prose.',
           '- Do not insert translator notes, parenthetical explanations, or commentary inside rewrittenText.',
           tl === 'hi'
-            ? `Write rewrittenText strictly in evocative Devanagari Hindi honoring the author's voice.${shouldApplyIslamicHindiLexicon(sl, rawText) ? ` ${ISLAMIC_HINDI_LEXICON_RULE}` : ''}`
+            ? `Write rewrittenText strictly in evocative Devanagari Hindi honoring the author's voice. ${ISLAMIC_HINDI_LEXICON_RULE}`
             : '',
           BACKSTAGE_SILENT_TRANSLATION_RULE,
           STRICT_JSON_ONLY_INSTRUCTION,
@@ -6677,12 +6479,7 @@ async function createServer() {
       const isStrictLiteral = mode === 'literal';
       const isLiterary = mode === 'literary';
       const isTransliterate = mode === 'transliterate';
-      const islamicRule =
-        isHindi && !isTransliterate
-          ? shouldApplyIslamicHindiLexicon(sourceLang)
-            ? ISLAMIC_HINDI_LEXICON_RULE
-            : 'If the scanned page text is in Arabic, Urdu, Persian, or Islamic content, use authentic Islamic theological Hindi terminology (अल्लाह, रब, दुआ, नमाज़, नबी, सहाबा); for general secular or non-Islamic content, use natural standard Hindi vocabulary faithful to the source text.'
-          : '';
+      const islamicRule = isHindi && !isTransliterate ? ISLAMIC_HINDI_LEXICON_RULE : '';
       const targetDesc = resolveServerTargetLabel(targetLang);
       const simpleOcrRule =
         simple && !isTransliterate && !isLiterary

@@ -6,18 +6,6 @@ import {ErrorBoundary} from './components/ErrorBoundary.tsx';
 import {AuthProvider} from './contexts/AuthContext.tsx';
 import './index.css';
 
-if (typeof window !== 'undefined') {
-  try {
-    const savedRedirect = sessionStorage.getItem('bhasha_spa_redirect');
-    if (savedRedirect && savedRedirect.startsWith('/')) {
-      sessionStorage.removeItem('bhasha_spa_redirect');
-      window.history.replaceState(null, '', savedRedirect);
-    }
-  } catch {
-    // Ignore storage access errors in sandboxed iframes
-  }
-}
-
 if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
   if (import.meta.env.PROD) {
     try {

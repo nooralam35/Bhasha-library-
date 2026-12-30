@@ -39,7 +39,6 @@ import {
 } from './firebaseSync';
 import type { User } from 'firebase/auth';
 import type { ProPlanTier, RevenueAnalyticsEvent } from '../types';
-import { resolveApiUrl } from './platformConfig';
 
 export const DEFAULT_CLOUD_TIMEOUT_MS = 6000;
 export const MAX_SEARCH_QUERY_LENGTH = 240;
@@ -346,7 +345,7 @@ function resolveCloudEndpointUrl(functionName: 'searchBooksProxy' | 'fetchBookFi
   if (customBase) {
     return `${customBase}/${functionName}`;
   }
-  return resolveApiUrl(`/api/${functionName}`);
+  return `/api/${functionName}`;
 }
 
 export function createAbortableBookSearch() {

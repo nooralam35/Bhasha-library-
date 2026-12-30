@@ -15,38 +15,12 @@ import {
 import {
   getOfflineAudioBlob,
   getOfflineHadithSection,
-  getOfflineJuzBundle,
   getOfflineSurahBundle,
   saveOfflineAudioBlob,
   saveOfflineHadithSection,
-  saveOfflineJuzBundle,
   saveOfflineSurahBundle,
 } from './quranOfflineStore';
 import { getOptimizationPolicy } from './resourceOptimizer';
-
-async function fetchWithTimeout(
-  url: string,
-  options?: { signal?: AbortSignal; timeoutMs?: number }
-): Promise<Response> {
-  const timeoutMs = options?.timeoutMs ?? 10000;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(new Error(`Request timeout (${timeoutMs}ms)`)), timeoutMs);
-  const onExternalAbort = () => controller.abort(options?.signal?.reason);
-  if (options?.signal) {
-    if (options.signal.aborted) {
-      clearTimeout(timer);
-      controller.abort(options.signal.reason);
-    } else {
-      options.signal.addEventListener('abort', onExternalAbort, { once: true });
-    }
-  }
-  try {
-    return await fetch(url, { signal: controller.signal });
-  } finally {
-    clearTimeout(timer);
-    options?.signal?.removeEventListener('abort', onExternalAbort);
-  }
-}
 
 export interface QuranSearchHit {
   surahNumber: number;
@@ -105,8 +79,6 @@ export interface ArabicIslamicBookItem {
 
 // Memory caches for low-data reuse
 const memSurahCache = new Map<number, QuranAyahRecord[]>();
-const memJuzCache = new Map<number, QuranAyahRecord[]>();
-const memPageCache = new Map<number, QuranAyahRecord[]>();
 const memTafsirCache = new Map<string, QuranVerseTafsirData>();
 const memHadithSectionsMetaCache = new Map<string, HadithSectionMeta[]>();
 const memHadithSectionCache = new Map<string, HadithRecord[]>();
@@ -280,9 +252,8 @@ export async function fetchSurahFull(
 
   const editions = 'quran-uthmani,en.sahih,en.transliteration,ur.jalandhry,hi.hindi,ar.muyassar';
   try {
-    const res = await fetchWithTimeout(`https://api.alquran.cloud/v1/surah/${safeSurah}/editions/${editions}`, {
+    const res = await fetch(`https://api.alquran.cloud/v1/surah/${safeSurah}/editions/${editions}`, {
       signal: options?.signal,
-      timeoutMs: 12000,
     });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const json = (await res.json()) as AlQuranApiEditionResponse;
@@ -351,7 +322,7 @@ export async function downloadSurahTextAndOptionalAudio(
   try {
     onProgress?.(45, 'Downloading full-Surah Qari audio...');
     const surahUrl = buildQariSurahAudioUrl(reciterId, surahNumber, bitrate);
-    const resp = await fetchWithTimeout(surahUrl, { timeoutMs: 25000 });
+    const resp = await fetch(surahUrl);
     if (resp.ok) {
       const blob = await resp.blob();
       if (blob.size > 4096) {
@@ -378,7 +349,7 @@ export async function downloadSurahTextAndOptionalAudio(
     onProgress?.(pct, `Saving Ayah ${i + 1}/${ayahs.length} audio...`);
     try {
       const url = buildQariAyahAudioUrl(reciterId, a.number, bitrate);
-      const r = await fetchWithTimeout(url, { timeoutMs: 15000 });
+      const r = await fetch(url);
       if (r.ok) {
         const blob = await r.blob();
         await saveOfflineAudioBlob({
@@ -421,161 +392,22 @@ export async function resolvePlayableQariAudioUrl(
   return { url: buildQariSurahAudioUrl(reciterId, surahNumber), isOfflineBlob: false };
 }
 
-export interface MushafPageGroup {
-  pageNumber: number;
-  juzNumber: number;
-  ayahs: QuranAyahRecord[];
-}
-
-export function groupAyahsByMushafPage(ayahs: QuranAyahRecord[]): MushafPageGroup[] {
-  const groups = new Map<number, MushafPageGroup>();
-  for (const a of ayahs) {
-    const pNum = a.page || 1;
-    let g = groups.get(pNum);
-    if (!g) {
-      g = { pageNumber: pNum, juzNumber: a.juz || 1, ayahs: [] };
-      groups.set(pNum, g);
-    }
-    g.ayahs.push(a);
-  }
-  return Array.from(groups.values()).sort((a, b) => a.pageNumber - b.pageNumber);
-}
-
 export async function fetchJuzVerses(
   juzNumber: number,
-  options?: AbortSignal | { signal?: AbortSignal; forceRefresh?: boolean }
-): Promise<QuranAyahRecord[]> {
-  const safeJuz = Math.max(1, Math.min(30, juzNumber));
-  const signal =
-    options && 'aborted' in options ? (options as AbortSignal) : options?.signal;
-  const forceRefresh =
-    options && !('aborted' in options) ? Boolean(options.forceRefresh) : false;
-
-  if (!forceRefresh && memJuzCache.has(safeJuz)) {
-    return memJuzCache.get(safeJuz)!;
-  }
-
-  const offlineSaved = await getOfflineJuzBundle(safeJuz);
-  if (offlineSaved && offlineSaved.ayahs.length > 0 && (getOptimizationPolicy().isOffline || !forceRefresh)) {
-    memJuzCache.set(safeJuz, offlineSaved.ayahs);
-    return offlineSaved.ayahs;
-  }
-
-  try {
-    const [arRes, enRes, hiRes, urRes] = await Promise.all([
-      fetchWithTimeout(`https://api.alquran.cloud/v1/juz/${safeJuz}/quran-uthmani`, { signal, timeoutMs: 14000 }),
-      fetchWithTimeout(`https://api.alquran.cloud/v1/juz/${safeJuz}/en.sahih`, { signal, timeoutMs: 14000 }),
-      fetchWithTimeout(`https://api.alquran.cloud/v1/juz/${safeJuz}/hi.hindi`, { signal, timeoutMs: 14000 }).catch(() => null),
-      fetchWithTimeout(`https://api.alquran.cloud/v1/juz/${safeJuz}/ur.jalandhry`, { signal, timeoutMs: 14000 }).catch(() => null),
-    ]);
-    if (!arRes.ok) throw new Error(`HTTP ${arRes.status}`);
-    const arJson = (await arRes.json()) as {
-      data?: {
-        ayahs?: Array<{
-          number: number;
-          numberInSurah: number;
-          text: string;
-          juz: number;
-          manzil: number;
-          page: number;
-          ruku: number;
-          hizbQuarter: number;
-          surah: { number: number; name: string; englishName: string };
-        }>;
-      };
-    };
-    const enJson = enRes.ok ? ((await enRes.json()) as { data?: { ayahs?: Array<{ text: string }> } }) : null;
-    const hiJson = hiRes && hiRes.ok ? ((await hiRes.json()) as { data?: { ayahs?: Array<{ text: string }> } }) : null;
-    const urJson = urRes && urRes.ok ? ((await urRes.json()) as { data?: { ayahs?: Array<{ text: string }> } }) : null;
-
-    const list = arJson.data?.ayahs || [];
-    const enList = enJson?.data?.ayahs || [];
-    const hiList = hiJson?.data?.ayahs || [];
-    const urList = urJson?.data?.ayahs || [];
-
-    const merged: QuranAyahRecord[] = list.map((a, idx) => ({
-      number: a.number,
-      surahNumber: a.surah?.number || 1,
-      surahName: a.surah?.name,
-      surahEnglishName: a.surah?.englishName,
-      numberInSurah: a.numberInSurah,
-      juz: a.juz || safeJuz,
-      manzil: a.manzil || 1,
-      page: a.page || 1,
-      ruku: a.ruku || 1,
-      hizbQuarter: a.hizbQuarter || 1,
-      arabic: a.text,
-      english: enList[idx]?.text || '',
-      hindi: hiList[idx]?.text || '',
-      urdu: urList[idx]?.text || '',
-    }));
-
-    if (merged.length > 0) {
-      memJuzCache.set(safeJuz, merged);
-      const jMeta = ALL_30_JUZ[safeJuz - 1];
-      void saveOfflineJuzBundle(
-        safeJuz,
-        jMeta?.nameEnglish || `Para ${safeJuz}`,
-        jMeta?.nameArabic || '',
-        merged
-      );
-    }
-    return merged;
-  } catch (err) {
-    if (signal?.aborted) throw err;
-    if (offlineSaved && offlineSaved.ayahs.length > 0) {
-      return offlineSaved.ayahs;
-    }
-    if (safeJuz === 1 && OFFLINE_STARTER_SURAHS[1]) {
-      return OFFLINE_STARTER_SURAHS[1];
-    }
-    if (safeJuz === 30) {
-      const juz30Starter = [
-        ...(OFFLINE_STARTER_SURAHS[112] || []),
-        ...(OFFLINE_STARTER_SURAHS[113] || []),
-        ...(OFFLINE_STARTER_SURAHS[114] || []),
-      ];
-      if (juz30Starter.length > 0) {
-        return juz30Starter;
-      }
-    }
-    throw err;
-  }
-}
-
-export async function fetchMushafPage(
-  pageNumber: number,
   signal?: AbortSignal
 ): Promise<QuranAyahRecord[]> {
-  const safePage = Math.max(1, Math.min(604, Math.round(pageNumber)));
-  if (memPageCache.has(safePage)) {
-    return memPageCache.get(safePage)!;
-  }
-
+  const safeJuz = Math.max(1, Math.min(30, juzNumber));
   const [arRes, enRes, hiRes, urRes] = await Promise.all([
-    fetchWithTimeout(`https://api.alquran.cloud/v1/page/${safePage}/quran-uthmani`, { signal, timeoutMs: 12000 }),
-    fetchWithTimeout(`https://api.alquran.cloud/v1/page/${safePage}/en.sahih`, { signal, timeoutMs: 12000 }).catch(() => null),
-    fetchWithTimeout(`https://api.alquran.cloud/v1/page/${safePage}/hi.hindi`, { signal, timeoutMs: 12000 }).catch(() => null),
-    fetchWithTimeout(`https://api.alquran.cloud/v1/page/${safePage}/ur.jalandhry`, { signal, timeoutMs: 12000 }).catch(() => null),
+    fetch(`https://api.alquran.cloud/v1/juz/${safeJuz}/quran-uthmani`, { signal }),
+    fetch(`https://api.alquran.cloud/v1/juz/${safeJuz}/en.sahih`, { signal }),
+    fetch(`https://api.alquran.cloud/v1/juz/${safeJuz}/hi.hindi`, { signal }).catch(() => null),
+    fetch(`https://api.alquran.cloud/v1/juz/${safeJuz}/ur.jalandhry`, { signal }).catch(() => null),
   ]);
   if (!arRes.ok) throw new Error(`HTTP ${arRes.status}`);
-
   const arJson = (await arRes.json()) as {
-    data?: {
-      ayahs?: Array<{
-        number: number;
-        numberInSurah: number;
-        text: string;
-        juz: number;
-        manzil: number;
-        page: number;
-        ruku: number;
-        hizbQuarter: number;
-        surah: { number: number; name: string; englishName: string };
-      }>;
-    };
+    data?: { ayahs?: Array<{ number: number; numberInSurah: number; text: string; juz: number; manzil: number; page: number; ruku: number; hizbQuarter: number; surah: { number: number; name: string; englishName: string } }> };
   };
-  const enJson = enRes && enRes.ok ? ((await enRes.json()) as { data?: { ayahs?: Array<{ text: string }> } }) : null;
+  const enJson = enRes.ok ? ((await enRes.json()) as { data?: { ayahs?: Array<{ text: string }> } }) : null;
   const hiJson = hiRes && hiRes.ok ? ((await hiRes.json()) as { data?: { ayahs?: Array<{ text: string }> } }) : null;
   const urJson = urRes && urRes.ok ? ((await urRes.json()) as { data?: { ayahs?: Array<{ text: string }> } }) : null;
 
@@ -584,15 +416,15 @@ export async function fetchMushafPage(
   const hiList = hiJson?.data?.ayahs || [];
   const urList = urJson?.data?.ayahs || [];
 
-  const merged: QuranAyahRecord[] = list.map((a, idx) => ({
+  return list.map((a, idx) => ({
     number: a.number,
     surahNumber: a.surah?.number || 1,
     surahName: a.surah?.name,
     surahEnglishName: a.surah?.englishName,
     numberInSurah: a.numberInSurah,
-    juz: a.juz || 1,
+    juz: a.juz || safeJuz,
     manzil: a.manzil || 1,
-    page: a.page || safePage,
+    page: a.page || 1,
     ruku: a.ruku || 1,
     hizbQuarter: a.hizbQuarter || 1,
     arabic: a.text,
@@ -600,40 +432,6 @@ export async function fetchMushafPage(
     hindi: hiList[idx]?.text || '',
     urdu: urList[idx]?.text || '',
   }));
-
-  if (merged.length > 0) {
-    memPageCache.set(safePage, merged);
-  }
-  return merged;
-}
-
-export async function downloadAll30ParasSequential(options?: {
-  onProgress?: (completed: number, total: number, currentJuz: number) => void;
-  signal?: AbortSignal;
-}): Promise<{ downloaded: number; skipped: number; failed: number }> {
-  let downloaded = 0;
-  let skipped = 0;
-  let failed = 0;
-
-  for (let juz = 1; juz <= 30; juz++) {
-    if (options?.signal?.aborted) break;
-    options?.onProgress?.(juz - 1, 30, juz);
-    const existing = await getOfflineJuzBundle(juz);
-    if (existing && existing.ayahs.length > 0) {
-      skipped++;
-      continue;
-    }
-    try {
-      const ayahs = await fetchJuzVerses(juz, { signal: options?.signal, forceRefresh: true });
-      if (ayahs.length > 0) downloaded++;
-      else failed++;
-    } catch {
-      if (options?.signal?.aborted) break;
-      failed++;
-    }
-  }
-  options?.onProgress?.(30, 30, 30);
-  return { downloaded, skipped, failed };
 }
 
 export async function fetchManzilStartSurah(manzilNumber: number): Promise<number> {
@@ -659,11 +457,11 @@ export async function fetchVerseTafsirAndWords(
 
   try {
     const [verseRes, tafsirRes] = await Promise.all([
-      fetchWithTimeout(
+      fetch(
         `https://api.quran.com/api/v4/verses/by_key/${key}?language=en&words=true&word_fields=text_uthmani,transliteration,translation`,
-        { signal, timeoutMs: 10000 }
+        { signal }
       ).catch(() => null),
-      fetchWithTimeout(`https://api.quran.com/api/v4/tafsirs/169/by_ayah/${key}`, { signal, timeoutMs: 10000 }).catch(() => null),
+      fetch(`https://api.quran.com/api/v4/tafsirs/169/by_ayah/${key}`, { signal }).catch(() => null),
     ]);
 
     if (verseRes && verseRes.ok) {
@@ -720,10 +518,7 @@ export async function fetchVerseTafsirAndWords(
 
   if (!muyassar) {
     try {
-      const arTaf = await fetchWithTimeout(`https://api.alquran.cloud/v1/ayah/${key}/ar.muyassar`, {
-        signal,
-        timeoutMs: 9000,
-      });
+      const arTaf = await fetch(`https://api.alquran.cloud/v1/ayah/${key}/ar.muyassar`, { signal });
       if (arTaf.ok) {
         const aj = (await arTaf.json()) as { data?: { text?: string } };
         muyassar = aj.data?.text || '';
@@ -793,9 +588,9 @@ export async function searchQuranOnline(
     try {
       const isArabicQuery = /[\u0600-\u06FF]/.test(clean);
       const effectiveEdition = isArabicQuery ? 'quran-clean' : edition;
-      const res = await fetchWithTimeout(
+      const res = await fetch(
         `https://api.alquran.cloud/v1/search/${encodeURIComponent(clean)}/all/${effectiveEdition}`,
-        { signal, timeoutMs: 10000 }
+        { signal }
       );
       if (res.ok) {
         const json = (await res.json()) as {
@@ -845,9 +640,8 @@ export async function fetchHadithSectionsMeta(
     return memHadithSectionsMetaCache.get(collectionId)!;
   }
   try {
-    const res = await fetchWithTimeout(`https://cdn.jsdelivr.net/gh/fawazahmed0/hadith-api@1/info.json`, {
+    const res = await fetch(`https://cdn.jsdelivr.net/gh/fawazahmed0/hadith-api@1/info.json`, {
       signal,
-      timeoutMs: 10000,
     });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const json = (await res.json()) as Record<
@@ -911,13 +705,13 @@ export async function fetchHadithSection(
 
   try {
     const [trRes, arRes] = await Promise.all([
-      fetchWithTimeout(
+      fetch(
         `https://cdn.jsdelivr.net/gh/fawazahmed0/hadith-api@1/editions/${trEdition}/sections/${sectionNumber}.json`,
-        { signal: options?.signal, timeoutMs: 12000 }
+        { signal: options?.signal }
       ),
-      fetchWithTimeout(
+      fetch(
         `https://cdn.jsdelivr.net/gh/fawazahmed0/hadith-api@1/editions/${arEdition}/sections/${sectionNumber}.json`,
-        { signal: options?.signal, timeoutMs: 12000 }
+        { signal: options?.signal }
       ).catch(() => null),
     ]);
 
@@ -1020,7 +814,7 @@ export async function fetchArabicIslamicBooks(options: {
       `https://archive.org/advancedsearch.php?q=${encodeURIComponent(archiveQuery)}` +
       `&fl[]=identifier&fl[]=title&fl[]=creator&fl[]=subject&fl[]=language&fl[]=year&fl[]=publisher&fl[]=volume&fl[]=description&fl[]=format` +
       `&sort[]=downloads+desc&rows=24&page=1&output=json`;
-    const res = await fetchWithTimeout(url, { signal: options.signal, timeoutMs: 12000 });
+    const res = await fetch(url, { signal: options.signal });
     if (res.ok) {
       const json = (await res.json()) as {
         response?: {
@@ -1071,9 +865,9 @@ export async function fetchArabicIslamicBooks(options: {
   // Also enrich with Open Library Arabic/Islamic texts
   try {
     const olQ = cleanQ || (options.category === 'all' ? 'quran tafsir hadith arabic' : options.category.replace('_', ' '));
-    const olRes = await fetchWithTimeout(
+    const olRes = await fetch(
       `https://openlibrary.org/search.json?q=${encodeURIComponent(olQ)}&limit=12&fields=key,title,author_name,first_publish_year,language,cover_i,publisher,number_of_pages_median,ia`,
-      { signal: options.signal, timeoutMs: 10000 }
+      { signal: options.signal }
     );
     if (olRes.ok) {
       const olJson = (await olRes.json()) as {

@@ -12,7 +12,6 @@ import {
   setBackgroundAudioKeepAlive,
 } from './mediaSessionManager';
 import { getOptimizationPolicy, subscribeOptimizer } from './resourceOptimizer';
-import { fetchApiWithFallback, isHtmlFallbackResponse } from './platformConfig';
 import {
   computeEffectiveSpeechRate,
   detectAutoToneCue,
@@ -206,7 +205,7 @@ async function fetchWithTimeout(
     externalSignal.addEventListener('abort', onExternalAbort, { once: true });
   }
   try {
-    return await fetchApiWithFallback(url, { signal: controller.signal });
+    return await fetch(url, { signal: controller.signal });
   } finally {
     clearTimeout(timer);
     externalSignal?.removeEventListener('abort', onExternalAbort);
@@ -316,7 +315,7 @@ async function fetchNeuralAudioAsset(
         // Use undefined signal on shared in-flight work if caller doesn't abort all consumers;
         // if caller passed signal and no other consumer shares, respect abort via promise race above.
         const res = await fetchWithTimeout(urlStr, 28000, signal);
-        if (!res.ok || isHtmlFallbackResponse(res)) {
+        if (!res.ok) {
           if (engineLockKey === 'gemini' && (res.status === 502 || res.status === 503 || res.status === 429)) {
             throw new GeminiStreamUnavailableError(`Gemini TTS unavailable (${res.status})`);
           }

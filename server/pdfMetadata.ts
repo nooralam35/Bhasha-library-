@@ -1,7 +1,6 @@
 import { extractPdfPageCountFromBytes } from '../src/services/documentMetadata.ts';
-import { fetchWithSafeRedirects, type SafeUrlValidator } from './safeFetch.ts';
 
-export type { SafeUrlValidator };
+export type SafeUrlValidator = (rawUrl: string) => Promise<URL>;
 
 export interface RemoteMetadataResult {
   pageCount: number | null;
@@ -16,28 +15,20 @@ const MAX_PROBE_RESPONSE_BYTES = 131072; // hard cap 128 KB per range read
 async function fetchBoundedBytes(
   url: string,
   headers: Record<string, string>,
-  assertSafePublicUrl: SafeUrlValidator,
   timeoutMs = 7000
 ): Promise<{ bytes: Uint8Array; contentRangeTotal?: number; status: number } | null> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const { response: res } = await fetchWithSafeRedirects(
-      url,
-      {
-        headers: {
-          'User-Agent': 'BhashaBook/1.0 (+https://archive.org)',
-          ...headers,
-        },
+    const res = await fetch(url, {
+      headers: {
+        'User-Agent': 'BhashaBook/1.0 (+https://archive.org)',
+        ...headers,
       },
-      {
-        validateUrl: assertSafePublicUrl,
-        timeoutMs,
-        signal: controller.signal,
-      }
-    );
+      redirect: 'follow',
+      signal: controller.signal,
+    });
     if (!res.ok && res.status !== 206) {
-      await res.body?.cancel().catch(() => {});
       return null;
     }
 
@@ -118,17 +109,15 @@ export async function extractRemoteDocumentMetadata(
   if (cleanIa) {
     try {
       const metaUrl = `https://archive.org/metadata/${encodeURIComponent(cleanIa)}`;
-      const { response: res } = await fetchWithSafeRedirects(
-        metaUrl,
-        {
+      await assertSafePublicUrl(metaUrl);
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 5500);
+      try {
+        const res = await fetch(metaUrl, {
           headers: { 'User-Agent': 'BhashaBook/1.0 (+https://archive.org)' },
-        },
-        {
-          validateUrl: assertSafePublicUrl,
-          timeoutMs: 5500,
-        }
-      );
-      if (res.ok) {
+          signal: controller.signal,
+        });
+        if (res.ok) {
           const data = (await res.json()) as {
             metadata?: {
               'access-restricted-item'?: string;
@@ -157,9 +146,10 @@ export async function extractRemoteDocumentMetadata(
               discoveredPdfUrl = `https://archive.org/download/${encodeURIComponent(cleanIa)}/${encodeURIComponent(pdfFile.name).replace(/%2F/g, '/')}`;
             }
           }
-        } else {
-          await res.body?.cancel().catch(() => {});
         }
+      } finally {
+        clearTimeout(timer);
+      }
     } catch {
       // Ignore and fall back to PDF byte-range probing
     }
@@ -169,13 +159,9 @@ export async function extractRemoteDocumentMetadata(
   if (discoveredPdfUrl) {
     try {
       const safeUrl = await assertSafePublicUrl(discoveredPdfUrl);
-      const headSlice = await fetchBoundedBytes(
-        safeUrl.toString(),
-        {
-          Range: `bytes=0-${HEAD_PROBE_BYTES - 1}`,
-        },
-        assertSafePublicUrl
-      );
+      const headSlice = await fetchBoundedBytes(safeUrl.toString(), {
+        Range: `bytes=0-${HEAD_PROBE_BYTES - 1}`,
+      });
 
       if (headSlice && headSlice.bytes.length > 0) {
         const isCompleteHead =
@@ -197,13 +183,9 @@ export async function extractRemoteDocumentMetadata(
         const totalLen = headSlice.contentRangeTotal;
         if (totalLen && totalLen > HEAD_PROBE_BYTES) {
           const tailStart = Math.max(HEAD_PROBE_BYTES, totalLen - TAIL_PROBE_BYTES);
-          const tailSlice = await fetchBoundedBytes(
-            safeUrl.toString(),
-            {
-              Range: `bytes=${tailStart}-${totalLen - 1}`,
-            },
-            assertSafePublicUrl
-          );
+          const tailSlice = await fetchBoundedBytes(safeUrl.toString(), {
+            Range: `bytes=${tailStart}-${totalLen - 1}`,
+          });
           if (tailSlice && tailSlice.bytes.length > 0) {
             const tailCount = extractPdfPageCountFromBytes(tailSlice.bytes, {
               allowLeafScan: false,

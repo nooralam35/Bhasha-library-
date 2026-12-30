@@ -36,7 +36,6 @@ import {
 import { findWorldLanguage } from '../data/languages';
 import { speakPhraseOnce, unlockAudioPlayback } from '../services/audiobookEngine';
 import {
-  getOfflineStorageSummary,
   loadQuranStudentState,
   recordAyahReadProgress,
   saveQuranStudentState,
@@ -48,7 +47,6 @@ import {
   type QuranTranslationEditionChoice,
 } from '../services/quranOfflineStore';
 import {
-  downloadAll30ParasSequential,
   fetchJuzVerses,
   fetchSurahFull,
   fetchVerseTafsirAndWords,
@@ -64,7 +62,6 @@ import type { TranslationMode } from '../types';
 import { ArabicBooksView } from './quran/ArabicBooksView';
 import { HadithLibraryView } from './quran/HadithLibraryView';
 import { QuranAudioBar } from './quran/QuranAudioBar';
-import { QuranMushafBookView } from './quran/QuranMushafBookView';
 import { QuranStudyHubView } from './quran/QuranStudyHubView';
 
 interface QuranViewProps {
@@ -96,7 +93,7 @@ export const QuranView: React.FC<QuranViewProps> = ({
   isActive = true,
 }) => {
   const [workspaceTab, setWorkspaceTab] = useState<QuranWorkspaceTab>('reader');
-  const [browseBy, setBrowseBy] = useState<BrowseByMode>('juz');
+  const [browseBy, setBrowseBy] = useState<BrowseByMode>('surah');
   const [selectedSurah, setSelectedSurah] = useState<number>(() => loadSessionPrefs().quranSelectedSurah);
   const [selectedJuz, setSelectedJuz] = useState<number>(1);
   const [selectedManzil, setSelectedManzil] = useState<number>(1);
@@ -116,13 +113,6 @@ export const QuranView: React.FC<QuranViewProps> = ({
   // Student personal state & preferences
   const [studentState, setStudentState] = useState<QuranStudentState>(() => loadQuranStudentState());
   const [offlineRefreshNonce, setOfflineRefreshNonce] = useState(0);
-  const [savedJuzSet, setSavedJuzSet] = useState<Set<number>>(new Set());
-  const [downloadingAllParas, setDownloadingAllParas] = useState(false);
-  const [downloadAllProgress, setDownloadAllProgress] = useState<{
-    completed: number;
-    total: number;
-    currentJuz: number;
-  } | null>(null);
 
   // Audio control state (kept coherent across verses & tabs)
   const [activeAyahIndex, setActiveAyahIndex] = useState(0);
@@ -172,34 +162,6 @@ export const QuranView: React.FC<QuranViewProps> = ({
     saveQuranStudentState(studentState);
   }, [studentState]);
 
-  // Refresh saved 30-Para set from IndexedDB offline store
-  useEffect(() => {
-    let active = true;
-    void getOfflineStorageSummary().then((summary) => {
-      if (!active) return;
-      setSavedJuzSet(new Set(summary.juzList.map((j) => j.juzNumber)));
-    });
-    return () => {
-      active = false;
-    };
-  }, [offlineRefreshNonce, selectedJuz]);
-
-  const handleDownloadAll30Paras = useCallback(async () => {
-    if (downloadingAllParas) return;
-    setDownloadingAllParas(true);
-    setDownloadAllProgress({ completed: 0, total: 30, currentJuz: 1 });
-    try {
-      await downloadAll30ParasSequential({
-        onProgress: (completed, total, currentJuz) => {
-          setDownloadAllProgress({ completed, total, currentJuz });
-        },
-      });
-      setOfflineRefreshNonce((n) => n + 1);
-    } finally {
-      setDownloadingAllParas(false);
-    }
-  }, [downloadingAllParas]);
-
   const updatePrefs = useCallback((patch: Partial<QuranStudentPreferences>) => {
     setStudentState((prev) => ({
       ...prev,
@@ -239,11 +201,10 @@ export const QuranView: React.FC<QuranViewProps> = ({
           setFromOfflineCache(false);
           setSelectedRukuFilter(0);
           setActiveAyahIndex(0);
-          setOfflineRefreshNonce((n) => n + 1);
         })
         .catch((err) => {
           if (controller.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) return;
-          setError('Unable to load this Para (Juz). Check internet connection or browse a cached Para.');
+          setError('Unable to load this Para (Juz). Check internet connection or browse a cached Surah.');
         })
         .finally(() => {
           if (!controller.signal.aborted) setLoadingSurah(false);
@@ -623,34 +584,22 @@ export const QuranView: React.FC<QuranViewProps> = ({
 
   return (
     <section
-      className={`max-w-[1280px] mx-auto px-3 sm:px-6 py-5 sm:py-6 space-y-5 transition-colors ${
-        readerSepiaCalm ? 'bg-[#F5EFE2] dark:bg-[#191613] rounded-2xl' : ''
+      className={`px-3 sm:px-6 py-5 space-y-4 transition-colors ${
+        readerSepiaCalm ? 'bg-[#F5EFE2] dark:bg-[#191613] rounded-xl' : ''
       }`}
     >
-      {/* Editorial Top Masthead: Title + Goal + Continue Listening */}
-      <div className="pb-4 border-b border-[#E5DEC9] dark:border-[#2E2924] flex flex-col lg:flex-row lg:items-end justify-between gap-4">
-        <div className="space-y-1">
-          <p className="text-[11px] uppercase tracking-[0.14em] text-[#57534E] dark:text-[#B8B0A4]">
+      {/* Editorial Top Banner: Title + Goal + Continue Listening */}
+      <div className="pb-3.5 border-b border-[#D6CEBE] dark:border-[#3A342E] flex flex-col lg:flex-row lg:items-end justify-between gap-3">
+        <div>
+          <p className="text-[11px] uppercase tracking-widest text-[#57534E] dark:text-[#B8B0A4]">
             Al-Quran, Hadith & Classical Arabic Study Platform
           </p>
-          <h1 className="font-serif text-2xl sm:text-3xl font-semibold text-[#1C1917] dark:text-[#F5F2EB] leading-tight">
-            {browseBy === 'juz' ? (
-              <>
-                Para / Juz {selectedJuz} ·{' '}
-                <span className="font-['Noto_Naskh_Arabic','Source_Serif_4',serif]">
-                  {ALL_30_JUZ[selectedJuz - 1]?.nameArabic || ''}
-                </span>
-              </>
-            ) : (
-              <>
-                {currentSurahMeta.number}. {currentSurahMeta.englishName} ·{' '}
-                <span className="font-['Noto_Naskh_Arabic','Source_Serif_4',serif]">
-                  {currentSurahMeta.name}
-                </span>
-              </>
-            )}
+          <h1 className="font-serif text-2xl sm:text-3xl font-semibold text-[#1C1917] dark:text-[#F5F2EB] mt-0.5">
+            {browseBy === 'juz'
+              ? `Para / Juz ${selectedJuz} · ${ALL_30_JUZ[selectedJuz - 1]?.nameArabic || ''}`
+              : `${currentSurahMeta.number}. ${currentSurahMeta.englishName} · ${currentSurahMeta.name}`}
           </h1>
-          <p className="text-xs text-[#57534E] dark:text-[#B8B0A4]">
+          <p className="text-xs text-[#57534E] dark:text-[#B8B0A4] mt-1">
             {browseBy === 'juz'
               ? `${ALL_30_JUZ[selectedJuz - 1]?.nameEnglish} · Surahs ${ALL_30_JUZ[selectedJuz - 1]?.startSurah}:${ALL_30_JUZ[selectedJuz - 1]?.startAyah} – ${ALL_30_JUZ[selectedJuz - 1]?.endSurah}:${ALL_30_JUZ[selectedJuz - 1]?.endAyah}`
               : `${currentSurahMeta.englishNameTranslation} · ${currentSurahMeta.numberOfAyahs} Ayahs · ${currentSurahMeta.revelationType}`}
@@ -664,7 +613,7 @@ export const QuranView: React.FC<QuranViewProps> = ({
           <button
             type="button"
             onClick={() => setWorkspaceTab('study_hub')}
-            className="h-[38px] px-3.5 rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#201D1A] hover:bg-[#EBE6DF] dark:hover:bg-[#2A2622] text-xs font-medium text-[#1C1917] dark:text-[#F5F2EB] flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+            className="h-[36px] px-3 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#201D1A] text-xs font-medium text-[#1C1917] dark:text-[#F5F2EB] flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
           >
             <Flame className="w-3.5 h-3.5 text-[#9A3412] dark:text-[#FDBA74]" />
             <span className="font-mono tabular-nums">
@@ -683,7 +632,7 @@ export const QuranView: React.FC<QuranViewProps> = ({
                   studentState.resume!.mode
                 )
               }
-              className="h-[38px] px-3.5 rounded-lg bg-[#1C1917] dark:bg-[#F5F2EB] text-[#FBF9F5] dark:text-[#161412] text-xs font-medium flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+              className="h-[36px] px-3 rounded-md bg-[#1C1917] dark:bg-[#F5F2EB] text-[#FBF9F5] dark:text-[#161412] text-xs font-medium flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
             >
               <Play className="w-3 h-3" />
               Continue {studentState.resume.surahEnglishName} {studentState.resume.ayahNumber}
@@ -692,11 +641,8 @@ export const QuranView: React.FC<QuranViewProps> = ({
         </div>
       </div>
 
-      {/* Primary Section Underline Tabs */}
-      <nav
-        aria-label="Quran Study Sections"
-        className="flex items-center gap-5 overflow-x-auto border-b border-[#E5DEC9] dark:border-[#2E2924] no-scrollbar"
-      >
+      {/* Primary Section Workspace Tabs */}
+      <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
         {(
           [
             { id: 'reader', label: 'Quran Reader & Audio', icon: BookOpen },
@@ -718,10 +664,10 @@ export const QuranView: React.FC<QuranViewProps> = ({
                   void handleInspectTafsir(activeAyah, true);
                 }
               }}
-              className={`h-[42px] px-1 border-b-2 text-xs sm:text-[13px] font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors -mb-[1px] ${
+              className={`h-[38px] px-3.5 rounded-md text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
                 active
-                  ? 'border-[#9A3412] text-[#9A3412] dark:text-[#FDBA74] font-semibold'
-                  : 'border-transparent text-[#57534E] dark:text-[#B8B0A4] hover:text-[#1C1917] dark:hover:text-[#F5F2EB]'
+                  ? 'bg-[#9A3412] text-[#FBF9F5]'
+                  : 'border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] text-[#44403C] dark:text-[#D6CEBE] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2622]'
               }`}
             >
               <Icon className="w-3.5 h-3.5" />
@@ -729,7 +675,7 @@ export const QuranView: React.FC<QuranViewProps> = ({
             </button>
           );
         })}
-      </nav>
+      </div>
 
       {/* Unified Persistent Dual Audio Bar (Always available on Reader & Tafsir tabs) */}
       {(workspaceTab === 'reader' || workspaceTab === 'tafsir') && (
@@ -762,11 +708,11 @@ export const QuranView: React.FC<QuranViewProps> = ({
       {/* ---------------- WORKSPACE 1: QURAN READER ---------------- */}
       {workspaceTab === 'reader' && (
         <div className="space-y-4">
-          {/* Streamlined Unified Search, Browse, Book Mode & Translation Bar */}
-          <div className="rounded-xl border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] px-4 py-3.5 space-y-3">
+          {/* Smart Search + Voice Search + Surah/Juz/Manzil/Ruku Navigation */}
+          <div className="rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] p-3.5 space-y-3">
             <form onSubmit={handleExecuteSearch} className="flex flex-col sm:flex-row gap-2">
               <div className="relative flex-1">
-                <Search className="w-4 h-4 text-[#57534E] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <Search className="w-3.5 h-3.5 text-[#57534E] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                 <input
                   type="search"
                   value={searchQuery}
@@ -774,9 +720,9 @@ export const QuranView: React.FC<QuranViewProps> = ({
                     setSearchQuery(e.target.value);
                     if (e.target.value.trim().length > 0) setSearchOpen(true);
                   }}
-                  placeholder="Search Arabic/English/Hindi, Ayat (2:255), Ayatul Kursi, Para 30, or Surah name..."
+                  placeholder="Search Arabic/English/Hindi, Ayat (2:255), Ayatul Kursi, Juz 30, or Surah name..."
                   aria-label="Smart Quran Search"
-                  className="w-full h-[40px] pl-9 pr-8 rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6]/70 dark:bg-[#161412] text-xs text-[#1C1917] dark:text-[#F5F2EB] placeholder:text-[#78716C] focus:outline-none focus:border-[#9A3412]"
+                  className="w-full h-[38px] pl-8 pr-8 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#161412] text-xs text-[#1C1917] dark:text-[#F5F2EB] placeholder:text-[#78716C]"
                 />
                 {searchQuery && (
                   <button
@@ -799,10 +745,10 @@ export const QuranView: React.FC<QuranViewProps> = ({
                   type="button"
                   onClick={handleToggleVoiceSearch}
                   aria-label={voiceListening ? 'Stop Voice Search' : 'Voice Search'}
-                  className={`h-[40px] px-3.5 rounded-lg border text-xs font-medium flex items-center gap-1.5 whitespace-nowrap cursor-pointer ${
+                  className={`h-[38px] px-3 rounded-md border text-xs font-medium flex items-center gap-1.5 whitespace-nowrap cursor-pointer ${
                     voiceListening
                       ? 'border-[#9A3412] bg-[#9A3412] text-[#FBF9F5]'
-                      : 'border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6]/70 dark:bg-[#161412] text-[#1C1917] dark:text-[#F5F2EB]'
+                      : 'border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#161412] text-[#1C1917] dark:text-[#F5F2EB]'
                   }`}
                 >
                   {voiceListening ? <MicOff className="w-3.5 h-3.5" /> : <Mic className="w-3.5 h-3.5" />}
@@ -811,7 +757,7 @@ export const QuranView: React.FC<QuranViewProps> = ({
                 <button
                   type="submit"
                   disabled={!searchQuery.trim() || searchingQuran}
-                  className="h-[40px] px-4 rounded-lg bg-[#1C1917] dark:bg-[#F5F2EB] text-[#FBF9F5] dark:text-[#161412] disabled:opacity-50 text-xs font-semibold whitespace-nowrap cursor-pointer"
+                  className="h-[38px] px-3.5 rounded-md bg-[#1C1917] dark:bg-[#F5F2EB] text-[#FBF9F5] dark:text-[#161412] disabled:opacity-50 text-xs font-medium whitespace-nowrap cursor-pointer"
                 >
                   {searchingQuran ? 'Searching...' : 'Find'}
                 </button>
@@ -820,7 +766,7 @@ export const QuranView: React.FC<QuranViewProps> = ({
 
             {/* Quick Smart Search Dropdown / Matches */}
             {searchOpen && (parsedSearch.directRef || parsedSearch.matchingSurahs.length > 0 || searchHits.length > 0) && (
-              <div className="p-3 rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#161412] space-y-2.5">
+              <div className="p-3 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#161412] space-y-2.5">
                 <div className="flex items-center justify-between text-[11px] uppercase tracking-wider text-[#57534E] dark:text-[#B8B0A4]">
                   <span>Smart Quran Matches</span>
                   <button
@@ -844,7 +790,7 @@ export const QuranView: React.FC<QuranViewProps> = ({
                         jumpToAyah(parsedSearch.directRef!.surah, parsedSearch.directRef!.ayah);
                       }
                     }}
-                    className="w-full text-left p-2.5 rounded-lg border border-[#9A3412]/40 bg-[#FBF9F5] dark:bg-[#201D1A] text-xs font-medium text-[#9A3412] dark:text-[#FDBA74] flex items-center justify-between cursor-pointer"
+                    className="w-full text-left p-2.5 rounded border border-[#9A3412]/40 bg-[#FBF9F5] dark:bg-[#201D1A] text-xs font-medium text-[#9A3412] dark:text-[#FDBA74] flex items-center justify-between cursor-pointer"
                   >
                     <span>Direct Jump: {parsedSearch.directRef.label}</span>
                     <span>Go →</span>
@@ -858,7 +804,7 @@ export const QuranView: React.FC<QuranViewProps> = ({
                         key={s.number}
                         type="button"
                         onClick={() => jumpToAyah(s.number, 1)}
-                        className="h-[32px] px-2.5 rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] text-xs text-[#1C1917] dark:text-[#F5F2EB] cursor-pointer"
+                        className="h-[30px] px-2.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] text-xs text-[#1C1917] dark:text-[#F5F2EB] cursor-pointer"
                       >
                         {s.number}. {s.englishName} ({s.englishNameTranslation})
                       </button>
@@ -873,7 +819,7 @@ export const QuranView: React.FC<QuranViewProps> = ({
                         key={`${hit.surahNumber}:${hit.ayahNumber}`}
                         type="button"
                         onClick={() => jumpToAyah(hit.surahNumber, hit.ayahNumber)}
-                        className="w-full text-left p-2.5 rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] hover:bg-[#EBE6DF] dark:hover:bg-[#2A2622] cursor-pointer space-y-0.5"
+                        className="w-full text-left p-2 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] hover:bg-[#EBE6DF] dark:hover:bg-[#2A2622] cursor-pointer space-y-0.5"
                       >
                         <div className="flex items-center justify-between text-[11px] font-mono text-[#9A3412] dark:text-[#FDBA74]">
                           <span>
@@ -891,14 +837,14 @@ export const QuranView: React.FC<QuranViewProps> = ({
               </div>
             )}
 
-            {/* Clean Navigation Strip: Browse Mode + Chapter Picker + Book/Study View + Translation Toggle */}
-            <div className="pt-2.5 border-t border-[#E5DEC9] dark:border-[#2E2924] flex flex-wrap items-center justify-between gap-2.5">
+            {/* Navigation: Browse by Surah | Para (Juz) | Manzil | Ruku + Translation Toggle + Typography */}
+            <div className="flex flex-wrap items-center justify-between gap-2.5">
               <div className="flex flex-wrap items-center gap-2">
-                <div className="inline-flex rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6]/70 dark:bg-[#161412] p-0.5 shrink-0">
+                <div className="inline-flex rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#161412] p-0.5 shrink-0">
                   {(
                     [
-                      { id: 'juz', label: '30 Paras (Full Book)' },
                       { id: 'surah', label: '114 Surahs' },
+                      { id: 'juz', label: '30 Paras (Juz)' },
                       { id: 'manzil', label: '7 Manzils' },
                     ] as const
                   ).map((m) => (
@@ -906,7 +852,7 @@ export const QuranView: React.FC<QuranViewProps> = ({
                       key={m.id}
                       type="button"
                       onClick={() => setBrowseBy(m.id)}
-                      className={`h-[32px] px-3 rounded-md text-xs font-medium whitespace-nowrap cursor-pointer transition-colors ${
+                      className={`h-[30px] px-2.5 rounded text-xs font-medium whitespace-nowrap cursor-pointer transition-colors ${
                         browseBy === m.id
                           ? 'bg-[#1C1917] dark:bg-[#F5F2EB] text-[#FBF9F5] dark:text-[#161412]'
                           : 'text-[#57534E] dark:text-[#B8B0A4]'
@@ -925,7 +871,7 @@ export const QuranView: React.FC<QuranViewProps> = ({
                       setSelectedSurah(Number(e.target.value));
                       setPendingScrollAyah(null);
                     }}
-                    className="h-[36px] max-w-[225px] px-3 rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6]/70 dark:bg-[#161412] text-xs font-medium text-[#1C1917] dark:text-[#F5F2EB] cursor-pointer"
+                    className="h-[36px] max-w-[230px] px-2.5 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#161412] text-xs font-medium text-[#1C1917] dark:text-[#F5F2EB] cursor-pointer"
                   >
                     {ALL_114_SURAHS.map((s) => (
                       <option key={s.number} value={s.number}>
@@ -940,7 +886,7 @@ export const QuranView: React.FC<QuranViewProps> = ({
                     aria-label="Select Para or Juz"
                     value={selectedJuz}
                     onChange={(e) => setSelectedJuz(Number(e.target.value))}
-                    className="h-[36px] max-w-[235px] px-3 rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6]/70 dark:bg-[#161412] text-xs font-medium text-[#1C1917] dark:text-[#F5F2EB] cursor-pointer"
+                    className="h-[36px] max-w-[240px] px-2.5 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#161412] text-xs font-medium text-[#1C1917] dark:text-[#F5F2EB] cursor-pointer"
                   >
                     {ALL_30_JUZ.map((j) => (
                       <option key={j.number} value={j.number}>
@@ -962,11 +908,27 @@ export const QuranView: React.FC<QuranViewProps> = ({
                         setSelectedSurah(manzil.startSurah);
                       }
                     }}
-                    className="h-[36px] max-w-[250px] px-3 rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6]/70 dark:bg-[#161412] text-xs font-medium text-[#1C1917] dark:text-[#F5F2EB] cursor-pointer"
+                    className="h-[36px] max-w-[260px] px-2.5 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#161412] text-xs font-medium text-[#1C1917] dark:text-[#F5F2EB] cursor-pointer"
                   >
                     {ALL_7_MANZILS.map((m) => (
                       <option key={m.number} value={m.number}>
                         {m.title} · {m.dayLabel}
+                      </option>
+                    ))}
+                  </select>
+                )}
+
+                {availableRukus.length > 1 && (
+                  <select
+                    aria-label="Filter by Ruku"
+                    value={selectedRukuFilter}
+                    onChange={(e) => setSelectedRukuFilter(Number(e.target.value))}
+                    className="h-[36px] px-2 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#161412] text-xs text-[#1C1917] dark:text-[#F5F2EB] cursor-pointer"
+                  >
+                    <option value={0}>All Rukus ({availableRukus.length})</option>
+                    {availableRukus.map((r) => (
+                      <option key={r} value={r}>
+                        Ruku {r}
                       </option>
                     ))}
                   </select>
@@ -987,7 +949,7 @@ export const QuranView: React.FC<QuranViewProps> = ({
                           ?.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
                       }
                     }}
-                    className="h-[36px] px-2.5 rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6]/70 dark:bg-[#161412] text-xs font-mono tabular-nums text-[#1C1917] dark:text-[#F5F2EB] cursor-pointer"
+                    className="h-[36px] px-2 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#161412] text-xs font-mono tabular-nums text-[#1C1917] dark:text-[#F5F2EB] cursor-pointer"
                   >
                     {visibleAyahs.map((a) => (
                       <option key={`${a.surahNumber}:${a.numberInSurah}`} value={a.numberInSurah}>
@@ -998,40 +960,15 @@ export const QuranView: React.FC<QuranViewProps> = ({
                 )}
               </div>
 
-              {/* Right Toolbar: Mushaf Book / Verse Study + Translation Toggle + Display Settings */}
+              {/* Right Toolbar: Translation ON/OFF + Edition + Typography + Queue */}
               <div className="flex flex-wrap items-center gap-2 shrink-0">
-                <div className="inline-flex rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6]/70 dark:bg-[#161412] p-0.5 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => updatePrefs({ bookViewMode: 'mushaf' })}
-                    className={`h-[32px] px-3 rounded-md text-xs font-medium whitespace-nowrap cursor-pointer transition-colors ${
-                      (prefs.bookViewMode || 'mushaf') === 'mushaf'
-                        ? 'bg-[#9A3412] text-[#FBF9F5]'
-                        : 'text-[#57534E] dark:text-[#B8B0A4]'
-                    }`}
-                  >
-                    Mushaf Book
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => updatePrefs({ bookViewMode: 'cards' })}
-                    className={`h-[32px] px-3 rounded-md text-xs font-medium whitespace-nowrap cursor-pointer transition-colors ${
-                      prefs.bookViewMode === 'cards'
-                        ? 'bg-[#9A3412] text-[#FBF9F5]'
-                        : 'text-[#57534E] dark:text-[#B8B0A4]'
-                    }`}
-                  >
-                    Verse Study
-                  </button>
-                </div>
-
                 <button
                   type="button"
                   onClick={() => updatePrefs({ showTranslation: !prefs.showTranslation })}
-                  className={`h-[36px] px-3 rounded-lg border text-xs font-medium flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors ${
+                  className={`h-[36px] px-3 rounded-md border text-xs font-medium flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors ${
                     prefs.showTranslation
                       ? 'border-[#9A3412] bg-[#9A3412]/10 text-[#9A3412] dark:text-[#FDBA74]'
-                      : 'border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6]/70 dark:bg-[#161412] text-[#57534E] dark:text-[#B8B0A4]'
+                      : 'border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#161412] text-[#57534E] dark:text-[#B8B0A4]'
                   }`}
                 >
                   {prefs.showTranslation ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
@@ -1047,7 +984,7 @@ export const QuranView: React.FC<QuranViewProps> = ({
                         translationEdition: e.target.value as QuranTranslationEditionChoice,
                       })
                     }
-                    className="h-[36px] px-2.5 rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6]/70 dark:bg-[#161412] text-xs font-medium text-[#1C1917] dark:text-[#F5F2EB] cursor-pointer"
+                    className="h-[36px] px-2.5 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#161412] text-xs font-medium text-[#1C1917] dark:text-[#F5F2EB] cursor-pointer"
                   >
                     <option value="app">App Lang ({targetMeta.shortLabel})</option>
                     <option value="hi">Hindi (Verified)</option>
@@ -1058,22 +995,32 @@ export const QuranView: React.FC<QuranViewProps> = ({
 
                 <button
                   type="button"
+                  onClick={addSurahToPlaylist}
+                  title="Add current Surah to Listening Playlist"
+                  className="h-[36px] px-2.5 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#161412] text-xs font-medium text-[#1C1917] dark:text-[#F5F2EB] flex items-center gap-1 whitespace-nowrap cursor-pointer"
+                >
+                  <ListPlus className="w-3.5 h-3.5" />
+                  Queue Surah
+                </button>
+
+                <button
+                  type="button"
                   onClick={() => setShowDisplaySettings((v) => !v)}
-                  className={`h-[36px] px-3 rounded-lg border text-xs font-medium flex items-center gap-1.5 whitespace-nowrap cursor-pointer ${
+                  className={`h-[36px] px-2.5 rounded-md border text-xs font-medium flex items-center gap-1 whitespace-nowrap cursor-pointer ${
                     showDisplaySettings
-                      ? 'border-[#1C1917] bg-[#1C1917] text-[#FBF9F5] dark:bg-[#F5F2EB] dark:text-[#161412]'
-                      : 'border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6]/70 dark:bg-[#161412] text-[#1C1917] dark:text-[#F5F2EB]'
+                      ? 'border-[#1C1917] bg-[#1C1917] text-[#FBF9F5]'
+                      : 'border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#161412] text-[#1C1917] dark:text-[#F5F2EB]'
                   }`}
                 >
                   <SlidersHorizontal className="w-3.5 h-3.5" />
-                  Display & Tools
+                  Reader Display
                 </button>
               </div>
             </div>
 
-            {/* Expandable Secondary Controls: Typography, Ruku Filter, Translation Style, Playlist & Listen All */}
+            {/* Expandable Typography & Translation Style Controls */}
             {showDisplaySettings && (
-              <div className="pt-3 border-t border-[#E5DEC9] dark:border-[#2E2924] flex flex-wrap items-center gap-3 text-xs text-[#57534E] dark:text-[#B8B0A4]">
+              <div className="pt-3 border-t border-[#D6CEBE] dark:border-[#3A342E] flex flex-wrap items-center gap-4 text-xs text-[#57534E] dark:text-[#B8B0A4]">
                 <label className="flex items-center gap-2">
                   <span>Arabic Size</span>
                   <input
@@ -1106,22 +1053,6 @@ export const QuranView: React.FC<QuranViewProps> = ({
                   </span>
                 </label>
 
-                {availableRukus.length > 1 && (
-                  <select
-                    aria-label="Filter by Ruku"
-                    value={selectedRukuFilter}
-                    onChange={(e) => setSelectedRukuFilter(Number(e.target.value))}
-                    className="h-[32px] px-2.5 rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#161412] text-xs text-[#1C1917] dark:text-[#F5F2EB] cursor-pointer"
-                  >
-                    <option value={0}>All Rukus ({availableRukus.length})</option>
-                    {availableRukus.map((r) => (
-                      <option key={r} value={r}>
-                        Ruku {r}
-                      </option>
-                    ))}
-                  </select>
-                )}
-
                 <label className="flex items-center gap-1.5 cursor-pointer">
                   <input
                     type="checkbox"
@@ -1135,18 +1066,18 @@ export const QuranView: React.FC<QuranViewProps> = ({
                 <button
                   type="button"
                   onClick={() => setReaderSepiaCalm((v) => !v)}
-                  className="h-[32px] px-2.5 rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#161412] text-xs font-medium text-[#1C1917] dark:text-[#F5F2EB] flex items-center gap-1.5 cursor-pointer"
+                  className="h-[30px] px-2.5 rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#161412] text-xs font-medium text-[#1C1917] dark:text-[#F5F2EB] flex items-center gap-1 cursor-pointer"
                 >
                   {readerSepiaCalm ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
                   {readerSepiaCalm ? 'Standard Contrast' : 'Calm Paper Tint'}
                 </button>
 
                 {onChangeMode && (
-                  <div className="inline-flex rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#161412] p-0.5">
+                  <div className="inline-flex rounded border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#161412] p-0.5">
                     <button
                       type="button"
                       onClick={() => onChangeMode('free')}
-                      className={`px-2.5 py-1 rounded text-[11px] font-medium cursor-pointer ${
+                      className={`px-2 py-1 rounded text-[11px] font-medium cursor-pointer ${
                         translationMode !== 'literal'
                           ? 'bg-[#1C1917] text-[#FBF9F5]'
                           : 'text-[#57534E]'
@@ -1157,7 +1088,7 @@ export const QuranView: React.FC<QuranViewProps> = ({
                     <button
                       type="button"
                       onClick={() => onChangeMode('literal')}
-                      className={`px-2.5 py-1 rounded text-[11px] font-medium cursor-pointer ${
+                      className={`px-2 py-1 rounded text-[11px] font-medium cursor-pointer ${
                         translationMode === 'literal'
                           ? 'bg-[#1C1917] text-[#FBF9F5]'
                           : 'text-[#57534E]'
@@ -1167,16 +1098,6 @@ export const QuranView: React.FC<QuranViewProps> = ({
                     </button>
                   </div>
                 )}
-
-                <button
-                  type="button"
-                  onClick={addSurahToPlaylist}
-                  title="Add current Surah to Listening Playlist"
-                  className="h-[32px] px-2.5 rounded-lg border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#161412] text-xs font-medium text-[#1C1917] dark:text-[#F5F2EB] flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
-                >
-                  <ListPlus className="w-3.5 h-3.5" />
-                  Queue Surah
-                </button>
 
                 <button
                   type="button"
@@ -1195,9 +1116,9 @@ export const QuranView: React.FC<QuranViewProps> = ({
                       { cooldownMs: 450 }
                     )
                   }
-                  className="h-[32px] px-3 rounded-lg bg-[#9A3412] text-[#FBF9F5] text-xs font-medium flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  className="h-[30px] px-2.5 rounded bg-[#9A3412] text-[#FBF9F5] text-[11px] font-medium flex items-center gap-1 cursor-pointer disabled:opacity-50"
                 >
-                  <Volume2 className="w-3.5 h-3.5" />
+                  <Volume2 className="w-3 h-3" />
                   Listen All ({effectiveLangMeta.shortLabel})
                 </button>
               </div>
@@ -1239,70 +1160,6 @@ export const QuranView: React.FC<QuranViewProps> = ({
                 Retry
               </button>
             </div>
-          ) : (prefs.bookViewMode || 'mushaf') === 'mushaf' ? (
-            <QuranMushafBookView
-              browseBy={browseBy}
-              selectedSurah={selectedSurah}
-              selectedJuz={selectedJuz}
-              ayahs={visibleAyahs}
-              translatedAyahs={customTranslatedAyahs}
-              showTranslation={prefs.showTranslation}
-              translating={translating}
-              effectiveLangCode={effectiveLangCode}
-              effectiveLangShortLabel={effectiveLangMeta.shortLabel}
-              isRtlTranslation={Boolean(effectiveLangMeta.rtl)}
-              arabicFontSize={prefs.arabicFontSize}
-              lineSpacing={prefs.lineSpacing}
-              showTransliteration={prefs.showTransliteration}
-              activeAyahIndex={activeAyahIndex}
-              highlights={studentState.highlights}
-              notes={studentState.notes}
-              bookmarkedIds={new Set(studentState.bookmarks.map((b) => b.id))}
-              savedJuzSet={savedJuzSet}
-              onSelectAyah={(idx) => setActiveAyahIndex(idx)}
-              onPlayQariAyah={(idx) => {
-                setActiveAyahIndex(idx);
-                setAudioMode('qari');
-                setPlayCommandNonce((n) => n + 1);
-              }}
-              onPlayReaderVoiceAyah={(idx) => {
-                setActiveAyahIndex(idx);
-                setAudioMode('reader');
-                setPlayCommandNonce((n) => n + 1);
-              }}
-              onInspectTafsir={(ayah) => void handleInspectTafsir(ayah, true)}
-              onToggleBookmark={(ayah, resolvedTrans) => {
-                const verseKey = `${ayah.surahNumber}:${ayah.numberInSurah}`;
-                toggleBookmark({
-                  id: `ayah:${verseKey}`,
-                  kind: 'ayah',
-                  title: `${ayah.surahEnglishName || `Surah ${ayah.surahNumber}`} ${verseKey}`,
-                  subtitle: (resolvedTrans || ayah.arabic).slice(0, 110),
-                  surahNumber: ayah.surahNumber,
-                  ayahNumber: ayah.numberInSurah,
-                  createdAt: Date.now(),
-                });
-              }}
-              onCycleHighlight={cycleHighlight}
-              onOpenNote={(ayah) => {
-                const vk = `${ayah.surahNumber}:${ayah.numberInSurah}`;
-                setEditingNoteKey(vk);
-                setNoteDraft(studentState.notes[vk]?.note || '');
-                updatePrefs({ bookViewMode: 'cards' });
-              }}
-              onSelectJuzStep={(jNum) => {
-                setBrowseBy('juz');
-                setSelectedJuz(jNum);
-              }}
-              onSelectSurahStep={(sNum) => {
-                setBrowseBy('surah');
-                setSelectedSurah(sNum);
-              }}
-              onWordLookup={onWordLookup}
-              onDownloadAll30Paras={() => void handleDownloadAll30Paras()}
-              downloadingAllParas={downloadingAllParas}
-              downloadAllProgress={downloadAllProgress}
-            />
           ) : (
             <div className="space-y-3.5">
               {visibleAyahs.map((ayah, idx) => {
@@ -1482,7 +1339,7 @@ export const QuranView: React.FC<QuranViewProps> = ({
                       dir="rtl"
                       style={{
                         fontSize: `${prefs.arabicFontSize}px`,
-                        lineHeight: Math.max(2.0, prefs.lineSpacing),
+                        lineHeight: prefs.lineSpacing,
                       }}
                       onMouseUp={(e) => {
                         const sel = window.getSelection()?.toString().trim() || '';
@@ -1490,7 +1347,7 @@ export const QuranView: React.FC<QuranViewProps> = ({
                           onWordLookup(sel, ayah.arabic, e.clientX, e.clientY, 'ar');
                         }
                       }}
-                      className="font-['Noto_Naskh_Arabic','Source_Serif_4',Georgia,serif] text-[#1C1917] dark:text-[#F5F2EB] text-right select-text"
+                      className="font-serif text-[#1C1917] dark:text-[#F5F2EB] text-right select-text"
                     >
                       {ayah.arabic}
                     </p>
@@ -1641,29 +1498,8 @@ export const QuranView: React.FC<QuranViewProps> = ({
                 );
               })}
 
-              {/* Bottom Prev / Next Para or Surah Navigation */}
-              {browseBy === 'juz' ? (
-                <div className="flex items-center justify-between gap-2 pt-2">
-                  <button
-                    type="button"
-                    disabled={selectedJuz <= 1}
-                    onClick={() => setSelectedJuz((j) => Math.max(1, j - 1))}
-                    className="h-[38px] px-3.5 rounded-md border border-[#D6CEBE] dark:border-[#3A342E] bg-[#FBF9F5] dark:bg-[#201D1A] disabled:opacity-40 text-xs font-medium text-[#1C1917] dark:text-[#F5F2EB] flex items-center gap-1 cursor-pointer"
-                  >
-                    <ChevronLeft className="w-4 h-4" />
-                    Previous Para
-                  </button>
-                  <button
-                    type="button"
-                    disabled={selectedJuz >= 30}
-                    onClick={() => setSelectedJuz((j) => Math.min(30, j + 1))}
-                    className="h-[38px] px-3.5 rounded-md bg-[#9A3412] hover:bg-[#7C2D12] disabled:opacity-40 text-xs font-medium text-[#FBF9F5] flex items-center gap-1 cursor-pointer"
-                  >
-                    Next Para ({Math.min(30, selectedJuz + 1)}/30)
-                    <ChevronRight className="w-4 h-4" />
-                  </button>
-                </div>
-              ) : (
+              {/* Bottom Prev / Next Surah Navigation */}
+              {browseBy === 'surah' && (
                 <div className="flex items-center justify-between gap-2 pt-2">
                   <button
                     type="button"
@@ -1734,7 +1570,7 @@ export const QuranView: React.FC<QuranViewProps> = ({
             <div className="space-y-4">
               <p
                 dir="rtl"
-                className="font-['Noto_Naskh_Arabic','Source_Serif_4',Georgia,serif] text-2xl sm:text-3xl leading-[2.25] text-[#1C1917] dark:text-[#F5F2EB] text-right"
+                className="font-serif text-2xl sm:text-3xl leading-[2.2] text-[#1C1917] dark:text-[#F5F2EB] text-right"
               >
                 {activeAyah.arabic}
               </p>

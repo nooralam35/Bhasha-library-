@@ -376,31 +376,22 @@ export async function syncLibraryBookToCloud(user: User, book: BookRecord): Prom
   const path = `users/${user.uid}/library/${safeId}`;
   const ref = doc(db, 'users', user.uid, 'library', safeId);
 
-  const safeFormat: 'pdf' | 'epub' | 'txt' | 'web' =
-    book.format === 'pdf' || book.format === 'epub' || book.format === 'txt' || book.format === 'web'
-      ? book.format
-      : 'web';
-
-  const mutableFields: Record<string, unknown> = {
-    title: (book.title || 'Untitled Book').trim().slice(0, 240) || 'Untitled Book',
-    author: (book.author || 'Unknown Author').trim().slice(0, 180),
-    language: (book.language || 'en').trim().slice(0, 32),
-    category: (book.category || 'General').trim().slice(0, 80),
-    format: safeFormat,
-  };
-  if (book.sourceUrl) mutableFields.sourceUrl = book.sourceUrl.trim().slice(0, 1000);
-  if (typeof book.totalPages === 'number' && book.totalPages >= 0) {
-    mutableFields.totalPages = Math.min(50000, Math.round(book.totalPages));
-  }
-  if (typeof book.totalWords === 'number' && book.totalWords >= 0) {
-    mutableFields.totalWords = Math.round(book.totalWords);
-  }
-
   const baseData: Record<string, unknown> = {
     id: safeId,
     ownerId: user.uid,
-    ...mutableFields,
+    title: (book.title || 'Untitled Book').trim().slice(0, 240),
+    author: (book.author || 'Unknown Author').trim().slice(0, 180),
+    language: (book.language || 'en').trim().slice(0, 32),
+    category: (book.category || 'General').trim().slice(0, 80),
+    format: book.format || 'web',
   };
+  if (book.sourceUrl) baseData.sourceUrl = book.sourceUrl.trim().slice(0, 1000);
+  if (typeof book.totalPages === 'number' && book.totalPages >= 0) {
+    baseData.totalPages = Math.min(50000, Math.round(book.totalPages));
+  }
+  if (typeof book.totalWords === 'number' && book.totalWords >= 0) {
+    baseData.totalWords = Math.round(book.totalWords);
+  }
 
   const entityKey = `${user.uid}::library::${safeId}`;
   if (hasMatchingSyncedDigest(entityKey, baseData)) {
@@ -409,19 +400,11 @@ export async function syncLibraryBookToCloud(user: User, book: BookRecord): Prom
 
   try {
     await ensureUserProfileOnce(user);
-    const existing = await getDoc(ref);
-    if (existing.exists()) {
-      await updateDoc(ref, {
-        ...mutableFields,
-        updatedAt: serverTimestamp(),
-      });
-    } else {
-      await setDoc(ref, {
-        ...baseData,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    }
+    await setDoc(
+      ref,
+      { ...baseData, updatedAt: serverTimestamp() },
+      { merge: true }
+    );
     recordSyncedDigest(entityKey, baseData);
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, path);
@@ -575,7 +558,9 @@ export async function upsertCloudStoreBook(user: User, book: StoreBook): Promise
 
   try {
     const existing = await getDoc(ref);
-    const mutablePayload: Record<string, unknown> = {
+    const payload: Record<string, unknown> = {
+      id: safeId,
+      ownerId: user.uid,
       title: book.title.trim().slice(0, 240),
       author: book.author.trim().slice(0, 180),
       category: book.category.slice(0, 80),
@@ -584,25 +569,20 @@ export async function upsertCloudStoreBook(user: User, book: StoreBook): Promise
       inStock: Boolean(book.inStock),
       updatedAt: serverTimestamp(),
     };
-    if (book.isbn) mutablePayload.isbn = book.isbn.slice(0, 32);
-    if (book.coverUrl) mutablePayload.coverUrl = book.coverUrl.slice(0, 1000);
-    if (book.badgeText) mutablePayload.badgeText = book.badgeText.slice(0, 40);
-    if (book.description) mutablePayload.description = book.description.slice(0, 2000);
-    if (book.language) mutablePayload.language = book.language.slice(0, 64);
-    if (typeof book.rating === 'number') mutablePayload.rating = Math.max(0, Math.min(5, book.rating));
-    if (typeof book.pages === 'number') mutablePayload.pages = Math.max(0, Math.min(20000, book.pages));
-    if (book.edition) mutablePayload.edition = book.edition.slice(0, 100);
-    if (typeof book.isBestSeller === 'boolean') mutablePayload.isBestSeller = book.isBestSeller;
+    if (book.isbn) payload.isbn = book.isbn.slice(0, 32);
+    if (book.coverUrl) payload.coverUrl = book.coverUrl.slice(0, 1000);
+    if (book.badgeText) payload.badgeText = book.badgeText.slice(0, 40);
+    if (book.description) payload.description = book.description.slice(0, 2000);
+    if (book.language) payload.language = book.language.slice(0, 64);
+    if (typeof book.rating === 'number') payload.rating = Math.max(0, Math.min(5, book.rating));
+    if (typeof book.pages === 'number') payload.pages = Math.max(0, Math.min(20000, book.pages));
+    if (book.edition) payload.edition = book.edition.slice(0, 100);
+    if (typeof book.isBestSeller === 'boolean') payload.isBestSeller = book.isBestSeller;
 
     if (existing.exists()) {
-      await updateDoc(ref, mutablePayload);
+      await updateDoc(ref, payload);
     } else {
-      await setDoc(ref, {
-        id: safeId,
-        ownerId: user.uid,
-        ...mutablePayload,
-        createdAt: serverTimestamp(),
-      });
+      await setDoc(ref, { ...payload, createdAt: serverTimestamp() });
     }
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, path);

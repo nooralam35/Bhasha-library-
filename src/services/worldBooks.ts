@@ -9,11 +9,6 @@ import {
 import { generateTypographicCoverSvg, imageBlobToCroppedWebp } from './coverCropper';
 import { getOptimizationPolicy } from './resourceOptimizer';
 import {
-  fetchApiWithFallback,
-  isHtmlFallbackResponse,
-  resolveApiUrl,
-} from './platformConfig';
-import {
   detectTextLanguage,
   ensureBookHasOriginalPdf,
   extractChaptersFromPlainText,
@@ -270,13 +265,13 @@ export async function fetchBookTitleSuggestions(
   }
 
   try {
-    const res = await fetchApiWithFallback(
+    const res = await fetch(
       `/api/world-suggest?q=${encodeURIComponent(trimmed)}&category=${encodeURIComponent(
         category
       )}&lang=${encodeURIComponent(normLang)}`,
       { signal }
     );
-    if (res.ok && !isHtmlFallbackResponse(res)) {
+    if (res.ok) {
       const data = (await res.json()) as { suggestions?: BookTitleSuggestion[] };
       if (Array.isArray(data.suggestions)) {
         if (data.suggestions.length > 0) {
@@ -337,13 +332,13 @@ export async function fetchGlobalWebBookScans(
   const cleanQ = cleanBookSearchInput(query);
   if (cleanQ.length < 2) return [];
   try {
-    const res = await fetchApiWithFallback(
+    const res = await fetch(
       `/api/global-web-search?q=${encodeURIComponent(cleanQ)}&lang=${encodeURIComponent(
         (lang || 'all').trim().toLowerCase() || 'all'
       )}`,
       { signal }
     );
-    if (!res.ok || isHtmlFallbackResponse(res)) return [];
+    if (!res.ok) return [];
     const data = (await res.json()) as { results?: WorldBookResult[] };
     return Array.isArray(data.results) ? filterVerifiedWorkingResults(data.results, 'All Books') : [];
   } catch (err) {
@@ -385,13 +380,13 @@ export async function resolveSuggestionBook(
   }
 
   try {
-    const res = await fetchApiWithFallback('/api/resolve-suggestion-book', {
+    const res = await fetch('/api/resolve-suggestion-book', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ ...suggestion, category, lang }),
       signal,
     });
-    if (!res.ok || isHtmlFallbackResponse(res)) return null;
+    if (!res.ok) return null;
     const data = (await res.json()) as { book?: WorldBookResult | null };
     return data.book ? normalizeAndValidateWorldBook(data.book, category) : null;
   } catch (err) {
@@ -425,15 +420,12 @@ export async function searchBooksByCoverImage(
   lang = 'all',
   signal?: AbortSignal
 ): Promise<CoverSearchResponse> {
-  const res = await fetchApiWithFallback('/api/search-by-cover', {
+  const res = await fetch('/api/search-by-cover', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ imageBase64, mimeType, lang }),
     signal,
   });
-  if (isHtmlFallbackResponse(res)) {
-    throw new Error('Cover search endpoint unavailable.');
-  }
   const payload = (await res.json().catch(() => ({}))) as Partial<CoverSearchResponse> & {
     error?: string;
   };
@@ -987,12 +979,12 @@ export async function searchWorldBooks(
       params.set('stream', '1');
     }
 
-    const res = await fetchApiWithFallback(`/api/world-search?${params.toString()}`, {
+    const res = await fetch(`/api/world-search?${params.toString()}`, {
       signal: timedController.signal,
     });
     const contentType = (res.headers.get('content-type') || '').toLowerCase();
 
-    if (res.ok && !isHtmlFallbackResponse(res) && contentType.includes('application/x-ndjson') && res.body) {
+    if (res.ok && contentType.includes('application/x-ndjson') && res.body) {
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
       let buffer = '';
@@ -1294,11 +1286,11 @@ export async function retryFailedWorldBookSources(options: {
       sources: targetIds.join(','),
     });
     if (isStrictGenre) params.set('strictCategory', '1');
-    const res = await fetchApiWithFallback(`/api/world-search?${params.toString()}`, {
+    const res = await fetch(`/api/world-search?${params.toString()}`, {
       signal: retryController.signal,
     });
     const ctype = (res.headers.get('content-type') || '').toLowerCase();
-    if (res.ok && !isHtmlFallbackResponse(res) && ctype.includes('application/json')) {
+    if (res.ok && ctype.includes('application/json')) {
       const data = (await res.json()) as {
         results: WorldBookResult[];
         sourceStatus: Record<string, 'ok' | 'error'>;
@@ -1638,7 +1630,6 @@ export async function downloadBufferWithResume(params: {
   onProgress?: ParseProgressCallback;
   signal?: AbortSignal;
   maxRetries?: number;
-  zeroByteMaxRetries?: number;
   fetcher?: (rangeOffset: number) => Promise<Response>;
 }): Promise<{ buffer: ArrayBuffer; resumedCount: number }> {
   const {
@@ -1648,7 +1639,6 @@ export async function downloadBufferWithResume(params: {
     onProgress,
     signal,
     maxRetries = 3,
-    zeroByteMaxRetries = 1,
     fetcher,
   } = params;
 
@@ -1658,7 +1648,7 @@ export async function downloadBufferWithResume(params: {
   let supportsRange = false;
   let resumedCount = 0;
   let lastError: unknown = null;
-  const backoffMs = [0, 350, 800, 1400];
+  const backoffMs = [0, 450, 950, 1600];
   const policy = getOptimizationPolicy();
 
   const performFetch = (offset: number): Promise<Response> => {
@@ -1676,7 +1666,7 @@ export async function downloadBufferWithResume(params: {
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
     if (attempt > 0) {
-      const waitMs = backoffMs[Math.min(attempt, backoffMs.length - 1)] || 800;
+      const waitMs = backoffMs[Math.min(attempt, backoffMs.length - 1)] || 950;
       const resumeNote = received > 0 && supportsRange
         ? `Resuming download at ${(received / (1024 * 1024)).toFixed(1)} MB (${attempt}/${maxRetries})…`
         : `Retrying download (${attempt}/${maxRetries})…`;
@@ -1747,19 +1737,7 @@ export async function downloadBufferWithResume(params: {
           await reader.cancel().catch(() => {});
           throw new DOMException('Aborted', 'AbortError');
         }
-        let chunkTimer: ReturnType<typeof setTimeout> | undefined;
-        const readResult = await Promise.race([
-          reader.read().finally(() => {
-            if (chunkTimer) clearTimeout(chunkTimer);
-          }),
-          new Promise<never>((_, reject) => {
-            chunkTimer = setTimeout(() => {
-              reader.cancel().catch(() => {});
-              reject(new Error('Stream stalled while downloading book data'));
-            }, 15000);
-          }),
-        ]);
-        const { done, value } = readResult;
+        const { done, value } = await reader.read();
         if (done) break;
         if (value && value.byteLength > 0) {
           chunks.push(value);
@@ -1787,10 +1765,7 @@ export async function downloadBufferWithResume(params: {
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') throw err;
       lastError = err;
-      const errText = err instanceof Error ? err.message : String(err || '');
-      const nonRetryable = /HTTP 40[0134]/i.test(errText);
-      const effectiveMax = received === 0 ? Math.min(maxRetries, zeroByteMaxRetries) : maxRetries;
-      if (nonRetryable || attempt >= effectiveMax) {
+      if (attempt >= maxRetries) {
         throw err;
       }
     }
@@ -1820,8 +1795,7 @@ export async function downloadOriginalPdfBuffer(
   url: string,
   label: string,
   onProgress?: ParseProgressCallback,
-  signal?: AbortSignal,
-  zeroByteMaxRetries = 1
+  signal?: AbortSignal
 ): Promise<ArrayBuffer> {
   const { buffer } = await downloadBufferWithResume({
     url,
@@ -1830,7 +1804,6 @@ export async function downloadOriginalPdfBuffer(
     onProgress,
     signal,
     maxRetries: 3,
-    zeroByteMaxRetries,
   });
 
   if (buffer.byteLength < 64) {
@@ -1852,10 +1825,9 @@ async function downloadAndVerifyOriginalPdf(
   url: string,
   label: string,
   onProgress?: ParseProgressCallback,
-  signal?: AbortSignal,
-  zeroByteMaxRetries = 1
+  signal?: AbortSignal
 ): Promise<VerifiedPdfResult> {
-  const buffer = await downloadOriginalPdfBuffer(url, label, onProgress, signal, zeroByteMaxRetries);
+  const buffer = await downloadOriginalPdfBuffer(url, label, onProgress, signal);
   return verifyPdfIntegrity(buffer, onProgress);
 }
 
@@ -1923,10 +1895,8 @@ export async function loadPdfQuickPreviewViaRange(
   }
 
   const proxiedUrl = pdfUrl.startsWith('/api/')
-    ? resolveApiUrl(pdfUrl)
-    : pdfUrl.includes('/api/proxy-book?')
     ? pdfUrl
-    : resolveApiUrl(`/api/proxy-book?url=${encodeURIComponent(pdfUrl)}&expect=pdf`);
+    : `/api/proxy-book?url=${encodeURIComponent(pdfUrl)}&expect=pdf`;
 
   const timeoutCtrl = new AbortController();
   const timer = setTimeout(() => timeoutCtrl.abort(), 14000);
@@ -2087,8 +2057,8 @@ export async function fetchQuickViewPreview(
     if (item.authorDetails) params.set('authorDetails', item.authorDetails.slice(0, 400));
     if (item.publisher) params.set('publisher', item.publisher);
 
-    const res = await fetchApiWithFallback(`/api/quick-preview?${params.toString()}`, { signal });
-    if (res.ok && !isHtmlFallbackResponse(res)) {
+    const res = await fetch(`/api/quick-preview?${params.toString()}`, { signal });
+    if (res.ok) {
       data = (await res.json()) as QuickViewPreviewData;
     }
   } catch (err) {
@@ -2201,7 +2171,7 @@ export async function compileScanImageUrlsToPdfBlob(
 ): Promise<Blob> {
   const total = scanImageUrls.length;
   const blobs: Blob[] = [];
-  const BATCH_SIZE = 8;
+  const BATCH_SIZE = 6;
   let consecutiveTrailingMisses = 0;
 
   for (let start = 0; start < total; start += BATCH_SIZE) {
@@ -2213,12 +2183,9 @@ export async function compileScanImageUrlsToPdfBlob(
           if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
           try {
             const res = await fetchWithCorsFallback(rawUrl, signal, false);
-            const ct = (res.headers.get('content-type') || '').toLowerCase();
-            if (res.ok && (!ct || ct.startsWith('image/'))) {
+            if (res.ok) {
               const b = await res.blob();
               if (b.size > 400) return b;
-            } else {
-              await res.body?.cancel().catch(() => {});
             }
           } catch (err) {
             if (err instanceof DOMException && err.name === 'AbortError') throw err;
@@ -2257,11 +2224,7 @@ export async function compileScanImageUrlsToPdfBlob(
     }
   }
 
-  if (blobs.length === 0) {
-    throw new Error('No scanned book page images could be downloaded.');
-  }
-
-  onProgress?.(`Compiling ${blobs.length} complete scan pages into Original PDF…`, 86);
+  onProgress?.(`Compiling ${blobs.length || total} complete scan pages into Original PDF…`, 86);
   return exportScanImagesToPdfBlob(
     item.title,
     item.author,
@@ -2280,21 +2243,10 @@ export async function loadScanCopyForWorldBook(
   activeCategory: string,
   onProgress?: ParseProgressCallback,
   signal?: AbortSignal,
-  options?: { allowCatalogStubFallback?: boolean; allowSyntheticFallback?: boolean }
+  options?: { allowCatalogStubFallback?: boolean }
 ): Promise<ScanCopyPayload> {
-  const allowSyntheticFallback = options?.allowSyntheticFallback !== false;
   const cached = scanCopyCache.get(item.id);
-  const cachedMatchesRequirement =
-    allowSyntheticFallback ||
-    !cached ||
-    cached.mode === 'scan-images' ||
-    Boolean(cached.isNativeOriginalPdf) ||
-    Boolean(cached.scanImageUrls && cached.scanImageUrls.length > 0);
-  if (
-    cached &&
-    cachedMatchesRequirement &&
-    (cached.mode !== 'pdf' || (cached.pdfBlob && cached.pdfBlob.size >= 64))
-  ) {
+  if (cached && (cached.mode !== 'pdf' || (cached.pdfBlob && cached.pdfBlob.size >= 64))) {
     onProgress?.('Verified scan copy ready', 100);
     return cached;
   }
@@ -2306,19 +2258,15 @@ export async function loadScanCopyForWorldBook(
   const sourceLabel = item.sources[0] || 'World Archive';
   let lastSourceError: unknown = null;
 
-  // 1. Native PDF Scan Copy (try primary + any alternatePdfs before falling back)
-  const pdfUrls = Array.from(
-    new Set([resolved.pdf, ...(resolved.alternatePdfs || [])].filter((u): u is string => Boolean(u)))
-  );
-  for (const pdfUrl of pdfUrls) {
+  // 1. Native PDF Scan Copy (fully download & verify PDF integrity before rendering/saving)
+  if (resolved.pdf) {
     try {
       onProgress?.('Downloading & verifying original PDF…', 20);
       const verified = await downloadAndVerifyOriginalPdf(
-        pdfUrl,
+        resolved.pdf,
         'Downloading Original PDF',
         onProgress,
-        signal,
-        pdfUrls.length > 1 ? 0 : 1
+        signal
       );
       const payload: ScanCopyPayload = {
         bookId: item.id,
@@ -2331,7 +2279,7 @@ export async function loadScanCopyForWorldBook(
         sourceLabel,
         pdfBlob: verified.pdfBlob,
         previewUrl: item.previewUrl,
-        resolvedFormats: { ...resolved, pdf: pdfUrl },
+        resolvedFormats: resolved,
       };
       scanCopyCache.set(item.id, payload);
       onProgress?.(`Verified original PDF (${verified.numPages} pages)`, 100);
@@ -2370,7 +2318,7 @@ export async function loadScanCopyForWorldBook(
             return `https://api.allorigins.win/raw?url=${encodeURIComponent(u)}`;
           }
           if (resolvedScanPrefix === 'direct') return u;
-          return resolveApiUrl(`/api/proxy-book?url=${encodeURIComponent(u)}`);
+          return `/api/proxy-book?url=${encodeURIComponent(u)}`;
         });
         const payload: ScanCopyPayload = {
           bookId: item.id,
@@ -2392,16 +2340,6 @@ export async function loadScanCopyForWorldBook(
       if (err instanceof DOMException && err.name === 'AbortError') throw err;
       lastSourceError = lastSourceError || err;
     }
-  }
-
-  if (!allowSyntheticFallback) {
-    const reason =
-      lastSourceError instanceof Error && lastSourceError.message
-        ? ` (${lastSourceError.message})`
-        : '';
-    throw new Error(
-      `Original scanned PDF could not be downloaded for "${item.title}" right now${reason}. Please retry.`
-    );
   }
 
   // 3. Full EPUB / TXT book -> parse & build formatted print PDF (bypassing scan lookup to prevent recursion)
@@ -2578,36 +2516,21 @@ export async function importWorldBook(
   item: WorldBookResult,
   activeCategory: string,
   onProgress?: ParseProgressCallback,
-  options?: { skipArchiveLookup?: boolean; requireOriginalPdfOrScan?: boolean }
+  options?: { skipArchiveLookup?: boolean }
 ): Promise<BookRecord> {
   const defaultCategory =
     activeCategory !== 'All Books'
       ? activeCategory
       : item.subjects[0] || 'World Books';
-  const requireOriginalPdfOrScan = Boolean(options?.requireOriginalPdfOrScan);
 
   // Reuse already-loaded Quick View Original PDF / Scan Copy instantaneously if available
   const cachedScan = !options?.skipArchiveLookup ? scanCopyCache.get(item.id) : undefined;
-  const cachedIsRealOriginal = Boolean(
-    cachedScan &&
-      (cachedScan.isNativeOriginalPdf ||
-        (cachedScan.scanImageUrls && cachedScan.scanImageUrls.length > 0))
-  );
-  if (cachedScan && (!requireOriginalPdfOrScan || cachedIsRealOriginal)) {
-    if (
-      cachedScan.parsedBook &&
-      cachedScan.parsedBook.rawPdfBlob &&
-      cachedScan.parsedBook.rawPdfBlob.size >= 64 &&
-      (!requireOriginalPdfOrScan || cachedScan.parsedBook.pageCountSource !== 'pdf-synthesizer')
-    ) {
+  if (cachedScan) {
+    if (cachedScan.parsedBook && cachedScan.parsedBook.rawPdfBlob && cachedScan.parsedBook.rawPdfBlob.size >= 64) {
       onProgress?.('Opening verified Original PDF…', 100);
       return cachedScan.parsedBook;
     }
-    if (
-      cachedScan.pdfBlob &&
-      cachedScan.pdfBlob.size >= 64 &&
-      (!requireOriginalPdfOrScan || cachedScan.isNativeOriginalPdf)
-    ) {
+    if (cachedScan.pdfBlob && cachedScan.pdfBlob.size >= 64) {
       const buf = await cachedScan.pdfBlob.arrayBuffer();
       const book = await parsePdfBookDirectNoOcr(
         buf,
@@ -2649,13 +2572,7 @@ export async function importWorldBook(
 
   const buildCandidates = (f: ResolvedWorldFormats) => {
     const list: Array<{ type: 'epub' | 'txt' | 'pdf'; url: string }> = [];
-    const seenPdf = new Set<string>();
-    for (const u of [f.pdf, ...(f.alternatePdfs || [])]) {
-      if (u && !seenPdf.has(u)) {
-        seenPdf.add(u);
-        list.push({ type: 'pdf', url: u });
-      }
-    }
+    if (f.pdf) list.push({ type: 'pdf', url: f.pdf });
     if (f.epub) list.push({ type: 'epub', url: f.epub });
     if (f.txt) list.push({ type: 'txt', url: f.txt });
     return list;
@@ -2678,9 +2595,7 @@ export async function importWorldBook(
           const pdfBuffer = await downloadOriginalPdfBuffer(
             candidate.url,
             'Downloading Original PDF',
-            onProgress,
-            undefined,
-            list.length > 1 ? 0 : 1
+            onProgress
           );
           book = await parsePdfBookDirectNoOcr(
             pdfBuffer,
@@ -2761,17 +2676,10 @@ export async function importWorldBook(
   // If no standalone .pdf file was downloadable, compile ALL Archive scan pages into a complete Original PDF (matching Quick View)
   if (!options?.skipArchiveLookup && detailed.scanPageUrls && detailed.scanPageUrls.length > 0) {
     try {
-      let probeOk = false;
-      for (const probeCandidate of detailed.scanPageUrls.slice(0, 2)) {
-        const probeRes = await fetchWithCorsFallback(probeCandidate, undefined, false);
-        const isImg =
-          probeRes.ok && (probeRes.headers.get('content-type') || '').startsWith('image/');
-        await probeRes.body?.cancel().catch(() => {});
-        if (isImg) {
-          probeOk = true;
-          break;
-        }
-      }
+      const firstProbe = await fetchWithCorsFallback(detailed.scanPageUrls[0], undefined, false);
+      const probeOk =
+        firstProbe.ok && (firstProbe.headers.get('content-type') || '').startsWith('image/');
+      await firstProbe.body?.cancel().catch(() => {});
       if (probeOk) {
         const compiledBlob = await compileScanImageUrlsToPdfBlob(item, detailed.scanPageUrls, onProgress);
         const buf = await compiledBlob.arrayBuffer();
@@ -2792,23 +2700,6 @@ export async function importWorldBook(
     } catch (err) {
       lastAttemptError = err;
     }
-  }
-
-  // Never disguise OCR TXT/EPUB as a synthetic text PDF when the user asked for an Original PDF / Scan Copy
-  const hasNonWeakPdfCandidate = pdfOnlyCandidates.some((c) => !isWeakExternalPdfUrl(c.url));
-  if (
-    requireOriginalPdfOrScan &&
-    (hasNonWeakPdfCandidate ||
-      Boolean(detailed.iaIdentifier || item.iaIdentifier) ||
-      Boolean(detailed.scanPageUrls && detailed.scanPageUrls.length > 0))
-  ) {
-    const reason =
-      lastAttemptError instanceof Error && lastAttemptError.message
-        ? ` (${lastAttemptError.message})`
-        : '';
-    throw new Error(
-      `Original scanned PDF could not be loaded for "${item.title}" right now${reason}. Please check your connection and try Read Online again.`
-    );
   }
 
   // Fallback to EPUB/TXT formatted into complete multi-page Original PDF
@@ -2856,12 +2747,7 @@ export async function importWorldBookDirectPrint(
     language: item.language || 'en',
   };
 
-  const hasOriginalPdfOrIa = Boolean(
-    item.formats?.pdf || item.normalized?.pdfUrl || item.iaIdentifier
-  );
-  const scan = await loadScanCopyForWorldBook(item, activeCategory, onProgress, undefined, {
-    allowSyntheticFallback: !hasOriginalPdfOrIa,
-  });
+  const scan = await loadScanCopyForWorldBook(item, activeCategory, onProgress);
 
   if (scan.parsedBook) {
     return { ...scan.parsedBook, directPrintNoOcr: true };
@@ -2898,9 +2784,7 @@ export async function importWorldBookDirectPrint(
     );
   }
 
-  const imported = await importWorldBook(item, activeCategory, onProgress, {
-    requireOriginalPdfOrScan: hasOriginalPdfOrIa,
-  });
+  const imported = await importWorldBook(item, activeCategory, onProgress);
   return { ...imported, directPrintNoOcr: true };
 }
 
@@ -2917,8 +2801,8 @@ export async function importDirectPrintFromUrl(
   if (!/\.pdf(\?|$)/i.test(url)) {
     onProgress?.('Checking website for original PDF…', 6);
     try {
-      const discRes = await fetchApiWithFallback(`/api/discover-pdf?url=${encodeURIComponent(url)}`);
-      if (discRes.ok && !isHtmlFallbackResponse(discRes)) {
+      const discRes = await fetch(`/api/discover-pdf?url=${encodeURIComponent(url)}`);
+      if (discRes.ok) {
         const disc = (await discRes.json()) as { pdf?: string };
         if (disc.pdf) targetUrl = disc.pdf;
       }
@@ -3180,8 +3064,8 @@ export async function importBookFromDirectUrl(
   let targetUrl = url;
   if (!/\.(pdf|epub|txt)(\?|$)/i.test(url)) {
     try {
-      const discRes = await fetchApiWithFallback(`/api/discover-pdf?url=${encodeURIComponent(url)}`);
-      if (discRes.ok && !isHtmlFallbackResponse(discRes)) {
+      const discRes = await fetch(`/api/discover-pdf?url=${encodeURIComponent(url)}`);
+      if (discRes.ok) {
         const disc = (await discRes.json()) as { pdf?: string };
         if (disc.pdf) targetUrl = disc.pdf;
       }
