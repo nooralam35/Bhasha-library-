@@ -2252,9 +2252,22 @@ export function scoreWorldBookRelevance(
   const isStreamable = Boolean(
     book.formats.pdf || book.formats.epub || book.formats.txt || book.iaIdentifier
   );
+  const hasOnlyWeakPdf = Boolean(
+    book.formats.pdf &&
+      isWeakExternalPdfUrl(book.formats.pdf) &&
+      !book.formats.epub &&
+      !book.formats.txt &&
+      !book.iaIdentifier
+  );
   const formatScore =
     (isStreamable ? 900 : 0) +
-    (book.formats.pdf && !isWeakExternalPdfUrl(book.formats.pdf) ? 450 : book.formats.pdf ? 50 : 0) +
+    (book.formats.pdf && !isWeakExternalPdfUrl(book.formats.pdf)
+      ? 450
+      : hasOnlyWeakPdf
+      ? -1_800
+      : book.formats.pdf
+      ? 50
+      : 0) +
     (book.formats.epub ? 300 : 0) +
     (book.formats.txt ? 150 : 0);
   const partialPenalty = isPartialVolumeBook(book, scoringQuery) ? -4_500 : 0;

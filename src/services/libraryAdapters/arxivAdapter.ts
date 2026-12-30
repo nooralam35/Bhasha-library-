@@ -31,11 +31,12 @@ function parseArxivEntries(xml: string): WorldBookResult[] {
     const commentMatch = entry.match(/<arxiv:comment[^>]*>([\s\S]*?)<\/arxiv:comment>/i);
     if (!idMatch || !titleMatch) continue;
 
-    const absUrl = sanitizeExternalHttpUrl(cleanWhitespace(idMatch[1]));
-    if (!absUrl) continue;
+    const rawAbsUrl = sanitizeExternalHttpUrl(cleanWhitespace(idMatch[1]));
+    if (!rawAbsUrl) continue;
+    const absUrl = rawAbsUrl.replace(/^http:\/\//i, 'https://');
     const pdfUrl = sanitizeExternalHttpUrl(`${absUrl.replace('/abs/', '/pdf/')}.pdf`);
     const cleanTitle = decodeBasicEntities(cleanWhitespace(titleMatch[1]));
-    const arxivId = absUrl.split('/').pop() || cleanTitle;
+    const arxivId = absUrl.split('/abs/').pop() || absUrl.split('/').pop() || cleanTitle;
 
     let parsedPageCount: number | undefined;
     if (commentMatch) {

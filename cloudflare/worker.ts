@@ -6,6 +6,8 @@ export interface CloudflareWorkerEnv {
   ASSETS?: WorkerAssetsBinding;
   GEMINI_API_KEY?: string;
   GOOGLE_BOOKS_API_KEY?: string;
+  RAZORPAY_KEY_SECRET?: string;
+  SUBSCRIPTION_SIGNING_SECRET?: string;
   APP_NAME?: string;
 }
 
@@ -21,7 +23,7 @@ const CORS_HEADERS: Record<string, string> = {
   'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
   'Access-Control-Allow-Headers': 'Content-Type, Authorization, Range',
   'Access-Control-Expose-Headers':
-    'Content-Length, Content-Range, Accept-Ranges, Content-Type, Content-Disposition, X-BhashaBook-Cache, X-TTS-Engine, X-TTS-Model',
+    'Content-Length, Content-Range, Accept-Ranges, Content-Type, Content-Disposition, X-BhashaBook-Cache, X-BhashaBook-Cover-Cache, X-BhashaBook-Proxy-Cache, X-TTS-Engine, X-TTS-Model, X-TTS-Voice, X-TTS-Voice-Locked',
 };
 
 function withCors(headersInit?: HeadersInit): Headers {
@@ -251,6 +253,8 @@ interface EdgeIaInspectResult {
   epub?: string;
   txt?: string;
   pdf?: string;
+  mirrorPdfs?: string[];
+  workableMirrors?: Array<{ server: string; dir: string }>;
   coverUrl?: string;
   scanPageUrls?: string[];
   isPartialVolume?: boolean;
@@ -292,8 +296,65 @@ async function verifyRemotePdfHeader(url: string): Promise<boolean> {
   }
 }
 
-async function inspectIaItemEdge(id: string): Promise<EdgeIaInspectResult> {
-  const meta = await fetchJsonSafe<{
+async function fetchIaMetadataJsonEdge<T>(
+  id: string,
+  ctx?: WorkerExecutionContext
+): Promise<T> {
+  const metaUrl = `https://archive.org/metadata/${encodeURIComponent(id)}`;
+  const cache = getDefaultEdgeCache();
+  if (cache) {
+    try {
+      const hit = await cache.match(metaUrl);
+      if (hit) {
+        return (await hit.json()) as T;
+      }
+    } catch {
+      // ignore cache read error
+    }
+  }
+  const { response } = await fetchWithSafeRedirects(
+    metaUrl,
+    { headers: { Accept: 'application/json, text/plain, */*' } },
+    4200
+  );
+  if (!response.ok) {
+    await response.body?.cancel?.().catch(() => {});
+    throw new Error(`HTTP ${response.status}`);
+  }
+  const rawText = await response.text();
+  if (cache && rawText.length > 2) {
+    try {
+      const putPromise = cache
+        .put(
+          metaUrl,
+          new Response(rawText, {
+            status: 200,
+            headers: {
+              'Content-Type': 'application/json; charset=utf-8',
+              'Cache-Control': 'public, max-age=1800',
+            },
+          })
+        )
+        .catch(() => {});
+      if (ctx?.waitUntil) ctx.waitUntil(putPromise);
+    } catch {
+      // ignore cache write error
+    }
+  }
+  return JSON.parse(rawText) as T;
+}
+
+async function inspectIaItemEdge(
+  id: string,
+  ctx?: WorkerExecutionContext,
+  options?: { mirrorsOnly?: boolean }
+): Promise<EdgeIaInspectResult> {
+  const meta = await fetchIaMetadataJsonEdge<{
+    d1?: string;
+    dir?: string;
+    alternate_locations?: {
+      workable?: Array<{ server?: string; dir?: string }>;
+    };
     metadata?: {
       title?: string | string[];
       volume?: string | string[];
@@ -304,7 +365,29 @@ async function inspectIaItemEdge(id: string): Promise<EdgeIaInspectResult> {
       num_pages?: string | number;
     };
     files?: Array<{ name?: string; format?: string; size?: string | number; private?: string | boolean }>;
-  }>(`https://archive.org/metadata/${encodeURIComponent(id)}`, 4200);
+  }>(id, ctx);
+
+  const workableMirrors: Array<{ server: string; dir: string }> = [];
+  for (const alt of meta.alternate_locations?.workable || []) {
+    if (alt.server && alt.dir) {
+      const dirClean = `/${alt.dir.replace(/^\/+|\/+$/g, '')}`;
+      if (!workableMirrors.some((m) => m.server === alt.server && m.dir === dirClean)) {
+        workableMirrors.push({ server: alt.server, dir: dirClean });
+      }
+    }
+  }
+  if (meta.d1 && meta.dir) {
+    const dirClean = `/${meta.dir.replace(/^\/+|\/+$/g, '')}`;
+    if (!workableMirrors.some((m) => m.server === meta.d1 && m.dir === dirClean)) {
+      workableMirrors.push({ server: meta.d1, dir: dirClean });
+    }
+  }
+  workableMirrors.sort((a, b) => (/^dn/i.test(a.server) ? 0 : 1) - (/^dn/i.test(b.server) ? 0 : 1));
+  if (options?.mirrorsOnly) {
+    return {
+      workableMirrors: workableMirrors.length > 0 ? workableMirrors : undefined,
+    };
+  }
 
   const rawTitle = Array.isArray(meta.metadata?.title)
     ? meta.metadata?.title[0]
@@ -371,7 +454,16 @@ async function inspectIaItemEdge(id: string): Promise<EdgeIaInspectResult> {
       return score(b) - score(a);
     });
 
-  let pdf = restricted ? undefined : toUrl(pdfMatches[0]?.name);
+  const bestPdfName = restricted ? undefined : pdfMatches[0]?.name;
+  let pdf = toUrl(bestPdfName);
+  const mirrorPdfs: string[] = [];
+  if (bestPdfName && !restricted) {
+    const encodedPdfName = encodeURIComponent(bestPdfName).replace(/%2F/g, '/');
+    for (const m of workableMirrors) {
+      const candidate = `https://${m.server}${m.dir}/${encodedPdfName}`;
+      if (!mirrorPdfs.includes(candidate)) mirrorPdfs.push(candidate);
+    }
+  }
   if (pdf && (hasEncryptedFormats || isLendingCollection)) {
     const ok = await verifyRemotePdfHeader(pdf);
     if (!ok) pdf = undefined;
@@ -444,6 +536,8 @@ async function inspectIaItemEdge(id: string): Promise<EdgeIaInspectResult> {
     epub,
     txt,
     pdf,
+    mirrorPdfs: mirrorPdfs.length > 0 ? mirrorPdfs : undefined,
+    workableMirrors: workableMirrors.length > 0 ? workableMirrors : undefined,
     coverUrl: `https://archive.org/services/img/${encodeURIComponent(id)}`,
     scanPageUrls,
     isPartialVolume: volMeta.isPartial || undefined,
@@ -661,6 +755,10 @@ async function searchArxivEdge(q: string, page: number): Promise<EdgeBookResult[
       const author = cleanText(entry.match(/<name>([\s\S]*?)<\/name>/i)?.[1] || 'arXiv Author');
       const summary = cleanText(entry.match(/<summary>([\s\S]*?)<\/summary>/i)?.[1] || '');
       if (!arxivId || !title) return null;
+      const encodedArxivPath = arxivId
+        .split('/')
+        .map((seg) => encodeURIComponent(seg))
+        .join('/');
       return {
         id: `arxiv-${arxivId}`,
         title,
@@ -668,11 +766,11 @@ async function searchArxivEdge(q: string, page: number): Promise<EdgeBookResult[
         subjects: ['Science & Research', 'arXiv'],
         sources: ['arXiv'],
         formats: {
-          pdf: `https://arxiv.org/pdf/${encodeURIComponent(arxivId)}.pdf`,
+          pdf: `https://arxiv.org/pdf/${encodedArxivPath}.pdf`,
         },
         language: 'en',
         downloadCount: 300,
-        previewUrl: `https://arxiv.org/abs/${encodeURIComponent(arxivId)}`,
+        previewUrl: `https://arxiv.org/abs/${encodedArxivPath}`,
         description: summary.slice(0, 400),
       } as EdgeBookResult;
     })
@@ -894,15 +992,19 @@ async function handleResolveBookFormatsEdge(
   let iaIdentifier = ia || undefined;
   let scanPageUrls: string[] | undefined;
   let directRiskOrPartial = false;
+  const alternatePdfSet = new Set<string>();
 
   if (ia && /^[a-zA-Z0-9._-]+$/.test(ia)) {
     try {
-      const direct = await inspectIaItemEdge(ia);
+      const direct = await inspectIaItemEdge(ia, ctx);
       pdf = direct.pdf;
       epub = direct.epub;
       txt = direct.txt;
       coverUrl = direct.coverUrl;
       scanPageUrls = direct.scanPageUrls;
+      for (const mirrorPdf of direct.mirrorPdfs || []) {
+        alternatePdfSet.add(mirrorPdf);
+      }
       directRiskOrPartial = Boolean(
         direct.hasEncryptedFormats ||
           direct.isLendingRestricted ||
@@ -912,30 +1014,54 @@ async function handleResolveBookFormatsEdge(
       // fall through
     }
   }
-
-  const alternatePdfSet = new Set<string>();
-  const needsFallback =
+  const needsPrimaryFallback =
     (!pdf || directRiskOrPartial) &&
     (!fastMode || !pdf || directRiskOrPartial);
+  const needsSiblingMirrors = !fastMode && Boolean(title);
 
-  if (needsFallback && title) {
+  if ((needsPrimaryFallback || needsSiblingMirrors) && title) {
     try {
-      const cleanTitle = title.split(/[:(\[]/)[0].replace(/[()":^{}[\]~*?\\']/g, ' ').trim();
+      let cleanTitle = title
+        .split(/[:(\[]/)[0]
+        .replace(/[()":^{}[\]~*?\\']/g, ' ')
+        .replace(/[-_]+/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      const authorTokens = author
+        .replace(/Open Library Author|Public Domain Author|Internet Archive/gi, '')
+        .toLowerCase()
+        .split(/[^a-z0-9\u0900-\u097f]+/)
+        .filter((w) => w.length > 2);
+      if (authorTokens.length > 0) {
+        const titleWords = cleanTitle.split(/\s+/);
+        while (titleWords.length > 2) {
+          const lastWord = titleWords[titleWords.length - 1].toLowerCase();
+          if (authorTokens.includes(lastWord) || lastWord === 'by') {
+            titleWords.pop();
+          } else {
+            break;
+          }
+        }
+        cleanTitle = titleWords.join(' ').trim();
+      }
       const authorWord = author
         .replace(/Open Library Author|Public Domain Author|Internet Archive/gi, '')
         .split(/[\s,]+/)
         .filter((w) => w.length > 2)
         .slice(-1)[0] || '';
       if (cleanTitle) {
-        const searchQ = `mediatype:(texts) AND title:(${cleanTitle})${
+        const titleClause = cleanTitle.includes(' ')
+          ? `title:("${cleanTitle}")`
+          : `title:(${cleanTitle})`;
+        const searchQ = `mediatype:(texts) AND ${titleClause}${
           authorWord ? ` AND (${authorWord})` : ''
         } AND NOT access-restricted-item:true AND NOT format:("ACS Encrypted PDF") AND NOT collection:(printdisabled)`;
         const searchUrl = `https://archive.org/advancedsearch.php?q=${encodeURIComponent(
           searchQ
-        )}&fl[]=identifier,title,downloads&sort[]=downloads+desc&rows=8&page=1&output=json`;
+        )}&fl[]=identifier,title,downloads&sort[]=downloads+desc&rows=12&page=1&output=json`;
         const docsRes = await fetchJsonSafe<{
           response?: { docs?: Array<{ identifier?: string; title?: string }> };
-        }>(searchUrl, 3600);
+        }>(searchUrl, 3200);
         const candidates = (docsRes.response?.docs || [])
           .map((d) => d.identifier)
           .filter((id): id is string => Boolean(id) && id !== ia)
@@ -983,7 +1109,11 @@ async function handleResolveBookFormatsEdge(
   return res;
 }
 
-async function handleProxyBookEdge(url: URL, request: Request): Promise<Response> {
+async function handleProxyBookEdge(
+  url: URL,
+  request: Request,
+  ctx?: WorkerExecutionContext
+): Promise<Response> {
   const rawUrl = url.searchParams.get('url') || '';
   const expectPdf = url.searchParams.get('expect') === 'pdf' || /\.pdf(\?|$)/i.test(rawUrl);
   const wantsAttachment =
@@ -1013,23 +1143,57 @@ async function handleProxyBookEdge(url: URL, request: Request): Promise<Response
     outboundHeaders.Range = validRange;
   }
 
+  const upstreamUrls: string[] = [];
+  const iaDownloadMatch =
+    parsed.hostname === 'archive.org'
+      ? parsed.pathname.match(/^\/download\/([a-zA-Z0-9._-]+)\/(.+)$/)
+      : null;
+  const isStaticIaFile = Boolean(iaDownloadMatch && !/^page\/n\d+/i.test(iaDownloadMatch[2]));
+  if (iaDownloadMatch && isStaticIaFile) {
+    const info = await inspectIaItemEdge(iaDownloadMatch[1], ctx, { mirrorsOnly: true }).catch(
+      () => undefined
+    );
+    const dnMirrors: string[] = [];
+    const otherMirrors: string[] = [];
+    for (const m of info?.workableMirrors || []) {
+      const mirrorUrl = `https://${m.server}${m.dir}/${iaDownloadMatch[2]}`;
+      if (/^dn/i.test(m.server)) {
+        if (!dnMirrors.includes(mirrorUrl)) dnMirrors.push(mirrorUrl);
+      } else if (!otherMirrors.includes(mirrorUrl)) {
+        otherMirrors.push(mirrorUrl);
+      }
+    }
+    for (const u of [...dnMirrors, parsed.toString(), ...otherMirrors]) {
+      if (!upstreamUrls.includes(u)) upstreamUrls.push(u);
+    }
+  } else {
+    upstreamUrls.push(parsed.toString());
+  }
+
   let upstream: Response | null = null;
   let lastStatus = 502;
-  for (let attempt = 0; attempt < 2; attempt++) {
+  const maxAttempts = upstreamUrls.length > 1 ? Math.min(4, upstreamUrls.length) : 2;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const targetUrl =
+      upstreamUrls[Math.min(attempt, upstreamUrls.length - 1)] || parsed.toString();
+    const hasNextMirror = attempt + 1 < upstreamUrls.length;
     try {
       const fetched = await fetchWithSafeRedirects(
-        parsed.toString(),
+        targetUrl,
         { headers: outboundHeaders },
-        28000,
+        hasNextMirror ? 7000 : 12000,
         request.signal
       );
+      const st = fetched.response.status;
       if (
-        (fetched.response.status === 502 ||
-          fetched.response.status === 503 ||
-          fetched.response.status === 504) &&
-        attempt === 0
+        (st === 500 ||
+          st === 502 ||
+          st === 503 ||
+          st === 504 ||
+          (hasNextMirror && (st === 403 || st === 404))) &&
+        attempt + 1 < maxAttempts
       ) {
-        lastStatus = fetched.response.status;
+        lastStatus = st;
         await fetched.response.body?.cancel?.().catch(() => {});
         continue;
       }
@@ -1037,7 +1201,7 @@ async function handleProxyBookEdge(url: URL, request: Request): Promise<Response
       break;
     } catch (err) {
       if (request.signal.aborted) throw err;
-      if (attempt === 1) {
+      if (attempt + 1 >= maxAttempts) {
         return jsonResponse(
           { error: err instanceof Error ? err.message : 'Unable to reach source archive.' },
           502
@@ -1188,6 +1352,40 @@ async function handleQuickPreviewEdge(url: URL): Promise<Response> {
   });
 }
 
+async function tryDownloadValidCoverEdge(
+  candidateUrl: string,
+  timeoutMs = 4500
+): Promise<{ body: ArrayBuffer; contentType: string } | null> {
+  try {
+    const safeUrl = assertSafePublicUrl(candidateUrl);
+    if (safeUrl.hostname === 'covers.openlibrary.org' && !safeUrl.searchParams.has('default')) {
+      safeUrl.searchParams.set('default', 'false');
+    }
+    const { response } = await fetchWithSafeRedirects(
+      safeUrl.toString(),
+      {
+        headers: {
+          'User-Agent': EDGE_USER_AGENT,
+          Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+        },
+      },
+      timeoutMs
+    );
+    const ct = (response.headers.get('content-type') || '').toLowerCase();
+    if (!response.ok || response.status === 204 || !ct.startsWith('image/')) {
+      await response.body?.cancel?.().catch(() => {});
+      return null;
+    }
+    const buf = await response.arrayBuffer();
+    if (buf.byteLength < 800 || buf.byteLength > 8 * 1024 * 1024) {
+      return null;
+    }
+    return { body: buf, contentType: ct };
+  } catch {
+    return null;
+  }
+}
+
 async function handleBookCoverEdge(
   request: Request,
   url: URL,
@@ -1196,43 +1394,126 @@ async function handleBookCoverEdge(
   const cached = await readEdgeCache(request);
   if (cached) return cached;
 
-  const coverTarget = url.searchParams.get('url') || '';
-  const fallbackTitle = cleanText(url.searchParams.get('title') || 'Book').slice(0, 40);
-  const svgFallback = () =>
-    new Response(
-      `<svg xmlns="http://www.w3.org/2000/svg" width="320" height="480" viewBox="0 0 320 480"><rect width="320" height="480" rx="12" fill="#F3EFE6"/><rect x="20" y="20" width="280" height="440" rx="8" fill="#FBF9F5" stroke="#D6CEBE" stroke-width="2"/><text x="160" y="225" text-anchor="middle" font-family="Georgia,serif" font-size="20" fill="#1C1917">${fallbackTitle.replace(
-        /[&<>"]/g,
-        ''
-      )}</text></svg>`,
-      {
+  const coverTarget = (url.searchParams.get('url') || '').trim();
+  const ia = (url.searchParams.get('ia') || '').trim();
+  const safeIa = ia && /^[a-zA-Z0-9._-]+$/.test(ia) ? ia : '';
+  const rawIsbn = (url.searchParams.get('isbn') || '').replace(/[^0-9Xx]/g, '').trim();
+  const safeIsbn = rawIsbn.length === 10 || rawIsbn.length === 13 ? rawIsbn.toUpperCase() : '';
+  const cleanTitle = cleanText(url.searchParams.get('title') || '').slice(0, 140);
+  const cleanAuthor = cleanText(url.searchParams.get('author') || '').slice(0, 80);
+
+  const candidates: string[] = [];
+  const seen = new Set<string>();
+  const pushCandidate = (u?: string | null) => {
+    if (!u) return;
+    const normalized = u.trim().replace(/^http:\/\//i, 'https://');
+    if (!normalized || seen.has(normalized)) return;
+    seen.add(normalized);
+    candidates.push(normalized);
+  };
+
+  if (coverTarget) pushCandidate(coverTarget);
+  if (safeIsbn) {
+    pushCandidate(`https://covers.openlibrary.org/b/isbn/${encodeURIComponent(safeIsbn)}-L.jpg?default=false`);
+    pushCandidate(`https://covers.openlibrary.org/b/isbn/${encodeURIComponent(safeIsbn)}-M.jpg?default=false`);
+  }
+  if (safeIa) {
+    pushCandidate(`https://archive.org/services/img/${encodeURIComponent(safeIa)}`);
+    pushCandidate(`https://archive.org/download/${encodeURIComponent(safeIa)}/page/n0_w400.jpg`);
+    pushCandidate(`https://archive.org/download/${encodeURIComponent(safeIa)}/page/n1_w400.jpg`);
+  }
+
+  for (const cand of candidates) {
+    const img = await tryDownloadValidCoverEdge(cand, 4500);
+    if (img) {
+      const out = new Response(img.body, {
         status: 200,
         headers: withCors({
-          'Content-Type': 'image/svg+xml; charset=utf-8',
-          'Cache-Control': 'public, max-age=3600',
+          'Content-Type': img.contentType,
+          'Content-Length': String(img.body.byteLength),
+          'Cache-Control': 'public, max-age=86400',
+          'X-BhashaBook-Cover-Cache': 'MISS',
         }),
-      }
-    );
-
-  if (!coverTarget) return svgFallback();
-
-  try {
-    const safeUrl = assertSafePublicUrl(coverTarget);
-    const { response } = await fetchWithSafeRedirects(safeUrl.toString(), {}, 4500);
-    const ct = (response.headers.get('content-type') || '').toLowerCase();
-    if (!response.ok || !ct.startsWith('image/')) {
-      await response.body?.cancel?.().catch(() => {});
-      return svgFallback();
+      });
+      writeEdgeCache(request, out, ctx, 86400);
+      return out;
     }
-    const headers = withCors({
-      'Content-Type': ct,
-      'Cache-Control': 'public, max-age=86400',
-    });
-    const out = new Response(response.body, { status: 200, headers });
-    writeEdgeCache(request, out, ctx, 86400);
-    return out;
-  } catch {
-    return svgFallback();
   }
+
+  if (safeIsbn || cleanTitle) {
+    const dynamicUrls: string[] = [];
+    const addDyn = (u?: string | null) => {
+      if (!u) return;
+      const n = u.trim().replace(/^http:\/\//i, 'https://');
+      if (n && !seen.has(n)) {
+        seen.add(n);
+        dynamicUrls.push(n);
+      }
+    };
+    const searchQuery = [cleanTitle, cleanAuthor].filter(Boolean).join(' ').trim();
+    const lookupQuery = safeIsbn ? `isbn:${safeIsbn}` : searchQuery;
+    if (lookupQuery) {
+      await Promise.allSettled([
+        (async () => {
+          const r = await fetch(
+            `https://openlibrary.org/search.json?q=${encodeURIComponent(lookupQuery)}&limit=4`,
+            { headers: { 'User-Agent': EDGE_USER_AGENT }, signal: AbortSignal.timeout(4000) }
+          );
+          if (!r.ok) return;
+          const j = (await r.json()) as { docs?: Array<{ cover_i?: number; isbn?: string[] }> };
+          for (const d of j.docs || []) {
+            if (typeof d.cover_i === 'number' && d.cover_i > 0) {
+              addDyn(`https://covers.openlibrary.org/b/id/${d.cover_i}-L.jpg?default=false`);
+            }
+            if (Array.isArray(d.isbn) && d.isbn[0]) {
+              addDyn(`https://covers.openlibrary.org/b/isbn/${encodeURIComponent(d.isbn[0])}-L.jpg?default=false`);
+            }
+          }
+        })(),
+        (async () => {
+          const r = await fetch(
+            `https://www.googleapis.com/books/v1/volumes?q=${encodeURIComponent(lookupQuery)}&maxResults=4`,
+            { headers: { 'User-Agent': EDGE_USER_AGENT }, signal: AbortSignal.timeout(4000) }
+          );
+          if (!r.ok) return;
+          const j = (await r.json()) as {
+            items?: Array<{
+              volumeInfo?: {
+                imageLinks?: { large?: string; medium?: string; thumbnail?: string; smallThumbnail?: string };
+              };
+            }>;
+          };
+          for (const item of j.items || []) {
+            const links = item?.volumeInfo?.imageLinks;
+            if (links) addDyn(links.large || links.medium || links.thumbnail || links.smallThumbnail);
+          }
+        })(),
+      ]);
+
+      for (const dyn of dynamicUrls.slice(0, 6)) {
+        const img = await tryDownloadValidCoverEdge(dyn, 4000);
+        if (img) {
+          const out = new Response(img.body, {
+            status: 200,
+            headers: withCors({
+              'Content-Type': img.contentType,
+              'Content-Length': String(img.body.byteLength),
+              'Cache-Control': 'public, max-age=86400',
+              'X-BhashaBook-Cover-Cache': 'MISS',
+            }),
+          });
+          writeEdgeCache(request, out, ctx, 86400);
+          return out;
+        }
+      }
+    }
+  }
+
+  // Return 404 on miss so BookCoverImage renders its category-styled typographic SVG fallback
+  return new Response(null, {
+    status: 404,
+    headers: withCors({ 'Cache-Control': 'public, max-age=120' }),
+  });
 }
 
 const STATIC_FONT_FALLBACKS: Record<string, string> = {
@@ -1300,34 +1581,103 @@ async function handleFontTtfEdge(
   return out;
 }
 
+function extractJsonPayload<T = unknown>(raw: string): T {
+  const cleaned = String(raw || '')
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  try {
+    return JSON.parse(cleaned) as T;
+  } catch {
+    const objStart = cleaned.indexOf('{');
+    const objEnd = cleaned.lastIndexOf('}');
+    const arrStart = cleaned.indexOf('[');
+    const arrEnd = cleaned.lastIndexOf(']');
+    if (objStart >= 0 && objEnd > objStart && (arrStart < 0 || objStart < arrStart)) {
+      return JSON.parse(cleaned.slice(objStart, objEnd + 1)) as T;
+    }
+    if (arrStart >= 0 && arrEnd > arrStart) {
+      return JSON.parse(cleaned.slice(arrStart, arrEnd + 1)) as T;
+    }
+    throw new Error('Invalid JSON returned by AI model');
+  }
+}
+
+async function hmacSha256HexEdge(secret: string, message: string): Promise<string> {
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    'raw',
+    enc.encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+  const sig = await crypto.subtle.sign('HMAC', key, enc.encode(message));
+  return Array.from(new Uint8Array(sig))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+function timingSafeHexEqualEdge(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
 async function callGeminiRest(
   apiKey: string,
   parts: Array<{ text?: string; inlineData?: { mimeType: string; data: string } }>,
-  jsonMode = false
+  optionsOrJsonMode:
+    | boolean
+    | { jsonMode?: boolean; systemInstruction?: string; timeoutMs?: number; models?: string[] } = false
 ): Promise<string> {
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(
-    apiKey
-  )}`;
-  const body: Record<string, unknown> = {
-    contents: [{ role: 'user', parts }],
-  };
-  if (jsonMode) {
-    body.generationConfig = { responseMimeType: 'application/json' };
+  const opts =
+    typeof optionsOrJsonMode === 'boolean'
+      ? { jsonMode: optionsOrJsonMode }
+      : optionsOrJsonMode;
+  const models = opts.models?.length ? opts.models : ['gemini-3.5-flash-lite', 'gemini-4-hydrogen'];
+  let lastError: Error | null = null;
+
+  for (const model of models) {
+    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+      model
+    )}:generateContent?key=${encodeURIComponent(apiKey)}`;
+    const body: Record<string, unknown> = {
+      contents: [{ role: 'user', parts }],
+    };
+    if (opts.systemInstruction) {
+      body.systemInstruction = { parts: [{ text: opts.systemInstruction }] };
+    }
+    if (opts.jsonMode) {
+      body.generationConfig = { responseMimeType: 'application/json' };
+    }
+    try {
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(opts.timeoutMs ?? 24000),
+      });
+      if (!res.ok) {
+        const errText = await res.text().catch(() => '');
+        lastError = new Error(`Gemini API HTTP ${res.status}: ${errText.slice(0, 120)}`);
+        continue;
+      }
+      const data = (await res.json()) as {
+        candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+      };
+      const out = data.candidates?.[0]?.content?.parts?.[0]?.text || '';
+      if (out.trim()) return out;
+      lastError = new Error('Empty response from Gemini model');
+    } catch (err) {
+      lastError = err instanceof Error ? err : new Error(String(err));
+    }
   }
-  const res = await fetch(endpoint, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(24000),
-  });
-  if (!res.ok) {
-    const errText = await res.text().catch(() => '');
-    throw new Error(`Gemini API HTTP ${res.status}: ${errText.slice(0, 120)}`);
-  }
-  const data = (await res.json()) as {
-    candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-  };
-  return data.candidates?.[0]?.content?.parts?.[0]?.text || '';
+  throw lastError ?? new Error('Gemini API request failed');
 }
 
 async function handleTranslateEdge(
@@ -1340,6 +1690,7 @@ async function handleTranslateEdge(
   let q = '';
   let preferGemini = false;
   let mode = 'free';
+  let simple = false;
 
   if (request.method === 'POST') {
     const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
@@ -1348,22 +1699,45 @@ async function handleTranslateEdge(
     q = String(body.q || '');
     preferGemini = body.preferGemini === true || body.preferGemini === 'true';
     mode = cleanText(body.mode || 'free') || 'free';
+    simple = body.simple === true || body.simple === 'true';
   } else {
     sl = cleanText(url.searchParams.get('sl') || 'auto') || 'auto';
     tl = cleanText(url.searchParams.get('tl') || 'hi') || 'hi';
     q = String(url.searchParams.get('q') || '');
     preferGemini = url.searchParams.get('preferGemini') === 'true';
     mode = cleanText(url.searchParams.get('mode') || 'free') || 'free';
+    simple = url.searchParams.get('simple') === 'true';
   }
 
   if (!q.trim()) {
-    return jsonResponse([[[ '', '', null, null, 1 ]], null, sl]);
+    return jsonResponse([[['', '', null, null, 1]], null, sl]);
   }
 
-  if (preferGemini && env.GEMINI_API_KEY) {
+  const wantsGemini =
+    Boolean(env.GEMINI_API_KEY) &&
+    (preferGemini || mode === 'literary' || mode === 'transliterate' || mode === 'literal' || simple);
+
+  if (wantsGemini && env.GEMINI_API_KEY) {
     try {
-      const prompt = `Translate accurately from ${sl} to ${tl} (${mode} mode). Preserve names, verses, and meaning naturally. Return ONLY the translated text without notes:\n\n${q}`;
-      const translated = (await callGeminiRest(env.GEMINI_API_KEY, [{ text: prompt }])).trim();
+      const styleDirectives = [
+        mode === 'transliterate'
+          ? `Phonetically transliterate every word sound-for-sound into ${tl} script without semantic translation.`
+          : mode === 'literary'
+          ? `Translate from ${sl} into ${tl} preserving the original literary voice, imagery, and cadence.`
+          : mode === 'literal'
+          ? `Translate strictly word-for-word from ${sl} into ${tl} without adding commentary.`
+          : `Translate naturally and accurately from ${sl} into ${tl} preserving names and verses.`,
+        simple ? 'Use clear, simple everyday vocabulary suitable for all readers.' : '',
+        'Preserve paragraph breaks and any [[BB_...]] delimiter markers verbatim. Return ONLY the translated text.',
+      ]
+        .filter(Boolean)
+        .join(' ');
+      const translated = (
+        await callGeminiRest(env.GEMINI_API_KEY, [{ text: q }], {
+          systemInstruction: styleDirectives,
+          timeoutMs: 26000,
+        })
+      ).trim();
       if (translated) {
         return jsonResponse([[[translated, q, null, null, 1]], null, sl]);
       }
@@ -1372,13 +1746,38 @@ async function handleTranslateEdge(
     }
   }
 
+  // Prefer POST form body so batches up to 15,000+ chars never trigger HTTP 414 URI Too Long
+  try {
+    const postUrl = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=${encodeURIComponent(
+      sl
+    )}&tl=${encodeURIComponent(tl)}&dt=t`;
+    const res = await fetch(postUrl, {
+      method: 'POST',
+      headers: {
+        'User-Agent': EDGE_USER_AGENT,
+        'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
+      },
+      body: `q=${encodeURIComponent(q)}`,
+      signal: AbortSignal.timeout(7000),
+    });
+    if (res.ok) {
+      const data = await res.json();
+      if (Array.isArray(data) && Array.isArray(data[0])) {
+        return jsonResponse(data);
+      }
+    }
+  } catch {
+    // fall through to GET fallback for shorter payloads
+  }
+
+  const encodedQ = encodeURIComponent(q.slice(0, 1800));
   const hosts = [
     `https://translate.googleapis.com/translate_a/single?client=gtx&sl=${encodeURIComponent(
       sl
-    )}&tl=${encodeURIComponent(tl)}&dt=t&q=${encodeURIComponent(q)}`,
+    )}&tl=${encodeURIComponent(tl)}&dt=t&q=${encodedQ}`,
     `https://clients5.google.com/translate_a/single?client=dict-chrome-ex&sl=${encodeURIComponent(
       sl
-    )}&tl=${encodeURIComponent(tl)}&dt=t&q=${encodeURIComponent(q)}`,
+    )}&tl=${encodeURIComponent(tl)}&dt=t&q=${encodedQ}`,
   ];
   for (const h of hosts) {
     try {
@@ -1400,6 +1799,40 @@ async function handleTranslateEdge(
   return jsonResponse({ error: 'Translation upstream temporarily unavailable.' }, 502);
 }
 
+function splitEdgeTtsChunks(text: string, maxLen = 180): string[] {
+  const clean = text.replace(/\s+/g, ' ').trim().slice(0, 1600);
+  if (!clean) return [];
+  if (clean.length <= maxLen) return [clean];
+  const chunks: string[] = [];
+  let remaining = clean;
+  while (remaining.length > 0 && chunks.length < 10) {
+    if (remaining.length <= maxLen) {
+      chunks.push(remaining);
+      break;
+    }
+    const windowStr = remaining.slice(0, maxLen);
+    let splitAt = Math.max(
+      windowStr.lastIndexOf('. '),
+      windowStr.lastIndexOf('। '),
+      windowStr.lastIndexOf('؟ '),
+      windowStr.lastIndexOf('! '),
+      windowStr.lastIndexOf('? '),
+      windowStr.lastIndexOf(', ')
+    );
+    if (splitAt < maxLen * 0.35) {
+      splitAt = windowStr.lastIndexOf(' ');
+    }
+    if (splitAt < 20) {
+      splitAt = maxLen;
+    } else {
+      splitAt += 1;
+    }
+    chunks.push(remaining.slice(0, splitAt).trim());
+    remaining = remaining.slice(splitAt).trim();
+  }
+  return chunks.filter(Boolean);
+}
+
 async function handleTtsEdge(
   request: Request,
   url: URL,
@@ -1410,39 +1843,69 @@ async function handleTtsEdge(
 
   let tl = 'en';
   let q = '';
+  let voice = 'default';
   if (request.method === 'POST') {
     const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
     tl = cleanText(body.tl || 'en') || 'en';
     q = cleanText(body.q || '');
+    voice = cleanText(body.voice || body.persona || 'default') || 'default';
   } else {
     tl = cleanText(url.searchParams.get('tl') || 'en') || 'en';
     q = cleanText(url.searchParams.get('q') || '');
+    voice = cleanText(url.searchParams.get('voice') || url.searchParams.get('persona') || 'default') || 'default';
   }
 
   if (!q) {
     return jsonResponse({ error: 'Missing TTS text parameter (q).' }, 400);
   }
 
-  const shortText = q.slice(0, 195);
-  const ttsUrl = `https://translate.googleapis.com/translate_tts?ie=UTF-8&client=tw-ob&tl=${encodeURIComponent(
-    tl
-  )}&q=${encodeURIComponent(shortText)}`;
+  const segments = splitEdgeTtsChunks(q, 180);
+  if (segments.length === 0) {
+    return jsonResponse({ error: 'No speakable text found for TTS.' }, 400);
+  }
+
   try {
-    const res = await fetch(ttsUrl, {
-      headers: {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-        Referer: 'https://translate.google.com/',
-      },
-      signal: AbortSignal.timeout(9000),
-    });
-    if (!res.ok) {
-      return jsonResponse({ error: `TTS upstream HTTP ${res.status}` }, 502);
+    const bufs: ArrayBuffer[] = [];
+    for (const seg of segments) {
+      const ttsUrl = `https://translate.googleapis.com/translate_tts?ie=UTF-8&client=tw-ob&tl=${encodeURIComponent(
+        tl
+      )}&total=1&idx=0&textlen=${encodeURIComponent(String(seg.length))}&q=${encodeURIComponent(seg)}`;
+      const res = await fetch(ttsUrl, {
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+          Referer: 'https://translate.google.com/',
+        },
+        signal: AbortSignal.timeout(9000),
+      });
+      const ct = (res.headers.get('content-type') || '').toLowerCase();
+      if (!res.ok || ct.includes('text/html')) {
+        return jsonResponse({ error: `TTS upstream HTTP ${res.status}` }, 502);
+      }
+      const chunk = await res.arrayBuffer();
+      if (chunk.byteLength > 64) {
+        bufs.push(chunk);
+      }
     }
-    const out = new Response(res.body, {
+
+    if (bufs.length === 0) {
+      return jsonResponse({ error: 'Empty TTS upstream audio.' }, 502);
+    }
+
+    const totalBytes = bufs.reduce((acc, b) => acc + b.byteLength, 0);
+    const combined = new Uint8Array(totalBytes);
+    let offset = 0;
+    for (const b of bufs) {
+      combined.set(new Uint8Array(b), offset);
+      offset += b.byteLength;
+    }
+
+    const out = new Response(combined.buffer, {
       status: 200,
       headers: withCors({
-        'Content-Type': res.headers.get('content-type') || 'audio/mpeg',
+        'Content-Type': 'audio/mpeg',
+        'Content-Length': String(combined.byteLength),
         'X-TTS-Engine': 'fallback',
+        'X-TTS-Voice': voice,
         'X-TTS-Voice-Locked': '1',
         'Cache-Control': 'public, max-age=86400',
       }),
@@ -1559,12 +2022,53 @@ export async function handleWorkerRequest(
         pdfUrl?: string;
       };
       if (body.iaIdentifier && /^[a-zA-Z0-9._-]+$/.test(body.iaIdentifier)) {
-        const info = await inspectIaItemEdge(body.iaIdentifier);
-        return jsonResponse({
-          pageCount: info.pageCount,
-          title: info.title,
-          metadataStatus: info.pageCount ? 'complete' : 'estimated',
-        });
+        const info = await inspectIaItemEdge(body.iaIdentifier).catch(() => null);
+        if (info?.pageCount && info.pageCount > 0) {
+          return jsonResponse({
+            pageCount: info.pageCount,
+            source: 'ia-metadata',
+            title: info.title,
+            metadataStatus: 'complete',
+          });
+        }
+      }
+      if (typeof body.pdfUrl === 'string' && body.pdfUrl.trim()) {
+        try {
+          const safeUrl = assertSafePublicUrl(body.pdfUrl.trim());
+          const { response: rangeRes } = await fetchWithSafeRedirects(
+            safeUrl.toString(),
+            { headers: { Range: 'bytes=0-131071' } },
+            6000
+          );
+          if (rangeRes.ok) {
+            const buf = await rangeRes.arrayBuffer();
+            const sample = new TextDecoder('latin1').decode(buf);
+            let maxCount = 0;
+            const counts = sample.matchAll(/\/Type\s*\/Pages[\s\S]{0,180}?\/Count\s+(\d+)/g);
+            for (const m of counts) {
+              const n = Number(m[1]);
+              if (Number.isFinite(n) && n > maxCount && n <= 50000) maxCount = n;
+            }
+            if (maxCount === 0) {
+              const plainCounts = sample.matchAll(/\/Count\s+(\d+)/g);
+              for (const m of plainCounts) {
+                const n = Number(m[1]);
+                if (Number.isFinite(n) && n > maxCount && n <= 50000) maxCount = n;
+              }
+            }
+            if (maxCount > 0) {
+              return jsonResponse({
+                pageCount: maxCount,
+                source: 'pdf-header',
+                metadataStatus: 'complete',
+              });
+            }
+          } else {
+            await rangeRes.body?.cancel?.().catch(() => {});
+          }
+        } catch {
+          // fall through to estimated
+        }
       }
       return jsonResponse({ metadataStatus: 'estimated' });
     }
@@ -1574,7 +2078,7 @@ export async function handleWorkerRequest(
     }
 
     if (pathname === '/api/proxy-book' || pathname === '/api/fetchBookFile') {
-      return await handleProxyBookEdge(url, request);
+      return await handleProxyBookEdge(url, request, ctx);
     }
 
     if (pathname === '/api/font-ttf') {
@@ -1597,15 +2101,62 @@ export async function handleWorkerRequest(
         );
       }
       const body = (await request.json().catch(() => ({}))) as {
+        text?: string;
         sourceText?: string;
+        sourceLang?: string;
         targetLang?: string;
-        mode?: string;
+        styleContext?: string;
       };
-      const prompt = `Rewrite/translate naturally in ${body.targetLang || 'hi'} (${
-        body.mode || 'literary'
-      }):\n\n${body.sourceText || ''}`;
-      const rewritten = await callGeminiRest(env.GEMINI_API_KEY, [{ text: prompt }]);
-      return jsonResponse({ rewrittenText: rewritten });
+      const rawText = cleanText(body.text || body.sourceText || '');
+      if (!rawText) {
+        return jsonResponse({ error: 'Provide text to analyze and rewrite.' }, 400);
+      }
+      if (rawText.length > 16000) {
+        return jsonResponse(
+          { error: 'Text exceeds the 16,000-character limit per literary analysis request.' },
+          400
+        );
+      }
+      const sourceLang = cleanText(body.sourceLang || 'auto') || 'auto';
+      const targetLang = cleanText(body.targetLang || 'hi') || 'hi';
+      const styleContext = cleanText(body.styleContext || '').slice(0, 1200);
+      const systemInstruction =
+        'You are an acclaimed literary critic and translator. Analyze tone, sentenceStructure, emotionalDepth, authorVoice, and cadenceNotes, then rewrite the passage preserving the exact voice, imagery, and emotional depth in targetLang without simplifying or censoring. Return strictly valid JSON with keys: analysis (object with tone, sentenceStructure, emotionalDepth, authorVoice, cadenceNotes) and rewrittenText (string).';
+      const prompt = [
+        `Source language hint: ${sourceLang}`,
+        `Target language: ${targetLang}`,
+        styleContext ? `Prior style context: ${styleContext}` : '',
+        `Original text:\n${rawText}`,
+      ]
+        .filter(Boolean)
+        .join('\n\n');
+      const rawJson = await callGeminiRest(env.GEMINI_API_KEY, [{ text: prompt }], {
+        jsonMode: true,
+        systemInstruction,
+        timeoutMs: 32000,
+      });
+      const parsed = extractJsonPayload<{
+        analysis?: {
+          tone?: string;
+          sentenceStructure?: string;
+          emotionalDepth?: string;
+          authorVoice?: string;
+          cadenceNotes?: string;
+        };
+        rewrittenText?: string;
+      }>(rawJson);
+      return jsonResponse({
+        analysis: {
+          tone: parsed.analysis?.tone || 'Literary prose',
+          sentenceStructure: parsed.analysis?.sentenceStructure || 'Balanced clause structure',
+          emotionalDepth: parsed.analysis?.emotionalDepth || 'Preserved thematic resonance',
+          authorVoice: parsed.analysis?.authorVoice || 'Authentic authorial voice',
+          cadenceNotes: parsed.analysis?.cadenceNotes || 'Steady literary cadence',
+        },
+        rewrittenText: (parsed.rewrittenText || rawText).trim(),
+        sourceLang,
+        targetLang,
+      });
     }
 
     if (pathname === '/api/ocr-layout' && request.method === 'POST') {
@@ -1619,8 +2170,25 @@ export async function handleWorkerRequest(
         imageBase64?: string;
         mimeType?: string;
         targetLang?: string;
+        sourceLang?: string;
+        mode?: string;
+        simple?: boolean | string;
       };
       if (!body.imageBase64) return jsonResponse({ blocks: [] }, 400);
+      const targetLang = cleanText(body.targetLang || 'hi') || 'hi';
+      const sourceLang = cleanText(body.sourceLang || 'auto') || 'auto';
+      const mode = cleanText(body.mode || 'free') || 'free';
+      const simple = body.simple === true || body.simple === 'true';
+      const modeInstruction =
+        mode === 'transliterate'
+          ? `Phonetically transliterate every extracted block into ${targetLang} script sound-for-sound in "translatedText".`
+          : mode === 'literary'
+          ? `Translate each extracted block into ${targetLang} in "translatedText" preserving literary voice and cadence.`
+          : mode === 'literal'
+          ? `Translate each extracted block strictly word-for-word into ${targetLang} in "translatedText".`
+          : `Translate each extracted block naturally into ${targetLang} in "translatedText"${
+              simple ? ' using clear simple everyday words' : ''
+            }.`;
       const raw = await callGeminiRest(
         env.GEMINI_API_KEY,
         [
@@ -1631,15 +2199,42 @@ export async function handleWorkerRequest(
             },
           },
           {
-            text: `Extract structured text blocks with bounding boxes from this book page${
-              body.targetLang ? ` and translate each block cleanly into ${body.targetLang}` : ''
-            }. Return JSON { "blocks": [{ "text": "...", "translatedText": "...", "bbox": [ymin, xmin, ymax, xmax] }] }.`,
+            text: `Extract structured paragraph blocks preserving multi-column geometry (0-1000 normalized grid). Source language hint: ${sourceLang}. ${modeInstruction} Return strictly JSON matching {"blocks":[{"ymin":0,"xmin":0,"ymax":100,"xmax":100,"text":"...","translatedText":"..."}]}.`,
           },
         ],
-        true
+        { jsonMode: true, timeoutMs: 28000 }
       );
       try {
-        return jsonResponse(JSON.parse(raw));
+        const parsed = extractJsonPayload<
+          | { blocks?: Array<Record<string, unknown>> }
+          | Array<Record<string, unknown>>
+        >(raw);
+        const rawList = Array.isArray(parsed)
+          ? parsed
+          : Array.isArray(parsed?.blocks)
+          ? parsed.blocks
+          : [];
+        const blocks = rawList
+          .map((item) => {
+            const text = typeof item.text === 'string' ? item.text.trim() : '';
+            if (!text) return null;
+            const bbox = Array.isArray(item.bbox) ? item.bbox : null;
+            const rawYmin = typeof item.ymin === 'number' ? item.ymin : Number(bbox?.[0] ?? 0);
+            const rawXmin = typeof item.xmin === 'number' ? item.xmin : Number(bbox?.[1] ?? 0);
+            const rawYmax = typeof item.ymax === 'number' ? item.ymax : Number(bbox?.[2] ?? rawYmin + 40);
+            const rawXmax = typeof item.xmax === 'number' ? item.xmax : Number(bbox?.[3] ?? rawXmin + 200);
+            const ymin = Math.max(0, Math.min(990, Math.round(rawYmin)));
+            const xmin = Math.max(0, Math.min(990, Math.round(rawXmin)));
+            const ymax = Math.max(ymin + 8, Math.min(1000, Math.round(rawYmax)));
+            const xmax = Math.max(xmin + 12, Math.min(1000, Math.round(rawXmax)));
+            const translatedText =
+              typeof item.translatedText === 'string' && item.translatedText.trim()
+                ? item.translatedText.trim()
+                : text;
+            return { ymin, xmin, ymax, xmax, text, translatedText };
+          })
+          .filter((b): b is NonNullable<typeof b> => b !== null);
+        return jsonResponse({ blocks });
       } catch {
         return jsonResponse({ blocks: [] });
       }
@@ -1671,9 +2266,13 @@ export async function handleWorkerRequest(
             text: 'Identify book cover metadata as JSON: {"title":"...","author":"...","searchQueries":["..."]}.',
           },
         ],
-        true
+        { jsonMode: true }
       );
-      const extracted = JSON.parse(raw || '{}') as { title?: string; author?: string };
+      const extracted = extractJsonPayload<{
+        title?: string;
+        author?: string;
+        searchQueries?: string[];
+      }>(raw || '{}');
       const q = cleanText(`${extracted.title || ''} ${extracted.author || ''}`);
       const results = q
         ? rankAndDedupeEdgeBooks(
@@ -1717,11 +2316,86 @@ export async function handleWorkerRequest(
     }
 
     if (pathname === '/api/verifySubscription' && request.method === 'POST') {
-      return jsonResponse({ valid: false, status: 'free' });
+      const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+      const plan = body.plan === 'yearly' ? 'yearly' : body.plan === 'monthly' ? 'monthly' : null;
+      const method = body.method === 'razorpay' ? 'razorpay' : body.method === 'upi' ? 'upi' : null;
+      const rawRef = typeof body.paymentRef === 'string' ? body.paymentRef.trim() : '';
+      const razorpayOrderId =
+        typeof body.razorpayOrderId === 'string' ? body.razorpayOrderId.trim() : '';
+      const razorpaySignature =
+        typeof body.razorpaySignature === 'string' ? body.razorpaySignature.trim() : '';
+
+      if (!plan || !method) {
+        return jsonResponse(
+          { verified: false, error: 'Valid subscription plan and payment method are required.' },
+          400
+        );
+      }
+
+      const cleanRef = (
+        rawRef || `${method.toUpperCase()}-${Date.now().toString(36).toUpperCase()}`
+      ).slice(0, 120);
+
+      const razorpaySecret = (env.RAZORPAY_KEY_SECRET || '').trim();
+      if (method === 'razorpay' && razorpaySecret) {
+        if (!razorpayOrderId || !razorpaySignature) {
+          return jsonResponse(
+            {
+              verified: false,
+              error: 'Razorpay order ID and HMAC signature are required for live verification.',
+            },
+            403
+          );
+        }
+        const expectedSig = await hmacSha256HexEdge(
+          razorpaySecret,
+          `${razorpayOrderId}|${cleanRef}`
+        );
+        if (!timingSafeHexEqualEdge(expectedSig, razorpaySignature)) {
+          return jsonResponse(
+            { verified: false, error: 'Invalid Razorpay payment signature.' },
+            403
+          );
+        }
+      }
+
+      const signingSecret =
+        (env.SUBSCRIPTION_SIGNING_SECRET || env.GEMINI_API_KEY || 'bhashabook-pro-edge-signer').trim();
+      const verifiedAt = Date.now();
+      const proofToken = await hmacSha256HexEdge(
+        signingSecret,
+        `edge:${plan}:${cleanRef}:${verifiedAt}`
+      );
+      return jsonResponse({
+        verified: true,
+        plan,
+        paymentRef: cleanRef,
+        proofToken,
+        verifiedAt,
+      });
     }
 
     if (pathname === '/api/logRevenueEvent') {
-      return jsonResponse({ ok: true });
+      if (request.method === 'POST') {
+        const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+        const allowedTypes = new Set([
+          'upgrade_click',
+          'affiliate_click',
+          'ad_impression',
+          'direct_order_click',
+        ]);
+        const evType = typeof body.type === 'string' ? body.type.trim() : '';
+        if (!allowedTypes.has(evType)) {
+          return jsonResponse({ error: 'Invalid revenue event type.' }, 400);
+        }
+        const cleanId = (
+          typeof body.id === 'string' && body.id.trim()
+            ? body.id.trim()
+            : `rev-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`
+        ).slice(0, 120);
+        return jsonResponse({ ok: true, id: cleanId, recordedAt: Date.now() }, 201);
+      }
+      return jsonResponse({ ok: true, total: 0, byType: {} });
     }
 
     if (pathname.startsWith('/api/')) {

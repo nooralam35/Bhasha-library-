@@ -90,7 +90,7 @@ import {
   ensureBookHasOriginalPdf,
   parseUploadedFile,
 } from './services/parsers';
-import { isLegacySyntheticBookPdf } from './services/pdfExporter';
+import { isLegacySyntheticBookPdf, isSyntheticBookPdf } from './services/pdfExporter';
 import {
   extractPdfSinglePageParagraphs,
   scheduleAdjacentPdfPrefetch,
@@ -643,9 +643,11 @@ export default function App() {
         return next;
       });
 
+      const defaultDuration =
+        options?.actionLabel || resolvedTone === 'error' ? 8500 : 3800;
       const timerId = window.setTimeout(() => {
         dismissToast(id);
-      }, options?.durationMs ?? (options?.actionLabel ? 7500 : 3800));
+      }, options?.durationMs ?? defaultDuration);
       toastTimersRef.current.set(id, timerId);
     },
     [dismissToast]
@@ -2620,9 +2622,22 @@ export default function App() {
         return true;
       });
 
+      const hasOriginalPdfOrIa = Boolean(effectivePdfUrl || item.iaIdentifier);
       for (const cand of candidates) {
         if (cand.rawPdfBlob && isDirectPrintPlaceholderBook(cand) && (await isLegacySyntheticBookPdf(cand.rawPdfBlob))) {
           continue;
+        }
+        // Reject previously cached synthesized OCR/TXT PDFs whenever a real original PDF or Archive scan exists
+        if (hasOriginalPdfOrIa && requireExactPdfSource) {
+          if (cand.pageCountSource === 'pdf-synthesizer') {
+            continue;
+          }
+          if (cand.format !== 'pdf' && !cand.directPrintNoOcr) {
+            continue;
+          }
+          if (cand.rawPdfBlob && (await isSyntheticBookPdf(cand.rawPdfBlob))) {
+            continue;
+          }
         }
         return cand;
       }
@@ -2694,11 +2709,21 @@ export default function App() {
       setImportingActionMode(mode);
       setImportProgress({ stage: `Opening ${item.title}…`, percent: 8 });
       try {
+        const hasOriginalPdfOrIa = Boolean(
+          item.formats?.pdf || item.normalized?.pdfUrl || item.iaIdentifier
+        );
         let parsedBook = await findValidCachedBookForWorldItem(item, true);
         if (!parsedBook) {
-          parsedBook = await importWorldBook(item, category, (stage, percent) => {
-            setImportProgress({ stage, percent });
-          });
+          parsedBook = await importWorldBook(
+            item,
+            category,
+            (stage, percent) => {
+              setImportProgress({ stage, percent });
+            },
+            mode === 'read' && hasOriginalPdfOrIa
+              ? { requireOriginalPdfOrScan: true }
+              : undefined
+          );
           await saveBook(parsedBook);
           syncBookToCloudIfSignedIn(parsedBook);
           setBooks((prev) => [parsedBook!, ...prev]);
@@ -2882,7 +2907,14 @@ export default function App() {
           showNotice(`Opened “${parsedBook.title}” in Original PDF (${pageNote}).`);
         }
       } catch (err) {
-        showNotice(err instanceof Error ? err.message : 'Unable to open this edition.');
+        const msg = err instanceof Error ? err.message : 'Unable to open this edition.';
+        showNotice(msg, 'error', {
+          actionLabel: 'Retry',
+          onAction: () => {
+            void handleImportWorldBook(item, category, mode);
+          },
+          durationMs: 9500,
+        });
       } finally {
         worldActionLockRef.current = false;
         setImportingWorldId(null);

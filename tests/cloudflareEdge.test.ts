@@ -229,3 +229,85 @@ test('Cloudflare Worker /api/translate returns GTX array format expected by fron
     globalThis.fetch = originalFetch;
   }
 });
+
+test('Cloudflare Worker forwards IA workable mirror PDFs in alternatePdfs and preserves arXiv slash IDs', async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const u = String(input);
+    const method = (init?.method || 'GET').toUpperCase();
+    if (u.includes('archive.org/metadata/sample_scan_item')) {
+      return new Response(
+        JSON.stringify({
+          d1: 'ia800100.us.archive.org',
+          dir: '/10/items/sample_scan_item',
+          alternate_locations: {
+            workable: [{ server: 'dn790001.ca.archive.org', dir: '/0/items/sample_scan_item' }],
+          },
+          metadata: { imagecount: 12 },
+          files: [{ name: 'sample_scan.pdf', format: 'Image Container PDF', size: '120000' }],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
+    }
+    if (method === 'HEAD' || u.includes('sample_scan.pdf')) {
+      return new Response('%PDF-1.4\n', {
+        status: 206,
+        headers: { 'content-type': 'application/pdf', 'content-length': '120000' },
+      });
+    }
+    if (u.includes('export.arxiv.org/api/query')) {
+      return new Response(
+        `<?xml version="1.0" encoding="UTF-8"?>
+        <feed xmlns="http://www.w3.org/2005/Atom">
+          <entry>
+            <id>http://arxiv.org/abs/physics/0601001v1</id>
+            <published>2006-01-01T00:00:00Z</published>
+            <title>Sample Physics Paper</title>
+            <summary>Test abstract</summary>
+            <author><name>A. Researcher</name></author>
+          </entry>
+        </feed>`,
+        { status: 200, headers: { 'content-type': 'application/atom+xml' } }
+      );
+    }
+    return new Response(JSON.stringify({ docs: [], results: [] }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+  }) as typeof fetch;
+
+  try {
+    const env = createMockEnv();
+    const resolveRes = await handleWorkerRequest(
+      new Request(
+        'https://bhasha-library.bhashalibrary.workers.dev/api/resolve-book-formats?ia=sample_scan_item'
+      ),
+      env
+    );
+    assert.equal(resolveRes.status, 200);
+    const resolved = (await resolveRes.json()) as {
+      pdf?: string;
+      alternatePdfs?: string[];
+    };
+    assert.ok(resolved.pdf?.includes('sample_scan.pdf'));
+    assert.ok(
+      resolved.alternatePdfs?.some((u) => u.includes('dn790001.ca.archive.org')),
+      `Expected workable mirror in alternatePdfs, got ${JSON.stringify(resolved.alternatePdfs)}`
+    );
+
+    const arxivSearchRes = await handleWorkerRequest(
+      new Request(
+        'https://bhasha-library.bhashalibrary.workers.dev/api/world-search?q=physics'
+      ),
+      env
+    );
+    assert.equal(arxivSearchRes.status, 200);
+    const searchJson = (await arxivSearchRes.json()) as {
+      results: Array<{ id: string; formats?: { pdf?: string } }>;
+    };
+    const arxivItem = searchJson.results.find((r) => r.id.startsWith('arxiv-'));
+    assert.equal(arxivItem?.formats?.pdf, 'https://arxiv.org/pdf/physics/0601001v1.pdf');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

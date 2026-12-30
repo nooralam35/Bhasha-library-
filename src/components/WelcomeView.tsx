@@ -20,6 +20,8 @@ import {
 import { useAuth } from '../contexts/AuthContext';
 import type { AppTab } from '../types';
 import { BhashaLibraryMark } from './TopNav';
+import welcomeHeroImg from '../assets/images/welcome_hero_library_1798262306113.jpg';
+import welcomeAudiobookImg from '../assets/images/welcome_audiobook_study_1798262307635.jpg';
 
 interface WelcomeViewProps {
   booksCount: number;
@@ -409,7 +411,7 @@ export const WelcomeView: React.FC<WelcomeViewProps> = ({
           <div className="relative w-full rounded-xl overflow-hidden border border-[#D6CEBE] dark:border-[#3A342E] bg-[#F3EFE6] dark:bg-[#201D1A] aspect-[16/10] lg:aspect-auto lg:h-full min-h-[240px]">
             {!heroImgError ? (
               <img
-                src="/src/assets/images/welcome_hero_library_1798262306113.jpg"
+                src={welcomeHeroImg}
                 alt="Open hardcover book beside bronze studio headphones on a sunlit archival reading desk"
                 referrerPolicy="no-referrer"
                 onError={() => setHeroImgError(true)}
@@ -646,7 +648,7 @@ export const WelcomeView: React.FC<WelcomeViewProps> = ({
               <div className="rounded-lg overflow-hidden border border-[#D6CEBE] dark:border-[#3A342E] aspect-[4/3] bg-[#EBE6DF] dark:bg-[#161412]">
                 {!audioImgError ? (
                   <img
-                    src="/src/assets/images/welcome_audiobook_study_1798262307635.jpg"
+                    src={welcomeAudiobookImg}
                     alt="Printed manuscript, e-reader tablet, and studio headphones for audiobook playback"
                     referrerPolicy="no-referrer"
                     onError={() => setAudioImgError(true)}

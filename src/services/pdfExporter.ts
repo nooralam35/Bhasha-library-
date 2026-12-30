@@ -1231,6 +1231,18 @@ export async function isLegacySyntheticBookPdf(blob: Blob): Promise<boolean> {
   }
 }
 
+export async function isSyntheticBookPdf(blob: Blob): Promise<boolean> {
+  try {
+    const head = await blob.slice(0, 200).text();
+    return (
+      head.includes('BhashaBook-BookPDF-v2') ||
+      head.startsWith('%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>')
+    );
+  } catch {
+    return false;
+  }
+}
+
 export interface NativeBookPdfPackage {
   pdfBlob: Blob;
   totalPages: number;
