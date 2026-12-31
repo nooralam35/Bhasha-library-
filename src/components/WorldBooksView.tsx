@@ -3696,6 +3696,25 @@ export const WorldBooksView: React.FC<WorldBooksViewProps> = ({
         slotId="world-catalog-bottom"
         onUpgradeClick={onOpenProModal}
       />
+
+      {isAnyTransferActive && importProgress && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-4 right-4 z-40 w-[min(340px,calc(100vw-2rem))] p-3.5 rounded-lg border border-[#B45309]/50 bg-[#FBF9F5]/95 dark:bg-[#201D1A]/95 backdrop-blur-sm shadow-lg"
+        >
+          <div className="flex items-center justify-between gap-2 text-xs font-medium text-[#1C1917] dark:text-[#F5F2EB] mb-1.5">
+            <span className="truncate">{importProgress.stage}</span>
+            <span className="font-mono tabular-nums shrink-0">{importProgress.percent}%</span>
+          </div>
+          <div className="w-full h-1.5 bg-[#D6CEBE] dark:bg-[#3A342E] rounded-full overflow-hidden">
+            <div
+              className="h-full bg-[#B45309] transition-all duration-150"
+              style={{ width: `${importProgress.percent}%` }}
+            />
+          </div>
+        </div>
+      )}
     </section>
   );
 };

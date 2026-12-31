@@ -33,9 +33,11 @@ function parseArxivEntries(xml: string): WorldBookResult[] {
 
     const absUrl = sanitizeExternalHttpUrl(cleanWhitespace(idMatch[1]));
     if (!absUrl) continue;
-    const pdfUrl = sanitizeExternalHttpUrl(`${absUrl.replace('/abs/', '/pdf/')}.pdf`);
+    const arxivIdMatch = absUrl.match(/\/abs\/([^?#]+)/i);
+    const arxivId = arxivIdMatch?.[1] || absUrl.split('/').pop() || '';
+    const pdfUrl = sanitizeExternalHttpUrl(`https://arxiv.org/pdf/${arxivId}.pdf`);
     const cleanTitle = decodeBasicEntities(cleanWhitespace(titleMatch[1]));
-    const arxivId = absUrl.split('/').pop() || cleanTitle;
+    if (!arxivId) continue;
 
     let parsedPageCount: number | undefined;
     if (commentMatch) {

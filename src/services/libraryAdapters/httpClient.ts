@@ -32,6 +32,36 @@ function isBrowserRuntime(): boolean {
   return typeof window !== 'undefined' && typeof window.location !== 'undefined';
 }
 
+function isSameOriginOrRelativeUrl(targetUrl: string): boolean {
+  if (targetUrl.startsWith('/')) return true;
+  if (!isBrowserRuntime()) return false;
+  try {
+    return new URL(targetUrl).origin === window.location.origin;
+  } catch {
+    return false;
+  }
+}
+
+function buildRequestHeaders(
+  targetUrl: string,
+  extraHeaders?: Record<string, string>,
+  baseAccept?: string
+): Record<string, string> | undefined {
+  const browser = isBrowserRuntime();
+  const sameOrigin = isSameOriginOrRelativeUrl(targetUrl);
+  const headers: Record<string, string> = {};
+  if (baseAccept) {
+    headers.Accept = baseAccept;
+  }
+  if (!browser) {
+    headers['User-Agent'] = USER_AGENT;
+  }
+  if ((!browser || sameOrigin) && extraHeaders) {
+    Object.assign(headers, extraHeaders);
+  }
+  return Object.keys(headers).length > 0 ? headers : undefined;
+}
+
 function isThirdPartyCorsProxy(url: string): boolean {
   return url.includes('api.allorigins.win/') || url.includes('corsproxy.io/');
 }
@@ -305,17 +335,17 @@ export async function fetchResponseWithCorsFallback(
 
     const { signal, cleanup } = createLinkedSignal(attemptTimeout, externalSignal);
     try {
-      const headers: Record<string, string> = candidateUrl.startsWith('/')
-        ? { ...(extraHeaders || {}) }
-        : {
-            'User-Agent': USER_AGENT,
-            ...(expectJson ? { Accept: 'application/json, text/plain;q=0.9, */*;q=0.8' } : {}),
-            ...(extraHeaders || {}),
-          };
+      const headers = buildRequestHeaders(
+        candidateUrl,
+        extraHeaders,
+        !candidateUrl.startsWith('/') && expectJson
+          ? 'application/json, text/plain;q=0.9, */*;q=0.8'
+          : undefined
+      );
 
       const res = await fetch(candidateUrl, {
         signal,
-        headers: Object.keys(headers).length > 0 ? headers : undefined,
+        headers,
       });
       if (!res.ok || res.status === 204) {
         throw await formatHttpResponseError(res, candidateUrl);
@@ -426,13 +456,11 @@ export async function fetchVerifiedPdfWithCorsFallback(
 
     const { signal, cleanup } = createLinkedSignal(attemptTimeout, externalSignal);
     try {
-      const headers: Record<string, string> = candidateUrl.startsWith('/')
-        ? { ...(extraHeaders || {}) }
-        : { 'User-Agent': USER_AGENT, ...(extraHeaders || {}) };
+      const headers = buildRequestHeaders(candidateUrl, extraHeaders);
 
       const res = await fetch(candidateUrl, {
         signal,
-        headers: Object.keys(headers).length > 0 ? headers : undefined,
+        headers,
       });
       if (!res.ok || res.status === 204) {
         throw await formatHttpResponseError(res, candidateUrl);
@@ -508,11 +536,11 @@ export async function fetchJsonWithTimeout<T>(
     try {
       const res = await fetch(url, {
         signal,
-        headers: {
-          Accept: 'application/json, text/plain;q=0.9, */*;q=0.8',
-          'User-Agent': USER_AGENT,
-          ...extraHeaders,
-        },
+        headers: buildRequestHeaders(
+          url,
+          extraHeaders,
+          'application/json, text/plain;q=0.9, */*;q=0.8'
+        ),
       });
       if (!res.ok) throw await formatHttpResponseError(res, url);
       return (await res.json()) as T;
@@ -555,10 +583,7 @@ export async function fetchTextWithTimeout(
   try {
     const res = await fetch(url, {
       signal,
-      headers: {
-        'User-Agent': USER_AGENT,
-        ...extraHeaders,
-      },
+      headers: buildRequestHeaders(url, extraHeaders),
     });
     if (!res.ok) throw await formatHttpResponseError(res, url);
     return await res.text();
@@ -987,11 +1012,11 @@ export async function fetchJsonWithCorsFallback<T>(
   try {
     const res = await fetch(url, {
       signal,
-      headers: {
-        Accept: 'application/json, text/plain;q=0.9, */*;q=0.8',
-        'User-Agent': USER_AGENT,
-        ...extraHeaders,
-      },
+      headers: buildRequestHeaders(
+        url,
+        extraHeaders,
+        'application/json, text/plain;q=0.9, */*;q=0.8'
+      ),
     });
     if (!res.ok) throw await formatHttpResponseError(res, url);
     return (await res.json()) as T;

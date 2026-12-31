@@ -89,7 +89,8 @@ import {
   ensureBookHasOriginalPdf,
   parseUploadedFile,
 } from './services/parsers';
-import { isLegacySyntheticBookPdf } from './services/pdfExporter';
+import { isLegacySyntheticBookPdf, isSyntheticBookPdf } from './services/pdfExporter';
+import { isWeakExternalPdfUrl } from './services/searchRelevance';
 import {
   extractPdfSinglePageParagraphs,
   scheduleAdjacentPdfPrefetch,
@@ -2584,7 +2585,11 @@ export default function App() {
   );
 
   const findValidCachedBookForWorldItem = useCallback(
-    async (item: WorldBookResult, requireExactPdfSource = false): Promise<BookRecord | undefined> => {
+    async (
+      item: WorldBookResult,
+      requireExactPdfSource = false,
+      requireOriginalPdf = false
+    ): Promise<BookRecord | undefined> => {
       const effectivePdfUrl = item.formats?.pdf || item.normalized?.pdfUrl || undefined;
       const effectiveEpubUrl = item.formats?.epub || item.normalized?.epubUrl || undefined;
       const effectiveTxtUrl = item.formats?.txt || item.normalized?.textUrl || undefined;
@@ -2605,6 +2610,12 @@ export default function App() {
         if (requireExactPdfSource && effectivePdfUrl && !b.directPrintNoOcr && b.sourceUrl !== effectivePdfUrl) {
           return false;
         }
+        if (
+          requireOriginalPdf &&
+          (b.pageCountSource === 'pdf-synthesizer' || b.format === 'epub' || b.format === 'txt')
+        ) {
+          return false;
+        }
         // Reject partial/bwb_ cached PDF if current item resolves to a complete non-partial edition
         if (
           item.formats.pdf &&
@@ -2619,7 +2630,11 @@ export default function App() {
       });
 
       for (const cand of candidates) {
-        if (cand.rawPdfBlob && isDirectPrintPlaceholderBook(cand) && (await isLegacySyntheticBookPdf(cand.rawPdfBlob))) {
+        if (
+          cand.rawPdfBlob &&
+          (requireOriginalPdf || isDirectPrintPlaceholderBook(cand)) &&
+          (await isSyntheticBookPdf(cand.rawPdfBlob))
+        ) {
           continue;
         }
         return cand;
@@ -2637,7 +2652,7 @@ export default function App() {
       setImportingActionMode('read');
       setImportProgress({ stage: `Resolving ${item.title} (no OCR)…`, percent: 8 });
       try {
-        let parsedBook = await findValidCachedBookForWorldItem(item, false);
+        let parsedBook = await findValidCachedBookForWorldItem(item, false, true);
         if (!parsedBook) {
           parsedBook = await importWorldBookDirectPrint(item, category, (stage, percent) => {
             setImportProgress({ stage, percent });
@@ -2666,7 +2681,17 @@ export default function App() {
         setReaderSubTab('original');
         showNotice(`Opened “${parsedBook.title}” in Original PDF (No OCR).`);
       } catch (err) {
-        showNotice(err instanceof Error ? err.message : 'Unable to open this original print record.');
+        showNotice(
+          err instanceof Error ? err.message : 'Unable to open this original print record.',
+          'error',
+          {
+            durationMs: 8000,
+            actionLabel: 'Retry',
+            onAction: () => {
+              void handleImportWorldPrintBook(item, category);
+            },
+          }
+        );
       } finally {
         worldActionLockRef.current = false;
         setImportingWorldId(null);
@@ -2688,15 +2713,37 @@ export default function App() {
         ambientSoundEngine.unlock();
       }
 
+      const itemPdf = item.formats?.pdf || item.normalized?.pdfUrl;
+      const hasStrongItemPdf = Boolean(itemPdf && !isWeakExternalPdfUrl(itemPdf));
+      const hasOriginalPdfOrIa = Boolean(
+        hasStrongItemPdf ||
+          item.iaIdentifier ||
+          (item.sources || []).some((s) =>
+            /internet archive|open library|wikimedia commons|library of congress|arxiv|oapen|openstax|libretexts/i.test(
+              s
+            )
+          )
+      );
+      const requireOriginalPdfOrScan = mode === 'read' && hasOriginalPdfOrIa;
+
       setImportingWorldId(item.id);
       setImportingActionMode(mode);
       setImportProgress({ stage: `Opening ${item.title}…`, percent: 8 });
       try {
-        let parsedBook = await findValidCachedBookForWorldItem(item, true);
+        let parsedBook = await findValidCachedBookForWorldItem(
+          item,
+          true,
+          requireOriginalPdfOrScan
+        );
         if (!parsedBook) {
-          parsedBook = await importWorldBook(item, category, (stage, percent) => {
-            setImportProgress({ stage, percent });
-          });
+          parsedBook = await importWorldBook(
+            item,
+            category,
+            (stage, percent) => {
+              setImportProgress({ stage, percent });
+            },
+            { requireOriginalPdfOrScan }
+          );
           await saveBook(parsedBook);
           syncBookToCloudIfSignedIn(parsedBook);
           setBooks((prev) => [parsedBook!, ...prev]);
@@ -2880,7 +2927,13 @@ export default function App() {
           showNotice(`Opened “${parsedBook.title}” in Original PDF (${pageNote}).`);
         }
       } catch (err) {
-        showNotice(err instanceof Error ? err.message : 'Unable to open this edition.');
+        showNotice(err instanceof Error ? err.message : 'Unable to open this edition.', 'error', {
+          durationMs: 8000,
+          actionLabel: 'Retry',
+          onAction: () => {
+            void handleImportWorldBook(item, category, mode);
+          },
+        });
       } finally {
         worldActionLockRef.current = false;
         setImportingWorldId(null);
@@ -3110,7 +3163,10 @@ export default function App() {
       setImportProgress({ stage: `Downloading “${item.title}”…`, percent: 5 });
       showNotice(`Downloading “${item.title}”...`, 'info');
       try {
-        const cachedBook = await findValidCachedBookForWorldItem(item, true);
+        const hasOriginalSource = Boolean(
+          (item.formats?.pdf && !isWeakExternalPdfUrl(item.formats.pdf)) || item.iaIdentifier
+        );
+        const cachedBook = await findValidCachedBookForWorldItem(item, true, hasOriginalSource);
         const ext = await downloadFullPdfForWorldBook(
           item,
           (stage, percent) => {

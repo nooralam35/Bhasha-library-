@@ -813,21 +813,10 @@ export async function exportScanImagesToPdfBlob(
   fallbackSections?: PdfExportSection[]
 ): Promise<Blob> {
   if (imageBlobs.length === 0) {
-    return exportSectionsToPdfBlob(
-      title,
-      author,
-      fallbackSections && fallbackSections.length > 0
-        ? fallbackSections
-        : [
-            {
-              heading: 'Edition Record',
-              paragraphs: [
-                `${title} — ${author}.`,
-                'Archived catalog edition prepared via BhashaBook.',
-              ],
-            },
-          ]
-    );
+    if (fallbackSections && fallbackSections.length > 0) {
+      return exportSectionsToPdfBlob(title, author, fallbackSections);
+    }
+    throw new Error(`No scanned page images were available to compile for "${title}".`);
   }
 
   const pages: Array<{ bytes: Uint8Array; width: number; height: number }> = [];
@@ -863,13 +852,10 @@ export async function exportScanImagesToPdfBlob(
   }
 
   if (pages.length === 0) {
-    return exportSectionsToPdfBlob(
-      title,
-      author,
-      fallbackSections && fallbackSections.length > 0
-        ? fallbackSections
-        : [{ heading: title, paragraphs: [`Author: ${author}`] }]
-    );
+    if (fallbackSections && fallbackSections.length > 0) {
+      return exportSectionsToPdfBlob(title, author, fallbackSections);
+    }
+    throw new Error(`Scanned page images could not be decoded for "${title}".`);
   }
 
   return assemblePdfFromJpegsWithPdfLib(pages, title, author);
@@ -1226,6 +1212,16 @@ export async function isLegacySyntheticBookPdf(blob: Blob): Promise<boolean> {
       head.startsWith('%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>') &&
       !head.includes('BhashaBook-BookPDF-v2')
     );
+  } catch {
+    return false;
+  }
+}
+
+export async function isSyntheticBookPdf(blob: Blob): Promise<boolean> {
+  try {
+    const head = await blob.slice(0, 180).text();
+    if (head.includes('BhashaBook-BookPDF-v2')) return true;
+    return await isLegacySyntheticBookPdf(blob);
   } catch {
     return false;
   }

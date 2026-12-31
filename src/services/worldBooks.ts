@@ -25,6 +25,7 @@ import {
   exportLayoutPreservedPdfBlob,
   exportScanImagesToPdfBlob,
   exportSectionsToPdfBlob,
+  isSyntheticBookPdf,
 } from './pdfExporter';
 import {
   googleBooksAdapter,
@@ -1623,6 +1624,9 @@ function parseContentRangeTotal(headerValue: string | null): { start: number; to
   return { start, total: Number.isFinite(total) ? total : 0 };
 }
 
+export const PDF_RANGE_CHUNK_BYTES = 8 * 1024 * 1024;
+const CHUNK_READ_STALL_TIMEOUT_MS = 15_000;
+
 export async function downloadBufferWithResume(params: {
   url: string;
   label: string;
@@ -1630,7 +1634,7 @@ export async function downloadBufferWithResume(params: {
   onProgress?: ParseProgressCallback;
   signal?: AbortSignal;
   maxRetries?: number;
-  fetcher?: (rangeOffset: number) => Promise<Response>;
+  fetcher?: (rangeOffset: number, rangeEnd?: number) => Promise<Response>;
 }): Promise<{ buffer: ArrayBuffer; resumedCount: number }> {
   const {
     url,
@@ -1648,55 +1652,63 @@ export async function downloadBufferWithResume(params: {
   let supportsRange = false;
   let resumedCount = 0;
   let lastError: unknown = null;
-  const backoffMs = [0, 450, 950, 1600];
+  let consecutiveFailures = 0;
+  const backoffMs = [0, 400, 900, 1600];
   const policy = getOptimizationPolicy();
+  const preferProxy = !fetcher ? shouldPreferProxy(url, expectPdf) : false;
+  const useBoundedRangeChunks = Boolean(expectPdf && (preferProxy || fetcher));
+  let zeroByteRetries = 0;
+  const maxZeroByteRetries = 2;
 
-  const performFetch = (offset: number): Promise<Response> => {
-    if (fetcher) return fetcher(offset);
-    const extraHeaders = offset > 0 ? { Range: `bytes=${offset}-` } : undefined;
+  const performFetch = (offset: number, chunkEnd?: number): Promise<Response> => {
+    if (fetcher) return fetcher(offset, chunkEnd);
+    const extraHeaders =
+      typeof chunkEnd === 'number' && chunkEnd >= offset
+        ? { Range: `bytes=${offset}-${chunkEnd}` }
+        : offset > 0
+        ? { Range: `bytes=${offset}-` }
+        : undefined;
     return fetchResponseWithCorsFallback(url, {
       timeoutMs: Math.max(DOWNLOAD_HTTP_TIMEOUT_MS, policy.downloadTimeoutMs),
       externalSignal: signal,
       expectPdf,
-      preferLocalProxyFirst: shouldPreferProxy(url, expectPdf),
+      preferLocalProxyFirst: preferProxy,
       extraHeaders,
     });
   };
 
-  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+  while (true) {
     if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
-    if (attempt > 0) {
-      const waitMs = backoffMs[Math.min(attempt, backoffMs.length - 1)] || 950;
-      const resumeNote = received > 0 && supportsRange
-        ? `Resuming download at ${(received / (1024 * 1024)).toFixed(1)} MB (${attempt}/${maxRetries})…`
-        : `Retrying download (${attempt}/${maxRetries})…`;
-      onProgress?.(resumeNote, Math.max(10, Math.min(54, Math.round((received / (expectedTotalBytes || 1)) * 47))));
-      await new Promise<void>((resolve, reject) => {
-        const timer = setTimeout(resolve, waitMs);
-        signal?.addEventListener(
-          'abort',
-          () => {
-            clearTimeout(timer);
-            reject(new DOMException('Aborted', 'AbortError'));
-          },
-          { once: true }
-        );
-      });
-    }
+    const requestOffset = received > 0 && supportsRange ? received : 0;
+    const boundedEnd =
+      useBoundedRangeChunks && (requestOffset === 0 || supportsRange)
+        ? expectedTotalBytes > 0
+          ? Math.min(expectedTotalBytes - 1, requestOffset + PDF_RANGE_CHUNK_BYTES - 1)
+          : requestOffset + PDF_RANGE_CHUNK_BYTES - 1
+        : undefined;
 
     try {
-      const requestOffset = received > 0 && supportsRange ? received : 0;
-      const response = await performFetch(requestOffset);
+      const response = await performFetch(requestOffset, boundedEnd);
 
-      if (response.status === 416 && received > 0 && expectedTotalBytes > 0 && received >= expectedTotalBytes) {
-        break;
+      if (response.status === 416) {
+        if (received > 0 && (expectedTotalBytes === 0 || received >= expectedTotalBytes)) {
+          break;
+        }
+        throw new Error('Upstream returned HTTP 416 Range Not Satisfiable.');
       }
 
       const acceptRanges = (response.headers.get('accept-ranges') || '').toLowerCase();
-      const contentRange = parseContentRangeTotal(response.headers.get('content-range'));
+      const contentRangeHeader = response.headers.get('content-range');
+      const contentRange = parseContentRangeTotal(contentRangeHeader);
       if (response.status === 206 || acceptRanges.includes('bytes') || contentRange) {
         supportsRange = true;
       }
+
+      const clRaw = response.headers.get('content-length');
+      const clNum = clRaw !== null ? Number(clRaw) : 0;
+      const isValidSlice206 =
+        response.status === 206 &&
+        (!contentRange || contentRange.start === requestOffset);
 
       if (requestOffset > 0 && response.status === 206) {
         if (contentRange && contentRange.start !== requestOffset) {
@@ -1709,16 +1721,29 @@ export async function downloadBufferWithResume(params: {
         if (contentRange && contentRange.total > 0) {
           expectedTotalBytes = contentRange.total;
         }
+      } else if (requestOffset === 0 && response.status === 206) {
+        if (contentRange && contentRange.total > 0) {
+          expectedTotalBytes = contentRange.total;
+        }
       } else {
         // Server sent a full 200 response -> reset partial buffer cleanly
         chunks.length = 0;
         received = 0;
-        const cl = Number(response.headers.get('content-length') || 0);
-        if (response.headers.get('content-length') === '0') {
+        if (clRaw === '0') {
           throw new Error('Upstream returned an empty (0-byte) file.');
         }
-        expectedTotalBytes = Number.isFinite(cl) && cl > 0 ? cl : 0;
+        expectedTotalBytes = Number.isFinite(clNum) && clNum > 0 ? clNum : 0;
       }
+
+      let chunkBytesRead = 0;
+      const validateFirstPdfHeader = (bytes: Uint8Array) => {
+        if (expectPdf && received === 0 && bytes.byteLength >= 5) {
+          const head = new TextDecoder('latin1').decode(bytes.slice(0, 64));
+          if (!head.includes('%PDF-')) {
+            throw new Error('Downloaded file does not contain a valid PDF header (%PDF-).');
+          }
+        }
+      };
 
       if (!response.body) {
         const buf = await response.arrayBuffer();
@@ -1726,22 +1751,52 @@ export async function downloadBufferWithResume(params: {
           throw new Error('Downloaded file was empty (0 bytes).');
         }
         const bytes = new Uint8Array(buf);
+        validateFirstPdfHeader(bytes);
         chunks.push(bytes);
         received += bytes.byteLength;
-        break;
+        chunkBytesRead = bytes.byteLength;
+        consecutiveFailures = 0;
+        if (
+          !isValidSlice206 ||
+          (expectedTotalBytes > 0 && received >= expectedTotalBytes) ||
+          (boundedEnd !== undefined && chunkBytesRead < boundedEnd - requestOffset + 1)
+        ) {
+          break;
+        }
+        continue;
       }
 
       const reader = response.body.getReader();
+      let headerChecked = received > 0;
       while (true) {
         if (signal?.aborted) {
           await reader.cancel().catch(() => {});
           throw new DOMException('Aborted', 'AbortError');
         }
-        const { done, value } = await reader.read();
+
+        let stallTimer: ReturnType<typeof setTimeout> | null = null;
+        const readResult = await Promise.race([
+          reader.read(),
+          new Promise<never>((_, reject) => {
+            stallTimer = setTimeout(() => {
+              void reader.cancel().catch(() => {});
+              reject(new Error('Download stream stalled cleanly; attempting range resume.'));
+            }, CHUNK_READ_STALL_TIMEOUT_MS);
+          }),
+        ]).finally(() => {
+          if (stallTimer) clearTimeout(stallTimer);
+        });
+
+        const { done, value } = readResult;
         if (done) break;
         if (value && value.byteLength > 0) {
+          if (!headerChecked && expectPdf && value.byteLength >= 5) {
+            validateFirstPdfHeader(value);
+            headerChecked = true;
+          }
           chunks.push(value);
           received += value.byteLength;
+          chunkBytesRead += value.byteLength;
           const mbDone = (received / (1024 * 1024)).toFixed(1);
           if (expectedTotalBytes > 0) {
             const mbTotal = (expectedTotalBytes / (1024 * 1024)).toFixed(1);
@@ -1753,9 +1808,32 @@ export async function downloadBufferWithResume(params: {
         }
       }
 
-      if (received === 0) {
+      if (chunkBytesRead === 0) {
+        if (received > 0 && isValidSlice206 && expectedTotalBytes === 0) {
+          break;
+        }
+        if (zeroByteRetries < maxZeroByteRetries) {
+          zeroByteRetries++;
+          throw new Error('Downloaded chunk was empty (0 bytes).');
+        }
         throw new Error('Downloaded file was empty (0 bytes).');
       }
+
+      consecutiveFailures = 0;
+
+      if (response.status === 206 && supportsRange) {
+        if (expectedTotalBytes > 0 && received < expectedTotalBytes) {
+          continue;
+        }
+        if (
+          expectedTotalBytes === 0 &&
+          boundedEnd !== undefined &&
+          chunkBytesRead >= boundedEnd - requestOffset + 1
+        ) {
+          continue;
+        }
+      }
+
       if (expectedTotalBytes > 0 && received < expectedTotalBytes) {
         throw new Error(
           `Incomplete download (${received.toLocaleString()} of ${expectedTotalBytes.toLocaleString()} bytes received).`
@@ -1765,9 +1843,30 @@ export async function downloadBufferWithResume(params: {
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') throw err;
       lastError = err;
-      if (attempt >= maxRetries) {
+      consecutiveFailures++;
+      if (consecutiveFailures > maxRetries) {
         throw err;
       }
+      const waitMs = backoffMs[Math.min(consecutiveFailures, backoffMs.length - 1)] || 900;
+      const resumeNote =
+        received > 0 && supportsRange
+          ? `Resuming download at ${(received / (1024 * 1024)).toFixed(1)} MB (${consecutiveFailures}/${maxRetries})…`
+          : `Retrying download (${consecutiveFailures}/${maxRetries})…`;
+      onProgress?.(
+        resumeNote,
+        Math.max(10, Math.min(54, Math.round((received / (expectedTotalBytes || 1)) * 47)))
+      );
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(resolve, waitMs);
+        signal?.addEventListener(
+          'abort',
+          () => {
+            clearTimeout(timer);
+            reject(new DOMException('Aborted', 'AbortError'));
+          },
+          { once: true }
+        );
+      });
     }
   }
 
@@ -2224,29 +2323,42 @@ export async function compileScanImageUrlsToPdfBlob(
     }
   }
 
-  onProgress?.(`Compiling ${blobs.length || total} complete scan pages into Original PDF…`, 86);
-  return exportScanImagesToPdfBlob(
-    item.title,
-    item.author,
-    blobs,
-    buildFallbackCatalogSections(item as WorldBookResult)
-  );
+  if (blobs.length === 0) {
+    throw new Error(`Scanned book page images could not be downloaded for "${item.title}".`);
+  }
+
+  onProgress?.(`Compiling ${blobs.length} complete scan pages into Original PDF…`, 86);
+  return exportScanImagesToPdfBlob(item.title, item.author, blobs);
 }
 
 /**
  * 1-Click Fast Scan Copy Loader for ANY World Books search result:
- * Streams authentic PDF immediately (no OCR), falls back to Archive scan page images,
- * EPUB/TXT rendered pages, or clean archival print PDF so EVERY result opens cleanly in 1 click.
+ * Streams authentic PDF immediately (no OCR), tries alternate workable mirrors,
+ * falls back to Archive scan page images, EPUB/TXT rendered pages (when allowed),
+ * or clean archival print PDF so EVERY result opens cleanly in 1 click.
  */
 export async function loadScanCopyForWorldBook(
   item: WorldBookResult,
   activeCategory: string,
   onProgress?: ParseProgressCallback,
   signal?: AbortSignal,
-  options?: { allowCatalogStubFallback?: boolean }
+  options?: {
+    allowCatalogStubFallback?: boolean;
+    allowSyntheticFallback?: boolean;
+    requireOriginalPdfOrScan?: boolean;
+  }
 ): Promise<ScanCopyPayload> {
+  const requireOriginalOnly = Boolean(
+    options?.requireOriginalPdfOrScan || options?.allowSyntheticFallback === false
+  );
   const cached = scanCopyCache.get(item.id);
-  if (cached && (cached.mode !== 'pdf' || (cached.pdfBlob && cached.pdfBlob.size >= 64))) {
+  if (
+    cached &&
+    (cached.mode !== 'pdf' || (cached.pdfBlob && cached.pdfBlob.size >= 64)) &&
+    (!requireOriginalOnly ||
+      (cached.parsedBook?.pageCountSource !== 'pdf-synthesizer' &&
+        (!cached.pdfBlob || !(await isSyntheticBookPdf(cached.pdfBlob)))))
+  ) {
     onProgress?.('Verified scan copy ready', 100);
     return cached;
   }
@@ -2258,39 +2370,57 @@ export async function loadScanCopyForWorldBook(
   const sourceLabel = item.sources[0] || 'World Archive';
   let lastSourceError: unknown = null;
 
-  // 1. Native PDF Scan Copy (fully download & verify PDF integrity before rendering/saving)
-  if (resolved.pdf) {
-    try {
-      onProgress?.('Downloading & verifying original PDF…', 20);
-      const verified = await downloadAndVerifyOriginalPdf(
-        resolved.pdf,
-        'Downloading Original PDF',
-        onProgress,
-        signal
-      );
-      const payload: ScanCopyPayload = {
-        bookId: item.id,
-        mode: 'pdf',
-        isNativeOriginalPdf: true,
-        totalPages: verified.numPages,
-        title: item.title,
-        author: item.author,
-        language: item.language || 'en',
-        sourceLabel,
-        pdfBlob: verified.pdfBlob,
-        previewUrl: item.previewUrl,
-        resolvedFormats: resolved,
-      };
-      scanCopyCache.set(item.id, payload);
-      onProgress?.(`Verified original PDF (${verified.numPages} pages)`, 100);
-      return payload;
-    } catch (err) {
-      if (err instanceof DOMException && err.name === 'AbortError') throw err;
-      lastSourceError = err;
+  const pdfCandidates = Array.from(
+    new Set([resolved.pdf, ...(resolved.alternatePdfs || [])].filter((u): u is string => Boolean(u)))
+  ).filter(
+    (u) =>
+      !isWeakExternalPdfUrl(u) ||
+      (!resolved.epub &&
+        !resolved.txt &&
+        !(resolved.scanPageUrls && resolved.scanPageUrls.length > 0))
+  );
+
+  // 1. Native PDF Scan Copy across primary + workable dn* / sibling mirrors
+  if (pdfCandidates.length > 0) {
+    for (let idx = 0; idx < pdfCandidates.length; idx++) {
+      const pdfUrl = pdfCandidates[idx];
+      try {
+        onProgress?.(
+          idx === 0
+            ? 'Downloading & verifying original PDF…'
+            : `Trying alternate scan mirror (${idx + 1}/${pdfCandidates.length})…`,
+          20
+        );
+        const verified = await downloadAndVerifyOriginalPdf(
+          pdfUrl,
+          'Downloading Original PDF',
+          onProgress,
+          signal
+        );
+        const payload: ScanCopyPayload = {
+          bookId: item.id,
+          mode: 'pdf',
+          isNativeOriginalPdf: true,
+          totalPages: verified.numPages,
+          title: item.title,
+          author: item.author,
+          language: item.language || 'en',
+          sourceLabel,
+          pdfBlob: verified.pdfBlob,
+          previewUrl: item.previewUrl,
+          resolvedFormats: { ...resolved, pdf: pdfUrl },
+        };
+        scanCopyCache.set(item.id, payload);
+        onProgress?.(`Verified original PDF (${verified.numPages} pages)`, 100);
+        return payload;
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') throw err;
+        lastSourceError = err;
+      }
     }
   }
 
-  // 2. Archive Scanned Page Images (all complete scan pages when standalone PDF isn't listed)
+  // 2. Archive Scanned Page Images (all complete scan pages when standalone PDF isn't downloadable)
   if (resolved.scanPageUrls && resolved.scanPageUrls.length > 0) {
     try {
       onProgress?.('Loading complete scanned book pages…', 45);
@@ -2342,7 +2472,15 @@ export async function loadScanCopyForWorldBook(
     }
   }
 
-  // 3. Full EPUB / TXT book -> parse & build formatted print PDF (bypassing scan lookup to prevent recursion)
+  if (requireOriginalOnly) {
+    throw lastSourceError instanceof Error
+      ? lastSourceError
+      : new Error(
+          `Original scanned PDF could not be loaded for "${item.title}" right now. Please try again.`
+        );
+  }
+
+  // 3. Full EPUB / TXT book -> parse & build formatted print PDF (only when synthetic fallback is explicitly allowed)
   if (resolved.epub || resolved.txt) {
     try {
       onProgress?.('Preparing formatted scan pages…', 40);
@@ -2516,35 +2654,44 @@ export async function importWorldBook(
   item: WorldBookResult,
   activeCategory: string,
   onProgress?: ParseProgressCallback,
-  options?: { skipArchiveLookup?: boolean }
+  options?: { skipArchiveLookup?: boolean; requireOriginalPdfOrScan?: boolean }
 ): Promise<BookRecord> {
   const defaultCategory =
     activeCategory !== 'All Books'
       ? activeCategory
       : item.subjects[0] || 'World Books';
+  const requireOriginalOnly = Boolean(options?.requireOriginalPdfOrScan);
 
   // Reuse already-loaded Quick View Original PDF / Scan Copy instantaneously if available
   const cachedScan = !options?.skipArchiveLookup ? scanCopyCache.get(item.id) : undefined;
   if (cachedScan) {
-    if (cachedScan.parsedBook && cachedScan.parsedBook.rawPdfBlob && cachedScan.parsedBook.rawPdfBlob.size >= 64) {
-      onProgress?.('Opening verified Original PDF…', 100);
-      return cachedScan.parsedBook;
-    }
-    if (cachedScan.pdfBlob && cachedScan.pdfBlob.size >= 64) {
-      const buf = await cachedScan.pdfBlob.arrayBuffer();
-      const book = await parsePdfBookDirectNoOcr(
-        buf,
-        `${item.title}.pdf`,
-        {
-          title: item.title,
-          author: item.author,
-          category: defaultCategory,
-          language: item.language || 'en',
-          sourceUrl: cachedScan.resolvedFormats?.pdf || item.previewUrl || item.id,
-        },
-        onProgress
-      );
-      return book;
+    const cachedIsSynthetic =
+      cachedScan.parsedBook?.pageCountSource === 'pdf-synthesizer' ||
+      (cachedScan.pdfBlob && (await isSyntheticBookPdf(cachedScan.pdfBlob)));
+    if (
+      !requireOriginalOnly ||
+      !cachedIsSynthetic
+    ) {
+      if (cachedScan.parsedBook && cachedScan.parsedBook.rawPdfBlob && cachedScan.parsedBook.rawPdfBlob.size >= 64) {
+        onProgress?.('Opening verified Original PDF…', 100);
+        return cachedScan.parsedBook;
+      }
+      if (cachedScan.pdfBlob && cachedScan.pdfBlob.size >= 64) {
+        const buf = await cachedScan.pdfBlob.arrayBuffer();
+        const book = await parsePdfBookDirectNoOcr(
+          buf,
+          `${item.title}.pdf`,
+          {
+            title: item.title,
+            author: item.author,
+            category: defaultCategory,
+            language: item.language || 'en',
+            sourceUrl: cachedScan.resolvedFormats?.pdf || item.previewUrl || item.id,
+          },
+          onProgress
+        );
+        return book;
+      }
     }
     if (cachedScan.scanImageUrls && cachedScan.scanImageUrls.length > 0) {
       const compiled = await compileScanImageUrlsToPdfBlob(item, cachedScan.scanImageUrls, onProgress);
@@ -2572,9 +2719,22 @@ export async function importWorldBook(
 
   const buildCandidates = (f: ResolvedWorldFormats) => {
     const list: Array<{ type: 'epub' | 'txt' | 'pdf'; url: string }> = [];
-    if (f.pdf) list.push({ type: 'pdf', url: f.pdf });
-    if (f.epub) list.push({ type: 'epub', url: f.epub });
-    if (f.txt) list.push({ type: 'txt', url: f.txt });
+    const seenUrls = new Set<string>();
+    const addPdf = (u?: string) => {
+      if (!u || seenUrls.has(u)) return;
+      seenUrls.add(u);
+      list.push({ type: 'pdf', url: u });
+    };
+    addPdf(f.pdf);
+    for (const alt of f.alternatePdfs || []) addPdf(alt);
+    if (f.epub && !seenUrls.has(f.epub)) {
+      seenUrls.add(f.epub);
+      list.push({ type: 'epub', url: f.epub });
+    }
+    if (f.txt && !seenUrls.has(f.txt)) {
+      seenUrls.add(f.txt);
+      list.push({ type: 'txt', url: f.txt });
+    }
     return list;
   };
 
@@ -2656,7 +2816,8 @@ export async function importWorldBook(
     return { book: null as BookRecord | null, error: lastError };
   };
 
-  // Try verified Original PDF first (skip weak Google Books rate-limited links if stronger formats exist)
+  // Try verified Original PDF first across canonical + alternate dn*/sibling mirrors
+  // (skip weak Google Books rate-limited links if stronger formats exist)
   const allCandidates = buildCandidates(detailed);
   const pdfOnlyCandidates = allCandidates.filter(
     (c) =>
@@ -2673,13 +2834,20 @@ export async function importWorldBook(
     lastAttemptError = pdfAttempt.error;
   }
 
-  // If no standalone .pdf file was downloadable, compile ALL Archive scan pages into a complete Original PDF (matching Quick View)
+  // If no standalone .pdf file was downloadable, compile ALL Archive scan pages into a complete scan-image PDF
   if (!options?.skipArchiveLookup && detailed.scanPageUrls && detailed.scanPageUrls.length > 0) {
     try {
-      const firstProbe = await fetchWithCorsFallback(detailed.scanPageUrls[0], undefined, false);
-      const probeOk =
-        firstProbe.ok && (firstProbe.headers.get('content-type') || '').startsWith('image/');
-      await firstProbe.body?.cancel().catch(() => {});
+      let probeOk = false;
+      for (const scanProbeUrl of detailed.scanPageUrls.slice(0, 2)) {
+        const probeRes = await fetchWithCorsFallback(scanProbeUrl, undefined, false);
+        const isImg =
+          probeRes.ok && (probeRes.headers.get('content-type') || '').startsWith('image/');
+        await probeRes.body?.cancel().catch(() => {});
+        if (isImg) {
+          probeOk = true;
+          break;
+        }
+      }
       if (probeOk) {
         const compiledBlob = await compileScanImageUrlsToPdfBlob(item, detailed.scanPageUrls, onProgress);
         const buf = await compiledBlob.arrayBuffer();
@@ -2691,7 +2859,7 @@ export async function importWorldBook(
             author: item.author,
             category: defaultCategory,
             language: item.language || 'en',
-            sourceUrl: item.previewUrl || item.id,
+            sourceUrl: detailed.pdf || item.previewUrl || item.id,
           },
           onProgress
         );
@@ -2702,7 +2870,21 @@ export async function importWorldBook(
     }
   }
 
-  // Fallback to EPUB/TXT formatted into complete multi-page Original PDF
+  // Enforce authentic scanned / original PDF when expected: never disguise plain text EPUB/TXT as Original PDF
+  if (
+    requireOriginalOnly &&
+    (pdfOnlyCandidates.length > 0 ||
+      Boolean(detailed.iaIdentifier || item.iaIdentifier) ||
+      Boolean(detailed.scanPageUrls && detailed.scanPageUrls.length > 0))
+  ) {
+    throw lastAttemptError instanceof Error
+      ? lastAttemptError
+      : new Error(
+          `Original scanned PDF could not be loaded for "${item.title}" right now. Please check your connection and try Read Online again.`
+        );
+  }
+
+  // Fallback to EPUB/TXT formatted PDF only for open non-scan digital text editions
   const textCandidates = allCandidates.filter((c) => c.type !== 'pdf');
   if (textCandidates.length > 0) {
     const textAttempt = await tryCandidateList(textCandidates);
@@ -2717,7 +2899,7 @@ export async function importWorldBook(
       url
     );
 
-  if (!options?.skipArchiveLookup && item.previewUrl && !isCatalogLandingPage(item.previewUrl)) {
+  if (!requireOriginalOnly && !options?.skipArchiveLookup && item.previewUrl && !isCatalogLandingPage(item.previewUrl)) {
     return importBookFromDirectUrl(item.previewUrl, onProgress);
   }
 
@@ -2747,7 +2929,11 @@ export async function importWorldBookDirectPrint(
     language: item.language || 'en',
   };
 
-  const scan = await loadScanCopyForWorldBook(item, activeCategory, onProgress);
+  const scan = await loadScanCopyForWorldBook(item, activeCategory, onProgress, undefined, {
+    allowCatalogStubFallback: false,
+    allowSyntheticFallback: false,
+    requireOriginalPdfOrScan: true,
+  });
 
   if (scan.parsedBook) {
     return { ...scan.parsedBook, directPrintNoOcr: true };
@@ -2784,7 +2970,9 @@ export async function importWorldBookDirectPrint(
     );
   }
 
-  const imported = await importWorldBook(item, activeCategory, onProgress);
+  const imported = await importWorldBook(item, activeCategory, onProgress, {
+    requireOriginalPdfOrScan: true,
+  });
   return { ...imported, directPrintNoOcr: true };
 }
 

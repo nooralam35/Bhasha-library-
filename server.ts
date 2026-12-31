@@ -220,6 +220,8 @@ interface IaInspectResult {
   epub?: string;
   txt?: string;
   pdf?: string;
+  mirrorPdfs?: string[];
+  workableMirrors?: string[];
   coverUrl?: string;
   scanPageUrls?: string[];
   isPartialVolume?: boolean;
@@ -1367,6 +1369,13 @@ async function createServer() {
     const pending = (async () => {
       try {
         const meta = await fetchJsonWithTimeout<{
+          d1?: string;
+          d2?: string;
+          dir?: string;
+          workable_servers?: string[];
+          alternate_locations?: {
+            workable?: Array<{ server?: string; dir?: string }>;
+          };
           metadata?: {
             title?: string | string[];
             volume?: string | string[];
@@ -1376,7 +1385,7 @@ async function createServer() {
             num_pages?: string | number;
           };
           files?: Array<{ name: string; format?: string; size?: string | number; private?: string | boolean }>;
-        }>(`https://archive.org/metadata/${encodeURIComponent(id)}`, 3800);
+        }>(`https://archive.org/metadata/${encodeURIComponent(id)}`, 5500);
 
         const rawItemTitle = Array.isArray(meta.metadata?.title)
           ? meta.metadata?.title[0]
@@ -1390,6 +1399,30 @@ async function createServer() {
           String(meta.metadata?.['access-restricted-item'] || '').toLowerCase() === 'true';
         const files = meta.files || [];
         const base = `https://archive.org/download/${encodeURIComponent(id)}`;
+
+        const rawDir = (meta.dir || '').replace(/^\/+/, '');
+        const rawServers: string[] = [];
+        const pushMirrorOrigin = (srv?: string, dirOverride?: string) => {
+          const host = (srv || '').trim().replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+          const dirPart = (dirOverride ?? rawDir).replace(/^\/+/, '');
+          if (!host || !dirPart || !/^[a-z0-9.-]+archive\.org$/i.test(host)) return;
+          const mirrorBase = `https://${host}/${dirPart}`;
+          if (!rawServers.includes(mirrorBase)) rawServers.push(mirrorBase);
+        };
+        for (const alt of meta.alternate_locations?.workable || []) {
+          pushMirrorOrigin(alt.server, alt.dir);
+        }
+        for (const ws of meta.workable_servers || []) {
+          pushMirrorOrigin(ws);
+        }
+        pushMirrorOrigin(meta.d1);
+        pushMirrorOrigin(meta.d2);
+        // Sort dn* fast edge CDN mirrors ahead of ia* storage nodes
+        const workableMirrors = rawServers.sort((a, b) => {
+          const aDn = /^https:\/\/dn/i.test(a) ? 0 : 1;
+          const bDn = /^https:\/\/dn/i.test(b) ? 0 : 1;
+          return aDn - bDn;
+        });
 
         const isPrivateFile = (f: { private?: string | boolean }) =>
           f.private === true || String(f.private || '').toLowerCase() === 'true';
@@ -1407,6 +1440,7 @@ async function createServer() {
           return `${base}/${encodeURIComponent(matches[0].name).replace(/%2F/g, '/')}`;
         };
 
+        let selectedPdfEncodedRelPath = '';
         const pickBestPdf = () => {
           const matches = files.filter((f) => {
             if (isPrivateFile(f)) return false;
@@ -1446,7 +1480,8 @@ async function createServer() {
           };
 
           matches.sort((a, b) => scorePdf(b) - scorePdf(a) || (a.name.length || 0) - (b.name.length || 0));
-          return `${base}/${encodeURIComponent(matches[0].name).replace(/%2F/g, '/')}`;
+          selectedPdfEncodedRelPath = encodeURIComponent(matches[0].name).replace(/%2F/g, '/');
+          return `${base}/${selectedPdfEncodedRelPath}`;
         };
 
         const epub = restricted
@@ -1459,6 +1494,10 @@ async function createServer() {
                 (n.endsWith('.txt') && !n.includes('_meta')) || fmt.includes('djvutxt') || fmt === 'text'
             );
         const pdf = restricted ? undefined : pickBestPdf();
+        const mirrorPdfs =
+          !restricted && selectedPdfEncodedRelPath
+            ? workableMirrors.map((mirrorBase) => `${mirrorBase}/${selectedPdfEncodedRelPath}`)
+            : [];
 
         const metaAny = meta.metadata as Record<string, unknown> | undefined;
         const rawImgCount = Number(
@@ -1502,6 +1541,8 @@ async function createServer() {
           epub,
           txt,
           pdf,
+          mirrorPdfs: mirrorPdfs.length > 0 ? mirrorPdfs : undefined,
+          workableMirrors: workableMirrors.length > 0 ? workableMirrors : undefined,
           coverUrl: `https://archive.org/services/img/${encodeURIComponent(id)}`,
           scanPageUrls,
           isPartialVolume: volMeta.isPartial || undefined,
@@ -1621,7 +1662,7 @@ async function createServer() {
     }
 
     const arxivMatch = parsed.hostname.includes('arxiv.org')
-      ? parsed.pathname.match(/\/abs\/([^/?#]+)/)
+      ? parsed.pathname.match(/\/abs\/([^?#]+)/)
       : null;
     if (arxivMatch?.[1]) {
       return { pdf: `https://arxiv.org/pdf/${arxivMatch[1]}.pdf` };
@@ -2849,6 +2890,11 @@ async function createServer() {
           let coverUrl: string | undefined;
           let iaIdentifier = ia || undefined;
           let scanPageUrls: string[] | undefined;
+          const alternatePdfSet = new Set<string>();
+          const addAlternatePdf = (url?: string) => {
+            if (!url || isWeakExternalPdfUrl(url)) return;
+            alternatePdfSet.add(url);
+          };
 
           // 1. Direct Internet Archive inspection (cached & coalesced)
           let directWasWeakOrPartial = false;
@@ -2863,6 +2909,7 @@ async function createServer() {
               txt = direct.txt;
               coverUrl = direct.coverUrl;
               scanPageUrls = direct.scanPageUrls;
+              for (const mPdf of direct.mirrorPdfs || []) addAlternatePdf(mPdf);
               directWasWeakOrPartial = requestedSpecificVolume
                 ? false
                 : Boolean(
@@ -2877,8 +2924,11 @@ async function createServer() {
 
           // Fast mode short-circuit: any verified complete readable edition (PDF/EPUB/TXT) is immediately ready
           const hasFastReadable = Boolean(pdf || epub || txt);
+          const needsSiblingMirrors =
+            !fastMode && Boolean(ia || (previewUrl && previewUrl.includes('archive.org')));
           const needsFallbackSearch =
-            (!pdf || directWasWeakOrPartial) && (!fastMode || !hasFastReadable || directWasWeakOrPartial);
+            ((!pdf || directWasWeakOrPartial) && (!fastMode || !hasFastReadable || directWasWeakOrPartial)) ||
+            needsSiblingMirrors;
 
           if (needsFallbackSearch) {
             const fallbackTasks: Array<Promise<void>> = [];
@@ -2902,6 +2952,7 @@ async function createServer() {
                       !/^bwb_/i.test(fromWeb.iaIdentifier) &&
                       fromWeb.pdf;
                     pdf = allowUpgradeFromWeb ? fromWeb.pdf : pdf || fromWeb.pdf;
+                    addAlternatePdf(fromWeb.pdf);
                     epub = epub || fromWeb.epub;
                     txt = txt || fromWeb.txt;
                     iaIdentifier = allowUpgradeFromWeb
@@ -3045,22 +3096,29 @@ async function createServer() {
                             titleMatchesCandidate(resItem.value.title)
                           ) {
                             const candPartial = Boolean(resItem.value.isPartialVolume);
-                            if (!candPartial && !/^bwb_/i.test(candidates[i])) {
-                              bestReplacement = { id: candidates[i], info: resItem.value };
-                              break;
+                            if (!candPartial) {
+                              for (const mPdf of resItem.value.mirrorPdfs || []) addAlternatePdf(mPdf);
+                              addAlternatePdf(resItem.value.pdf);
                             }
-                            if (!bestReplacement) {
+                            if (!candPartial && !/^bwb_/i.test(candidates[i]) && !bestReplacement) {
+                              bestReplacement = { id: candidates[i], info: resItem.value };
+                            } else if (!bestReplacement) {
                               bestReplacement = { id: candidates[i], info: resItem.value };
                             }
                           }
                         }
 
                         if (bestReplacement) {
+                          for (const mPdf of bestReplacement.info.mirrorPdfs || []) addAlternatePdf(mPdf);
+                          addAlternatePdf(bestReplacement.info.pdf);
                           const shouldUpgradeExisting =
                             !pdf ||
                             isWeakExternalPdfUrl(pdf) ||
                             (directWasWeakOrPartial && !bestReplacement.info.isPartialVolume);
                           if (shouldUpgradeExisting) {
+                            if (pdf && pdf !== bestReplacement.info.pdf) {
+                              addAlternatePdf(pdf);
+                            }
                             pdf = bestReplacement.info.pdf;
                             epub = bestReplacement.info.epub || epub;
                             txt = bestReplacement.info.txt || txt;
@@ -3077,36 +3135,39 @@ async function createServer() {
                   })()
                 );
 
-                fallbackTasks.push(
-                  (async () => {
-                    try {
-                      const gutenRes = await searchGutendex(
-                        {
-                          query: searchStr,
-                          category: 'All Books',
-                          categoryTerm: '',
-                          categoryKeywords: [],
-                        },
-                        2400
-                      );
-                      if (gutenRes.length > 0) {
-                        const topG = gutenRes[0];
-                        pdf = pdf || topG.formats.pdf;
-                        epub = epub || topG.formats.epub;
-                        txt = txt || topG.formats.txt;
-                        coverUrl = coverUrl || topG.coverUrl;
+                if (!pdf || directWasWeakOrPartial) {
+                  fallbackTasks.push(
+                    (async () => {
+                      try {
+                        const gutenRes = await searchGutendex(
+                          {
+                            query: searchStr,
+                            category: 'All Books',
+                            categoryTerm: '',
+                            categoryKeywords: [],
+                          },
+                          2400
+                        );
+                        if (gutenRes.length > 0) {
+                          const topG = gutenRes[0];
+                          pdf = pdf || topG.formats.pdf;
+                          addAlternatePdf(topG.formats.pdf);
+                          epub = epub || topG.formats.epub;
+                          txt = txt || topG.formats.txt;
+                          coverUrl = coverUrl || topG.coverUrl;
+                        }
+                      } catch {
+                        // Non-fatal Gutendex timeout
                       }
-                    } catch {
-                      // Non-fatal Gutendex timeout
-                    }
-                  })()
-                );
+                    })()
+                  );
+                }
               }
             }
 
             if (fallbackTasks.length > 0) {
               // Run fallback webpage, IA search, and Gutendex lookups concurrently
-              const fallbackCeilingMs = fastMode ? 3200 : 5000;
+              const fallbackCeilingMs = fastMode ? 2800 : 4200;
               await Promise.race([
                 Promise.allSettled(fallbackTasks),
                 new Promise<void>((resolve) => setTimeout(resolve, fallbackCeilingMs)),
@@ -3114,15 +3175,20 @@ async function createServer() {
             }
           }
 
+          const alternatePdfs = Array.from(alternatePdfSet)
+            .filter((u) => u && u !== pdf)
+            .slice(0, 12);
+
           const result = {
             pdf,
+            alternatePdfs: alternatePdfs.length > 0 ? alternatePdfs : undefined,
             epub,
             txt,
             iaIdentifier,
             coverUrl,
             scanPageUrls,
           };
-          if (pdf || epub || txt || (scanPageUrls && scanPageUrls.length > 0)) {
+          if (pdf || alternatePdfs.length > 0 || epub || txt || (scanPageUrls && scanPageUrls.length > 0)) {
             setCached(resolveFormatCache, cacheKey, result);
             if (!needsFallbackSearch) {
               setCached(resolveFormatCache, `${baseKey}::full`, result);
@@ -4127,6 +4193,41 @@ async function createServer() {
    * - Server-side disk cache for files <= 50MB
    * - Strict DNS SSRF protection, 0-byte & HTML rejection, and activity-aware idle timeout
    */
+  async function fetchWithSafeRedirects(
+    initialUrl: string,
+    signal: AbortSignal,
+    headers: Record<string, string>,
+    maxRedirects = 5
+  ): Promise<globalThis.Response> {
+    let currentUrl = initialUrl;
+    for (let hop = 0; hop <= maxRedirects; hop++) {
+      await assertSafePublicUrl(currentUrl);
+      const res = await fetch(currentUrl, {
+        signal,
+        redirect: 'manual',
+        headers,
+      });
+      if (res.status >= 300 && res.status < 400) {
+        const loc = res.headers.get('location');
+        await res.body?.cancel().catch(() => {});
+        if (!loc) {
+          throw new Error(`Redirect HTTP ${res.status} missing Location header`);
+        }
+        currentUrl = new URL(loc, currentUrl).toString();
+        continue;
+      }
+      if (!res.url) {
+        try {
+          Object.defineProperty(res, 'url', { value: currentUrl });
+        } catch {
+          // ignore readonly property on Response
+        }
+      }
+      return res;
+    }
+    throw new Error('Too many redirects from upstream host.');
+  }
+
   app.get(['/api/proxy-book', '/api/fetchBookFile'], async (req, res) => {
     const rawUrl = typeof req.query.url === 'string' ? req.query.url : '';
     const expectPdf =
@@ -4139,6 +4240,12 @@ async function createServer() {
       res.status(400).json({ error: 'Missing url parameter' });
       return;
     }
+
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader(
+      'Access-Control-Expose-Headers',
+      'Content-Length, Content-Range, Accept-Ranges, Content-Type, X-BhashaBook-Cache'
+    );
 
     let parsed: URL;
     try {
@@ -4206,7 +4313,7 @@ async function createServer() {
                 if (!res.headersSent) res.status(502).end();
                 else res.destroy();
               });
-              req.on('close', () => sliceStream.destroy());
+              res.on('close', () => sliceStream.destroy());
               sliceStream.pipe(res);
               return;
             }
@@ -4218,7 +4325,7 @@ async function createServer() {
             if (!res.headersSent) res.status(502).end();
             else res.destroy();
           });
-          req.on('close', () => readStream.destroy());
+          res.on('close', () => readStream.destroy());
           readStream.pipe(res);
           return;
         }
@@ -4229,15 +4336,17 @@ async function createServer() {
 
     const controller = new AbortController();
     let idleTimeout: ReturnType<typeof setTimeout> | null = null;
+    const clearIdleTimeout = () => {
+      if (idleTimeout) {
+        clearTimeout(idleTimeout);
+        idleTimeout = null;
+      }
+    };
     const armIdleTimeout = (ms = 90000) => {
-      if (idleTimeout) clearTimeout(idleTimeout);
+      clearIdleTimeout();
       idleTimeout = setTimeout(() => controller.abort(), ms);
     };
     armIdleTimeout(45000);
-
-    req.on('close', () => {
-      if (!res.writableEnded) controller.abort();
-    });
 
     const tmpPartPath = path.join(
       PROXY_CACHE_DIR,
@@ -4258,6 +4367,14 @@ async function createServer() {
       fs.promises.unlink(tmpPartPath).catch(() => {});
     };
 
+    res.on('close', () => {
+      clearIdleTimeout();
+      if (!res.writableEnded) {
+        controller.abort();
+        cleanupTempFile();
+      }
+    });
+
     try {
       const incomingRange = typeof req.headers.range === 'string' ? req.headers.range.trim() : '';
       const validRangeHeader = /^bytes=\d+-\d*$/.test(incomingRange) ? incomingRange : '';
@@ -4270,28 +4387,81 @@ async function createServer() {
         upstreamHeaders.Range = validRangeHeader;
       }
 
-      let upstream = await fetch(parsed.toString(), {
-        signal: controller.signal,
-        redirect: 'follow',
-        headers: upstreamHeaders,
-      });
-
-      if (!upstream.ok || upstream.status === 204) {
-        const msg =
-          upstream.status === 401
-            ? 'Source requires authorization (HTTP 401) — this edition may be borrow-only or restricted.'
-            : upstream.status === 403
-            ? 'Access restricted by source archive (HTTP 403).'
-            : upstream.status === 404
-            ? 'Book file not found at source archive (HTTP 404).'
-            : `Upstream HTTP ${upstream.status}`;
-        res.status(upstream.status === 204 ? 502 : upstream.status).json({
-          error: msg,
-        });
-        return;
+      // Build ordered mirror candidate list for Archive.org URLs (dn* fast mirrors first -> canonical -> fallback ia*)
+      const candidateUrls: string[] = [];
+      const iaDlMatch =
+        parsed.hostname === 'archive.org'
+          ? parsed.pathname.match(/^\/download\/([a-zA-Z0-9._-]+)\/(.+)$/)
+          : null;
+      if (iaDlMatch?.[1] && iaDlMatch?.[2]) {
+        try {
+          const iaInfo = await Promise.race([
+            inspectInternetArchiveItem(iaDlMatch[1]),
+            new Promise<null>((resolve) => setTimeout(() => resolve(null), 2500)),
+          ]);
+          const relFile = iaDlMatch[2];
+          for (const mirrorBase of iaInfo?.workableMirrors || []) {
+            if (/^https:\/\/dn/i.test(mirrorBase)) {
+              candidateUrls.push(`${mirrorBase}/${relFile}`);
+            }
+          }
+          candidateUrls.push(parsed.toString());
+          for (const mirrorBase of iaInfo?.workableMirrors || []) {
+            const candidate = `${mirrorBase}/${relFile}`;
+            if (!candidateUrls.includes(candidate)) candidateUrls.push(candidate);
+          }
+        } catch {
+          candidateUrls.push(parsed.toString());
+        }
+      } else {
+        candidateUrls.push(parsed.toString());
       }
 
-      await assertSafePublicUrl(upstream.url);
+      let upstream: globalThis.Response | null = null;
+      let lastUpstreamStatus = 502;
+      let lastFetchErr: unknown = null;
+      const failOverStatuses = new Set([403, 404, 500, 502, 503, 504]);
+
+      for (let i = 0; i < candidateUrls.length; i++) {
+        const candidateUrl = candidateUrls[i];
+        try {
+          const attemptRes = await fetchWithSafeRedirects(
+            candidateUrl,
+            controller.signal,
+            upstreamHeaders
+          );
+          if (attemptRes.ok && attemptRes.status !== 204) {
+            upstream = attemptRes;
+            break;
+          }
+          lastUpstreamStatus = attemptRes.status === 204 ? 502 : attemptRes.status;
+          await attemptRes.body?.cancel().catch(() => {});
+          if (!failOverStatuses.has(attemptRes.status) || i === candidateUrls.length - 1) {
+            break;
+          }
+        } catch (err) {
+          if (controller.signal.aborted) throw err;
+          lastFetchErr = err;
+          if (i === candidateUrls.length - 1) break;
+        }
+      }
+
+      if (!upstream) {
+        clearIdleTimeout();
+        if (lastFetchErr && lastUpstreamStatus === 502) {
+          throw lastFetchErr;
+        }
+        const msg =
+          lastUpstreamStatus === 401
+            ? 'Source requires authorization (HTTP 401) — this edition may be borrow-only or restricted.'
+            : lastUpstreamStatus === 403
+            ? 'Access restricted by source archive (HTTP 403).'
+            : lastUpstreamStatus === 404
+            ? 'Book file not found at source archive (HTTP 404).'
+            : `Upstream HTTP ${lastUpstreamStatus}`;
+        res.status(lastUpstreamStatus).json({ error: msg });
+        return;
+      }
 
       // Standard Ebooks serves an XHTML redirect page with a short-lived ?download-token=... before the EPUB ZIP
       const initialCt = (upstream.headers.get('content-type') || '').toLowerCase();
@@ -4306,19 +4476,14 @@ async function createServer() {
           interstitial.match(/href=["']([^"']+\?download-token=[^"']+)["']/i);
         if (tokenMatch?.[1]) {
           const tokenUrl = new URL(tokenMatch[1], upstream.url || parsed.toString()).toString();
-          await assertSafePublicUrl(tokenUrl);
-          upstream = await fetch(tokenUrl, {
-            signal: controller.signal,
-            redirect: 'follow',
-            headers: upstreamHeaders,
-          });
+          upstream = await fetchWithSafeRedirects(tokenUrl, controller.signal, upstreamHeaders);
           if (!upstream.ok || upstream.status === 204) {
+            clearIdleTimeout();
             res.status(upstream.status === 204 ? 502 : upstream.status).json({
               error: `Upstream HTTP ${upstream.status}`,
             });
             return;
           }
-          await assertSafePublicUrl(upstream.url);
         }
       }
 
@@ -4328,17 +4493,20 @@ async function createServer() {
       const contentLengthHeader = upstream.headers.get('content-length');
       const contentLength = contentLengthHeader !== null ? Number(contentLengthHeader) : -1;
       if (contentLength === 0) {
+        clearIdleTimeout();
         res.status(502).json({ error: 'Upstream returned an empty (0-byte) file.' });
         return;
       }
 
       const contentType = upstream.headers.get('content-type') || 'application/octet-stream';
       if (expectPdf && contentType.toLowerCase().includes('text/html')) {
+        clearIdleTimeout();
         res.status(502).json({ error: 'Upstream returned an HTML page instead of a PDF file.' });
         return;
       }
 
       if (!upstream.body) {
+        clearIdleTimeout();
         res.status(502).json({ error: 'Empty upstream body' });
         return;
       }
@@ -4393,6 +4561,7 @@ async function createServer() {
           if (expectPdf && !isOffsetRange) {
             const head = chunk.subarray(0, 256).toString('latin1').trimStart();
             if (/^(?:<!doctype|<html|<head|<script)/i.test(head)) {
+              clearIdleTimeout();
               nodeStream.destroy();
               cleanupTempFile();
               res.status(502).json({
@@ -4419,6 +4588,7 @@ async function createServer() {
       });
 
       nodeStream.on('end', () => {
+        clearIdleTimeout();
         if (!headersWritten && bytesSent === 0) {
           cleanupTempFile();
           res.status(502).json({ error: 'Upstream returned 0 bytes.' });
@@ -4460,6 +4630,7 @@ async function createServer() {
       });
 
       nodeStream.on('error', () => {
+        clearIdleTimeout();
         cleanupTempFile();
         if (!headersWritten && !res.headersSent) {
           res.status(502).json({ error: 'Stream interrupted while fetching file.' });
@@ -4467,14 +4638,17 @@ async function createServer() {
           res.destroy();
         }
       });
+
+      nodeStream.on('close', () => {
+        clearIdleTimeout();
+      });
     } catch (err) {
+      clearIdleTimeout();
       cleanupTempFile();
       const message = err instanceof Error ? err.message : 'Proxy fetch failed';
       if (!res.headersSent) {
         res.status(502).json({ error: message });
       }
-    } finally {
-      if (idleTimeout) clearTimeout(idleTimeout);
     }
   });
 

@@ -182,6 +182,44 @@
       },
     });
   }
+
+  const u8HexProto = Uint8Array.prototype as Uint8Array & {
+    toHex?: () => string;
+  };
+
+  if (typeof u8HexProto.toHex !== 'function') {
+    Object.defineProperty(Uint8Array.prototype, 'toHex', {
+      configurable: true,
+      writable: true,
+      value: function (this: Uint8Array): string {
+        let hex = '';
+        for (let i = 0; i < this.length; i++) {
+          hex += this[i].toString(16).padStart(2, '0');
+        }
+        return hex;
+      },
+    });
+  }
+
+  const u8HexCtor = Uint8Array as Uint8ArrayConstructor & {
+    fromHex?: (str: string) => Uint8Array;
+  };
+
+  if (typeof u8HexCtor.fromHex !== 'function') {
+    Object.defineProperty(Uint8Array, 'fromHex', {
+      configurable: true,
+      writable: true,
+      value: function (str: string): Uint8Array {
+        const clean = str.trim();
+        const len = Math.floor(clean.length / 2);
+        const out = new Uint8Array(len);
+        for (let i = 0; i < len; i++) {
+          out[i] = Number.parseInt(clean.slice(i * 2, i * 2 + 2), 16) || 0;
+        }
+        return out;
+      },
+    });
+  }
 })();
 
 export {};
